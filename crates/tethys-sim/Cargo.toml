@@ -25,3 +25,7 @@ rayon = "1.10"
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "sim_throughput_bench"
+harness = false
