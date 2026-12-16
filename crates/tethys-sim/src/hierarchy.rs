@@ -10,7 +10,6 @@ use crate::components::{GlobalTransform3D, Parent, Transform3D};
 use crate::error::{SimError, SimResult};
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 const TRANSFORM_SLOTS_PER_PAGE: usize = PAGE_SIZE / core::mem::size_of::<Transform3D>();
 const ENTITY_SLOTS_PER_PAGE: usize = PAGE_SIZE / core::mem::size_of::<EntityId>();
@@ -125,9 +124,12 @@ impl HierarchyCache {
         let parent_len = parent_col.map_or(0, ComponentColumn::len);
 
         let transform_fp = transform_entities_fingerprint(transform_col);
-        let parent_fp = parent_col.map_or(0, |col| {
+        let parent_fp = if parent_len == 0 {
+            0
+        } else {
+            let col = parent_col.expect("checked non-zero parent_len");
             parent_column_fingerprint(world, col, transform_col)
-        });
+        };
 
         let is_clean = !self.needs_rebuild
             && transform_len == self.cached_transform_len
@@ -183,7 +185,7 @@ impl HierarchyCache {
             self.cached_transform_len = transform_col.len();
             self.cached_transform_fingerprint = transform_fp;
             self.cached_parent_len = 0;
-            self.cached_parent_fingerprint = 0;
+            self.cached_parent_fingerprint = parent_fp;
             self.needs_rebuild = false;
             self.rebuild_count += 1;
             return Ok(());
@@ -300,7 +302,7 @@ impl HierarchyCache {
         for idx in 0..self.order.len() {
             let node = self.order[idx];
             let Some(local) = world.get::<Transform3D>(node.entity)?.copied() else {
-                // Defensive fallback if an impossible hash collision hid membership replacement.
+                // Defensive fallback if an unexpected cache mismatch hid membership replacement.
                 self.invalidate();
                 return self.propagate(world);
             };
@@ -419,10 +421,11 @@ fn is_entity_transform_dirty(world: &World, entity: EntityId) -> bool {
         || transform_col.dirty_entity_pages().is_dirty(entity_page)
 }
 
-fn mix_u64(mut hash: u64, value: u64) -> u64 {
-    hash ^= value;
-    hash = hash.wrapping_mul(FNV_PRIME);
-    hash
+fn mix_u64(hash: u64, value: u64) -> u64 {
+    let mut z = (hash ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 fn entity_word(e: EntityId) -> u64 {
@@ -710,5 +713,67 @@ mod tests {
                 .translation(),
             Vec3::new(3.0, 4.0, 5.0)
         );
+    }
+
+    #[test]
+    fn empty_parent_column_after_removal_hits_cache_on_subsequent_ticks() {
+        let mut world = setup_world();
+        let parent = world.spawn();
+        let child = world.spawn();
+
+        world
+            .insert(
+                parent,
+                Transform3D::from_translation(Vec3::new(10.0, 0.0, 0.0)),
+            )
+            .unwrap();
+        world
+            .insert(
+                child,
+                Transform3D::from_translation(Vec3::new(1.0, 2.0, 3.0)),
+            )
+            .unwrap();
+        world.insert(child, Parent::new(parent)).unwrap();
+
+        let mut cache = HierarchyCache::new();
+        cache.propagate(&mut world).unwrap();
+        assert_eq!(cache.rebuild_count(), 1);
+        assert_eq!(
+            world
+                .get::<GlobalTransform3D>(child)
+                .unwrap()
+                .unwrap()
+                .translation(),
+            Vec3::new(11.0, 2.0, 3.0)
+        );
+
+        // Remove the only Parent component, leaving an allocated empty Parent column (len == 0).
+        world.remove::<Parent>(child).unwrap();
+        let parent_col = world
+            .column(Parent::COMPONENT_ID)
+            .expect("Parent column remains allocated after removal");
+        assert_eq!(parent_col.len(), 0);
+
+        // First propagation after removal must rebuild once and detach child.
+        cache.propagate(&mut world).unwrap();
+        assert_eq!(cache.rebuild_count(), 2);
+        assert_eq!(
+            world
+                .get::<GlobalTransform3D>(child)
+                .unwrap()
+                .unwrap()
+                .translation(),
+            Vec3::new(1.0, 2.0, 3.0)
+        );
+
+        // Subsequent propagate and propagate_dirty_transforms calls must hit cache (no rebuild).
+        cache.propagate(&mut world).unwrap();
+        assert_eq!(cache.rebuild_count(), 2);
+
+        cache.propagate_dirty_transforms(&mut world).unwrap();
+        assert_eq!(cache.rebuild_count(), 2);
+
+        cache.propagate(&mut world).unwrap();
+        assert_eq!(cache.rebuild_count(), 2);
     }
 }
