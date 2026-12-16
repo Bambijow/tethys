@@ -1,0 +1,18 @@
+# Rust / Cargo
+/target
+Cargo.lock
+
+# Gearbox transient orchestration state
+.gearbox/runs/
+
+# Asset ingest local caches & temporary outputs
+.tethys/cache/
+.tethys/tmp/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
