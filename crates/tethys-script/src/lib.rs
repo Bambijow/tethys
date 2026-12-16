@@ -9,14 +9,16 @@
 //!   [`ComponentCatalog`] float/padding canonicalization for native and gameplay components.
 //! - Canonical POD script events ([`AudioCmd`], [`AUDIO_CMD_EVENT_ID`], [`register_script_events`])
 //!   and deterministic guard telemetry ([`GuardEval`], [`GuardBuffer`]).
+//! - Fast, pure-Rust `--!strict` Luau static validation, hardened stateless purity analysis, and
+//!   optional `luau-analyze` integration ([`validate_script`], [`ValidatorConfig`],
+//!   [`LuauAnalyzeMode`], [`ValidatedScript`], [`generate_tethys_definitions`]).
 
 #![deny(missing_docs)]
-
-use mlua as _;
 
 pub mod error;
 pub mod events;
 pub mod schema;
+pub mod validator;
 
 pub use error::{
     DiagnosticSeverity, ScriptDiagnostic, ScriptError, ScriptFuelExhausted, ScriptResult,
@@ -26,6 +28,9 @@ pub use schema::{
     CANONICAL_F32_NAN_BITS, CANONICAL_F64_NAN_BITS, COMPONENT_SCHEMA_VERSION, ComponentCatalog,
     ComponentLayout, ComponentSchemaDef, ComponentSchemaFile, FieldLayout, FieldSchemaDef,
     FloatFieldOffset, FloatKind, PodFieldType,
+};
+pub use validator::{
+    LuauAnalyzeMode, ValidatedScript, ValidatorConfig, generate_tethys_definitions, validate_script,
 };
 
 #[cfg(test)]
