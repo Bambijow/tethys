@@ -1,6 +1,7 @@
 # RFC-002 : `tethys-sim` & `tethys-script` — Simulation Déterministe & VM Luau Stateless
 
 - **Statut :** Verrouillé (Accepté)
+- **Issues GitHub :** [#4](https://github.com/Bambijow/tethys/issues/4), [#5](https://github.com/Bambijow/tethys/issues/5), [#6](https://github.com/Bambijow/tethys/issues/6), [#23](https://github.com/Bambijow/tethys/issues/23)
 - **Crates :** `tethys-sim`, `tethys-script`
 - **Références :** [RFC-000](./2026-12-16-rfc-000-architecture-1-0.md), [RFC-001](./2026-12-16-rfc-001-ecs-snapshots.md)
 

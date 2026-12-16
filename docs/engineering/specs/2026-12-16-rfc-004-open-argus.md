@@ -1,6 +1,7 @@
 # RFC-004 : `tethys-argus` — Open-Argus (Télémétrie Causale, Time-Travel & QA Autonome)
 
 - **Statut :** Verrouillé (Accepté)
+- **Issues GitHub :** [#5](https://github.com/Bambijow/tethys/issues/5), [#8](https://github.com/Bambijow/tethys/issues/8), [#12](https://github.com/Bambijow/tethys/issues/12), [#17](https://github.com/Bambijow/tethys/issues/17), [#21](https://github.com/Bambijow/tethys/issues/21), [#22](https://github.com/Bambijow/tethys/issues/22), [#23](https://github.com/Bambijow/tethys/issues/23)
 - **Crate :** `tethys-argus` (Plan Simulation pur ; pont optique `argus.screenshot` & `argus.lighting_audit` invoqué paresseusement via `tethys-mcp` / `tethys-render`)
 - **Références :** [RFC-000](./2026-12-16-rfc-000-architecture-1-0.md), [RFC-001](./2026-12-16-rfc-001-ecs-snapshots.md), [RFC-002](./2026-12-16-rfc-002-sim-and-luau.md), [RFC-006](./2026-12-16-rfc-006-presentation-render-audio-player.md)
 

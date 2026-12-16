@@ -1,6 +1,7 @@
 # RFC-000 : Tethys 1.0 — Architecture Globale & Invariants Système
 
 - **Statut :** Verrouillé (Accepté)
+- **Issues GitHub :** [#1](https://github.com/Bambijow/tethys/issues/1), [#15](https://github.com/Bambijow/tethys/issues/15), [#16](https://github.com/Bambijow/tethys/issues/16), [#29](https://github.com/Bambijow/tethys/issues/29), [#30](https://github.com/Bambijow/tethys/issues/30)
 - **Version cible :** Tethys 1.0
 - **Licence :** Double licence MIT / Apache-2.0
 - **Dépôt :** `https://github.com/Bambijow/tethys`

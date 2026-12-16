@@ -1,6 +1,7 @@
 # RFC-006 : `tethys-render`, `tethys-audio` & `tethys-player` — Plan Présentation 1.0
 
 - **Statut :** Verrouillé (Accepté)
+- **Issues GitHub :** [#10](https://github.com/Bambijow/tethys/issues/10), [#11](https://github.com/Bambijow/tethys/issues/11), [#12](https://github.com/Bambijow/tethys/issues/12), [#13](https://github.com/Bambijow/tethys/issues/13), [#14](https://github.com/Bambijow/tethys/issues/14), [#17](https://github.com/Bambijow/tethys/issues/17), [#18](https://github.com/Bambijow/tethys/issues/18), [#19](https://github.com/Bambijow/tethys/issues/19), [#20](https://github.com/Bambijow/tethys/issues/20), [#21](https://github.com/Bambijow/tethys/issues/21)
 - **Crates :** `tethys-render`, `tethys-audio`, `tethys-player`
 - **Références :** [RFC-000](./2026-12-16-rfc-000-architecture-1-0.md), [RFC-004](./2026-12-16-rfc-004-open-argus.md), [RFC-005](./2026-12-16-rfc-005-asset-ingest.md)
 

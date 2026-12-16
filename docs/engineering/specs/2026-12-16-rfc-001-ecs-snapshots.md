@@ -1,6 +1,7 @@
 # RFC-001 : `tethys-ecs` — Noyau ECS Paginé Déterministe & Snapshot Engine (< 0,2 ms)
 
 - **Statut :** Verrouillé (Accepté)
+- **Issues GitHub :** [#2](https://github.com/Bambijow/tethys/issues/2), [#3](https://github.com/Bambijow/tethys/issues/3), [#26](https://github.com/Bambijow/tethys/issues/26)
 - **Crate :** `tethys-ecs` (dépend uniquement de `tethys-core`, `bytemuck`, `blake3`)
 - **Référence parente :** [RFC-000](./2026-12-16-rfc-000-architecture-1-0.md)
 

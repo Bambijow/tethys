@@ -1,6 +1,7 @@
 # RFC-005 : `tethys-assets` — Quarantaine & Ingestion Sémantique (`asset.ingest`)
 
 - **Statut :** Verrouillé (Accepté)
+- **Issues GitHub :** [#9](https://github.com/Bambijow/tethys/issues/9), [#21](https://github.com/Bambijow/tethys/issues/21)
 - **Crate :** `tethys-assets` (outil dev/build ; au runtime standalone, seul le chargeur léger des artefacts compilés est lié)
 - **Références :** [RFC-000](./2026-12-16-rfc-000-architecture-1-0.md), [RFC-003](./2026-12-16-rfc-003-scene-and-mcp.md), [RFC-006](./2026-12-16-rfc-006-presentation-render-audio-player.md)
 

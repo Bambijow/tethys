@@ -1,6 +1,7 @@
 # RFC-003 : `tethys-scene` & `tethys-mcp` — Format JSON Canonique, Isolation d'Essaim & Protocole MCP
 
 - **Statut :** Verrouillé (Accepté)
+- **Issues GitHub :** [#7](https://github.com/Bambijow/tethys/issues/7), [#8](https://github.com/Bambijow/tethys/issues/8), [#14](https://github.com/Bambijow/tethys/issues/14), [#24](https://github.com/Bambijow/tethys/issues/24)
 - **Crates :** `tethys-scene`, `tethys-mcp`
 - **Références :** [RFC-000](./2026-12-16-rfc-000-architecture-1-0.md), [RFC-001](./2026-12-16-rfc-001-ecs-snapshots.md), [RFC-002](./2026-12-16-rfc-002-sim-and-luau.md)
 

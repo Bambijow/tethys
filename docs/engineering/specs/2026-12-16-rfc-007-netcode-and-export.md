@@ -1,6 +1,7 @@
 # RFC-007 : `tethys-net` & Export Standalone 1.0
 
 - **Statut :** Verrouillé (Accepté)
+- **Issues GitHub :** [#25](https://github.com/Bambijow/tethys/issues/25), [#26](https://github.com/Bambijow/tethys/issues/26), [#27](https://github.com/Bambijow/tethys/issues/27), [#28](https://github.com/Bambijow/tethys/issues/28)
 - **Crates :** `tethys-net`, `tethys-cli` (commande `tethys export`)
 - **Références :** [RFC-000](./2026-12-16-rfc-000-architecture-1-0.md), [RFC-001](./2026-12-16-rfc-001-ecs-snapshots.md), [RFC-002](./2026-12-16-rfc-002-sim-and-luau.md)
 
