@@ -10,7 +10,7 @@ use tethys_sim::{SimClock, SimError, SimPhase, SimResult, SimSystem, SimWorld};
 
 use crate::batch::{ScopedQueryContext, StagedCommitQueue, execute_scoped_query};
 use crate::command_buffer::{
-    CommandBuffer, ComponentOverrideMap, DefaultPrefabSpawner, PrefabSpawner,
+    CommandBuffer, ComponentOverrideMap, DefaultPrefabSpawner, PrefabSpawner, PreparedSpawn,
 };
 use crate::error::{ScriptError, ScriptFuelExhausted, ScriptResult};
 use crate::events::{AudioCmd, GuardBuffer, GuardEval};
@@ -91,6 +91,7 @@ pub struct ScriptRuntime {
     audio_cmds: Vec<AudioCmd>,
     staged_commits: StagedCommitQueue,
     commit_cmd_scratch: CommandBuffer,
+    commit_prepared_spawns_scratch: Vec<PreparedSpawn>,
     commit_guards_scratch: Vec<GuardEval>,
     last_error: Option<ScriptError>,
 }
@@ -131,6 +132,7 @@ impl ScriptRuntime {
             audio_cmds: Vec::new(),
             staged_commits: StagedCommitQueue::new(),
             commit_cmd_scratch: CommandBuffer::new(),
+            commit_prepared_spawns_scratch: Vec::new(),
             commit_guards_scratch: Vec::new(),
             last_error: None,
         })
@@ -586,10 +588,8 @@ impl ScriptRuntime {
             return Err(err);
         }
 
-        // System succeeded within its fuel budget — extract staged host state and commit atomically.
-        self.vm.fuel_state().clear_exhausted();
-        self.vm.set_last_fuel_used(fuel_used);
-
+        // System succeeded within its fuel budget — extract staged host state, pre-validate every
+        // batch write and deferred spawn first, and only then commit atomically.
         let (rng_touched, next_rng_state) = {
             let host_ctx = self.vm.host_context();
             let mut staged = host_ctx
@@ -610,10 +610,43 @@ impl ScriptRuntime {
             (touched, rng_snap)
         };
 
-        // 1. Commit canonicalized batch component writes.
+        let spawner: &dyn PrefabSpawner = match self.custom_spawner.as_deref() {
+            Some(custom) => custom,
+            None => &self.default_spawner,
+        };
+
+        // Pre-validation Phase (all-or-nothing): verify every staged batch write and pre-encode
+        // every deferred `cmd:spawn` BEFORE mutating World, SimRng, self.guards, or self.audio_cmds.
+        if let Err(err) = self.staged_commits.validate(world, &self.catalog) {
+            self.commit_cmd_scratch.clear();
+            self.commit_guards_scratch.clear();
+            self.commit_prepared_spawns_scratch.clear();
+            self.rollback_staged();
+            self.last_error = Some(err.clone());
+            return Err(err);
+        }
+
+        self.commit_prepared_spawns_scratch.clear();
+        if let Err(err) = self.commit_cmd_scratch.prepare_into(
+            world,
+            &self.catalog,
+            spawner,
+            &mut self.commit_prepared_spawns_scratch,
+        ) {
+            self.commit_cmd_scratch.clear();
+            self.commit_guards_scratch.clear();
+            self.commit_prepared_spawns_scratch.clear();
+            self.rollback_staged();
+            self.last_error = Some(err.clone());
+            return Err(err);
+        }
+
+        // 1. Commit canonicalized, pre-validated batch component writes.
         if let Err(err) = self.staged_commits.commit_into(world, &self.catalog) {
             self.commit_cmd_scratch.clear();
             self.commit_guards_scratch.clear();
+            self.commit_prepared_spawns_scratch.clear();
+            self.rollback_staged();
             self.last_error = Some(err.clone());
             return Err(err);
         }
@@ -628,22 +661,23 @@ impl ScriptRuntime {
             self.guards.record(eval);
         }
 
-        // 4. Flush deferred `CommandBuffer` commands in strict FIFO order.
-        let spawner: &dyn PrefabSpawner = match self.custom_spawner.as_deref() {
-            Some(custom) => custom,
-            None => &self.default_spawner,
-        };
-        if let Err(err) = self.commit_cmd_scratch.apply(
+        // 4. Flush pre-validated `CommandBuffer` commands in strict FIFO order.
+        let apply_res = self.commit_cmd_scratch.apply_prepared(
             world,
             &self.catalog,
             spawner,
+            &self.commit_prepared_spawns_scratch,
             &mut self.audio_cmds,
             &mut self.guards,
-        ) {
+        );
+        self.commit_prepared_spawns_scratch.clear();
+        if let Err(err) = apply_res {
             self.last_error = Some(err.clone());
             return Err(err);
         }
 
+        self.vm.fuel_state().clear_exhausted();
+        self.vm.set_last_fuel_used(fuel_used);
         self.slot_mut(slot_ref).last_fuel_used = fuel_used;
         Ok(())
     }
@@ -1321,5 +1355,110 @@ return M
         assert_eq!(runtime.audio_cmds()[1].pos, [4.0, 5.0, 6.0]);
         assert_eq!(runtime.guards().entries().len(), 1);
         assert!(runtime.guards().entries()[0].passed);
+    }
+
+    #[test]
+    fn failed_deferred_spawn_rolls_back_batch_writes_rng_despawn_audio_and_guards_atomically() {
+        let (mut world, mut runtime) = build_runtime_fixture();
+
+        let mover_id = runtime.catalog().by_name("Mover").unwrap().id;
+        let mover_default = runtime
+            .catalog()
+            .by_id(mover_id)
+            .unwrap()
+            .default_bytes
+            .clone();
+
+        let e0 = world.spawn();
+        world.insert(e0, Transform3D::default()).unwrap();
+        world.insert_raw(e0, mover_id, &mover_default).unwrap();
+
+        let victim = world.spawn();
+        world.insert(victim, Transform3D::default()).unwrap();
+
+        let baseline_hash = world.state_hash();
+        let baseline_rng = world.rng_state();
+        let baseline_count = world.entity_count();
+
+        // 1. System completes Lua execution cleanly after mutating `Transform3D`, advancing RNG,
+        //    recording direct + deferred guards, emitting audio, queuing `cmd:despawn(victim)`,
+        //    AND queuing `cmd:spawn("UnknownPrefab")`.
+        let unknown_prefab_src = format!(
+            r#"
+--!strict
+local M = {{}}
+
+function M.on_pre_physics(world: World, cmd: CommandBuffer): ()
+    local r: number = tethys.rng:next_f32()
+    tethys.guard("direct_guard_before_bad_spawn", true, {{ r = r }})
+    world:query({{ "Transform3D" }}, function(batch)
+        buffer.writef32(batch.Transform3D.buffer, 0, 123.0)
+    end)
+    cmd:despawn({}, {})
+    cmd:emit_audio(77, {{ 1.0, 2.0, 3.0 }})
+    cmd:guard("deferred_guard_before_bad_spawn", true)
+    cmd:spawn("UnknownPrefab")
+end
+
+return M
+"#,
+            victim.index, victim.generation
+        );
+
+        runtime
+            .load_script(
+                "atomic_commit.luau",
+                ScriptPhase::PrePhysics,
+                &unknown_prefab_src,
+            )
+            .unwrap();
+        let err = runtime.run_pre_physics(&mut world).unwrap_err();
+        assert!(matches!(err, ScriptError::RuntimeError { .. }));
+        assert_eq!(world.state_hash(), baseline_hash);
+        assert_eq!(world.rng_state(), baseline_rng);
+        assert_eq!(world.entity_count(), baseline_count);
+        assert!(world.is_alive(e0));
+        assert!(world.is_alive(victim));
+        assert_eq!(
+            world.get::<Transform3D>(e0).unwrap().unwrap().pos,
+            [0.0, 0.0, 0.0]
+        );
+        assert!(runtime.guards().entries().is_empty());
+        assert!(runtime.audio_cmds().is_empty());
+
+        // 2. Same transactional guarantee when `cmd:spawn` targets a registered prefab ("Spark")
+        //    with an invalid field override (`Mover.nonexistent_field`).
+        let bad_override_src = format!(
+            r#"
+--!strict
+local M = {{}}
+
+function M.on_pre_physics(world: World, cmd: CommandBuffer): ()
+    local r: number = tethys.rng:next_f32()
+    tethys.guard("direct_guard_before_bad_override", r >= 0.0)
+    world:query({{ "Transform3D" }}, function(batch)
+        buffer.writef32(batch.Transform3D.buffer, 4, 456.0)
+    end)
+    cmd:despawn({}, {})
+    cmd:emit_audio(88, {{ 4.0, 5.0, 6.0 }})
+    cmd:spawn("Spark", {{ Mover = {{ nonexistent_field = 99 }} }})
+end
+
+return M
+"#,
+            victim.index, victim.generation
+        );
+
+        runtime
+            .hot_reload("atomic_commit.luau", &bad_override_src)
+            .unwrap();
+        let override_err = runtime.run_pre_physics(&mut world).unwrap_err();
+        assert!(matches!(override_err, ScriptError::InvalidFieldLayout(_)));
+        assert_eq!(world.state_hash(), baseline_hash);
+        assert_eq!(world.rng_state(), baseline_rng);
+        assert_eq!(world.entity_count(), baseline_count);
+        assert!(world.is_alive(victim));
+        assert!(runtime.guards().entries().is_empty());
+        assert!(runtime.audio_cmds().is_empty());
     }
 }

@@ -23,6 +23,9 @@ pub const DEFAULT_FUEL_BUDGET: u64 = 500_000;
 /// Default instruction-fuel units charged per Luau VM interrupt callback (`16`).
 pub const DEFAULT_FUEL_COST_PER_INTERRUPT: u64 = 16;
 
+/// Default maximum Luau VM heap memory limit in bytes (`64 MiB`).
+pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+
 /// Minimum fuel budget granted when evaluating a pure module initialization chunk so tiny
 /// per-system test budgets still allow loading pure module headers while cutting off top-level
 /// infinite loops in `< 2 ms`.
@@ -77,6 +80,9 @@ pub struct ScriptVmConfig {
     pub fuel_budget: u64,
     /// Instruction fuel charged on each Luau VM interrupt callback (clamped to `>= 1`).
     pub fuel_cost_per_interrupt: u64,
+    /// Maximum Luau VM heap memory limit in bytes (`0` disables the limit; defaults to
+    /// [`DEFAULT_MEMORY_LIMIT_BYTES`] = `64 MiB`).
+    pub memory_limit_bytes: usize,
     /// Luau bytecode compiler optimization level (`0..=2`).
     pub optimization_level: u8,
     /// Luau bytecode compiler debug-information level (`0..=2`).
@@ -92,6 +98,7 @@ impl Default for ScriptVmConfig {
         Self {
             fuel_budget: DEFAULT_FUEL_BUDGET,
             fuel_cost_per_interrupt: DEFAULT_FUEL_COST_PER_INTERRUPT,
+            memory_limit_bytes: DEFAULT_MEMORY_LIMIT_BYTES,
             optimization_level: 2,
             debug_level: 1,
             validator: ValidatorConfig::default(),
@@ -185,6 +192,32 @@ impl FuelState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         details.triggered.take()
+    }
+
+    /// Charges `amount` instruction-fuel units against the active budget, tripping
+    /// [`ScriptError::FuelExhausted`] with the exact overflow/trip logic used by the VM interrupt
+    /// hook when the budget is exceeded.
+    pub fn charge(&self, lua: &mlua::Lua, amount: u64) -> mlua::Result<()> {
+        if self.exhausted.load(Ordering::Relaxed) {
+            return Err(mlua::Error::external(FuelExhaustedSentinel));
+        }
+        let mut cur = self.used.load(Ordering::Relaxed);
+        let new_used = loop {
+            let next = cur.saturating_add(amount);
+            match self
+                .used
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break next,
+                Err(actual) => cur = actual,
+            }
+        };
+        let budget = self.budget.load(Ordering::Relaxed);
+        if new_used > budget {
+            self.trip(lua, budget);
+            return Err(mlua::Error::external(FuelExhaustedSentinel));
+        }
+        Ok(())
     }
 
     fn trip(&self, lua: &mlua::Lua, budget: u64) {
@@ -412,6 +445,14 @@ impl ScriptVm {
 
         Self::install_fuel_interrupt(&lua, Arc::clone(&fuel_state));
 
+        if config.memory_limit_bytes > 0 {
+            lua.set_memory_limit(config.memory_limit_bytes)
+                .map_err(|err| ScriptError::RuntimeError {
+                    script: "<vm_init>".to_owned(),
+                    message: err.to_string(),
+                })?;
+        }
+
         Ok(Self {
             lua,
             config,
@@ -441,32 +482,88 @@ impl ScriptVm {
             math_tbl.set("randomseed", mlua::Value::Nil)?;
         }
 
-        // 3. Deterministic address-free `tostring`.
+        // 3. Deterministic address-free `tostring` and `string.format`, plus fuel-metered
+        //    allocation-heavy standard library built-ins (`string.rep`, `table.create`,
+        //    `buffer.create`).
         let raw_tostring: mlua::Function = globals.get("tostring")?;
         let det_tostring = lua.create_function(move |lua, args: mlua::MultiValue| {
             let Some(first) = args.front() else {
                 return raw_tostring.call::<mlua::String>(());
             };
-            match first {
-                mlua::Value::Nil
-                | mlua::Value::Boolean(_)
-                | mlua::Value::Integer(_)
-                | mlua::Value::Number(_)
-                | mlua::Value::String(_)
-                | mlua::Value::Vector(_) => raw_tostring.call::<mlua::String>(first.clone()),
-                mlua::Value::Table(_) => lua.create_string("<table>"),
-                mlua::Value::Function(_) => lua.create_string("<function>"),
-                mlua::Value::UserData(_)
-                | mlua::Value::LightUserData(_)
-                | mlua::Value::Error(_) => lua.create_string("<userdata>"),
-                mlua::Value::Buffer(_) => lua.create_string("<buffer>"),
-                mlua::Value::Thread(_) => lua.create_string("<thread>"),
-                mlua::Value::Other(_) => lua.create_string("<other>"),
+            if let Some(placeholder) = deterministic_placeholder(first) {
+                return lua.create_string(placeholder);
             }
+            raw_tostring.call::<mlua::String>(first.clone())
         })?;
         globals.set("tostring", det_tostring)?;
 
-        // 4. Uncatchable `pcall` & `xpcall` (Rev 1 Amendment #3.1).
+        if let mlua::Value::Table(string_tbl) = globals.get::<mlua::Value>("string")? {
+            let raw_format: mlua::Function = string_tbl.get("format")?;
+            let det_format = lua.create_function(move |lua, args: mlua::MultiValue| {
+                let has_non_primitive = args
+                    .iter()
+                    .skip(1)
+                    .any(|v| deterministic_placeholder(v).is_some());
+                if !has_non_primitive {
+                    return raw_format.call::<mlua::MultiValue>(args);
+                }
+                let mut mapped = Vec::with_capacity(args.len());
+                for (idx, val) in args.into_iter().enumerate() {
+                    if idx >= 1 {
+                        if let Some(placeholder) = deterministic_placeholder(&val) {
+                            mapped.push(mlua::Value::String(lua.create_string(placeholder)?));
+                            continue;
+                        }
+                    }
+                    mapped.push(val);
+                }
+                raw_format.call::<mlua::MultiValue>(mlua::MultiValue::from_vec(mapped))
+            })?;
+            string_tbl.set("format", det_format)?;
+
+            let raw_rep: mlua::Function = string_tbl.get("rep")?;
+            let rep_fuel = Arc::clone(fuel_state);
+            let metered_rep = lua.create_function(move |lua, args: mlua::MultiValue| {
+                let requested_bytes = estimate_string_rep_bytes(&args);
+                let base = rep_fuel.cost_per_interrupt.load(Ordering::Relaxed);
+                let cost = base.saturating_add(requested_bytes / 16);
+                rep_fuel.charge(lua, cost)?;
+                raw_rep.call::<mlua::MultiValue>(args)
+            })?;
+            string_tbl.set("rep", metered_rep)?;
+        }
+
+        if let mlua::Value::Table(table_tbl) = globals.get::<mlua::Value>("table")? {
+            let raw_table_create: mlua::Function = table_tbl.get("create")?;
+            let tbl_fuel = Arc::clone(fuel_state);
+            let metered_table_create =
+                lua.create_function(move |lua, args: mlua::MultiValue| {
+                    let count = args.front().map_or(0, extract_requested_nonneg_u64);
+                    let requested_bytes = count.saturating_mul(16);
+                    let base = tbl_fuel.cost_per_interrupt.load(Ordering::Relaxed);
+                    let cost = base.saturating_add(requested_bytes / 16);
+                    tbl_fuel.charge(lua, cost)?;
+                    raw_table_create.call::<mlua::MultiValue>(args)
+                })?;
+            table_tbl.set("create", metered_table_create)?;
+        }
+
+        if let mlua::Value::Table(buffer_tbl) = globals.get::<mlua::Value>("buffer")? {
+            let raw_buffer_create: mlua::Function = buffer_tbl.get("create")?;
+            let buf_fuel = Arc::clone(fuel_state);
+            let metered_buffer_create =
+                lua.create_function(move |lua, args: mlua::MultiValue| {
+                    let requested_bytes = args.front().map_or(0, extract_requested_nonneg_u64);
+                    let base = buf_fuel.cost_per_interrupt.load(Ordering::Relaxed);
+                    let cost = base.saturating_add(requested_bytes / 16);
+                    buf_fuel.charge(lua, cost)?;
+                    raw_buffer_create.call::<mlua::MultiValue>(args)
+                })?;
+            buffer_tbl.set("create", metered_buffer_create)?;
+        }
+
+        // 4. Uncatchable `pcall` & `xpcall` (Rev 1 Amendment #3.1) with a single cached `xpcall`
+        //    error-handler trampoline and a stack of active user `RegistryKey` slots.
         let raw_pcall: mlua::Function = globals.get("pcall")?;
         let pcall_fuel = Arc::clone(fuel_state);
         let safe_pcall = lua.create_function(move |_lua, args: mlua::MultiValue| {
@@ -482,6 +579,33 @@ impl ScriptVm {
         globals.set("pcall", safe_pcall)?;
 
         let raw_xpcall: mlua::Function = globals.get("xpcall")?;
+        let xpcall_stack: Arc<Mutex<Vec<mlua::RegistryKey>>> = Arc::new(Mutex::new(Vec::new()));
+        let handler_fuel = Arc::clone(fuel_state);
+        let handler_stack = Arc::clone(&xpcall_stack);
+        let cached_xpcall_handler =
+            lua.create_function(move |lua, err_args: mlua::MultiValue| {
+                if handler_fuel.is_exhausted() {
+                    return Err(mlua::Error::external(FuelExhaustedSentinel));
+                }
+                let user_handler: mlua::Function = {
+                    let stack = handler_stack
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let key = stack.last().ok_or_else(|| {
+                        mlua::Error::RuntimeError(
+                            "internal xpcall handler stack underflow".to_owned(),
+                        )
+                    })?;
+                    lua.registry_value(key)?
+                };
+                let out = user_handler.call::<mlua::MultiValue>(err_args);
+                if handler_fuel.is_exhausted() {
+                    return Err(mlua::Error::external(FuelExhaustedSentinel));
+                }
+                out
+            })?;
+        let cached_xpcall_handler_key = Arc::new(lua.create_registry_value(cached_xpcall_handler)?);
+
         let xpcall_fuel = Arc::clone(fuel_state);
         let safe_xpcall = lua.create_function(move |lua, args: mlua::MultiValue| {
             if xpcall_fuel.is_exhausted() {
@@ -489,25 +613,29 @@ impl ScriptVm {
             }
             let mut args_vec: Vec<mlua::Value> = args.into_vec();
             if let Some(mlua::Value::Function(user_handler)) = args_vec.get(1).cloned() {
-                let handler_fuel = Arc::clone(&xpcall_fuel);
-                let wrapped_handler =
-                    lua.create_function(move |_lua, err_args: mlua::MultiValue| {
-                        if handler_fuel.is_exhausted() {
-                            return Err(mlua::Error::external(FuelExhaustedSentinel));
-                        }
-                        let out = user_handler.call::<mlua::MultiValue>(err_args);
-                        if handler_fuel.is_exhausted() {
-                            return Err(mlua::Error::external(FuelExhaustedSentinel));
-                        }
-                        out
-                    })?;
-                args_vec[1] = mlua::Value::Function(wrapped_handler);
+                let user_key = lua.create_registry_value(user_handler)?;
+                xpcall_stack
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(user_key);
+                let _guard = XpcallHandlerStackGuard {
+                    lua,
+                    stack: &xpcall_stack,
+                };
+                let cached_fn: mlua::Function = lua.registry_value(&cached_xpcall_handler_key)?;
+                args_vec[1] = mlua::Value::Function(cached_fn);
+                let res = raw_xpcall.call::<mlua::MultiValue>(mlua::MultiValue::from_vec(args_vec));
+                if xpcall_fuel.is_exhausted() {
+                    return Err(mlua::Error::external(FuelExhaustedSentinel));
+                }
+                res
+            } else {
+                let res = raw_xpcall.call::<mlua::MultiValue>(mlua::MultiValue::from_vec(args_vec));
+                if xpcall_fuel.is_exhausted() {
+                    return Err(mlua::Error::external(FuelExhaustedSentinel));
+                }
+                res
             }
-            let res = raw_xpcall.call::<mlua::MultiValue>(mlua::MultiValue::from_vec(args_vec));
-            if xpcall_fuel.is_exhausted() {
-                return Err(mlua::Error::external(FuelExhaustedSentinel));
-            }
-            res
         })?;
         globals.set("xpcall", safe_xpcall)?;
 
@@ -885,19 +1013,8 @@ impl ScriptVm {
 
     fn install_fuel_interrupt(lua: &mlua::Lua, fuel_state: Arc<FuelState>) {
         lua.set_interrupt(move |lua| {
-            if fuel_state.exhausted.load(Ordering::Relaxed) {
-                return Err(mlua::Error::external(FuelExhaustedSentinel));
-            }
             let cost = fuel_state.cost_per_interrupt.load(Ordering::Relaxed);
-            let new_used = fuel_state
-                .used
-                .fetch_add(cost, Ordering::Relaxed)
-                .saturating_add(cost);
-            let budget = fuel_state.budget.load(Ordering::Relaxed);
-            if new_used > budget {
-                fuel_state.trip(lua, budget);
-                return Err(mlua::Error::external(FuelExhaustedSentinel));
-            }
+            fuel_state.charge(lua, cost)?;
             Ok(mlua::VmState::Continue)
         });
     }
@@ -1093,6 +1210,107 @@ fn extract_embedded_script_error(err: &mlua::Error) -> Option<&ScriptError> {
         mlua::Error::CallbackError { cause, .. } => extract_embedded_script_error(cause),
         _ => None,
     }
+}
+
+struct XpcallHandlerStackGuard<'a> {
+    lua: &'a mlua::Lua,
+    stack: &'a Mutex<Vec<mlua::RegistryKey>>,
+}
+
+impl Drop for XpcallHandlerStackGuard<'_> {
+    fn drop(&mut self) {
+        let popped = self
+            .stack
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop();
+        if let Some(key) = popped {
+            let _ = self.lua.remove_registry_value(key);
+        }
+    }
+}
+
+#[inline]
+fn deterministic_placeholder(val: &mlua::Value) -> Option<&'static str> {
+    match val {
+        mlua::Value::Nil
+        | mlua::Value::Boolean(_)
+        | mlua::Value::Integer(_)
+        | mlua::Value::Number(_)
+        | mlua::Value::String(_)
+        | mlua::Value::Vector(_) => None,
+        mlua::Value::Table(_) => Some("<table>"),
+        mlua::Value::Function(_) => Some("<function>"),
+        mlua::Value::UserData(_) | mlua::Value::LightUserData(_) | mlua::Value::Error(_) => {
+            Some("<userdata>")
+        }
+        mlua::Value::Buffer(_) => Some("<buffer>"),
+        mlua::Value::Thread(_) => Some("<thread>"),
+        mlua::Value::Other(_) => Some("<other>"),
+    }
+}
+
+#[inline]
+fn extract_requested_nonneg_u64(val: &mlua::Value) -> u64 {
+    match val {
+        mlua::Value::Integer(i) => u64::try_from(*i).unwrap_or(0),
+        mlua::Value::Number(f) => float_to_clamped_nonneg_u64(*f),
+        mlua::Value::String(s) => s
+            .to_str()
+            .ok()
+            .and_then(|txt| txt.trim().parse::<f64>().ok())
+            .map_or(0, float_to_clamped_nonneg_u64),
+        _ => 0,
+    }
+}
+
+#[inline]
+fn float_to_clamped_nonneg_u64(f: f64) -> u64 {
+    if f.is_nan() || f <= 0.0 {
+        0
+    } else if f >= (u64::MAX as f64) {
+        u64::MAX
+    } else {
+        f as u64
+    }
+}
+
+#[inline]
+fn estimate_coercible_string_len(val: &mlua::Value) -> Option<u64> {
+    match val {
+        mlua::Value::String(s) => Some(s.as_bytes().len() as u64),
+        mlua::Value::Integer(i) => Some(i.to_string().len() as u64),
+        mlua::Value::Number(n) => Some(n.to_string().len() as u64),
+        _ => None,
+    }
+}
+
+fn estimate_string_rep_bytes(args: &mlua::MultiValue) -> u64 {
+    let Some(s_val) = args.front() else {
+        return 0;
+    };
+    let Some(n_val) = args.get(1) else {
+        return 0;
+    };
+    let count = extract_requested_nonneg_u64(n_val);
+    if count == 0 {
+        return 0;
+    }
+    let Some(s_len) = estimate_coercible_string_len(s_val) else {
+        return 0;
+    };
+    let sep_len = match args.get(2) {
+        None | Some(mlua::Value::Nil) => 0,
+        Some(sep_val) => {
+            let Some(len) = estimate_coercible_string_len(sep_val) else {
+                return 0;
+            };
+            len
+        }
+    };
+    s_len
+        .saturating_mul(count)
+        .saturating_add(sep_len.saturating_mul(count.saturating_sub(1)))
 }
 
 #[cfg(test)]
@@ -1341,5 +1559,190 @@ mod tests {
         vm.fuel_state().reset("recover.luau", 10_000, 16);
         let val: i64 = recover_fn.call(()).unwrap();
         assert_eq!(val, 77);
+    }
+
+    #[test]
+    fn string_format_masks_non_primitive_heap_pointers_on_direct_and_method_calls() {
+        let vm = ScriptVm::new(ScriptVmConfig::default()).unwrap();
+        let lua = vm.lua();
+
+        let direct_tbl: String = lua
+            .load(r#"return string.format("%*", {})"#)
+            .eval()
+            .unwrap();
+        assert_eq!(direct_tbl, "<table>");
+        assert!(!direct_tbl.contains("0x"));
+
+        let method_tbl: String = lua.load(r#"return ("%*"):format({})"#).eval().unwrap();
+        assert_eq!(method_tbl, "<table>");
+        assert!(!method_tbl.contains("0x"));
+
+        let multi: String = lua
+            .load(
+                r#"
+                local fn = function() end
+                local buf = buffer.create(8)
+                local a = string.format("%* %* %* %d", { x = 1 }, fn, buf, 99)
+                local b = ("%*|%*"):format(fn, buf)
+                return a .. " // " .. b
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(
+            multi,
+            "<table> <function> <buffer> 99 // <function>|<buffer>"
+        );
+        assert!(!multi.contains("0x"));
+    }
+
+    #[test]
+    fn allocation_heavy_builtins_trip_uncatchable_fuel_exhausted_and_respect_memory_limit() {
+        let mut vm = ScriptVm::new(ScriptVmConfig::default()).unwrap();
+        let budget = vm.config().fuel_budget;
+
+        // 1. `string.rep("x", 10_000_000)` aborts with `FuelExhausted` (uncatchable even in `pcall`).
+        let rep_src = concat!(
+            "--!strict\n",
+            "local M = {}\n",
+            "function M.boom(): string\n",
+            "    local _, s = pcall(function()\n",
+            "        return string.rep('x', 10000000)\n",
+            "    end)\n",
+            "    return tostring(s)\n",
+            "end\n",
+            "return M\n",
+        );
+        let rep_bc = vm.compile_bytecode("rep_dos.luau", rep_src).unwrap();
+        let rep_mod = vm.load_module_bytecode("rep_dos.luau", &rep_bc).unwrap();
+        let rep_fn: mlua::Function = rep_mod.get("boom").unwrap();
+        vm.fuel_state().reset("rep_dos.luau", budget, 16);
+        let rep_err = rep_fn.call::<String>(()).unwrap_err();
+        let rep_mapped = map_vm_error("rep_dos.luau", vm.fuel_state(), budget, &rep_err);
+        assert_eq!(
+            rep_mapped,
+            ScriptError::FuelExhausted(ScriptFuelExhausted {
+                script: "rep_dos.luau".to_owned(),
+                line: 5,
+                budget,
+            })
+        );
+
+        // 2. `buffer.create(100_000_000)` aborts with `FuelExhausted`.
+        let buf_src = concat!(
+            "--!strict\n",
+            "local M = {}\n",
+            "function M.boom(): number\n",
+            "    local b = buffer.create(100000000)\n",
+            "    return buffer.len(b)\n",
+            "end\n",
+            "return M\n",
+        );
+        let buf_bc = vm.compile_bytecode("buf_dos.luau", buf_src).unwrap();
+        let buf_mod = vm.load_module_bytecode("buf_dos.luau", &buf_bc).unwrap();
+        let buf_fn: mlua::Function = buf_mod.get("boom").unwrap();
+        vm.fuel_state().reset("buf_dos.luau", budget, 16);
+        let buf_err = buf_fn.call::<i64>(()).unwrap_err();
+        let buf_mapped = map_vm_error("buf_dos.luau", vm.fuel_state(), budget, &buf_err);
+        assert_eq!(
+            buf_mapped,
+            ScriptError::FuelExhausted(ScriptFuelExhausted {
+                script: "buf_dos.luau".to_owned(),
+                line: 4,
+                budget,
+            })
+        );
+
+        // 3. `table.create(1_000_000)` aborts with `FuelExhausted`.
+        let tbl_src = concat!(
+            "--!strict\n",
+            "local M = {}\n",
+            "function M.boom(): number\n",
+            "    local t = table.create(1000000, 0)\n",
+            "    return #t\n",
+            "end\n",
+            "return M\n",
+        );
+        let tbl_bc = vm.compile_bytecode("tbl_dos.luau", tbl_src).unwrap();
+        let tbl_mod = vm.load_module_bytecode("tbl_dos.luau", &tbl_bc).unwrap();
+        let tbl_fn: mlua::Function = tbl_mod.get("boom").unwrap();
+        vm.fuel_state().reset("tbl_dos.luau", budget, 16);
+        let tbl_err = tbl_fn.call::<i64>(()).unwrap_err();
+        let tbl_mapped = map_vm_error("tbl_dos.luau", vm.fuel_state(), budget, &tbl_err);
+        assert_eq!(
+            tbl_mapped,
+            ScriptError::FuelExhausted(ScriptFuelExhausted {
+                script: "tbl_dos.luau".to_owned(),
+                line: 4,
+                budget,
+            })
+        );
+
+        // 4. Hard VM `memory_limit_bytes` cap blocks allocations even when fuel budget is huge.
+        let capped_vm = ScriptVm::new(ScriptVmConfig {
+            fuel_budget: u64::MAX / 2,
+            memory_limit_bytes: 2 * 1024 * 1024,
+            ..ScriptVmConfig::default()
+        })
+        .unwrap();
+        capped_vm
+            .fuel_state()
+            .reset("mem_cap.luau", u64::MAX / 2, 16);
+        let mem_err = capped_vm
+            .lua()
+            .load("return buffer.create(8 * 1024 * 1024)")
+            .eval::<mlua::Value>()
+            .unwrap_err();
+        assert!(matches!(
+            map_vm_error(
+                "mem_cap.luau",
+                capped_vm.fuel_state(),
+                u64::MAX / 2,
+                &mem_err
+            ),
+            ScriptError::RuntimeError { .. }
+        ));
+    }
+
+    #[test]
+    fn cached_safe_xpcall_supports_nested_handlers_and_extra_arguments() {
+        let vm = ScriptVm::new(ScriptVmConfig::default()).unwrap();
+        let lua = vm.lua();
+
+        let result: String = lua
+            .load(
+                r#"
+                local ok, msg = xpcall(
+                    function(a, b)
+                        local inner_ok, inner_msg = xpcall(
+                            function(x)
+                                error("inner:" .. tostring(x), 0)
+                            end,
+                            function(e)
+                                return "handled_inner(" .. tostring(e) .. ")"
+                            end,
+                            a + b
+                        )
+                        assert(not inner_ok)
+                        error("outer_after_" .. tostring(inner_msg), 0)
+                    end,
+                    function(outer_err)
+                        local nested_in_handler_ok, nested_val = xpcall(
+                            function() error("in_handler", 0) end,
+                            function(he) return "h2(" .. tostring(he) .. ")" end
+                        )
+                        assert(not nested_in_handler_ok)
+                        return tostring(outer_err) .. "+" .. tostring(nested_val)
+                    end,
+                    10,
+                    25
+                )
+                assert(not ok)
+                return tostring(msg)
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(result, "outer_after_handled_inner(inner:35)+h2(in_handler)");
     }
 }

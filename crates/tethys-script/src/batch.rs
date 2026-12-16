@@ -40,6 +40,7 @@ pub struct StagedBatchWrite {
 pub struct StagedCommitQueue {
     active: Vec<StagedBatchWrite>,
     pool: Vec<StagedBatchWrite>,
+    needs_canonicalize: bool,
 }
 
 impl StagedCommitQueue {
@@ -68,6 +69,20 @@ impl StagedCommitQueue {
 
     /// Appends a modified component batch, reusing pooled `Vec` allocations when available.
     pub fn push(&mut self, component_id: ComponentId, entities: &[EntityId], bytes: &[u8]) {
+        self.push_inner(component_id, entities, bytes);
+        self.needs_canonicalize = true;
+    }
+
+    pub(crate) fn push_canonicalized(
+        &mut self,
+        component_id: ComponentId,
+        entities: &[EntityId],
+        bytes: &[u8],
+    ) {
+        self.push_inner(component_id, entities, bytes);
+    }
+
+    fn push_inner(&mut self, component_id: ComponentId, entities: &[EntityId], bytes: &[u8]) {
         let mut slot = self.pool.pop().unwrap_or_else(|| StagedBatchWrite {
             component_id,
             entities: Vec::new(),
@@ -88,24 +103,95 @@ impl StagedCommitQueue {
             slot.bytes.clear();
             self.pool.push(slot);
         }
+        self.needs_canonicalize = false;
     }
 
-    /// Commits all staged writes into `world` after canonicalizing padding, booleans, and floats
-    /// (`-0.0 -> +0.0`, canonical quiet `NaN`), then recycles all buffers back into the pool.
+    /// Pre-validates every staged write against `catalog` and `world` without mutating `world`
+    /// (verifying component registration, exact byte stride/length, and entity liveness + column
+    /// presence). Any manually pushed uncanonicalized writes are also canonicalized here.
+    pub fn validate(&mut self, world: &World, catalog: &ComponentCatalog) -> ScriptResult<()> {
+        if self.needs_canonicalize {
+            for slot in &mut self.active {
+                catalog.canonicalize_component_batch_bytes(slot.component_id, &mut slot.bytes)?;
+            }
+            self.needs_canonicalize = false;
+        }
+
+        for slot in &self.active {
+            let layout = catalog.by_id(slot.component_id).ok_or_else(|| {
+                ScriptError::UnknownComponent(format!("ComponentId({})", slot.component_id.0))
+            })?;
+            let desc = world.component_registry().get(slot.component_id).ok_or(
+                tethys_ecs::EcsError::UnregisteredComponent {
+                    id: slot.component_id.0,
+                },
+            )?;
+            let expected_size = slot.entities.len().checked_mul(desc.size).ok_or(
+                tethys_ecs::EcsError::ComponentLayoutMismatch {
+                    id: slot.component_id.0,
+                    expected_size: usize::MAX,
+                    expected_align: desc.align,
+                    actual_size: slot.bytes.len(),
+                    actual_align: desc.align,
+                },
+            )?;
+            if desc.size != layout.size || slot.bytes.len() != expected_size {
+                return Err(ScriptError::Ecs(
+                    tethys_ecs::EcsError::ComponentLayoutMismatch {
+                        id: slot.component_id.0,
+                        expected_size,
+                        expected_align: desc.align,
+                        actual_size: slot.bytes.len(),
+                        actual_align: desc.align,
+                    },
+                ));
+            }
+            if slot.entities.is_empty() {
+                continue;
+            }
+            let Some(column) = world.column(slot.component_id) else {
+                let failing = slot
+                    .entities
+                    .iter()
+                    .copied()
+                    .find(|&entity| !world.is_alive(entity))
+                    .unwrap_or(slot.entities[0]);
+                return Err(ScriptError::Ecs(tethys_ecs::EcsError::StaleEntity {
+                    index: failing.index,
+                    generation: failing.generation,
+                }));
+            };
+            for &entity in &slot.entities {
+                if !world.is_alive(entity) || !column.contains(entity) {
+                    return Err(ScriptError::Ecs(tethys_ecs::EcsError::StaleEntity {
+                        index: entity.index,
+                        generation: entity.generation,
+                    }));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Commits all staged writes into `world` atomically after pre-validating against `world` and
+    /// `catalog`, then recycles all buffers back into the pool.
     pub fn commit_into(
         &mut self,
         world: &mut World,
         catalog: &ComponentCatalog,
     ) -> ScriptResult<()> {
+        if let Err(err) = self.validate(world, catalog) {
+            self.clear();
+            return Err(err);
+        }
         let mut result = Ok(());
-        for slot in &mut self.active {
+        for slot in &self.active {
             if result.is_ok() {
-                result = catalog
-                    .canonicalize_component_batch_bytes(slot.component_id, &mut slot.bytes)
-                    .and_then(|()| {
-                        world.copy_raw_batch_in(slot.component_id, &slot.entities, &slot.bytes)?;
-                        Ok(())
-                    });
+                result = world
+                    .copy_raw_batch_in(slot.component_id, &slot.entities, &slot.bytes)
+                    .map(|_| ())
+                    .map_err(ScriptError::from);
             }
         }
         self.clear();
@@ -274,6 +360,19 @@ impl BatchBufferCache {
         self.entities_prev_valid_byte_len = self.entities_capacity_bytes;
         for entry in self.components.values_mut() {
             entry.prev_valid_byte_len = entry.capacity_bytes;
+        }
+        self.collisions_prev_valid_byte_len = self.collisions_capacity_bytes;
+    }
+
+    /// Marks the cached `entities` buffer and every queried component buffer for full tail
+    /// zeroing `[new_bytes, capacity_bytes)` prior to the next query so out-of-bounds writes past
+    /// `count * stride` cannot persist across queries or ticks.
+    pub(crate) fn mark_query_buffers_dirty(&mut self, queried_ids: &[ComponentId]) {
+        self.entities_prev_valid_byte_len = self.entities_capacity_bytes;
+        for &comp_id in queried_ids {
+            if let Some(entry) = self.components.get_mut(&comp_id) {
+                entry.prev_valid_byte_len = entry.capacity_bytes;
+            }
         }
     }
 
@@ -595,7 +694,13 @@ impl BatchBufferCache {
                 .map_err(|err| mlua::Error::RuntimeError(err.to_string()))?;
 
             if self.comp_out_scratch[..byte_len] != self.comp_in_scratch[k][..byte_len] {
-                staged_commits.push(
+                catalog
+                    .canonicalize_component_batch_bytes(
+                        comp_id,
+                        &mut self.comp_out_scratch[..byte_len],
+                    )
+                    .map_err(mlua::Error::external)?;
+                staged_commits.push_canonicalized(
                     comp_id,
                     &self.entities_scratch,
                     &self.comp_out_scratch[..byte_len],
@@ -646,7 +751,7 @@ impl BatchBufferCache {
             }
             lua.replace_registry_value(&mut self.collisions_buffer_key, new_buf.clone())?;
             self.collisions_capacity_bytes = next_cap;
-            self.collisions_prev_valid_byte_len = new_bytes;
+            self.collisions_prev_valid_byte_len = next_cap;
             new_buf
         } else {
             let existing: mlua::Buffer = lua.registry_value(&self.collisions_buffer_key)?;
@@ -658,7 +763,7 @@ impl BatchBufferCache {
                 self.ensure_zero_scratch(tail_len);
                 existing.write_bytes(new_bytes, &self.zero_scratch[..tail_len]);
             }
-            self.collisions_prev_valid_byte_len = new_bytes;
+            self.collisions_prev_valid_byte_len = self.collisions_capacity_bytes;
             existing
         };
 
@@ -706,17 +811,21 @@ pub(crate) fn execute_scoped_query(
         cache.prepare_query_batch(lua, ctx.world, ctx.catalog, staged_commits, comps_tbl)?
     };
 
-    callback.call::<()>(batch_tbl)?;
+    let cb_res = callback.call::<()>(batch_tbl);
 
-    if !ctx.fuel_state.is_exhausted() {
+    {
         let mut guard = ctx.scoped_state.borrow_mut();
         let (ref mut cache, ref mut staged_commits) = *guard;
-        cache.stage_modified_query_buffers(
-            lua,
-            ctx.catalog,
-            queried_ids.as_slice(),
-            staged_commits,
-        )?;
+        cache.mark_query_buffers_dirty(queried_ids.as_slice());
+        cb_res?;
+        if !ctx.fuel_state.is_exhausted() {
+            cache.stage_modified_query_buffers(
+                lua,
+                ctx.catalog,
+                queried_ids.as_slice(),
+                staged_commits,
+            )?;
+        }
     }
 
     Ok(())
@@ -733,11 +842,20 @@ fn overlay_prior_staged_writes(
         return;
     }
     for prior in staged_commits.as_slice() {
-        if prior.component_id != comp_id {
+        if prior.component_id != comp_id || prior.entities.is_empty() {
             continue;
         }
+        if prior.entities == query_entities {
+            let total_bytes = query_entities.len() * stride;
+            dst_bytes[..total_bytes].copy_from_slice(&prior.bytes[..total_bytes]);
+            continue;
+        }
+        let mut prior_rows: BTreeMap<EntityId, usize> = BTreeMap::new();
+        for (src_row, &entity) in prior.entities.iter().enumerate() {
+            prior_rows.entry(entity).or_insert(src_row);
+        }
         for (dst_row, &entity) in query_entities.iter().enumerate() {
-            if let Some(src_row) = prior.entities.iter().position(|&e| e == entity) {
+            if let Some(&src_row) = prior_rows.get(&entity) {
                 let src_start = src_row * stride;
                 let dst_start = dst_row * stride;
                 dst_bytes[dst_start..dst_start + stride]
@@ -975,7 +1093,10 @@ return M
             .unwrap();
         assert!(ent_cap >= 80);
         assert!(tf_cap >= 400);
-        assert_eq!(runtime.vm().batch_cache().entity_prev_valid_bytes(), 80);
+        assert_eq!(
+            runtime.vm().batch_cache().entity_prev_valid_bytes(),
+            ent_cap
+        );
 
         // Despawn 8 entities so the next run shrinks from 10 -> 2 rows.
         for &e in &entities[2..] {
@@ -996,7 +1117,10 @@ return M
             Some(tf_cap),
             "shrinking query must reuse existing cached component buffer without reallocating"
         );
-        assert_eq!(runtime.vm().batch_cache().entity_prev_valid_bytes(), 16);
+        assert_eq!(
+            runtime.vm().batch_cache().entity_prev_valid_bytes(),
+            ent_cap
+        );
     }
 
     #[test]
@@ -1070,10 +1194,18 @@ function M.on_pre_physics(world: World, _cmd: CommandBuffer): ()
         buffer.writeu32(buf, 16, 0xdeadbeef)
     end)
 
-    -- Second query in the SAME system must observe read-your-writes before World commit!
+    -- Second query in the SAME system must observe canonicalized read-your-writes before World commit!
     world:query({ "Beta" }, function(batch)
         local buf = batch.Beta.buffer
-        assert(buffer.readu8(buf, 0) == 42)
+        local s: number = batch.Beta.stride
+        assert(buffer.readu8(buf, 0) == 1)
+        assert(buffer.readu8(buf, 1) == 0)
+        assert(buffer.readu8(buf, 2) == 0)
+        assert(buffer.readu8(buf, 3) == 0)
+        assert(buffer.readu32(buf, 4) == 0)
+        assert(buffer.readu8(buf, s + 0) == 0)
+        assert(buffer.readu8(buf, s + 1) == 0)
+        assert(buffer.readu32(buf, s + 4) == 0x7fc00000)
     end)
 end
 
@@ -1164,5 +1296,127 @@ return M
         assert_eq!(runtime.guards().entries().len(), 2);
         assert_eq!(runtime.guards().entries()[1].guard, "tail_zeroed");
         assert!(runtime.guards().entries()[1].passed);
+    }
+
+    #[test]
+    fn successful_system_slack_writes_past_count_times_stride_are_zeroed_on_next_tick() {
+        let (mut world, catalog) = setup_world_and_catalog();
+        let alpha_id = catalog.by_name("Alpha").unwrap().id;
+        let beta_id = catalog.by_name("Beta").unwrap().id;
+        let beta_default = catalog.by_id(beta_id).unwrap().default_bytes.clone();
+
+        let e0 = world.spawn();
+        let e1 = world.spawn();
+        world.insert(e0, Transform3D::default()).unwrap();
+        world.insert(e1, Transform3D::default()).unwrap();
+        world
+            .insert_raw(e0, alpha_id, &11_u32.to_le_bytes())
+            .unwrap();
+        world
+            .insert_raw(e1, alpha_id, &22_u32.to_le_bytes())
+            .unwrap();
+        // Only `e1` also has `Beta`, so we also exercise `overlay_prior_staged_writes` across
+        // distinct entity subsets (`[e0, e1]` -> `[e1]`).
+        world.insert_raw(e1, beta_id, &beta_default).unwrap();
+
+        let ev = CollisionEvent::canonical(
+            e0,
+            e1,
+            CollisionEventKind::Started,
+            CollisionEventFlags::NONE,
+            [1.0, 0.0, 0.0],
+            0.5,
+        );
+        world.send_event(ev).unwrap();
+
+        let mut runtime = ScriptRuntime::new(catalog, ScriptVmConfig::default()).unwrap();
+        let src = r#"
+--!strict
+local M = {}
+
+function M.on_post_physics(world: World, _cmd: CommandBuffer): ()
+    -- Exercise `pcall`-caught error inside `world:query` after writing past `count * stride`:
+    -- subsequent query in the same tick must still see a zeroed tail!
+    local _ok, _err = pcall(function()
+        world:query({ "Alpha" }, function(batch)
+            buffer.writeu32(batch.entities, 24, 0x11223344)
+            buffer.writeu32(batch.Alpha.buffer, 16, 0x55667788)
+            error("abort_inner_query")
+        end)
+    end)
+
+    world:query({ "Alpha", "Transform3D" }, function(batch)
+        assert(batch.count == 2)
+        local ent_buf = batch.entities
+        local ent_valid: number = batch.count * 8
+        local ent_len: number = buffer.len(ent_buf)
+        for off = ent_valid, ent_len - 1 do
+            assert(buffer.readu8(ent_buf, off) == 0)
+        end
+
+        local abuf = batch.Alpha.buffer
+        local a_valid: number = batch.count * batch.Alpha.stride
+        local a_len: number = buffer.len(abuf)
+        for off = a_valid, a_len - 1 do
+            assert(buffer.readu8(abuf, off) == 0)
+        end
+
+        local tbuf = batch.Transform3D.buffer
+        local t_valid: number = batch.count * batch.Transform3D.stride
+        local t_len: number = buffer.len(tbuf)
+        for off = t_valid, t_len - 1 do
+            assert(buffer.readu8(tbuf, off) == 0)
+        end
+
+        -- Valid write to `e1`'s Alpha.tag (row 1) + out-of-bounds slack writes past `count * stride`!
+        buffer.writeu32(abuf, 1 * batch.Alpha.stride, 777)
+        buffer.writeu32(ent_buf, ent_valid, 0xdeadbeef)
+        buffer.writeu32(ent_buf, ent_len - 4, 0xdeadbeef)
+        buffer.writeu32(abuf, a_valid, 0xcafebabe)
+        buffer.writeu32(abuf, a_len - 4, 0xcafebabe)
+        if t_len - t_valid >= 4 then
+            buffer.writeu32(tbuf, t_valid, 0xfeedface)
+            buffer.writeu32(tbuf, t_len - 4, 0xfeedface)
+        end
+    end)
+
+    -- Query a proper subset (`{ "Alpha", "Beta" }` matches only `e1`) to verify the `BTreeMap`
+    -- overlay path sees `777` AND slack tail of `Alpha` was re-zeroed!
+    world:query({ "Alpha", "Beta" }, function(batch)
+        assert(batch.count == 1)
+        assert(buffer.readu32(batch.Alpha.buffer, 0) == 777)
+        for off = 4, buffer.len(batch.Alpha.buffer) - 1 do
+            assert(buffer.readu8(batch.Alpha.buffer, off) == 0)
+        end
+    end)
+
+    local col = world:collisions()
+    assert(col.count == 1)
+    local cbuf = col.buffer
+    local c_valid: number = col.count * col.stride
+    local c_len: number = buffer.len(cbuf)
+    for off = c_valid, c_len - 1 do
+        assert(buffer.readu8(cbuf, off) == 0)
+    end
+    -- Write past `col.count * col.stride` in a successful system!
+    buffer.writeu32(cbuf, c_valid, 0xbadc0de5)
+    buffer.writeu32(cbuf, c_len - 4, 0xbadc0de5)
+end
+
+return M
+"#;
+        runtime
+            .load_script("slack_hygiene.luau", ScriptPhase::PostPhysics, src)
+            .unwrap();
+
+        // Tick 1: succeeds after writing garbage into the slack tails of `entities`, components,
+        // and `collisions().buffer`.
+        runtime.run_post_physics(&mut world).unwrap();
+
+        // Emit 1 collision event again for Tick 2 so `count` stays identical (no count shrink)
+        // and verify every slack byte `[count * stride, capacity)` is still zeroed!
+        world.swap_event_buffers().unwrap();
+        world.send_event(ev).unwrap();
+        runtime.run_post_physics(&mut world).unwrap();
     }
 }

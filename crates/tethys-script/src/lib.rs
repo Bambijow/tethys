@@ -14,12 +14,13 @@
 //!   [`LuauAnalyzeMode`], [`ValidatedScript`], [`generate_tethys_definitions`]).
 //! - Hardened sandboxed Luau VM with uncatchable `pcall`/`xpcall` fuel metering ([`ScriptVm`],
 //!   [`ScriptVmConfig`], [`FuelState`], [`DEFAULT_FUEL_BUDGET`],
-//!   [`DEFAULT_FUEL_COST_PER_INTERRUPT`], [`freeze_table_recursive`]).
+//!   [`DEFAULT_FUEL_COST_PER_INTERRUPT`], [`DEFAULT_MEMORY_LIMIT_BYTES`],
+//!   [`freeze_table_recursive`]).
 //! - Zero-GC cached Luau `buffer` batch query and collision views ([`BatchBufferCache`],
 //!   [`StagedBatchWrite`], [`StagedCommitQueue`], [`ENTITY_BATCH_STRIDE`],
 //!   [`COLLISION_EVENT_STRIDE`]).
 //! - Deferred [`CommandBuffer`] and [`PrefabSpawner`] / [`DefaultPrefabSpawner`] execution
-//!   ([`ScriptCommand`], [`ComponentOverrideMap`]).
+//!   ([`ScriptCommand`], [`PreparedSpawn`], [`ComponentOverrideMap`]).
 //! - Transactional [`ScriptRuntime`], atomic `<= 5 ms` bytecode hot-reload, and
 //!   [`tethys_sim::SimWorld`] / [`ScriptPhaseSystem`] integration ([`ScriptPhase`]).
 
@@ -39,7 +40,8 @@ pub use batch::{
     StagedCommitQueue,
 };
 pub use command_buffer::{
-    CommandBuffer, ComponentOverrideMap, DefaultPrefabSpawner, PrefabSpawner, ScriptCommand,
+    CommandBuffer, ComponentOverrideMap, DefaultPrefabSpawner, PrefabSpawner, PreparedSpawn,
+    ScriptCommand,
 };
 pub use error::{
     DiagnosticSeverity, ScriptDiagnostic, ScriptError, ScriptFuelExhausted, ScriptResult,
@@ -55,8 +57,8 @@ pub use validator::{
     LuauAnalyzeMode, ValidatedScript, ValidatorConfig, generate_tethys_definitions, validate_script,
 };
 pub use vm::{
-    DEFAULT_FUEL_BUDGET, DEFAULT_FUEL_COST_PER_INTERRUPT, FuelState, ScriptVm, ScriptVmConfig,
-    freeze_table_recursive,
+    DEFAULT_FUEL_BUDGET, DEFAULT_FUEL_COST_PER_INTERRUPT, DEFAULT_MEMORY_LIMIT_BYTES, FuelState,
+    ScriptVm, ScriptVmConfig, freeze_table_recursive,
 };
 
 #[cfg(test)]

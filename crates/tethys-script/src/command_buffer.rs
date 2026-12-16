@@ -43,8 +43,51 @@ pub enum ScriptCommand {
     Guard(GuardEval),
 }
 
+/// Pre-validated and pre-encoded prefab spawn payload produced by [`PrefabSpawner::prepare_spawn`]
+/// prior to transactional [`World`] commit.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PreparedSpawn {
+    /// Pre-encoded canonical `(ComponentId, row_bytes)` pairs ready for direct insertion into
+    /// [`World`].
+    EncodedRows(Vec<(ComponentId, Vec<u8>)>),
+    /// Validated custom spawner invocation deferred to [`PrefabSpawner::spawn_prefab`].
+    Custom {
+        /// Validated prefab identifier.
+        prefab: String,
+        /// Validated per-component field value overrides.
+        overrides: ComponentOverrideMap,
+    },
+}
+
 /// Pluggable deterministic prefab spawner invoked when flushing [`ScriptCommand::Spawn`].
 pub trait PrefabSpawner: Send {
+    /// Pre-validates and optionally pre-encodes a `cmd:spawn` request before transactional commit
+    /// so any unknown prefab or invalid override aborts the entire system without partial mutations.
+    ///
+    /// Custom spawners should override this method to validate prefab names and overrides ahead of
+    /// [`Self::spawn_prefab`]. The default implementation validates that all override component
+    /// names and fields exist in `catalog` and encode cleanly.
+    fn prepare_spawn(
+        &self,
+        catalog: &ComponentCatalog,
+        prefab: &str,
+        overrides: &ComponentOverrideMap,
+    ) -> ScriptResult<PreparedSpawn> {
+        for (comp_name, fields) in overrides {
+            let layout = catalog
+                .by_name(comp_name)
+                .ok_or_else(|| ScriptError::UnknownComponent(comp_name.clone()))?;
+            if !fields.is_empty() {
+                let mut scratch = layout.default_bytes.clone();
+                catalog.encode_field_overrides(layout.id, &mut scratch, fields)?;
+            }
+        }
+        Ok(PreparedSpawn::Custom {
+            prefab: prefab.to_owned(),
+            overrides: overrides.clone(),
+        })
+    }
+
     /// Spawns a new entity in `world` from `prefab` and optional `overrides`.
     fn spawn_prefab(
         &self,
@@ -98,13 +141,12 @@ impl DefaultPrefabSpawner {
 }
 
 impl PrefabSpawner for DefaultPrefabSpawner {
-    fn spawn_prefab(
+    fn prepare_spawn(
         &self,
-        world: &mut World,
         catalog: &ComponentCatalog,
         prefab: &str,
         overrides: &ComponentOverrideMap,
-    ) -> ScriptResult<EntityId> {
+    ) -> ScriptResult<PreparedSpawn> {
         let base_components =
             self.prefabs
                 .get(prefab)
@@ -121,8 +163,6 @@ impl PrefabSpawner for DefaultPrefabSpawner {
             all_component_names.insert(name.as_str());
         }
 
-        // Pre-encode and validate all component rows before allocating an EntityId so failures
-        // never leave an orphan or half-initialized entity in `World`.
         let mut prepared_rows: Vec<(ComponentId, Vec<u8>)> =
             Vec::with_capacity(all_component_names.len());
         for comp_name in all_component_names {
@@ -142,6 +182,22 @@ impl PrefabSpawner for DefaultPrefabSpawner {
             }
             prepared_rows.push((layout.id, row_bytes));
         }
+
+        Ok(PreparedSpawn::EncodedRows(prepared_rows))
+    }
+
+    fn spawn_prefab(
+        &self,
+        world: &mut World,
+        catalog: &ComponentCatalog,
+        prefab: &str,
+        overrides: &ComponentOverrideMap,
+    ) -> ScriptResult<EntityId> {
+        let PreparedSpawn::EncodedRows(prepared_rows) =
+            self.prepare_spawn(catalog, prefab, overrides)?
+        else {
+            unreachable!("DefaultPrefabSpawner::prepare_spawn always returns EncodedRows");
+        };
 
         let entity = world.spawn();
         for (comp_id, row_bytes) in &prepared_rows {
@@ -219,13 +275,65 @@ impl CommandBuffer {
         &self.commands
     }
 
-    /// Applies and drains all queued commands in strict FIFO order into `world`, `audio_out`,
-    /// and `guard_out`, retaining internal `Vec` capacity.
-    pub fn apply(
+    /// Pre-validates and prepares all queued [`ScriptCommand::Spawn`] entries into `out` without
+    /// mutating `world`.
+    pub fn prepare_into(
+        &self,
+        world: &World,
+        catalog: &ComponentCatalog,
+        spawner: &dyn PrefabSpawner,
+        out: &mut Vec<PreparedSpawn>,
+    ) -> ScriptResult<()> {
+        out.clear();
+        for cmd in &self.commands {
+            if let ScriptCommand::Spawn { prefab, overrides } = cmd {
+                let prepared = spawner.prepare_spawn(catalog, prefab, overrides)?;
+                if let PreparedSpawn::EncodedRows(ref rows) = prepared {
+                    for (comp_id, row_bytes) in rows {
+                        let desc = world
+                            .component_registry()
+                            .get(*comp_id)
+                            .ok_or(tethys_ecs::EcsError::UnregisteredComponent { id: comp_id.0 })?;
+                        if row_bytes.len() != desc.size {
+                            return Err(ScriptError::Ecs(
+                                tethys_ecs::EcsError::ComponentLayoutMismatch {
+                                    id: comp_id.0,
+                                    expected_size: desc.size,
+                                    expected_align: desc.align,
+                                    actual_size: row_bytes.len(),
+                                    actual_align: desc.align,
+                                },
+                            ));
+                        }
+                    }
+                }
+                out.push(prepared);
+            }
+        }
+        Ok(())
+    }
+
+    /// Pre-validates and prepares all queued [`ScriptCommand::Spawn`] entries without mutating
+    /// `world`.
+    pub fn prepare(
+        &self,
+        world: &World,
+        catalog: &ComponentCatalog,
+        spawner: &dyn PrefabSpawner,
+    ) -> ScriptResult<Vec<PreparedSpawn>> {
+        let mut out = Vec::new();
+        self.prepare_into(world, catalog, spawner, &mut out)?;
+        Ok(out)
+    }
+
+    /// Applies and drains all queued commands in strict FIFO order using pre-validated
+    /// `prepared_spawns` produced by [`Self::prepare`] or [`Self::prepare_into`].
+    pub fn apply_prepared(
         &mut self,
         world: &mut World,
         catalog: &ComponentCatalog,
         spawner: &dyn PrefabSpawner,
+        prepared_spawns: &[PreparedSpawn],
         audio_out: &mut Vec<AudioCmd>,
         guard_out: &mut GuardBuffer,
     ) -> ScriptResult<()> {
@@ -235,6 +343,7 @@ impl CommandBuffer {
 
         let tick = world.resource::<SimClock>().ok().map_or(0, |c| c.tick());
         let audio_event_registered = world.events::<AudioCmd>().is_ok();
+        let mut spawn_idx = 0usize;
         let mut result = Ok(());
 
         for cmd in self.commands.drain(..) {
@@ -242,9 +351,32 @@ impl CommandBuffer {
                 continue;
             }
             result = match cmd {
-                ScriptCommand::Spawn { prefab, overrides } => spawner
-                    .spawn_prefab(world, catalog, &prefab, &overrides)
-                    .map(|_| ()),
+                ScriptCommand::Spawn { .. } => {
+                    let Some(prepared) = prepared_spawns.get(spawn_idx) else {
+                        result = Err(ScriptError::RuntimeError {
+                            script: "<command_buffer>".to_owned(),
+                            message: "prepared_spawns count mismatch in apply_prepared".to_owned(),
+                        });
+                        continue;
+                    };
+                    spawn_idx += 1;
+                    match prepared {
+                        PreparedSpawn::EncodedRows(rows) => {
+                            let entity = world.spawn();
+                            let mut insert_res = Ok(());
+                            for (comp_id, row_bytes) in rows {
+                                if let Err(err) = world.insert_raw(entity, *comp_id, row_bytes) {
+                                    insert_res = Err(ScriptError::Ecs(err));
+                                    break;
+                                }
+                            }
+                            insert_res
+                        }
+                        PreparedSpawn::Custom { prefab, overrides } => spawner
+                            .spawn_prefab(world, catalog, prefab, overrides)
+                            .map(|_| ()),
+                    }
+                }
                 ScriptCommand::Despawn { entity } => {
                     if world.is_alive(entity) {
                         world.despawn(entity)?;
@@ -271,6 +403,29 @@ impl CommandBuffer {
         }
 
         result
+    }
+
+    /// Pre-validates all spawns, then applies and drains all queued commands in strict FIFO order
+    /// into `world`, `audio_out`, and `guard_out`, retaining internal `Vec` capacity.
+    pub fn apply(
+        &mut self,
+        world: &mut World,
+        catalog: &ComponentCatalog,
+        spawner: &dyn PrefabSpawner,
+        audio_out: &mut Vec<AudioCmd>,
+        guard_out: &mut GuardBuffer,
+    ) -> ScriptResult<()> {
+        if self.commands.is_empty() {
+            return Ok(());
+        }
+        let prepared = match self.prepare(world, catalog, spawner) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                self.clear();
+                return Err(err);
+            }
+        };
+        self.apply_prepared(world, catalog, spawner, &prepared, audio_out, guard_out)
     }
 }
 
