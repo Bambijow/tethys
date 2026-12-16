@@ -4,6 +4,8 @@ use core::any::Any;
 use core::fmt;
 use std::collections::BTreeMap;
 
+use tethys_core::StateHash;
+
 use crate::error::{EcsError, EcsResult};
 
 /// Maximum numeric identifier reserved for statically assigned native resources (`0..=1023`).
@@ -28,16 +30,135 @@ const _: () = {
     assert!(core::mem::align_of::<ResourceId>() == 2);
 };
 
+/// Streaming byte destination for zero-allocation snapshot encoding and canonical hashing.
+pub trait ByteSink {
+    /// Appends `bytes` to this sink without heap allocation.
+    fn write_bytes(&mut self, bytes: &[u8]) -> EcsResult<()>;
+}
+
+/// Zero-allocation [`ByteSink`] writing sequentially into a caller-provided mutable byte slice.
+#[derive(Debug)]
+pub struct SliceByteSink<'a> {
+    buf: &'a mut [u8],
+    written: usize,
+}
+
+impl<'a> SliceByteSink<'a> {
+    /// Creates a new [`SliceByteSink`] over `buf` starting at offset `0`.
+    pub fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, written: 0 }
+    }
+
+    /// Returns the total number of bytes written so far.
+    pub fn bytes_written(&self) -> usize {
+        self.written
+    }
+
+    /// Returns the number of remaining writable bytes in the backing slice.
+    pub fn remaining(&self) -> usize {
+        self.buf.len() - self.written
+    }
+}
+
+impl ByteSink for SliceByteSink<'_> {
+    fn write_bytes(&mut self, bytes: &[u8]) -> EcsResult<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if bytes.len() > self.remaining() {
+            return Err(EcsError::SnapshotCorrupt {
+                reason: "output buffer too small for snapshot stream",
+            });
+        }
+        let end = self.written + bytes.len();
+        self.buf[self.written..end].copy_from_slice(bytes);
+        self.written = end;
+        Ok(())
+    }
+}
+
+/// Canonical streaming BLAKE3 hasher implementing [`ByteSink`] without per-chunk length prefixing.
+///
+/// Callers write explicit length prefixes once before streaming arbitrary payload chunks directly
+/// into `blake3::Hasher`, guaranteeing zero allocations and zero intermediate copies for payloads
+/// of any size.
+pub(crate) struct CanonicalHasher {
+    inner: blake3::Hasher,
+}
+
+impl CanonicalHasher {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: blake3::Hasher::new(),
+        }
+    }
+
+    pub(crate) fn update_raw(&mut self, bytes: &[u8]) {
+        self.inner.update(bytes);
+    }
+
+    pub(crate) fn update_bool(&mut self, v: bool) {
+        self.inner.update(&[u8::from(v)]);
+    }
+
+    pub(crate) fn update_u16(&mut self, v: u16) {
+        self.inner.update(&v.to_le_bytes());
+    }
+
+    pub(crate) fn update_u32(&mut self, v: u32) {
+        self.inner.update(&v.to_le_bytes());
+    }
+
+    pub(crate) fn update_u64(&mut self, v: u64) {
+        self.inner.update(&v.to_le_bytes());
+    }
+
+    pub(crate) fn update_u128(&mut self, v: u128) {
+        self.inner.update(&v.to_le_bytes());
+    }
+
+    pub(crate) fn update_len_prefixed_bytes(&mut self, bytes: &[u8]) {
+        self.update_u64(bytes.len() as u64);
+        self.inner.update(bytes);
+    }
+
+    pub(crate) fn update_str(&mut self, s: &str) {
+        self.update_len_prefixed_bytes(s.as_bytes());
+    }
+
+    pub(crate) fn finalize(&self) -> StateHash {
+        StateHash::from_bytes(*self.inner.finalize().as_bytes())
+    }
+
+    pub(crate) fn finalize_bytes(&self) -> [u8; 32] {
+        *self.inner.finalize().as_bytes()
+    }
+}
+
+impl ByteSink for CanonicalHasher {
+    fn write_bytes(&mut self, bytes: &[u8]) -> EcsResult<()> {
+        self.inner.update(bytes);
+        Ok(())
+    }
+}
+
 /// Canonical zero-allocation byte snapshot interface for simulation resources and queues.
 pub trait Snapshotable {
     /// Returns the exact number of bytes required to serialize `self`.
     fn snapshot_size(&self) -> usize;
 
+    /// Streams the canonical snapshot bytes of `self` into `sink` without heap allocation,
+    /// returning the exact number of bytes written.
+    fn write_snapshot_to(&self, sink: &mut dyn ByteSink) -> EcsResult<usize>;
+
     /// Serializes `self` into `out` without heap allocation, returning the exact number of
     /// bytes written.
     ///
     /// Fails with [`EcsError::SnapshotCorrupt`] if `out.len() < self.snapshot_size()`.
-    fn write_snapshot(&self, out: &mut [u8]) -> EcsResult<usize>;
+    fn write_snapshot(&self, out: &mut [u8]) -> EcsResult<usize> {
+        let mut sink = SliceByteSink::new(out);
+        self.write_snapshot_to(&mut sink)
+    }
 
     /// Restores `self` from `bytes`, validating exact byte length and structural invariants.
     ///
@@ -148,8 +269,13 @@ impl<T: Copy + bytemuck::Pod + bytemuck::Zeroable + 'static> Snapshotable for Po
         core::mem::size_of::<T>()
     }
 
-    fn write_snapshot(&self, out: &mut [u8]) -> EcsResult<usize> {
-        snapshot_pod_into(&self.value, out)
+    fn write_snapshot_to(&self, sink: &mut dyn ByteSink) -> EcsResult<usize> {
+        let size = core::mem::size_of::<T>();
+        if size == 0 {
+            return Ok(0);
+        }
+        sink.write_bytes(bytemuck::bytes_of(&self.value))?;
+        Ok(size)
     }
 
     fn restore_snapshot(&mut self, bytes: &[u8]) -> EcsResult<()> {
@@ -545,12 +671,22 @@ impl ResourceStore {
         self.entries.values().any(|e| e.dirty)
     }
 
-    /// Returns all dirty [`ResourceId`]s in ascending deterministic order.
-    pub fn dirty_ids(&self) -> Vec<ResourceId> {
+    /// Iterates over all registered [`ResourceId`]s in ascending deterministic order without
+    /// allocation.
+    pub fn iter_ids(&self) -> impl Iterator<Item = ResourceId> + '_ {
+        self.entries.keys().copied()
+    }
+
+    /// Iterates over all dirty [`ResourceId`]s in ascending deterministic order without allocation.
+    pub fn iter_dirty_ids(&self) -> impl Iterator<Item = ResourceId> + '_ {
         self.entries
             .iter()
             .filter_map(|(&id, entry)| entry.dirty.then_some(id))
-            .collect()
+    }
+
+    /// Returns all dirty [`ResourceId`]s in ascending deterministic order.
+    pub fn dirty_ids(&self) -> Vec<ResourceId> {
+        self.iter_dirty_ids().collect()
     }
 
     /// Clears all resource dirty bits.
@@ -572,29 +708,39 @@ impl ResourceStore {
         })
     }
 
-    /// Serializes resource `id` into `out` without heap allocation, returning the exact
+    /// Streams resource `id` directly into `sink` without heap allocation, returning the exact
     /// number of bytes written.
-    pub fn snapshot_resource(&self, id: ResourceId, out: &mut [u8]) -> EcsResult<usize> {
+    pub fn snapshot_resource_to(
+        &self,
+        id: ResourceId,
+        sink: &mut dyn ByteSink,
+    ) -> EcsResult<usize> {
         let entry = self
             .entries
             .get(&id)
             .ok_or(EcsError::UnregisteredResource { id: id.0 })?;
         match &entry.storage {
-            ResourceStorage::Native(boxed) => boxed.write_snapshot(out),
+            ResourceStorage::Native(boxed) => boxed.write_snapshot_to(sink),
             ResourceStorage::GameplayPod(bytes) => {
-                if out.len() < bytes.len() {
-                    return Err(EcsError::SnapshotCorrupt {
-                        reason: "output buffer too small for gameplay POD resource snapshot",
-                    });
-                }
-                out[..bytes.len()].copy_from_slice(bytes);
+                sink.write_bytes(bytes)?;
                 Ok(bytes.len())
             }
         }
     }
 
-    /// Restores resource `id` from `bytes` and marks it dirty upon success.
-    pub fn restore_resource(&mut self, id: ResourceId, bytes: &[u8]) -> EcsResult<()> {
+    /// Serializes resource `id` into `out` without heap allocation, returning the exact
+    /// number of bytes written.
+    pub fn snapshot_resource(&self, id: ResourceId, out: &mut [u8]) -> EcsResult<usize> {
+        let mut sink = SliceByteSink::new(out);
+        self.snapshot_resource_to(id, &mut sink)
+    }
+
+    fn restore_resource_inner(
+        &mut self,
+        id: ResourceId,
+        bytes: &[u8],
+        mark_dirty: bool,
+    ) -> EcsResult<()> {
         let entry = self
             .entries
             .get_mut(&id)
@@ -612,8 +758,45 @@ impl ResourceStore {
                 buf.copy_from_slice(bytes);
             }
         }
-        entry.dirty = true;
+        entry.dirty = mark_dirty;
         Ok(())
+    }
+
+    /// Restores resource `id` from `bytes` and marks it dirty upon success.
+    pub fn restore_resource(&mut self, id: ResourceId, bytes: &[u8]) -> EcsResult<()> {
+        self.restore_resource_inner(id, bytes, true)
+    }
+
+    /// Restores resource `id` from `bytes` without leaving `dirty = true` upon success.
+    #[allow(dead_code)]
+    pub(crate) fn restore_resource_clean(&mut self, id: ResourceId, bytes: &[u8]) -> EcsResult<()> {
+        self.restore_resource_inner(id, bytes, false)
+    }
+
+    /// Streams all registered resources in ascending [`ResourceId`] order into `hasher` with
+    /// zero allocations and zero intermediate copies.
+    pub(crate) fn hash_state(&self, hasher: &mut CanonicalHasher) {
+        hasher.update_u64(self.entries.len() as u64);
+        for (&id, entry) in &self.entries {
+            hasher.update_u16(id.0);
+            match &entry.storage {
+                ResourceStorage::Native(boxed) => {
+                    let expected = boxed.snapshot_size();
+                    hasher.update_u64(expected as u64);
+                    let written = boxed
+                        .write_snapshot_to(hasher)
+                        .expect("CanonicalHasher sink write cannot fail");
+                    assert_eq!(
+                        written, expected,
+                        "Snapshotable::write_snapshot_to byte count must match snapshot_size()"
+                    );
+                }
+                ResourceStorage::GameplayPod(bytes) => {
+                    hasher.update_u64(bytes.len() as u64);
+                    hasher.update_raw(bytes);
+                }
+            }
+        }
     }
 }
 
@@ -638,8 +821,8 @@ mod tests {
             self.0.snapshot_size()
         }
 
-        fn write_snapshot(&self, out: &mut [u8]) -> EcsResult<usize> {
-            self.0.write_snapshot(out)
+        fn write_snapshot_to(&self, sink: &mut dyn ByteSink) -> EcsResult<usize> {
+            self.0.write_snapshot_to(sink)
         }
 
         fn restore_snapshot(&mut self, bytes: &[u8]) -> EcsResult<()> {
@@ -664,8 +847,8 @@ mod tests {
             self.0.snapshot_size()
         }
 
-        fn write_snapshot(&self, out: &mut [u8]) -> EcsResult<usize> {
-            self.0.write_snapshot(out)
+        fn write_snapshot_to(&self, sink: &mut dyn ByteSink) -> EcsResult<usize> {
+            self.0.write_snapshot_to(sink)
         }
 
         fn restore_snapshot(&mut self, bytes: &[u8]) -> EcsResult<()> {
@@ -688,18 +871,12 @@ mod tests {
             32 + 8 + 16
         }
 
-        fn write_snapshot(&self, out: &mut [u8]) -> EcsResult<usize> {
-            let needed = self.snapshot_size();
-            if out.len() < needed {
-                return Err(EcsError::SnapshotCorrupt {
-                    reason: "output buffer too small for SimRng snapshot",
-                });
-            }
+        fn write_snapshot_to(&self, sink: &mut dyn ByteSink) -> EcsResult<usize> {
             let state = self.rng.snapshot();
-            out[0..32].copy_from_slice(&state.seed);
-            out[32..40].copy_from_slice(&state.stream.to_le_bytes());
-            out[40..56].copy_from_slice(&state.word_pos.to_le_bytes());
-            Ok(needed)
+            sink.write_bytes(&state.seed)?;
+            sink.write_bytes(&state.stream.to_le_bytes())?;
+            sink.write_bytes(&state.word_pos.to_le_bytes())?;
+            Ok(self.snapshot_size())
         }
 
         fn restore_snapshot(&mut self, bytes: &[u8]) -> EcsResult<()> {
@@ -736,8 +913,12 @@ mod tests {
             core::mem::size_of::<FixedTick>()
         }
 
-        fn write_snapshot(&self, out: &mut [u8]) -> EcsResult<usize> {
-            snapshot_pod_into(&self.0, out)
+        fn write_snapshot_to(&self, sink: &mut dyn ByteSink) -> EcsResult<usize> {
+            let size = core::mem::size_of::<FixedTick>();
+            if size > 0 {
+                sink.write_bytes(bytemuck::bytes_of(&self.0))?;
+            }
+            Ok(size)
         }
 
         fn restore_snapshot(&mut self, bytes: &[u8]) -> EcsResult<()> {
@@ -760,7 +941,8 @@ mod tests {
             4
         }
 
-        fn write_snapshot(&self, _out: &mut [u8]) -> EcsResult<usize> {
+        fn write_snapshot_to(&self, sink: &mut dyn ByteSink) -> EcsResult<usize> {
+            sink.write_bytes(&self._x.to_le_bytes())?;
             Ok(4)
         }
 
@@ -781,7 +963,7 @@ mod tests {
             0
         }
 
-        fn write_snapshot(&self, _out: &mut [u8]) -> EcsResult<usize> {
+        fn write_snapshot_to(&self, _sink: &mut dyn ByteSink) -> EcsResult<usize> {
             Ok(0)
         }
 
@@ -1067,5 +1249,114 @@ mod tests {
         store.get_raw_mut(weather_id).unwrap().fill(0);
         store.restore_resource(weather_id, &weather_snap).unwrap();
         assert_eq!(store.get_raw(weather_id).unwrap(), &[1, 2, 3, 4]);
+    }
+
+    struct BigBlobRes(Box<[u8; 16_384]>);
+
+    impl Snapshotable for BigBlobRes {
+        fn snapshot_size(&self) -> usize {
+            self.0.len()
+        }
+
+        fn write_snapshot_to(&self, sink: &mut dyn ByteSink) -> EcsResult<usize> {
+            // Stream in 4 KiB chunks to prove CanonicalHasher does not length-prefix per chunk.
+            for chunk in self.0.chunks(4096) {
+                sink.write_bytes(chunk)?;
+            }
+            Ok(self.0.len())
+        }
+
+        fn restore_snapshot(&mut self, bytes: &[u8]) -> EcsResult<()> {
+            if bytes.len() != self.0.len() {
+                return Err(EcsError::SnapshotCorrupt {
+                    reason: "BigBlobRes byte length mismatch",
+                });
+            }
+            self.0.copy_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    impl SimResource for BigBlobRes {
+        const RESOURCE_ID: ResourceId = ResourceId(10);
+        const NAME: &'static str = "BigBlob16K";
+    }
+
+    #[test]
+    fn slice_byte_sink_iterators_restore_clean_and_16kib_streaming() {
+        let mut buf = [0u8; 6];
+        let mut sink = SliceByteSink::new(&mut buf);
+        assert_eq!(sink.bytes_written(), 0);
+        assert_eq!(sink.remaining(), 6);
+        sink.write_bytes(&[1, 2, 3]).unwrap();
+        assert_eq!(sink.bytes_written(), 3);
+        assert_eq!(sink.remaining(), 3);
+        assert_eq!(
+            sink.write_bytes(&[4, 5, 6, 7]).unwrap_err().code(),
+            "ECS_SNAPSHOT_CORRUPT"
+        );
+        sink.write_bytes(&[4, 5, 6]).unwrap();
+        assert_eq!(sink.bytes_written(), 6);
+        assert_eq!(sink.remaining(), 0);
+        assert_eq!(buf, [1, 2, 3, 4, 5, 6]);
+
+        // Direct check of snapshot_pod_into helper.
+        let mut pod_out = [0u8; 16];
+        assert_eq!(
+            snapshot_pod_into(&AlignedConfig { a: 5, b: 9 }, &mut pod_out).unwrap(),
+            16
+        );
+
+        let mut store = ResourceStore::new();
+        let mut blob = Box::new([0u8; 16_384]);
+        for (i, byte) in blob.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        let expected_blob = blob.clone();
+        store.register_native(BigBlobRes(blob)).unwrap();
+        store
+            .stage_gameplay_pod("LargeGameplay", 16_384, 8)
+            .unwrap();
+        store.seal().unwrap();
+
+        let gp_id = store.id_by_name("LargeGameplay").unwrap();
+        assert_eq!(
+            store.iter_ids().collect::<Vec<_>>(),
+            vec![ResourceId(10), gp_id]
+        );
+        assert!(store.iter_dirty_ids().next().is_none());
+
+        store.get_raw_mut(gp_id).unwrap()[16_383] = 0x5A;
+        assert_eq!(store.iter_dirty_ids().collect::<Vec<_>>(), vec![gp_id]);
+
+        // Stream 16 KiB native resource into SliceByteSink and CanonicalHasher.
+        let mut out_16k = vec![0u8; 16_384];
+        let mut out_sink = SliceByteSink::new(&mut out_16k);
+        let written = store
+            .snapshot_resource_to(ResourceId(10), &mut out_sink)
+            .unwrap();
+        assert_eq!(written, 16_384);
+        assert_eq!(out_16k.as_slice(), expected_blob.as_slice());
+
+        // Verify chunked streaming into CanonicalHasher matches single-shot BLAKE3 update.
+        let mut h_chunked = CanonicalHasher::new();
+        store
+            .snapshot_resource_to(ResourceId(10), &mut h_chunked)
+            .unwrap();
+        let mut h_single = CanonicalHasher::new();
+        h_single.update_raw(expected_blob.as_slice());
+        assert_eq!(h_chunked.finalize(), h_single.finalize());
+
+        let mut h1 = CanonicalHasher::new();
+        store.hash_state(&mut h1);
+        let digest1 = h1.finalize();
+
+        // restore_resource_clean restores without setting dirty = true.
+        store.restore_resource_clean(gp_id, &[0u8; 16_384]).unwrap();
+        assert!(!store.is_dirty(gp_id));
+
+        let mut h2 = CanonicalHasher::new();
+        store.hash_state(&mut h2);
+        assert_ne!(digest1, h2.finalize());
     }
 }

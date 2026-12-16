@@ -8,6 +8,7 @@ use crate::component::{ComponentDescriptor, ComponentId, validate_component_layo
 use crate::entity::EntityId;
 use crate::error::{EcsError, EcsResult};
 use crate::paged::{DirtyPageSet, PAGE_SIZE, Page4K, PagedBuffer, PagedByteBuffer};
+use crate::resource::CanonicalHasher;
 
 /// Number of `u32` dense-index slots in a single 4 KiB sparse page (`1024 * 4 = 4096` bytes).
 pub const SPARSE_PAGE_LEN: usize = 1024;
@@ -34,6 +35,7 @@ pub struct ComponentColumn {
     dense_entities: PagedBuffer<EntityId>,
     dense_data: PagedByteBuffer,
     dirty_sparse_pages: DirtyPageSet,
+    len_dirty: bool,
 }
 
 impl fmt::Debug for ComponentColumn {
@@ -59,6 +61,7 @@ impl ComponentColumn {
             dense_entities,
             dense_data,
             dirty_sparse_pages: DirtyPageSet::new(),
+            len_dirty: false,
         })
     }
 
@@ -108,15 +111,22 @@ impl ComponentColumn {
         &self.dirty_sparse_pages
     }
 
-    /// Returns `true` if any data, entity, or sparse page is currently marked dirty.
+    /// Returns `true` if column length or any data, entity, or sparse page is currently marked dirty.
     pub fn has_dirty_pages(&self) -> bool {
-        self.dense_data.dirty_pages().any()
+        self.len_dirty
+            || self.dense_data.dirty_pages().any()
             || self.dense_entities.dirty_pages().any()
             || self.dirty_sparse_pages.any()
     }
 
-    /// Clears all data, entity, and sparse dirty bits in `O(pages / 64)`.
+    /// Returns `true` if this column has any pending dirty state (length, data, entity, or sparse pages).
+    pub fn is_dirty(&self) -> bool {
+        self.has_dirty_pages()
+    }
+
+    /// Clears all length, data, entity, and sparse dirty bits in `O(pages / 64)`.
     pub fn clear_dirty_bits(&mut self) {
+        self.len_dirty = false;
         self.dense_data.clear_dirty_bits();
         self.dense_entities.clear_dirty_bits();
         self.dirty_sparse_pages.clear();
@@ -249,6 +259,7 @@ impl ComponentColumn {
         let data_dense_idx = self.dense_data.push_raw(bytes);
         debug_assert_eq!(entity_dense_idx, new_dense_idx);
         debug_assert_eq!(data_dense_idx, new_dense_idx);
+        self.len_dirty = true;
         Ok(true)
     }
 
@@ -363,6 +374,7 @@ impl ComponentColumn {
 
         self.dense_entities.swap_remove(removed_idx);
         self.dense_data.swap_remove_raw(removed_idx);
+        self.len_dirty = true;
         true
     }
 
@@ -416,6 +428,87 @@ impl ComponentColumn {
             next_idx: 0,
             _marker: PhantomData,
         })
+    }
+
+    /// Writes a full 4 KiB component data page directly without marking dirty.
+    #[allow(dead_code)]
+    pub(crate) fn write_data_page_bytes(&mut self, page_idx: usize, src: &[u8; PAGE_SIZE]) {
+        self.dense_data.write_page_bytes(page_idx, src);
+    }
+
+    /// Writes a full 4 KiB dense entity page directly without marking dirty.
+    #[allow(dead_code)]
+    pub(crate) fn write_entity_page_bytes(&mut self, page_idx: usize, src: &[u8; PAGE_SIZE]) {
+        self.dense_entities.write_page_bytes(page_idx, src);
+    }
+
+    /// Restores sparse page `page_idx` in-place, reusing any existing `Box<[u32; 1024]>` without
+    /// marking dirty.
+    #[allow(dead_code)]
+    pub(crate) fn restore_sparse_page(&mut self, page_idx: usize, slots: &[u32; SPARSE_PAGE_LEN]) {
+        if page_idx >= self.sparse_pages.len() {
+            self.sparse_pages.resize_with(page_idx + 1, || None);
+        }
+        let page = self.sparse_pages[page_idx]
+            .get_or_insert_with(|| Box::new([SPARSE_EMPTY; SPARSE_PAGE_LEN]));
+        page.copy_from_slice(slots);
+    }
+
+    /// Resets an allocated sparse page to all [`SPARSE_EMPTY`] without dropping its `Box` or
+    /// marking dirty.
+    #[allow(dead_code)]
+    pub(crate) fn clear_sparse_page_retaining_capacity(&mut self, page_idx: usize) {
+        if let Some(Some(page)) = self.sparse_pages.get_mut(page_idx) {
+            page.fill(SPARSE_EMPTY);
+        }
+    }
+
+    /// Finalizes column length after snapshot/delta page restoration, zeroing partial-page tail
+    /// slack and vacated full dense pages, clearing allocated sparse pages at
+    /// `active_sparse_pages..`, and clearing all dirty bits without freeing capacity.
+    #[allow(dead_code)]
+    pub(crate) fn set_len_after_restore(&mut self, new_len: usize, active_sparse_pages: usize) {
+        self.dense_entities.restore_len_and_zero_trailing(new_len);
+        self.dense_data.restore_len_and_zero_trailing(new_len);
+        for page in self
+            .sparse_pages
+            .iter_mut()
+            .skip(active_sparse_pages)
+            .flatten()
+        {
+            page.fill(SPARSE_EMPTY);
+        }
+        self.clear_dirty_bits();
+    }
+
+    /// Resets this column to `len == 0` while retaining all allocated dense and sparse page
+    /// capacity, zeroing live dense pages, filling allocated sparse pages with [`SPARSE_EMPTY`],
+    /// and clearing dirty bits.
+    #[allow(dead_code)]
+    pub(crate) fn reset_empty_retaining_capacity(&mut self) {
+        self.dense_entities.clear_retaining_capacity();
+        self.dense_data.clear_retaining_capacity();
+        for page in self.sparse_pages.iter_mut().flatten() {
+            page.fill(SPARSE_EMPTY);
+        }
+        self.clear_dirty_bits();
+    }
+
+    /// Feeds this column's canonical active dense state (LE `(index, generation)` pairs for
+    /// `0..len` followed by active component data bytes) into `hasher` without allocation.
+    pub(crate) fn hash_active_state(&self, hasher: &mut CanonicalHasher) {
+        let len = self.dense_entities.len();
+        for i in 0..len {
+            let entity = self
+                .dense_entities
+                .get(i)
+                .expect("dense_entities index must be in bounds");
+            hasher.update_u32(entity.index);
+            hasher.update_u32(entity.generation);
+        }
+        self.dense_data
+            .hash_active_bytes(hasher)
+            .expect("CanonicalHasher sink write cannot fail");
     }
 
     /// Splits shared read access for zero-allocation query iteration.
@@ -1006,5 +1099,92 @@ mod tests {
         assert_eq!(col.get::<[u32; 2]>(e_page3).unwrap(), Some(&[30_u32, 31]));
         assert_eq!(col.get::<[u32; 2]>(e_b).unwrap(), Some(&[3_u32, 4]));
         assert_eq!(col.get::<[u32; 2]>(e_c).unwrap(), Some(&[5_u32, 6]));
+    }
+
+    #[test]
+    fn shrink_to_zero_and_emptied_sparse_page_dirty_tracking_and_restore_helpers() {
+        let mut col = ComponentColumn::new(ComponentId(7), 24, 8).unwrap();
+        let e_high = make_entity((4 * SPARSE_PAGE_LEN + 7) as u32, 1);
+
+        assert!(
+            col.insert(
+                e_high,
+                Vec3I64 {
+                    x: 11,
+                    y: 22,
+                    z: 33,
+                },
+            )
+            .unwrap()
+        );
+        assert_eq!(col.len(), 1);
+        assert!(col.is_dirty());
+        col.clear_dirty_bits();
+        assert!(!col.is_dirty());
+        assert!(!col.has_dirty_pages());
+
+        // Shrink N -> 0 (new_live_pages == 0) and empty sparse page 4 completely.
+        assert!(col.remove_raw(e_high));
+        assert_eq!(col.len(), 0);
+        assert_eq!(col.dense_data().live_pages(), 0);
+        assert!(col.is_dirty());
+        assert!(col.has_dirty_pages());
+        assert!(col.dirty_sparse_pages().is_dirty(4));
+        assert!(
+            col.sparse_page(4)
+                .unwrap()
+                .iter()
+                .all(|&slot| slot == SPARSE_EMPTY)
+        );
+
+        // ZST column shrink 1 -> 0 also marks column dirty via `len_dirty`.
+        let mut zst_col = ComponentColumn::new(ComponentId(8), 0, 1).unwrap();
+        let e0 = make_entity(0, 1);
+        zst_col.insert(e0, ZstMarker).unwrap();
+        zst_col.clear_dirty_bits();
+        assert!(!zst_col.is_dirty());
+        assert!(zst_col.remove_raw(e0));
+        assert_eq!(zst_col.len(), 0);
+        assert!(zst_col.is_dirty());
+        assert!(zst_col.has_dirty_pages());
+
+        // Restore helpers reuse sparse Box and clear dirty bits without dropping capacity.
+        let mut sparse_slots = [SPARSE_EMPTY; SPARSE_PAGE_LEN];
+        sparse_slots[7] = 0;
+        let mut entity_page = [0u8; PAGE_SIZE];
+        entity_page[0..8].copy_from_slice(bytemuck::bytes_of(&e_high));
+        let mut data_page = [0xCCu8; PAGE_SIZE];
+        let val = Vec3I64 {
+            x: 101,
+            y: 202,
+            z: 303,
+        };
+        data_page[0..24].copy_from_slice(bytemuck::bytes_of(&val));
+
+        let sparse_ptr_before = col.sparse_page(4).unwrap().as_ptr();
+        col.write_entity_page_bytes(0, &entity_page);
+        col.write_data_page_bytes(0, &data_page);
+        col.restore_sparse_page(4, &sparse_slots);
+        col.set_len_after_restore(1, 5);
+
+        assert!(!col.is_dirty());
+        assert_eq!(col.sparse_page(4).unwrap().as_ptr(), sparse_ptr_before);
+        assert_eq!(col.get::<Vec3I64>(e_high).unwrap(), Some(&val));
+        assert!(
+            col.dense_data().page_bytes(0).unwrap()[24..]
+                .iter()
+                .all(|&b| b == 0)
+        );
+
+        col.reset_empty_retaining_capacity();
+        assert_eq!(col.len(), 0);
+        assert!(!col.is_dirty());
+        assert_eq!(col.sparse_page(4).unwrap().as_ptr(), sparse_ptr_before);
+        assert!(
+            col.sparse_page(4)
+                .unwrap()
+                .iter()
+                .all(|&slot| slot == SPARSE_EMPTY)
+        );
     }
 }
