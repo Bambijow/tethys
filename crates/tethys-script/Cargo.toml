@@ -1,0 +1,25 @@
+[package]
+name = "tethys-script"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+tethys-core = { path = "../tethys-core" }
+tethys-ecs = { path = "../tethys-ecs" }
+tethys-sim = { path = "../tethys-sim" }
+bytemuck.workspace = true
+mlua = { version = "0.11", features = ["luau", "send"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["unbounded_depth"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+rayon = "1.10"
+
+[lints]
+workspace = true

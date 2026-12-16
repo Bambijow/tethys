@@ -600,6 +600,158 @@ impl World {
             .is_some_and(|col| col.remove_raw(entity)))
     }
 
+    /// Copies raw component bytes for a batch of live `entities` into `out` in a single column
+    /// lookup.
+    ///
+    /// Verifies that `id` is registered, `out.len() == entities.len() * stride`, every entity is
+    /// currently alive, and every entity owns component `id`. Returns `Ok(entities.len())`.
+    pub fn copy_raw_batch_out(
+        &self,
+        id: ComponentId,
+        entities: &[EntityId],
+        out: &mut [u8],
+    ) -> EcsResult<usize> {
+        let desc = self
+            .registry
+            .get(id)
+            .ok_or(EcsError::UnregisteredComponent { id: id.0 })?;
+        let stride = desc.size;
+        let expected_size =
+            entities
+                .len()
+                .checked_mul(stride)
+                .ok_or(EcsError::ComponentLayoutMismatch {
+                    id: id.0,
+                    expected_size: usize::MAX,
+                    expected_align: desc.align,
+                    actual_size: out.len(),
+                    actual_align: desc.align,
+                })?;
+        if out.len() != expected_size {
+            return Err(EcsError::ComponentLayoutMismatch {
+                id: id.0,
+                expected_size,
+                expected_align: desc.align,
+                actual_size: out.len(),
+                actual_align: desc.align,
+            });
+        }
+        if entities.is_empty() {
+            return Ok(0);
+        }
+        let Some(column) = self.columns.get(&id) else {
+            let failing = entities
+                .iter()
+                .copied()
+                .find(|&entity| !self.allocator.is_alive(entity))
+                .unwrap_or(entities[0]);
+            return Err(EcsError::StaleEntity {
+                index: failing.index,
+                generation: failing.generation,
+            });
+        };
+        for (i, &entity) in entities.iter().enumerate() {
+            if !self.allocator.is_alive(entity) {
+                return Err(EcsError::StaleEntity {
+                    index: entity.index,
+                    generation: entity.generation,
+                });
+            }
+            let Some(raw) = column.get_raw(entity) else {
+                return Err(EcsError::StaleEntity {
+                    index: entity.index,
+                    generation: entity.generation,
+                });
+            };
+            if stride > 0 {
+                out[i * stride..(i + 1) * stride].copy_from_slice(raw);
+            }
+        }
+        Ok(entities.len())
+    }
+
+    /// Writes raw component bytes from `src` back into component `id` for `entities` with
+    /// atomic pre-validation and dirty-minimal page marking, auto-sealing the world first.
+    ///
+    /// Pre-validates that `id` is registered, `src.len() == entities.len() * stride`, and every
+    /// entity is alive and present in the column before applying any mutation. Only rows whose
+    /// bytes actually differ from the stored bytes are written and mark their 4 KiB data page
+    /// dirty. Returns the number of modified rows.
+    pub fn copy_raw_batch_in(
+        &mut self,
+        id: ComponentId,
+        entities: &[EntityId],
+        src: &[u8],
+    ) -> EcsResult<usize> {
+        self.seal()?;
+        let desc = self
+            .registry
+            .get(id)
+            .ok_or(EcsError::UnregisteredComponent { id: id.0 })?;
+        let stride = desc.size;
+        let align = desc.align;
+        let expected_size =
+            entities
+                .len()
+                .checked_mul(stride)
+                .ok_or(EcsError::ComponentLayoutMismatch {
+                    id: id.0,
+                    expected_size: usize::MAX,
+                    expected_align: align,
+                    actual_size: src.len(),
+                    actual_align: align,
+                })?;
+        if src.len() != expected_size {
+            return Err(EcsError::ComponentLayoutMismatch {
+                id: id.0,
+                expected_size,
+                expected_align: align,
+                actual_size: src.len(),
+                actual_align: align,
+            });
+        }
+        if entities.is_empty() {
+            return Ok(0);
+        }
+        let Some(column) = self.columns.get_mut(&id) else {
+            let failing = entities
+                .iter()
+                .copied()
+                .find(|&entity| !self.allocator.is_alive(entity))
+                .unwrap_or(entities[0]);
+            return Err(EcsError::StaleEntity {
+                index: failing.index,
+                generation: failing.generation,
+            });
+        };
+        for &entity in entities {
+            if !self.allocator.is_alive(entity) || !column.contains(entity) {
+                return Err(EcsError::StaleEntity {
+                    index: entity.index,
+                    generation: entity.generation,
+                });
+            }
+        }
+        if stride == 0 {
+            return Ok(0);
+        }
+        let mut modified_count = 0usize;
+        for (i, &entity) in entities.iter().enumerate() {
+            let chunk = &src[i * stride..(i + 1) * stride];
+            let existing = column
+                .get_raw(entity)
+                .expect("pre-validated entity must exist in component column");
+            if existing != chunk {
+                let dst = column
+                    .get_raw_mut(entity)
+                    .expect("pre-validated entity must exist in component column");
+                dst.copy_from_slice(chunk);
+                modified_count += 1;
+            }
+        }
+        Ok(modified_count)
+    }
+
     // -------------------------------------------------------------------------
     // Queries
     // -------------------------------------------------------------------------
@@ -1174,5 +1326,224 @@ mod tests {
         w_front.set_rng_state(&saved_rng);
         assert!(w_front.is_rng_dirty());
         assert_eq!(w_front.rng().snapshot(), saved_rng);
+    }
+
+    #[test]
+    fn copy_raw_batch_round_trip_and_dirty_minimal_pages() {
+        let mut world = World::new();
+        world.register_component::<Pos24>().unwrap();
+        world.register_component::<TagZst>().unwrap();
+        world.seal().unwrap();
+
+        // 24-byte stride -> 170 rows per 4 KiB page; 200 entities span pages 0 and 1.
+        let mut entities = Vec::with_capacity(200);
+        for i in 0..200_i64 {
+            let e = world.spawn();
+            world
+                .insert(
+                    e,
+                    Pos24 {
+                        x: i,
+                        y: i * 2,
+                        z: i * 3,
+                    },
+                )
+                .unwrap();
+            world.insert(e, TagZst).unwrap();
+            entities.push(e);
+        }
+        world.clear_all_dirty_bits();
+
+        // Empty slice is a no-op.
+        assert_eq!(
+            world
+                .copy_raw_batch_out(Pos24::COMPONENT_ID, &[], &mut [])
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            world
+                .copy_raw_batch_in(Pos24::COMPONENT_ID, &[], &[])
+                .unwrap(),
+            0
+        );
+
+        // Batch read out + identical write-back must dirty ZERO pages.
+        let mut buf = vec![0u8; entities.len() * core::mem::size_of::<Pos24>()];
+        let count = world
+            .copy_raw_batch_out(Pos24::COMPONENT_ID, &entities, &mut buf)
+            .unwrap();
+        assert_eq!(count, 200);
+
+        let modified = world
+            .copy_raw_batch_in(Pos24::COMPONENT_ID, &entities, &buf)
+            .unwrap();
+        assert_eq!(modified, 0);
+        let col = world.column(Pos24::COMPONENT_ID).unwrap();
+        assert!(!col.has_dirty_pages());
+        assert_eq!(col.dirty_data_pages().iter_dirty().count(), 0);
+
+        // Mutate a single row on page 1 (index 180 >= 170).
+        let updated = Pos24 {
+            x: 999,
+            y: -42,
+            z: 777,
+        };
+        let stride = core::mem::size_of::<Pos24>();
+        buf[180 * stride..181 * stride].copy_from_slice(bytemuck::bytes_of(&updated));
+
+        let modified = world
+            .copy_raw_batch_in(Pos24::COMPONENT_ID, &entities, &buf)
+            .unwrap();
+        assert_eq!(modified, 1);
+        assert_eq!(world.get::<Pos24>(entities[180]).unwrap(), Some(&updated));
+        assert_eq!(
+            world.get::<Pos24>(entities[0]).unwrap(),
+            Some(&Pos24 { x: 0, y: 0, z: 0 })
+        );
+
+        let dirty_pages: Vec<usize> = world
+            .column(Pos24::COMPONENT_ID)
+            .unwrap()
+            .dirty_data_pages()
+            .iter_dirty()
+            .collect();
+        assert_eq!(dirty_pages, vec![1]);
+
+        // ZST component round-trip produces zero dirty pages.
+        assert_eq!(
+            world
+                .copy_raw_batch_out(TagZst::COMPONENT_ID, &entities, &mut [])
+                .unwrap(),
+            200
+        );
+        assert_eq!(
+            world
+                .copy_raw_batch_in(TagZst::COMPONENT_ID, &entities, &[])
+                .unwrap(),
+            0
+        );
+        assert!(
+            !world
+                .column(TagZst::COMPONENT_ID)
+                .unwrap()
+                .has_dirty_pages()
+        );
+    }
+
+    #[test]
+    fn copy_raw_batch_rejects_errors_atomically() {
+        let mut world = World::new();
+        world.register_component::<Pos24>().unwrap();
+        world.seal().unwrap();
+
+        let e0 = world.spawn();
+        let e1 = world.spawn();
+        let e_missing = world.spawn();
+        let e_dead = world.spawn();
+        let orig0 = Pos24 { x: 1, y: 2, z: 3 };
+        let orig1 = Pos24 { x: 4, y: 5, z: 6 };
+        world.insert(e0, orig0).unwrap();
+        world.insert(e1, orig1).unwrap();
+        world.insert(e_dead, Pos24 { x: 7, y: 8, z: 9 }).unwrap();
+        world.despawn(e_dead).unwrap();
+        world.clear_all_dirty_bits();
+
+        let stride = core::mem::size_of::<Pos24>();
+        let mut mutated_pair = vec![0u8; 2 * stride];
+        let new0 = Pos24 {
+            x: 100,
+            y: 200,
+            z: 300,
+        };
+        mutated_pair[0..stride].copy_from_slice(bytemuck::bytes_of(&new0));
+        mutated_pair[stride..2 * stride].copy_from_slice(bytemuck::bytes_of(&new0));
+
+        // Unregistered component.
+        assert_eq!(
+            world
+                .copy_raw_batch_out(ComponentId(99), &[e0], &mut vec![0u8; stride])
+                .unwrap_err(),
+            EcsError::UnregisteredComponent { id: 99 }
+        );
+        assert_eq!(
+            world
+                .copy_raw_batch_in(ComponentId(99), &[e0], &vec![0u8; stride])
+                .unwrap_err(),
+            EcsError::UnregisteredComponent { id: 99 }
+        );
+
+        // Buffer length mismatch.
+        assert!(matches!(
+            world.copy_raw_batch_out(Pos24::COMPONENT_ID, &[e0], &mut [0u8; 4]),
+            Err(EcsError::ComponentLayoutMismatch {
+                id: 0,
+                expected_size: 24,
+                actual_size: 4,
+                ..
+            })
+        ));
+        assert!(matches!(
+            world.copy_raw_batch_in(Pos24::COMPONENT_ID, &[e0], &[0u8; 4]),
+            Err(EcsError::ComponentLayoutMismatch {
+                id: 0,
+                expected_size: 24,
+                actual_size: 4,
+                ..
+            })
+        ));
+
+        // Dead entity in batch must fail atomically without modifying e0 or dirtying pages.
+        assert_eq!(
+            world
+                .copy_raw_batch_out(
+                    Pos24::COMPONENT_ID,
+                    &[e0, e_dead],
+                    &mut vec![0u8; 2 * stride]
+                )
+                .unwrap_err(),
+            EcsError::StaleEntity {
+                index: e_dead.index,
+                generation: e_dead.generation,
+            }
+        );
+        assert_eq!(
+            world
+                .copy_raw_batch_in(Pos24::COMPONENT_ID, &[e0, e_dead], &mutated_pair)
+                .unwrap_err(),
+            EcsError::StaleEntity {
+                index: e_dead.index,
+                generation: e_dead.generation,
+            }
+        );
+        assert_eq!(world.get::<Pos24>(e0).unwrap(), Some(&orig0));
+        assert!(!world.column(Pos24::COMPONENT_ID).unwrap().has_dirty_pages());
+
+        // Alive entity missing component must fail atomically without modifying e0 or dirtying pages.
+        assert_eq!(
+            world
+                .copy_raw_batch_out(
+                    Pos24::COMPONENT_ID,
+                    &[e0, e_missing],
+                    &mut vec![0u8; 2 * stride]
+                )
+                .unwrap_err(),
+            EcsError::StaleEntity {
+                index: e_missing.index,
+                generation: e_missing.generation,
+            }
+        );
+        assert_eq!(
+            world
+                .copy_raw_batch_in(Pos24::COMPONENT_ID, &[e0, e_missing], &mutated_pair)
+                .unwrap_err(),
+            EcsError::StaleEntity {
+                index: e_missing.index,
+                generation: e_missing.generation,
+            }
+        );
+        assert_eq!(world.get::<Pos24>(e0).unwrap(), Some(&orig0));
+        assert_eq!(world.get::<Pos24>(e1).unwrap(), Some(&orig1));
+        assert!(!world.column(Pos24::COMPONENT_ID).unwrap().has_dirty_pages());
     }
 }
