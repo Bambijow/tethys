@@ -6,6 +6,7 @@ use core::ptr::NonNull;
 
 use crate::component::validate_component_layout;
 use crate::error::EcsResult;
+use crate::resource::ByteSink;
 
 /// Fixed byte size of a single storage page (4 KiB).
 pub const PAGE_SIZE: usize = 4096;
@@ -442,15 +443,118 @@ impl PagedByteBuffer {
         self.dirty_pages.clear();
     }
 
+    /// Writes a full 4 KiB page directly into `page_idx` without marking dirty, allocating
+    /// zeroed pages only if `page_idx >= self.pages.len()`.
+    pub(crate) fn write_page_bytes(&mut self, page_idx: usize, src: &[u8; PAGE_SIZE]) {
+        while self.pages.len() <= page_idx {
+            self.pages.push(Self::alloc_zeroed_page());
+        }
+        let dst_page = self.pages[page_idx].as_ptr().cast::<u8>();
+        #[allow(unsafe_code)]
+        // SAFETY: `page_idx < self.pages.len()` guarantees `dst_page` points to a uniquely owned
+        // 4 KiB `Page4K` with `SharedReadWrite` provenance; `src` is a separate `&[u8; PAGE_SIZE]`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), dst_page, PAGE_SIZE);
+        }
+    }
+
+    /// Updates `self.len` after snapshot/delta page writes and zeroes all trailing inactive bytes
+    /// on the last partial live page as well as any previously live pages beyond `new_live_pages`,
+    /// without freeing allocated pages or marking dirty.
+    pub(crate) fn restore_len_and_zero_trailing(&mut self, new_len: usize) {
+        let old_live = self.live_pages();
+        self.len = new_len;
+        let new_live = self.live_pages();
+
+        if self.stride == 0 {
+            return;
+        }
+
+        assert!(
+            new_live <= self.pages.len(),
+            "restore_len_and_zero_trailing requires allocated pages for new_len"
+        );
+
+        if new_live > 0 {
+            let rem = new_len % self.slots_per_page;
+            let items_on_last_page = if rem == 0 { self.slots_per_page } else { rem };
+            let active_bytes = items_on_last_page * self.stride;
+            if active_bytes < PAGE_SIZE {
+                let last_page = self.pages[new_live - 1].as_ptr().cast::<u8>();
+                #[allow(unsafe_code)]
+                // SAFETY: `new_live - 1 < self.pages.len()` and `active_bytes < PAGE_SIZE`, so
+                // `[active_bytes .. PAGE_SIZE]` lies strictly inside this uniquely owned `Page4K`.
+                unsafe {
+                    core::ptr::write_bytes(
+                        last_page.add(active_bytes),
+                        0,
+                        PAGE_SIZE - active_bytes,
+                    );
+                }
+            }
+        }
+
+        let zero_end = old_live.min(self.pages.len());
+        if new_live < zero_end {
+            for &page in &self.pages[new_live..zero_end] {
+                let dst_page = page.as_ptr().cast::<u8>();
+                #[allow(unsafe_code)]
+                // SAFETY: Every pointer in `self.pages` points to a uniquely owned 4 KiB `Page4K`.
+                unsafe {
+                    core::ptr::write_bytes(dst_page, 0, PAGE_SIZE);
+                }
+            }
+        }
+    }
+
+    /// Zeroes all currently live pages, resets `len` to `0`, and clears dirty bits without
+    /// freeing allocated pages.
+    pub(crate) fn clear_retaining_capacity(&mut self) {
+        if self.stride > 0 {
+            let live = self.live_pages().min(self.pages.len());
+            for &page in &self.pages[..live] {
+                let dst_page = page.as_ptr().cast::<u8>();
+                #[allow(unsafe_code)]
+                // SAFETY: Every pointer in `self.pages` points to a uniquely owned 4 KiB `Page4K`.
+                unsafe {
+                    core::ptr::write_bytes(dst_page, 0, PAGE_SIZE);
+                }
+            }
+        }
+        self.len = 0;
+        self.dirty_pages.clear();
+    }
+
+    /// Streams exact active element bytes (`&page[..items_on_page * stride]`) across all live
+    /// pages into `sink` without allocation or tail-slack leakage.
+    pub(crate) fn hash_active_bytes(&self, sink: &mut dyn ByteSink) -> EcsResult<()> {
+        if self.stride == 0 || self.len == 0 {
+            return Ok(());
+        }
+        let live = self.live_pages();
+        for page_idx in 0..live {
+            let items_on_page = if page_idx + 1 < live {
+                self.slots_per_page
+            } else {
+                let rem = self.len % self.slots_per_page;
+                if rem == 0 { self.slots_per_page } else { rem }
+            };
+            let active_len = items_on_page * self.stride;
+            let page = self
+                .page_bytes(page_idx)
+                .expect("live page must be allocated");
+            sink.write_bytes(&page[..active_len])?;
+        }
+        Ok(())
+    }
+
     /// Exposes the raw page pointer slice for internal query iteration.
-    #[allow(dead_code)]
     pub(crate) fn page_ptrs(&self) -> &[NonNull<Page4K>] {
         &self.pages
     }
 
     /// Splits mutable access into `(page_ptrs, dirty_pages, stride, slots_per_page)` for
     /// zero-allocation, Miri-clean internal query iteration.
-    #[allow(dead_code)]
     pub(crate) fn split_query_mut(
         &mut self,
     ) -> (&[NonNull<Page4K>], &mut DirtyPageSet, usize, usize) {
@@ -608,6 +712,21 @@ impl<T: Copy + bytemuck::Pod + bytemuck::Zeroable + 'static> PagedBuffer<T> {
     /// Clears all dirty-page bits.
     pub fn clear_dirty_bits(&mut self) {
         self.inner.clear_dirty_bits();
+    }
+
+    /// Writes a full 4 KiB page directly into `page_idx` without marking dirty.
+    pub(crate) fn write_page_bytes(&mut self, page_idx: usize, src: &[u8; PAGE_SIZE]) {
+        self.inner.write_page_bytes(page_idx, src);
+    }
+
+    /// Updates `len` after restore and zeroes partial-page tail slack and vacated full pages.
+    pub(crate) fn restore_len_and_zero_trailing(&mut self, new_len: usize) {
+        self.inner.restore_len_and_zero_trailing(new_len);
+    }
+
+    /// Zeroes live pages, resets `len` to `0`, and clears dirty bits while retaining capacity.
+    pub(crate) fn clear_retaining_capacity(&mut self) {
+        self.inner.clear_retaining_capacity();
     }
 
     /// Iterates over all live elements in deterministic ascending index order.
@@ -834,5 +953,46 @@ mod tests {
         assert_eq!(set.count(), 0);
         assert_eq!(set.words().len(), words_len);
         assert!(set.iter_dirty().next().is_none());
+    }
+
+    #[test]
+    fn restore_len_and_zero_trailing_zeroes_partial_tail_slack_and_vacated_pages() {
+        let mut buf = PagedByteBuffer::new(24, 8).unwrap();
+        assert_eq!(buf.slots_per_page(), 170);
+
+        // Write two dirty pages filled with 0xAB (including tail slack bytes).
+        let filled = [0xABu8; PAGE_SIZE];
+        buf.write_page_bytes(0, &filled);
+        buf.write_page_bytes(1, &filled);
+        assert!(!buf.dirty_pages().any());
+        assert_eq!(buf.allocated_pages(), 2);
+
+        // Restore len = 200 -> page 0 full (170 items), page 1 partial (30 items).
+        buf.restore_len_and_zero_trailing(200);
+        assert_eq!(buf.len(), 200);
+        assert_eq!(buf.live_pages(), 2);
+        assert!(!buf.dirty_pages().any());
+        let p1 = buf.page_bytes(1).unwrap();
+        assert!(p1[..30 * 24].iter().all(|&b| b == 0xAB));
+        assert!(p1[30 * 24..].iter().all(|&b| b == 0));
+
+        // Shrink to len = 5 -> page 0 tail [5*24..4096] AND vacated page 1 [0..4096] are zeroed,
+        // while allocated page capacity (2) is retained.
+        buf.restore_len_and_zero_trailing(5);
+        assert_eq!(buf.len(), 5);
+        assert_eq!(buf.live_pages(), 1);
+        assert_eq!(buf.allocated_pages(), 2);
+        let p0 = buf.page_bytes(0).unwrap();
+        assert!(p0[..5 * 24].iter().all(|&b| b == 0xAB));
+        assert!(p0[5 * 24..].iter().all(|&b| b == 0));
+        assert!(buf.page_bytes(1).unwrap().iter().all(|&b| b == 0));
+
+        // Clear retaining capacity zeroes live page 0 and preserves allocated_pages == 2.
+        buf.clear_retaining_capacity();
+        assert_eq!(buf.len(), 0);
+        assert_eq!(buf.live_pages(), 0);
+        assert_eq!(buf.allocated_pages(), 2);
+        assert!(buf.page_bytes(0).unwrap().iter().all(|&b| b == 0));
+        assert!(!buf.dirty_pages().any());
     }
 }

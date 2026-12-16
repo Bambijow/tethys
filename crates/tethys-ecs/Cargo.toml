@@ -12,5 +12,13 @@ tethys-core = { path = "../tethys-core" }
 blake3.workspace = true
 bytemuck.workspace = true
 
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+rayon = "1.10"
+
+[[bench]]
+name = "snapshot_bench"
+harness = false
+
 [lints]
 workspace = true

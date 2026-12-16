@@ -5,7 +5,7 @@ use core::fmt;
 use std::collections::BTreeMap;
 
 use crate::error::{EcsError, EcsResult};
-use crate::resource::Snapshotable;
+use crate::resource::{ByteSink, CanonicalHasher, SliceByteSink, Snapshotable};
 
 /// Maximum numeric identifier reserved for statically assigned native events (`0..=1023`).
 pub const NATIVE_EVENT_ID_MAX: u16 = 1023;
@@ -165,9 +165,9 @@ impl<T: Copy + bytemuck::Pod + bytemuck::Zeroable + 'static> EventQueue<T> {
             + (self.front.len() + self.back.len()) * core::mem::size_of::<T>()
     }
 
-    /// Writes the flat wire snapshot `[front_count: u32 LE][back_count: u32 LE][front][back]`
-    /// into `out` without heap allocation, returning the exact number of bytes written.
-    pub fn write_snapshot(&self, out: &mut [u8]) -> EcsResult<usize> {
+    /// Streams the flat wire snapshot `[front_count: u32 LE][back_count: u32 LE][front][back]`
+    /// into `sink` without heap allocation, returning the exact number of bytes written.
+    pub fn write_snapshot_to(&self, sink: &mut dyn ByteSink) -> EcsResult<usize> {
         let front_count =
             u32::try_from(self.front.len()).map_err(|_| EcsError::SnapshotCorrupt {
                 reason: "event queue front length exceeds u32::MAX",
@@ -187,25 +187,49 @@ impl<T: Copy + bytemuck::Pod + bytemuck::Zeroable + 'static> EventQueue<T> {
                 reason: "event queue snapshot size overflow",
             })?;
 
-        if out.len() < needed {
-            return Err(EcsError::SnapshotCorrupt {
-                reason: "output buffer too small for event queue snapshot",
-            });
+        sink.write_bytes(&front_count.to_le_bytes())?;
+        sink.write_bytes(&back_count.to_le_bytes())?;
+
+        if elem_size > 0 {
+            let front_bytes: &[u8] = bytemuck::cast_slice(&self.front);
+            let back_bytes: &[u8] = bytemuck::cast_slice(&self.back);
+            sink.write_bytes(front_bytes)?;
+            sink.write_bytes(back_bytes)?;
         }
-
-        out[0..4].copy_from_slice(&front_count.to_le_bytes());
-        out[4..8].copy_from_slice(&back_count.to_le_bytes());
-
-        if elem_size == 0 {
-            return Ok(EVENT_SNAPSHOT_HEADER_SIZE);
-        }
-
-        let front_bytes: &[u8] = bytemuck::cast_slice(&self.front);
-        let back_bytes: &[u8] = bytemuck::cast_slice(&self.back);
-        let front_end = EVENT_SNAPSHOT_HEADER_SIZE + front_bytes.len();
-        out[EVENT_SNAPSHOT_HEADER_SIZE..front_end].copy_from_slice(front_bytes);
-        out[front_end..needed].copy_from_slice(back_bytes);
         Ok(needed)
+    }
+
+    /// Writes the flat wire snapshot `[front_count: u32 LE][back_count: u32 LE][front][back]`
+    /// into `out` without heap allocation, returning the exact number of bytes written.
+    pub fn write_snapshot(&self, out: &mut [u8]) -> EcsResult<usize> {
+        let mut sink = SliceByteSink::new(out);
+        self.write_snapshot_to(&mut sink)
+    }
+
+    pub(crate) fn hash_queue(&self, hasher: &mut CanonicalHasher) {
+        let front_count =
+            u32::try_from(self.front.len()).expect("event queue front length exceeds u32::MAX");
+        let back_count =
+            u32::try_from(self.back.len()).expect("event queue back length exceeds u32::MAX");
+        let elem_size = core::mem::size_of::<T>();
+
+        hasher.update_u32(front_count);
+        if elem_size == 0 {
+            hasher.update_u64(0);
+        } else {
+            let front_bytes: &[u8] = bytemuck::cast_slice(&self.front);
+            hasher.update_u64(front_bytes.len() as u64);
+            hasher.update_raw(front_bytes);
+        }
+
+        hasher.update_u32(back_count);
+        if elem_size == 0 {
+            hasher.update_u64(0);
+        } else {
+            let back_bytes: &[u8] = bytemuck::cast_slice(&self.back);
+            hasher.update_u64(back_bytes.len() as u64);
+            hasher.update_raw(back_bytes);
+        }
     }
 
     /// Convenience helper that allocates a `Vec<u8>` and writes [`Self::write_snapshot`] into it.
@@ -214,6 +238,52 @@ impl<T: Copy + bytemuck::Pod + bytemuck::Zeroable + 'static> EventQueue<T> {
         let written = self.write_snapshot(&mut buf)?;
         buf.truncate(written);
         Ok(buf)
+    }
+
+    /// Validates a flat event queue snapshot slice without mutating `self`.
+    pub fn validate_snapshot(&self, bytes: &[u8]) -> EcsResult<()> {
+        if bytes.len() < EVENT_SNAPSHOT_HEADER_SIZE {
+            return Err(EcsError::SnapshotCorrupt {
+                reason: "event queue snapshot shorter than 8-byte header",
+            });
+        }
+
+        let front_count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        let back_count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+
+        let elem_size = core::mem::size_of::<T>();
+        if elem_size == 0 {
+            if bytes.len() != EVENT_SNAPSHOT_HEADER_SIZE {
+                return Err(EcsError::SnapshotCorrupt {
+                    reason: "unexpected trailing payload bytes for ZST event snapshot",
+                });
+            }
+            return Ok(());
+        }
+
+        let front_bytes = front_count
+            .checked_mul(elem_size)
+            .ok_or(EcsError::SnapshotCorrupt {
+                reason: "event queue front byte length overflow",
+            })?;
+        let back_bytes = back_count
+            .checked_mul(elem_size)
+            .ok_or(EcsError::SnapshotCorrupt {
+                reason: "event queue back byte length overflow",
+            })?;
+        let expected_len = EVENT_SNAPSHOT_HEADER_SIZE
+            .checked_add(front_bytes)
+            .and_then(|n| n.checked_add(back_bytes))
+            .ok_or(EcsError::SnapshotCorrupt {
+                reason: "event queue snapshot total length overflow",
+            })?;
+
+        if bytes.len() != expected_len {
+            return Err(EcsError::SnapshotCorrupt {
+                reason: "event queue snapshot byte length mismatch",
+            });
+        }
+        Ok(())
     }
 
     /// Restores both `front` and `back` buffers from an arbitrarily aligned flat snapshot slice
@@ -286,8 +356,12 @@ impl<T: Copy + bytemuck::Pod + bytemuck::Zeroable + 'static> Snapshotable for Ev
         EventQueue::snapshot_size(self)
     }
 
-    fn write_snapshot(&self, out: &mut [u8]) -> EcsResult<usize> {
-        EventQueue::write_snapshot(self, out)
+    fn write_snapshot_to(&self, sink: &mut dyn ByteSink) -> EcsResult<usize> {
+        EventQueue::write_snapshot_to(self, sink)
+    }
+
+    fn validate_snapshot(&self, bytes: &[u8]) -> EcsResult<()> {
+        EventQueue::validate_snapshot(self, bytes)
     }
 
     fn restore_snapshot(&mut self, bytes: &[u8]) -> EcsResult<()> {
@@ -391,6 +465,29 @@ impl RawEventQueue {
             self.dirty = true;
         }
     }
+
+    fn hash_queue(&self, hasher: &mut CanonicalHasher) {
+        let front_count =
+            u32::try_from(self.front_count).expect("raw event queue front length exceeds u32::MAX");
+        let back_count =
+            u32::try_from(self.back_count).expect("raw event queue back length exceeds u32::MAX");
+
+        hasher.update_u32(front_count);
+        if self.elem_size == 0 {
+            hasher.update_u64(0);
+        } else {
+            hasher.update_u64(self.front_bytes.len() as u64);
+            hasher.update_raw(&self.front_bytes);
+        }
+
+        hasher.update_u32(back_count);
+        if self.elem_size == 0 {
+            hasher.update_u64(0);
+        } else {
+            hasher.update_u64(self.back_bytes.len() as u64);
+            hasher.update_raw(&self.back_bytes);
+        }
+    }
 }
 
 impl Snapshotable for RawEventQueue {
@@ -398,7 +495,7 @@ impl Snapshotable for RawEventQueue {
         EVENT_SNAPSHOT_HEADER_SIZE + self.front_bytes.len() + self.back_bytes.len()
     }
 
-    fn write_snapshot(&self, out: &mut [u8]) -> EcsResult<usize> {
+    fn write_snapshot_to(&self, sink: &mut dyn ByteSink) -> EcsResult<usize> {
         let front_count =
             u32::try_from(self.front_count).map_err(|_| EcsError::SnapshotCorrupt {
                 reason: "raw event queue front length exceeds u32::MAX",
@@ -407,20 +504,54 @@ impl Snapshotable for RawEventQueue {
             reason: "raw event queue back length exceeds u32::MAX",
         })?;
         let needed = self.snapshot_size();
-        if out.len() < needed {
+        sink.write_bytes(&front_count.to_le_bytes())?;
+        sink.write_bytes(&back_count.to_le_bytes())?;
+        if self.elem_size > 0 {
+            sink.write_bytes(&self.front_bytes)?;
+            sink.write_bytes(&self.back_bytes)?;
+        }
+        Ok(needed)
+    }
+
+    fn validate_snapshot(&self, bytes: &[u8]) -> EcsResult<()> {
+        if bytes.len() < EVENT_SNAPSHOT_HEADER_SIZE {
             return Err(EcsError::SnapshotCorrupt {
-                reason: "output buffer too small for raw event queue snapshot",
+                reason: "raw event queue snapshot shorter than 8-byte header",
             });
         }
-        out[0..4].copy_from_slice(&front_count.to_le_bytes());
-        out[4..8].copy_from_slice(&back_count.to_le_bytes());
+        let front_count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        let back_count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
         if self.elem_size == 0 {
-            return Ok(EVENT_SNAPSHOT_HEADER_SIZE);
+            if bytes.len() != EVENT_SNAPSHOT_HEADER_SIZE {
+                return Err(EcsError::SnapshotCorrupt {
+                    reason: "unexpected trailing payload bytes for ZST raw event snapshot",
+                });
+            }
+            return Ok(());
         }
-        let front_end = EVENT_SNAPSHOT_HEADER_SIZE + self.front_bytes.len();
-        out[EVENT_SNAPSHOT_HEADER_SIZE..front_end].copy_from_slice(&self.front_bytes);
-        out[front_end..needed].copy_from_slice(&self.back_bytes);
-        Ok(needed)
+        let front_len =
+            front_count
+                .checked_mul(self.elem_size)
+                .ok_or(EcsError::SnapshotCorrupt {
+                    reason: "raw event queue front byte length overflow",
+                })?;
+        let back_len = back_count
+            .checked_mul(self.elem_size)
+            .ok_or(EcsError::SnapshotCorrupt {
+                reason: "raw event queue back byte length overflow",
+            })?;
+        let expected_len = EVENT_SNAPSHOT_HEADER_SIZE
+            .checked_add(front_len)
+            .and_then(|n| n.checked_add(back_len))
+            .ok_or(EcsError::SnapshotCorrupt {
+                reason: "raw event queue snapshot total length overflow",
+            })?;
+        if bytes.len() != expected_len {
+            return Err(EcsError::SnapshotCorrupt {
+                reason: "raw event queue snapshot byte length mismatch",
+            });
+        }
+        Ok(())
     }
 
     fn restore_snapshot(&mut self, bytes: &[u8]) -> EcsResult<()> {
@@ -519,6 +650,7 @@ trait ErasedEventQueue: Snapshotable + Any + Send {
     fn clear(&mut self);
     fn is_dirty(&self) -> bool;
     fn clear_dirty(&mut self);
+    fn hash_queue(&self, hasher: &mut CanonicalHasher);
 }
 
 impl<T: Copy + bytemuck::Pod + bytemuck::Zeroable + Send + 'static> ErasedEventQueue
@@ -546,6 +678,10 @@ impl<T: Copy + bytemuck::Pod + bytemuck::Zeroable + Send + 'static> ErasedEventQ
 
     fn clear_dirty(&mut self) {
         EventQueue::clear_dirty(self);
+    }
+
+    fn hash_queue(&self, hasher: &mut CanonicalHasher) {
+        EventQueue::hash_queue(self, hasher);
     }
 }
 
@@ -932,18 +1068,26 @@ impl EventStore {
         })
     }
 
+    /// Iterates over all registered [`EventId`]s in ascending deterministic order without
+    /// allocation.
+    pub fn iter_ids(&self) -> impl Iterator<Item = EventId> + '_ {
+        self.entries.keys().copied()
+    }
+
+    /// Iterates over all dirty [`EventId`]s in ascending deterministic order without allocation.
+    pub fn iter_dirty_ids(&self) -> impl Iterator<Item = EventId> + '_ {
+        self.entries.iter().filter_map(|(&id, e)| {
+            let dirty = match &e.storage {
+                EventStorage::Native(queue) => queue.is_dirty(),
+                EventStorage::GameplayRaw(queue) => queue.dirty,
+            };
+            dirty.then_some(id)
+        })
+    }
+
     /// Returns all dirty [`EventId`]s in ascending deterministic order.
     pub fn dirty_ids(&self) -> Vec<EventId> {
-        self.entries
-            .iter()
-            .filter_map(|(&id, e)| {
-                let dirty = match &e.storage {
-                    EventStorage::Native(queue) => queue.is_dirty(),
-                    EventStorage::GameplayRaw(queue) => queue.dirty,
-                };
-                dirty.then_some(id)
-            })
-            .collect()
+        self.iter_dirty_ids().collect()
     }
 
     /// Clears dirty bits on all registered event queues.
@@ -968,17 +1112,28 @@ impl EventStore {
         })
     }
 
-    /// Serializes event queue `id` into `out` without heap allocation, returning the exact
+    /// Streams event queue `id` directly into `sink` without heap allocation, returning the exact
     /// number of bytes written.
-    pub fn snapshot_event_queue(&self, id: EventId, out: &mut [u8]) -> EcsResult<usize> {
+    pub fn snapshot_event_queue_to(
+        &self,
+        id: EventId,
+        sink: &mut dyn ByteSink,
+    ) -> EcsResult<usize> {
         let entry = self
             .entries
             .get(&id)
             .ok_or(EcsError::UnregisteredEvent { id: id.0 })?;
         match &entry.storage {
-            EventStorage::Native(queue) => queue.write_snapshot(out),
-            EventStorage::GameplayRaw(queue) => queue.write_snapshot(out),
+            EventStorage::Native(queue) => queue.write_snapshot_to(sink),
+            EventStorage::GameplayRaw(queue) => queue.write_snapshot_to(sink),
         }
+    }
+
+    /// Serializes event queue `id` into `out` without heap allocation, returning the exact
+    /// number of bytes written.
+    pub fn snapshot_event_queue(&self, id: EventId, out: &mut [u8]) -> EcsResult<usize> {
+        let mut sink = SliceByteSink::new(out);
+        self.snapshot_event_queue_to(id, &mut sink)
     }
 
     /// Restores event queue `id` from `bytes` and marks it dirty upon success.
@@ -990,6 +1145,51 @@ impl EventStore {
         match &mut entry.storage {
             EventStorage::Native(queue) => queue.restore_snapshot(bytes),
             EventStorage::GameplayRaw(queue) => queue.restore_snapshot(bytes),
+        }
+    }
+
+    /// Restores event queue `id` from `bytes` without leaving `dirty = true` upon success.
+    pub(crate) fn restore_event_queue_clean(&mut self, id: EventId, bytes: &[u8]) -> EcsResult<()> {
+        let entry = self
+            .entries
+            .get_mut(&id)
+            .ok_or(EcsError::UnregisteredEvent { id: id.0 })?;
+        match &mut entry.storage {
+            EventStorage::Native(queue) => {
+                queue.restore_snapshot(bytes)?;
+                queue.clear_dirty();
+            }
+            EventStorage::GameplayRaw(queue) => {
+                queue.restore_snapshot(bytes)?;
+                queue.dirty = false;
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates snapshot `bytes` for event queue `id` without mutating stored state.
+    pub(crate) fn validate_event_queue_snapshot(&self, id: EventId, bytes: &[u8]) -> EcsResult<()> {
+        let entry = self
+            .entries
+            .get(&id)
+            .ok_or(EcsError::UnregisteredEvent { id: id.0 })?;
+        match &entry.storage {
+            EventStorage::Native(queue) => queue.validate_snapshot(bytes),
+            EventStorage::GameplayRaw(queue) => queue.validate_snapshot(bytes),
+        }
+    }
+
+    /// Streams all registered event queues in ascending [`EventId`] order into `hasher` using
+    /// separate `(front_count, front_byte_len, front_bytes)` and
+    /// `(back_count, back_byte_len, back_bytes)` framing with zero allocations and zero copies.
+    pub(crate) fn hash_state(&self, hasher: &mut CanonicalHasher) {
+        hasher.update_u64(self.entries.len() as u64);
+        for (&id, entry) in &self.entries {
+            hasher.update_u16(id.0);
+            match &entry.storage {
+                EventStorage::Native(queue) => queue.hash_queue(hasher),
+                EventStorage::GameplayRaw(queue) => queue.hash_queue(hasher),
+            }
         }
     }
 }
@@ -1330,5 +1530,98 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![&[1, 2, 3, 4][..]]
         );
+    }
+
+    #[test]
+    fn event_store_iterators_restore_clean_capacity_reuse_and_front_back_hash_framing() {
+        // 1. Steady-state restore reuses EventQueue Vec capacities in-place.
+        let mut q = EventQueue::<DamageEvent>::new();
+        let e_a = DamageEvent {
+            source: 1,
+            amount: 10,
+        };
+        let e_b = DamageEvent {
+            source: 2,
+            amount: 20,
+        };
+        q.send(e_a);
+        q.swap_buffers();
+        q.send(e_b);
+        let snap = q.snapshot_to_vec().unwrap();
+        let front_cap = q.capacity_previous();
+        let back_cap = q.capacity_current();
+        q.restore_snapshot(&snap).unwrap();
+        assert_eq!(q.capacity_previous(), front_cap);
+        assert_eq!(q.capacity_current(), back_cap);
+
+        // 2. Collision-free framing: (prev=[A], curr=[B]) != (prev=[A, B], curr=[])
+        //    for both native typed events and ZST events.
+        let mut store_split = EventStore::new();
+        store_split.register_native::<DamageEvent>().unwrap();
+        store_split.register_native::<PulseEvent>().unwrap();
+        store_split.stage_gameplay("RawEvt", 4, 4).unwrap();
+        store_split.seal().unwrap();
+        let raw_id = store_split.id_by_name("RawEvt").unwrap();
+
+        store_split.send(e_a).unwrap();
+        store_split.swap_all_buffers();
+        store_split.send(e_b).unwrap();
+
+        let mut store_front_only = EventStore::new();
+        store_front_only.register_native::<DamageEvent>().unwrap();
+        store_front_only.register_native::<PulseEvent>().unwrap();
+        store_front_only.stage_gameplay("RawEvt", 4, 4).unwrap();
+        store_front_only.seal().unwrap();
+
+        store_front_only.send(e_a).unwrap();
+        store_front_only.send(e_b).unwrap();
+        store_front_only.swap_all_buffers();
+
+        let mut h_split = CanonicalHasher::new();
+        store_split.hash_state(&mut h_split);
+        let mut h_front = CanonicalHasher::new();
+        store_front_only.hash_state(&mut h_front);
+        assert_ne!(h_split.finalize(), h_front.finalize());
+
+        // Same collision-freedom check for ZST events: (prev=[Z], curr=[Z]) vs (prev=[Z, Z], curr=[]).
+        store_split.clear_all();
+        store_front_only.clear_all();
+        store_split.send(PulseEvent).unwrap();
+        store_split.swap_all_buffers();
+        store_split.send(PulseEvent).unwrap();
+
+        store_front_only.send(PulseEvent).unwrap();
+        store_front_only.send(PulseEvent).unwrap();
+        store_front_only.swap_all_buffers();
+
+        let mut h_zst_split = CanonicalHasher::new();
+        store_split.hash_state(&mut h_zst_split);
+        let mut h_zst_front = CanonicalHasher::new();
+        store_front_only.hash_state(&mut h_zst_front);
+        assert_ne!(h_zst_split.finalize(), h_zst_front.finalize());
+
+        // 3. iter_ids, iter_dirty_ids, snapshot_event_queue_to, restore_event_queue_clean.
+        assert_eq!(
+            store_split.iter_ids().collect::<Vec<_>>(),
+            vec![DamageEvent::EVENT_ID, PulseEvent::EVENT_ID, raw_id]
+        );
+        store_split.clear_dirty_bits();
+        store_split.send_raw(raw_id, &[9, 8, 7, 6]).unwrap();
+        assert_eq!(
+            store_split.iter_dirty_ids().collect::<Vec<_>>(),
+            vec![raw_id]
+        );
+
+        let mut buf = [0u8; 16];
+        let mut sink = SliceByteSink::new(&mut buf);
+        let written = store_split
+            .snapshot_event_queue_to(raw_id, &mut sink)
+            .unwrap();
+        assert_eq!(written, 12);
+
+        store_split
+            .restore_event_queue_clean(raw_id, &buf[..written])
+            .unwrap();
+        assert!(!store_split.is_dirty(raw_id));
     }
 }

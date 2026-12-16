@@ -4,9 +4,9 @@ use std::collections::BTreeSet;
 
 use tethys_core::{FixedTick, SimRng, SimRngState};
 use tethys_ecs::{
-    ComponentId, EcsError, EcsResult, EntityId, EventId, EventQueue, PAGE_SIZE, PodResource,
-    ResourceId, SimComponent, SimEvent, SimResource, Snapshotable, World, restore_pod_from,
-    snapshot_pod_into,
+    ByteSink, ComponentId, EcsError, EcsResult, EntityId, EventId, EventQueue, PAGE_SIZE,
+    PodResource, ResourceId, SimComponent, SimEvent, SimResource, Snapshotable, World,
+    restore_pod_from,
 };
 
 // -----------------------------------------------------------------------------
@@ -119,8 +119,8 @@ impl Snapshotable for WorldConfigResource {
         self.0.snapshot_size()
     }
 
-    fn write_snapshot(&self, out: &mut [u8]) -> EcsResult<usize> {
-        self.0.write_snapshot(out)
+    fn write_snapshot_to(&self, sink: &mut dyn ByteSink) -> EcsResult<usize> {
+        self.0.write_snapshot_to(sink)
     }
 
     fn restore_snapshot(&mut self, bytes: &[u8]) -> EcsResult<()> {
@@ -145,8 +145,8 @@ impl Snapshotable for ZstResource {
         self.0.snapshot_size()
     }
 
-    fn write_snapshot(&self, out: &mut [u8]) -> EcsResult<usize> {
-        self.0.write_snapshot(out)
+    fn write_snapshot_to(&self, sink: &mut dyn ByteSink) -> EcsResult<usize> {
+        self.0.write_snapshot_to(sink)
     }
 
     fn restore_snapshot(&mut self, bytes: &[u8]) -> EcsResult<()> {
@@ -171,19 +171,16 @@ impl Snapshotable for SimClockAndRngResource {
         56 + core::mem::size_of::<FixedTick>()
     }
 
-    fn write_snapshot(&self, out: &mut [u8]) -> EcsResult<usize> {
-        let needed = self.snapshot_size();
-        if out.len() < needed {
-            return Err(EcsError::SnapshotCorrupt {
-                reason: "output buffer too small for SimClockAndRngResource snapshot",
-            });
-        }
+    fn write_snapshot_to(&self, sink: &mut dyn ByteSink) -> EcsResult<usize> {
         let state = self.rng.snapshot();
-        out[0..32].copy_from_slice(&state.seed);
-        out[32..40].copy_from_slice(&state.stream.to_le_bytes());
-        out[40..56].copy_from_slice(&state.word_pos.to_le_bytes());
-        snapshot_pod_into(&self.tick, &mut out[56..needed])?;
-        Ok(needed)
+        sink.write_bytes(&state.seed)?;
+        sink.write_bytes(&state.stream.to_le_bytes())?;
+        sink.write_bytes(&state.word_pos.to_le_bytes())?;
+        let tick_size = core::mem::size_of::<FixedTick>();
+        if tick_size > 0 {
+            sink.write_bytes(bytemuck::bytes_of(&self.tick))?;
+        }
+        Ok(self.snapshot_size())
     }
 
     fn restore_snapshot(&mut self, bytes: &[u8]) -> EcsResult<()> {

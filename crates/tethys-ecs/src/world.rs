@@ -5,32 +5,48 @@ use core::fmt;
 use core::marker::PhantomData;
 use std::collections::BTreeMap;
 
+use tethys_core::{SimRng, SimRngState, StateHash};
+
 use crate::column::ComponentColumn;
 use crate::component::{ComponentDescriptor, ComponentId, ComponentRegistry, SimComponent};
 use crate::entity::{AliveEntitiesIter, EntityAllocator, EntityId, StableNameTable};
 use crate::error::{EcsError, EcsResult};
 use crate::event::{EventDescriptor, EventId, EventQueue, EventStore, SimEvent};
 use crate::query::{QueryIter, WorldQuery};
-use crate::resource::{ResourceDescriptor, ResourceId, ResourceStore, SimResource};
+use crate::resource::{
+    CanonicalHasher, ResourceDescriptor, ResourceId, ResourceStore, SimResource,
+};
+use crate::snapshot::{DeltaRingBuffer, WorldDelta, WorldKeyframe};
 
 /// Single-threaded, sealed deterministic simulation world.
 ///
 /// `World` composes generational entity allocation, bijective stable names, two-phase sealed
 /// component/resource/event registries, 4 KiB sparse-set paged component columns, singleton
-/// resources, and double-buffered event queues without global singletons or `unsafe` code.
+/// resources, double-buffered event queues, and a deterministic [`SimRng`] without global
+/// singletons or `unsafe` code.
 ///
 /// `World` is [`Send`] (so ownership may move across thread boundaries) and intentionally
 /// `!Sync` to enforce single-threaded simulation execution.
-#[derive(Default)]
 pub struct World {
-    allocator: EntityAllocator,
-    names: StableNameTable,
-    registry: ComponentRegistry,
-    columns: BTreeMap<ComponentId, ComponentColumn>,
-    resources: ResourceStore,
-    events: EventStore,
+    pub(crate) allocator: EntityAllocator,
+    pub(crate) names: StableNameTable,
+    pub(crate) registry: ComponentRegistry,
+    pub(crate) columns: BTreeMap<ComponentId, ComponentColumn>,
+    pub(crate) resources: ResourceStore,
+    pub(crate) events: EventStore,
+    pub(crate) rng: SimRng,
+    pub(crate) rng_dirty: bool,
+    pub(crate) last_applied_tick: Option<u64>,
+    pub(crate) schema_hash: [u8; 32],
+    pub(crate) validator_scratch: Vec<u64>,
     sealed: bool,
     _not_sync: PhantomData<Cell<()>>,
+}
+
+impl Default for World {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl fmt::Debug for World {
@@ -42,25 +58,54 @@ impl fmt::Debug for World {
             .field("column_count", &self.columns.len())
             .field("resource_count", &self.resources.len())
             .field("event_count", &self.events.len())
+            .field("last_applied_tick", &self.last_applied_tick)
             .finish()
     }
 }
 
 impl World {
-    /// Creates a new unsealed, empty [`World`].
+    /// Creates a new unsealed, empty [`World`] seeded deterministically with `0`.
     pub fn new() -> Self {
-        Self::default()
+        Self::with_seed(0)
+    }
+
+    /// Creates a new unsealed, empty [`World`] with its internal [`SimRng`] seeded from `seed`.
+    pub fn with_seed(seed: u64) -> Self {
+        Self::from_rng(SimRng::from_seed_u64(seed))
+    }
+
+    /// Creates a new unsealed, empty [`World`] with its internal [`SimRng`] seeded from 32 raw bytes.
+    pub fn with_seed_bytes(seed: [u8; 32]) -> Self {
+        Self::from_rng(SimRng::from_seed_bytes(seed))
+    }
+
+    fn from_rng(rng: SimRng) -> Self {
+        Self {
+            allocator: EntityAllocator::new(),
+            names: StableNameTable::new(),
+            registry: ComponentRegistry::new(),
+            columns: BTreeMap::new(),
+            resources: ResourceStore::new(),
+            events: EventStore::new(),
+            rng,
+            rng_dirty: false,
+            last_applied_tick: None,
+            schema_hash: [0u8; 32],
+            validator_scratch: Vec::new(),
+            sealed: false,
+            _not_sync: PhantomData,
+        }
     }
 
     // -------------------------------------------------------------------------
-    // Sealing boundary
+    // Sealing boundary, schema hash & canonical state hash
     // -------------------------------------------------------------------------
 
     /// Seals component, resource, and event registries atomically.
     ///
     /// Sealing assigns deterministic lexicographic IDs (`1024..`) to all staged gameplay
-    /// components, resources, and events. Calling `seal` on an already sealed [`World`] is
-    /// idempotent and returns `Ok(())`.
+    /// components, resources, and events, and caches the canonical BLAKE3 [`Self::schema_hash`].
+    /// Calling `seal` on an already sealed [`World`] is idempotent and returns `Ok(())`.
     pub fn seal(&mut self) -> EcsResult<()> {
         if self.sealed {
             return Ok(());
@@ -68,13 +113,171 @@ impl World {
         self.registry.seal()?;
         self.resources.seal()?;
         self.events.seal()?;
+        self.schema_hash = self.compute_schema_hash();
         self.sealed = true;
         Ok(())
+    }
+
+    fn compute_schema_hash(&self) -> [u8; 32] {
+        let mut hasher = CanonicalHasher::new();
+        hasher.update_len_prefixed_bytes(b"tethys.ecs.schema_hash.v1");
+
+        hasher.update_u64(self.registry.len() as u64);
+        for desc in self.registry.iter() {
+            hasher.update_u16(desc.id.0);
+            hasher.update_str(&desc.name);
+            hasher.update_u64(desc.size as u64);
+            hasher.update_u64(desc.align as u64);
+        }
+
+        hasher.update_u64(self.resources.len() as u64);
+        for desc in self.resources.iter_descriptors() {
+            hasher.update_u16(desc.id.0);
+            hasher.update_str(&desc.name);
+            hasher.update_u64(desc.size as u64);
+            hasher.update_u64(desc.align as u64);
+        }
+
+        hasher.update_u64(self.events.len() as u64);
+        for desc in self.events.iter_descriptors() {
+            hasher.update_u16(desc.id.0);
+            hasher.update_str(&desc.name);
+            hasher.update_u64(desc.size as u64);
+            hasher.update_u64(desc.align as u64);
+        }
+
+        hasher.finalize_bytes()
     }
 
     /// Returns `true` once the world has been sealed (explicitly or via auto-seal).
     pub fn is_sealed(&self) -> bool {
         self.sealed
+    }
+
+    /// Returns the deterministic 32-byte BLAKE3 schema digest computed during [`Self::seal`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the world has not yet been sealed.
+    pub fn schema_hash(&self) -> [u8; 32] {
+        assert!(
+            self.is_sealed(),
+            "World must be sealed before reading schema_hash()"
+        );
+        self.schema_hash
+    }
+
+    /// Computes a deterministic, observer-invariant 256-bit BLAKE3 digest of all simulation state
+    /// without heap allocation or intermediate payload copies.
+    ///
+    /// Excludes non-simulation metadata such as `last_applied_tick`, retained capacities, page
+    /// tail slack, and empty (`len == 0`) component columns.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the world has not yet been sealed.
+    pub fn state_hash(&self) -> StateHash {
+        assert!(
+            self.is_sealed(),
+            "World must be sealed before computing state_hash()"
+        );
+
+        let mut hasher = CanonicalHasher::new();
+
+        // 1. Domain tag and sealed schema hash.
+        hasher.update_len_prefixed_bytes(b"tethys.ecs.world_state_hash.v1");
+        hasher.update_raw(&self.schema_hash);
+
+        // 2. EntityAllocator exact active tables (never capacity).
+        let generations = self.allocator.generations();
+        let alive = self.allocator.alive_flags();
+        let free_list = self.allocator.free_list();
+        hasher.update_u64(generations.len() as u64);
+        hasher.update_u32(self.allocator.alive_count());
+        for &generation in generations {
+            hasher.update_u32(generation);
+        }
+        for &is_alive in alive {
+            hasher.update_bool(is_alive);
+        }
+        hasher.update_u64(free_list.len() as u64);
+        for &slot in free_list {
+            hasher.update_u32(slot);
+        }
+
+        // 3. StableNameTable ascending lexicographic `(name, EntityId)` pairs.
+        hasher.update_u64(self.names.len() as u64);
+        for (name, entity) in self.names.iter() {
+            hasher.update_str(name);
+            hasher.update_u32(entity.index);
+            hasher.update_u32(entity.generation);
+        }
+
+        // 4. World SimRng canonical state (`seed`, `stream`, `word_pos`).
+        let rng_state = self.rng.snapshot();
+        hasher.update_raw(&rng_state.seed);
+        hasher.update_u64(rng_state.stream);
+        hasher.update_u128(rng_state.word_pos);
+
+        // 5. Non-empty ComponentColumns in ascending ComponentId order (skipping len == 0).
+        let non_empty_columns = self.columns.values().filter(|col| !col.is_empty()).count();
+        hasher.update_u64(non_empty_columns as u64);
+        for (&comp_id, col) in &self.columns {
+            if col.is_empty() {
+                continue;
+            }
+            hasher.update_u16(comp_id.0);
+            hasher.update_u64(col.stride() as u64);
+            hasher.update_u32(col.len());
+            col.hash_active_state(&mut hasher);
+        }
+
+        // 6. Registered ResourceStore entries in ascending ResourceId order.
+        self.resources.hash_state(&mut hasher);
+
+        // 7. Registered EventStore entries in ascending EventId order.
+        self.events.hash_state(&mut hasher);
+
+        hasher.finalize()
+    }
+
+    // -------------------------------------------------------------------------
+    // Simulation RNG & snapshot continuity metadata
+    // -------------------------------------------------------------------------
+
+    /// Returns a shared reference to the world's deterministic [`SimRng`].
+    pub fn rng(&self) -> &SimRng {
+        &self.rng
+    }
+
+    /// Returns a mutable reference to the world's deterministic [`SimRng`], marking RNG state dirty.
+    pub fn rng_mut(&mut self) -> &mut SimRng {
+        self.rng_dirty = true;
+        &mut self.rng
+    }
+
+    /// Captures the exact cursor state of the world's [`SimRng`].
+    pub fn rng_state(&self) -> SimRngState {
+        self.rng.snapshot()
+    }
+
+    /// Restores the world's [`SimRng`] to `state` and marks RNG state dirty.
+    pub fn set_rng_state(&mut self, state: &SimRngState) {
+        self.rng.restore(state);
+        self.rng_dirty = true;
+    }
+
+    /// Returns `true` if the world's [`SimRng`] has been mutated since the last
+    /// [`Self::clear_all_dirty_bits`].
+    pub fn is_rng_dirty(&self) -> bool {
+        self.rng_dirty
+    }
+
+    /// Returns the last snapshot/delta tick applied to this world, if any.
+    ///
+    /// This receiver-side continuity metadata is intentionally excluded from [`Self::state_hash`].
+    pub fn last_applied_tick(&self) -> Option<u64> {
+        self.last_applied_tick
     }
 
     // -------------------------------------------------------------------------
@@ -229,15 +432,14 @@ impl World {
 
     fn get_or_create_column(&mut self, id: ComponentId) -> EcsResult<&mut ComponentColumn> {
         self.seal()?;
-        let desc = self
-            .registry
-            .get(id)
-            .ok_or(EcsError::UnregisteredComponent { id: id.0 })?
-            .clone();
         match self.columns.entry(id) {
             std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let col = ComponentColumn::from_descriptor(&desc)?;
+                let desc = self
+                    .registry
+                    .get(id)
+                    .ok_or(EcsError::UnregisteredComponent { id: id.0 })?;
+                let col = ComponentColumn::from_descriptor(desc)?;
                 Ok(entry.insert(col))
             }
         }
@@ -560,14 +762,417 @@ impl World {
     // Dirty tracking
     // -------------------------------------------------------------------------
 
-    /// Clears dirty bits across the entity allocator, all component columns, all resources,
-    /// and all event queues.
+    /// Clears dirty bits across the entity allocator, stable names, simulation RNG, all
+    /// component columns, all resources, and all event queues.
     pub fn clear_all_dirty_bits(&mut self) {
         self.allocator.clear_dirty();
+        self.names.clear_dirty();
+        self.rng_dirty = false;
         for column in self.columns.values_mut() {
             column.clear_dirty_bits();
         }
         self.resources.clear_dirty_bits();
         self.events.clear_dirty_bits();
+    }
+
+    // -------------------------------------------------------------------------
+    // Snapshots, restore & delta replay
+    // -------------------------------------------------------------------------
+
+    /// Captures an incremental `THDL` delta directly into a pre-allocated [`DeltaRingBuffer`]
+    /// without heap allocation, clearing all dirty bits strictly after encoding succeeds.
+    ///
+    /// Fails with [`EcsError::RegistryNotSealed`] if the world is not sealed, or
+    /// [`EcsError::SnapshotCorrupt`] (without mutating `ring` or clearing dirty bits) if the
+    /// encoded delta exceeds `ring.byte_capacity()`. Does not alter [`Self::last_applied_tick`]
+    /// or [`Self::state_hash`].
+    pub fn capture_delta(&mut self, tick: u64, ring: &mut DeltaRingBuffer) -> EcsResult<usize> {
+        crate::snapshot::capture_delta(self, tick, ring)
+    }
+
+    /// Captures an incremental `THDL` delta into a reusable [`WorldDelta`] container, clearing
+    /// all dirty bits strictly after encoding succeeds.
+    ///
+    /// Performs zero heap allocations when `out.capacity()` is already sufficient. Fails with
+    /// [`EcsError::RegistryNotSealed`] if the world is not sealed.
+    pub fn capture_delta_into(&mut self, tick: u64, out: &mut WorldDelta) -> EcsResult<usize> {
+        crate::snapshot::capture_delta_into(self, tick, out)
+    }
+
+    /// Captures a complete `THKF` keyframe snapshot of all simulation state at `tick` without
+    /// modifying dirty bits or [`Self::last_applied_tick`].
+    ///
+    /// Fails with [`EcsError::RegistryNotSealed`] if the world is not sealed.
+    pub fn capture_keyframe(&self, tick: u64) -> EcsResult<WorldKeyframe> {
+        crate::snapshot::capture_keyframe(self, tick)
+    }
+
+    /// Captures a complete `THKF` keyframe snapshot into a reusable [`WorldKeyframe`] container
+    /// without modifying dirty bits or [`Self::last_applied_tick`].
+    ///
+    /// Performs zero heap allocations when `out.capacity()` is already sufficient. Fails with
+    /// [`EcsError::RegistryNotSealed`] if the world is not sealed.
+    pub fn capture_keyframe_into(&self, tick: u64, out: &mut WorldKeyframe) -> EcsResult<usize> {
+        crate::snapshot::capture_keyframe_into(self, tick, out)
+    }
+
+    /// Validates and restores this world in-place from a [`WorldKeyframe`], updating
+    /// [`Self::last_applied_tick`] to `Some(keyframe.tick())` and clearing all dirty bits.
+    ///
+    /// All structural, allocator, stable-name, and Pigeonhole bijection checks run prior to
+    /// mutation so any error leaves `self` untouched.
+    pub fn restore_keyframe(&mut self, keyframe: &WorldKeyframe) -> EcsResult<()> {
+        self.restore_keyframe_bytes(keyframe.as_bytes())
+    }
+
+    /// Validates and restores this world in-place from raw `THKF` keyframe bytes, updating
+    /// [`Self::last_applied_tick`] and clearing all dirty bits upon success.
+    ///
+    /// Fails with [`EcsError::RegistryNotSealed`] if the world is not sealed, or
+    /// [`EcsError::SnapshotCorrupt`] with zero mutation if validation fails.
+    pub fn restore_keyframe_bytes(&mut self, bytes: &[u8]) -> EcsResult<()> {
+        crate::snapshot::restore_keyframe_bytes(self, bytes)
+    }
+
+    /// Validates and applies a [`WorldDelta`] in-place, enforcing tick continuity against
+    /// [`Self::last_applied_tick`] and clearing all dirty bits upon success.
+    pub fn apply_delta(&mut self, delta: &WorldDelta) -> EcsResult<()> {
+        self.apply_delta_bytes(delta.as_bytes())
+    }
+
+    /// Validates and applies raw `THDL` delta bytes in-place, enforcing tick continuity
+    /// (`delta.tick == cur + 1` when `last_applied_tick == Some(cur)`) and clearing all dirty
+    /// bits upon success.
+    ///
+    /// Fails with [`EcsError::RegistryNotSealed`] if the world is not sealed, or
+    /// [`EcsError::SnapshotCorrupt`] with zero mutation if validation fails.
+    pub fn apply_delta_bytes(&mut self, bytes: &[u8]) -> EcsResult<()> {
+        crate::snapshot::apply_delta_bytes(self, bytes)
+    }
+
+    /// Replays contiguous `THDL` deltas from `ring` up through `target_tick`, returning the
+    /// number of deltas applied.
+    ///
+    /// Validates upfront that `ring` contains every contiguous tick from the expected next tick
+    /// through `target_tick` with zero gaps before applying any delta.
+    pub fn replay_deltas_from(
+        &mut self,
+        ring: &DeltaRingBuffer,
+        target_tick: u64,
+    ) -> EcsResult<usize> {
+        crate::snapshot::replay_deltas_from(self, ring, target_tick)
+    }
+
+    // -------------------------------------------------------------------------
+    // Crate-internal snapshot / restore hooks
+    // -------------------------------------------------------------------------
+
+    pub(crate) fn names_mut(&mut self) -> &mut StableNameTable {
+        &mut self.names
+    }
+
+    pub(crate) fn columns_mut(&mut self) -> &mut BTreeMap<ComponentId, ComponentColumn> {
+        &mut self.columns
+    }
+
+    pub(crate) fn resources_mut_raw(&mut self) -> &mut ResourceStore {
+        &mut self.resources
+    }
+
+    pub(crate) fn events_mut_raw(&mut self) -> &mut EventStore {
+        &mut self.events
+    }
+
+    pub(crate) fn set_rng_state_clean(&mut self, state: &SimRngState) {
+        self.rng.restore(state);
+        self.rng_dirty = false;
+    }
+
+    pub(crate) fn set_last_applied_tick(&mut self, tick: Option<u64>) {
+        self.last_applied_tick = tick;
+    }
+
+    pub(crate) fn ensure_column_for_restore(
+        &mut self,
+        id: ComponentId,
+    ) -> EcsResult<&mut ComponentColumn> {
+        if !self.is_sealed() {
+            return Err(EcsError::RegistryNotSealed);
+        }
+        match self.columns.entry(id) {
+            std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let desc = self
+                    .registry
+                    .get(id)
+                    .ok_or(EcsError::UnregisteredComponent { id: id.0 })?;
+                let col = ComponentColumn::from_descriptor(desc)?;
+                Ok(entry.insert(col))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paged::PAGE_SIZE;
+    use crate::resource::{ByteSink, Snapshotable};
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+    struct Pos24 {
+        x: i64,
+        y: i64,
+        z: i64,
+    }
+
+    impl SimComponent for Pos24 {
+        const COMPONENT_ID: ComponentId = ComponentId(0);
+        const NAME: &'static str = "Pos24";
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+    struct TagZst;
+
+    impl SimComponent for TagZst {
+        const COMPONENT_ID: ComponentId = ComponentId(1);
+        const NAME: &'static str = "TagZst";
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+    struct TestEvt {
+        code: u64,
+    }
+
+    impl SimEvent for TestEvt {
+        const EVENT_ID: EventId = EventId(0);
+        const NAME: &'static str = "TestEvt";
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+    struct ZstEvt;
+
+    impl SimEvent for ZstEvt {
+        const EVENT_ID: EventId = EventId(1);
+        const NAME: &'static str = "ZstEvt";
+    }
+
+    struct Res16K(Box<[u8; 16_384]>);
+
+    impl Snapshotable for Res16K {
+        fn snapshot_size(&self) -> usize {
+            self.0.len()
+        }
+
+        fn write_snapshot_to(&self, sink: &mut dyn ByteSink) -> EcsResult<usize> {
+            sink.write_bytes(self.0.as_slice())?;
+            Ok(self.0.len())
+        }
+
+        fn restore_snapshot(&mut self, bytes: &[u8]) -> EcsResult<()> {
+            if bytes.len() != self.0.len() {
+                return Err(EcsError::SnapshotCorrupt {
+                    reason: "Res16K byte length mismatch",
+                });
+            }
+            self.0.copy_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    impl SimResource for Res16K {
+        const RESOURCE_ID: ResourceId = ResourceId(0);
+        const NAME: &'static str = "Res16K";
+    }
+
+    #[test]
+    #[should_panic(expected = "World must be sealed before computing state_hash()")]
+    fn state_hash_panics_on_unsealed_world() {
+        let world = World::new();
+        let _ = world.state_hash();
+    }
+
+    #[test]
+    #[should_panic(expected = "World must be sealed before reading schema_hash()")]
+    fn schema_hash_panics_on_unsealed_world() {
+        let world = World::new();
+        let _ = world.schema_hash();
+    }
+
+    #[test]
+    fn unsealed_ensure_column_for_restore_returns_registry_not_sealed() {
+        let mut world = World::new();
+        world.register_component::<Pos24>().unwrap();
+        assert_eq!(
+            world
+                .ensure_column_for_restore(Pos24::COMPONENT_ID)
+                .unwrap_err(),
+            EcsError::RegistryNotSealed
+        );
+    }
+
+    #[test]
+    fn schema_hash_is_deterministic_across_gameplay_staging_orders() {
+        let mut w1 = World::new();
+        w1.register_component::<Pos24>().unwrap();
+        w1.stage_gameplay_component("BComp", 8, 4).unwrap();
+        w1.stage_gameplay_component("AComp", 4, 4).unwrap();
+        w1.stage_gameplay_pod_resource("BRes", 16, 8).unwrap();
+        w1.stage_gameplay_pod_resource("ARes", 8, 8).unwrap();
+        w1.stage_gameplay_event("BEvt", 8, 8).unwrap();
+        w1.stage_gameplay_event("AEvt", 4, 4).unwrap();
+        w1.seal().unwrap();
+
+        let mut w2 = World::new();
+        w2.register_component::<Pos24>().unwrap();
+        w2.stage_gameplay_component("AComp", 4, 4).unwrap();
+        w2.stage_gameplay_component("BComp", 8, 4).unwrap();
+        w2.stage_gameplay_pod_resource("ARes", 8, 8).unwrap();
+        w2.stage_gameplay_pod_resource("BRes", 16, 8).unwrap();
+        w2.stage_gameplay_event("AEvt", 4, 4).unwrap();
+        w2.stage_gameplay_event("BEvt", 8, 8).unwrap();
+        w2.seal().unwrap();
+
+        assert_eq!(w1.schema_hash(), w2.schema_hash());
+
+        let mut w3 = World::new();
+        w3.register_component::<Pos24>().unwrap();
+        w3.stage_gameplay_component("AComp", 8, 4).unwrap(); // changed size
+        w3.stage_gameplay_component("BComp", 8, 4).unwrap();
+        w3.stage_gameplay_pod_resource("ARes", 8, 8).unwrap();
+        w3.stage_gameplay_pod_resource("BRes", 16, 8).unwrap();
+        w3.stage_gameplay_event("AEvt", 4, 4).unwrap();
+        w3.stage_gameplay_event("BEvt", 8, 8).unwrap();
+        w3.seal().unwrap();
+
+        assert_ne!(w1.schema_hash(), w3.schema_hash());
+    }
+
+    #[test]
+    fn state_hash_skips_empty_columns_ignores_capacity_tail_slack_and_tick() {
+        let mut fresh = World::with_seed(42);
+        fresh.register_component::<Pos24>().unwrap();
+        fresh.register_component::<TagZst>().unwrap();
+        fresh.seal().unwrap();
+
+        let mut churned = World::with_seed(42);
+        churned.register_component::<Pos24>().unwrap();
+        churned.register_component::<TagZst>().unwrap();
+        churned.seal().unwrap();
+
+        // Spawn identical entity in both worlds.
+        let e_fresh = fresh.spawn_named("hero").unwrap();
+        let e_churned = churned.spawn_named("hero").unwrap();
+        assert_eq!(e_fresh, e_churned);
+
+        let val = Pos24 { x: 1, y: 2, z: 3 };
+        fresh.insert(e_fresh, val).unwrap();
+
+        // Churned world allocates & then empties TagZst column (len == 0) while fresh never creates it.
+        churned.insert(e_churned, TagZst).unwrap();
+        churned.remove::<TagZst>(e_churned).unwrap();
+        assert!(churned.column(TagZst::COMPONENT_ID).unwrap().is_empty());
+        assert!(fresh.column(TagZst::COMPONENT_ID).is_none());
+
+        // Churned world writes 2 pages with dirty tail slack on page 0 & page 1, then shrinks to len = 1.
+        churned.insert(e_churned, val).unwrap();
+        let col = churned.columns_mut().get_mut(&Pos24::COMPONENT_ID).unwrap();
+        let mut dirty_page = [0xEEu8; PAGE_SIZE];
+        dirty_page[0..24].copy_from_slice(bytemuck::bytes_of(&val));
+        col.write_data_page_bytes(0, &dirty_page);
+        col.write_data_page_bytes(1, &[0xDDu8; PAGE_SIZE]);
+        // Even WITHOUT zeroing tail slack on page 0 or page 1, state_hash() only hashes active bytes!
+        assert_eq!(fresh.state_hash(), churned.state_hash());
+
+        // Observer invariance: mutating `last_applied_tick` does NOT alter `state_hash()`.
+        assert_eq!(fresh.last_applied_tick(), None);
+        fresh.set_last_applied_tick(Some(999));
+        assert_eq!(fresh.last_applied_tick(), Some(999));
+        assert_eq!(fresh.state_hash(), churned.state_hash());
+    }
+
+    #[test]
+    fn state_hash_distinguishes_event_buffers_streams_16kib_and_tracks_rng_dirty() {
+        let mut w_split = World::with_seed_bytes([0x11; 32]);
+        w_split.register_event::<TestEvt>().unwrap();
+        w_split.register_event::<ZstEvt>().unwrap();
+        w_split
+            .register_resource(Res16K(Box::new([0u8; 16_384])))
+            .unwrap();
+        w_split
+            .stage_gameplay_pod_resource("Gp16K", 16_384, 8)
+            .unwrap();
+        w_split.seal().unwrap();
+
+        let mut w_front = World::with_seed_bytes([0x11; 32]);
+        w_front.register_event::<TestEvt>().unwrap();
+        w_front.register_event::<ZstEvt>().unwrap();
+        w_front
+            .register_resource(Res16K(Box::new([0u8; 16_384])))
+            .unwrap();
+        w_front
+            .stage_gameplay_pod_resource("Gp16K", 16_384, 8)
+            .unwrap();
+        w_front.seal().unwrap();
+
+        assert_eq!(w_split.state_hash(), w_front.state_hash());
+
+        // (prev=[A], curr=[B]) != (prev=[A, B], curr=[]).
+        w_split.send_event(TestEvt { code: 1 }).unwrap();
+        w_split.swap_event_buffers().unwrap();
+        w_split.send_event(TestEvt { code: 2 }).unwrap();
+
+        w_front.send_event(TestEvt { code: 1 }).unwrap();
+        w_front.send_event(TestEvt { code: 2 }).unwrap();
+        w_front.swap_event_buffers().unwrap();
+        assert_ne!(w_split.state_hash(), w_front.state_hash());
+
+        // Same for ZST events.
+        w_split.clear_events();
+        w_front.clear_events();
+        assert_eq!(w_split.state_hash(), w_front.state_hash());
+
+        w_split.send_event(ZstEvt).unwrap();
+        w_split.swap_event_buffers().unwrap();
+        w_split.send_event(ZstEvt).unwrap();
+
+        w_front.send_event(ZstEvt).unwrap();
+        w_front.send_event(ZstEvt).unwrap();
+        w_front.swap_event_buffers().unwrap();
+        assert_ne!(w_split.state_hash(), w_front.state_hash());
+
+        // Streaming 16 KiB native & gameplay resources detects a 1-bit change at byte 16383.
+        w_split.clear_events();
+        w_front.clear_events();
+        let before = w_split.state_hash();
+        w_split.resource_mut::<Res16K>().unwrap().0[16_383] ^= 1;
+        let after_native = w_split.state_hash();
+        assert_ne!(before, after_native);
+
+        let gp_id = w_split.resources().id_by_name("Gp16K").unwrap();
+        w_split.resource_raw_mut(gp_id).unwrap()[16_383] ^= 1;
+        assert_ne!(after_native, w_split.state_hash());
+
+        // RNG dirty tracking & clear_all_dirty_bits coverage (names + rng).
+        assert!(!w_front.is_rng_dirty());
+        let saved_rng = w_front.rng_state();
+        let _ = w_front.rng_mut().next_u64();
+        assert!(w_front.is_rng_dirty());
+        let e = w_front.spawn_named("unit").unwrap();
+        assert!(w_front.names().is_dirty());
+        assert_eq!(w_front.stable_name(e), Some("unit"));
+
+        w_front.clear_all_dirty_bits();
+        assert!(!w_front.is_rng_dirty());
+        assert!(!w_front.names().is_dirty());
+        assert!(!w_front.allocator().is_dirty());
+
+        w_front.set_rng_state(&saved_rng);
+        assert!(w_front.is_rng_dirty());
+        assert_eq!(w_front.rng().snapshot(), saved_rng);
     }
 }

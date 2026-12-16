@@ -23,6 +23,9 @@ pub enum EcsError {
     /// Attempted to mutate a registry after it has been sealed.
     RegistrySealed,
 
+    /// Attempted to perform a post-seal operation before sealing the registry.
+    RegistryNotSealed,
+
     /// Attempted to register a duplicate identifier or name.
     DuplicateRegistration {
         /// Category of registration (for example, `"component"`, `"resource"`, or `"event"`).
@@ -126,6 +129,7 @@ impl EcsError {
         match self {
             Self::InvalidComponentLayout { .. } => "ECS_INVALID_COMPONENT_LAYOUT",
             Self::RegistrySealed => "ECS_REGISTRY_SEALED",
+            Self::RegistryNotSealed => "ECS_REGISTRY_NOT_SEALED",
             Self::DuplicateRegistration { .. } => "ECS_DUPLICATE_REGISTRATION",
             Self::UnregisteredComponent { .. } => "ECS_UNREGISTERED_COMPONENT",
             Self::ComponentLayoutMismatch { .. } => "ECS_COMPONENT_LAYOUT_MISMATCH",
@@ -154,6 +158,12 @@ impl fmt::Display for EcsError {
                 "invalid component layout for '{name}' (size={size}, align={align}): {reason}"
             ),
             Self::RegistrySealed => write!(f, "registry is already sealed and cannot be modified"),
+            Self::RegistryNotSealed => {
+                write!(
+                    f,
+                    "registry must be sealed before performing this operation"
+                )
+            }
             Self::DuplicateRegistration { kind, name, id } => match id {
                 Some(id) => write!(f, "duplicate {kind} registration for '{name}' (id={id})"),
                 None => write!(f, "duplicate {kind} registration for '{name}'"),
@@ -220,3 +230,17 @@ impl fmt::Display for EcsError {
 }
 
 impl std::error::Error for EcsError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_not_sealed_has_expected_code_and_distinct_display() {
+        let err = EcsError::RegistryNotSealed;
+        assert_eq!(err.code(), "ECS_REGISTRY_NOT_SEALED");
+        assert!(!err.to_string().is_empty());
+        assert_ne!(err.code(), EcsError::RegistrySealed.code());
+        assert_ne!(err.to_string(), EcsError::RegistrySealed.to_string());
+    }
+}

@@ -70,6 +70,7 @@ pub mod event;
 pub mod paged;
 pub mod query;
 pub mod resource;
+pub mod snapshot;
 pub mod world;
 
 pub use column::{ColumnIter, ColumnIterMut, ComponentColumn, SPARSE_EMPTY, SPARSE_PAGE_LEN};
@@ -78,7 +79,7 @@ pub use component::{
     MAX_COMPONENT_ALIGN, MAX_COMPONENT_SIZE, NATIVE_COMPONENT_ID_MAX, SimComponent,
     validate_component_layout,
 };
-pub use entity::{AliveEntitiesIter, EntityAllocator, EntityId, StableNameTable};
+pub use entity::{AliveEntitiesIter, EntityAllocator, EntityId, StableNameIter, StableNameTable};
 pub use error::{EcsError, EcsResult};
 pub use event::{
     EventDescriptor, EventId, EventQueue, EventStore, GAMEPLAY_EVENT_ID_MIN, NATIVE_EVENT_ID_MAX,
@@ -89,7 +90,12 @@ pub use paged::{
 };
 pub use query::{QueryIter, WorldQuery, execute_query};
 pub use resource::{
-    GAMEPLAY_RESOURCE_ID_MIN, NATIVE_RESOURCE_ID_MAX, PodResource, ResourceDescriptor, ResourceId,
-    ResourceStore, SimResource, Snapshotable, restore_pod_from, snapshot_pod_into,
+    ByteSink, GAMEPLAY_RESOURCE_ID_MIN, NATIVE_RESOURCE_ID_MAX, PodResource, ResourceDescriptor,
+    ResourceId, ResourceStore, SimResource, SliceByteSink, Snapshotable, restore_pod_from,
+    snapshot_pod_into,
+};
+pub use snapshot::{
+    DELTA_MAGIC, DeltaRingBuffer, DeltaRingIter, KEYFRAME_MAGIC, SNAPSHOT_VERSION, WorldDelta,
+    WorldKeyframe,
 };
 pub use world::World;
