@@ -1,6 +1,5 @@
 # Rust / Cargo
 /target
-Cargo.lock
 
 # Gearbox transient orchestration state
 .gearbox/runs/
