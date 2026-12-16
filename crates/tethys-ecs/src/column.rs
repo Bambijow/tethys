@@ -504,7 +504,11 @@ impl<'a> ColumnQueryRef<'a> {
         // SAFETY: Caller guarantees `dense_idx < self.len` and layout matches `T`.
         // `offset + size_of::<T>() <= PAGE_SIZE` and `Page4K` is 16-byte aligned with
         // `stride % align_of::<T>() == 0`. Shared borrow `'a` prevents concurrent mutation.
-        unsafe { &*ptr.add(offset).cast::<T>() }
+        unsafe {
+            let elem_ptr = ptr.add(offset).cast::<T>();
+            debug_assert!(elem_ptr.is_aligned());
+            &*elem_ptr
+        }
     }
 }
 
@@ -571,7 +575,11 @@ impl<'a> ColumnQueryMut<'a> {
         // is never visited twice during `'a`. Each `Page4K` pointer retains `SharedReadWrite`
         // provenance from `Box::into_raw`, so disjoint slot ranges yield non-aliasing `&'a mut T`
         // references cleanly under Miri Stacked/Tree Borrows.
-        unsafe { &mut *ptr.add(offset).cast::<T>() }
+        unsafe {
+            let elem_ptr = ptr.add(offset).cast::<T>();
+            debug_assert!(elem_ptr.is_aligned());
+            &mut *elem_ptr
+        }
     }
 }
 
@@ -954,5 +962,49 @@ mod tests {
         assert!(col.iter_mut::<u32>().is_err());
         assert!(col.insert_raw(e0, &[0u8; 3]).is_err());
         assert!(!col.has_dirty_pages());
+    }
+
+    #[test]
+    fn same_sparse_page_swap_remove_marks_single_sparse_page_and_leaves_others_clean() {
+        let mut col = ComponentColumn::new(ComponentId(6), 8, 4).unwrap();
+        let e_page2 = make_entity(2050, 1); // sparse page 2
+        let e_page3 = make_entity(3075, 1); // sparse page 3
+        let e_a = make_entity(10, 1); // sparse page 0, dense_idx 2
+        let e_b = make_entity(20, 1); // sparse page 0, dense_idx 3
+        let e_c = make_entity(30, 1); // sparse page 0, dense_idx 4 (last)
+
+        assert!(col.insert(e_page2, [20_u32, 21]).unwrap());
+        assert!(col.insert(e_page3, [30_u32, 31]).unwrap());
+        assert!(col.insert(e_a, [1_u32, 2]).unwrap());
+        assert!(col.insert(e_b, [3_u32, 4]).unwrap());
+        assert!(col.insert(e_c, [5_u32, 6]).unwrap());
+        assert_eq!(col.sparse_page_count(), 4);
+        assert!(col.sparse_page(1).is_none());
+
+        col.clear_dirty_bits();
+        assert!(!col.has_dirty_pages());
+
+        // Swap-removing `e_a` moves `e_c` (same sparse page 0) into dense_idx 2.
+        let removed = col.remove::<[u32; 2]>(e_a).unwrap();
+        assert_eq!(removed, Some([1_u32, 2]));
+        assert!(!col.contains(e_a));
+        assert_eq!(col.sparse_page(0).unwrap()[10], SPARSE_EMPTY);
+        assert_eq!(col.sparse_page(0).unwrap()[30], 2);
+        assert_eq!(col.dense_index_of(e_c), Some(2));
+        assert_eq!(col.len(), 4);
+
+        // Only sparse page 0 is marked dirty (once); sparse pages 2 and 3 remain clean.
+        assert_eq!(
+            col.dirty_sparse_pages().iter_dirty().collect::<Vec<_>>(),
+            vec![0]
+        );
+        assert!(!col.dirty_sparse_pages().is_dirty(2));
+        assert!(!col.dirty_sparse_pages().is_dirty(3));
+
+        // Remaining entities across all sparse pages are intact.
+        assert_eq!(col.get::<[u32; 2]>(e_page2).unwrap(), Some(&[20_u32, 21]));
+        assert_eq!(col.get::<[u32; 2]>(e_page3).unwrap(), Some(&[30_u32, 31]));
+        assert_eq!(col.get::<[u32; 2]>(e_b).unwrap(), Some(&[3_u32, 4]));
+        assert_eq!(col.get::<[u32; 2]>(e_c).unwrap(), Some(&[5_u32, 6]));
     }
 }

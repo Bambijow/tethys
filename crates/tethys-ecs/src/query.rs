@@ -34,17 +34,22 @@ impl TermSpecBuffer {
         }
     }
 
-    fn push(&mut self, id: ComponentId, is_mut: bool, is_required: bool) {
-        assert!(
-            self.len < MAX_QUERY_TERMS,
-            "query exceeds maximum of {MAX_QUERY_TERMS} component terms"
-        );
+    fn push(&mut self, id: ComponentId, is_mut: bool, is_required: bool) -> EcsResult<()> {
+        if self.len >= MAX_QUERY_TERMS {
+            return Err(EcsError::InvalidComponentLayout {
+                name: "WorldQuery".into(),
+                size: MAX_QUERY_TERMS,
+                align: 1,
+                reason: "query exceeds maximum of 6 flattened component terms",
+            });
+        }
         self.terms[self.len] = Some(TermSpec {
             id,
             is_mut,
             is_required,
         });
         self.len += 1;
+        Ok(())
     }
 
     fn as_slice(&self) -> &[Option<TermSpec>] {
@@ -88,11 +93,18 @@ impl<'w> ColumnBorrow<'w> {
     const EMPTY: Self = Self(ColumnBorrowInner::None);
 }
 
+mod sealed {
+    pub trait Sealed {}
+}
+
 /// A deterministic, borrow-checked query specification over ECS storage.
 ///
 /// Implemented for [`EntityId`], `&'w T`, `&'w mut T`, `Option<&'w T>`, `Option<&'w mut T>`
 /// (where `T: SimComponent`), and tuples of arity 1 through 6.
-pub trait WorldQuery<'w>: Sized {
+///
+/// This trait is sealed to prevent external implementations from violating aliasing or layout
+/// invariants.
+pub trait WorldQuery<'w>: sealed::Sealed + Sized {
     /// The item yielded for each matching entity.
     type Item;
 
@@ -106,7 +118,7 @@ pub trait WorldQuery<'w>: Sized {
 
     /// Appends every referenced component's access descriptor into `out`.
     #[doc(hidden)]
-    fn collect_terms(out: &mut TermSpecBuffer);
+    fn collect_terms(out: &mut TermSpecBuffer) -> EcsResult<()>;
 
     /// Consumes extracted disjoint column borrows from `slots` starting at `*cursor`.
     #[doc(hidden)]
@@ -127,6 +139,8 @@ pub trait WorldQuery<'w>: Sized {
     unsafe fn fetch(state: &mut Self::State, entity: EntityId) -> Option<Self::Item>;
 }
 
+impl sealed::Sealed for EntityId {}
+
 impl<'w> WorldQuery<'w> for EntityId {
     type Item = EntityId;
     type State = ();
@@ -135,7 +149,9 @@ impl<'w> WorldQuery<'w> for EntityId {
         Ok(())
     }
 
-    fn collect_terms(_out: &mut TermSpecBuffer) {}
+    fn collect_terms(_out: &mut TermSpecBuffer) -> EcsResult<()> {
+        Ok(())
+    }
 
     fn build_state(_slots: &mut [ColumnBorrow<'w>], _cursor: &mut usize) -> Self::State {}
 
@@ -151,6 +167,8 @@ impl<'w> WorldQuery<'w> for EntityId {
     }
 }
 
+impl<T: SimComponent> sealed::Sealed for &T {}
+
 impl<'w, T: SimComponent> WorldQuery<'w> for &'w T {
     type Item = &'w T;
     type State = QueryRefState<'w>;
@@ -163,8 +181,8 @@ impl<'w, T: SimComponent> WorldQuery<'w> for &'w T {
         )
     }
 
-    fn collect_terms(out: &mut TermSpecBuffer) {
-        out.push(T::COMPONENT_ID, false, true);
+    fn collect_terms(out: &mut TermSpecBuffer) -> EcsResult<()> {
+        out.push(T::COMPONENT_ID, false, true)
     }
 
     fn build_state(slots: &mut [ColumnBorrow<'w>], cursor: &mut usize) -> Self::State {
@@ -190,10 +208,14 @@ impl<'w, T: SimComponent> WorldQuery<'w> for &'w T {
     unsafe fn fetch(state: &mut Self::State, entity: EntityId) -> Option<Self::Item> {
         let col = state.0.as_ref()?;
         let dense_idx = col.dense_index_of(entity)?;
-        // SAFETY: `validate` verified `T`'s layout and `dense_index_of` verified `dense_idx < len`.
+        // SAFETY: `execute_query` validated both `T`'s layout against the sealed registry and
+        // the backing `ComponentColumn`'s `(component_id, stride, align)` at runtime, and
+        // `dense_index_of` verified `dense_idx < len`.
         Some(unsafe { col.get_typed_at::<T>(dense_idx) })
     }
 }
+
+impl<T: SimComponent> sealed::Sealed for &mut T {}
 
 impl<'w, T: SimComponent> WorldQuery<'w> for &'w mut T {
     type Item = &'w mut T;
@@ -207,8 +229,8 @@ impl<'w, T: SimComponent> WorldQuery<'w> for &'w mut T {
         )
     }
 
-    fn collect_terms(out: &mut TermSpecBuffer) {
-        out.push(T::COMPONENT_ID, true, true);
+    fn collect_terms(out: &mut TermSpecBuffer) -> EcsResult<()> {
+        out.push(T::COMPONENT_ID, true, true)
     }
 
     fn build_state(slots: &mut [ColumnBorrow<'w>], cursor: &mut usize) -> Self::State {
@@ -234,12 +256,16 @@ impl<'w, T: SimComponent> WorldQuery<'w> for &'w mut T {
     unsafe fn fetch(state: &mut Self::State, entity: EntityId) -> Option<Self::Item> {
         let col = state.0.as_mut()?;
         let dense_idx = col.dense_index_of(entity)?;
-        // SAFETY: `validate` verified `T`'s layout, `dense_index_of` verified `dense_idx < len`,
-        // aliasing checks guaranteed exclusive access to this column, and caller guarantees
-        // `entity` is never fetched twice (thus `dense_idx` is visited at most once).
+        // SAFETY: `execute_query` validated both `T`'s layout against the sealed registry and
+        // the backing `ComponentColumn`'s `(component_id, stride, align)` at runtime,
+        // `dense_index_of` verified `dense_idx < len`, aliasing checks guaranteed exclusive
+        // access to this column, and caller guarantees `entity` is never fetched twice (thus
+        // `dense_idx` is visited at most once).
         Some(unsafe { col.get_typed_mut_at::<T>(dense_idx) })
     }
 }
+
+impl<T: SimComponent> sealed::Sealed for Option<&T> {}
 
 impl<'w, T: SimComponent> WorldQuery<'w> for Option<&'w T> {
     type Item = Option<&'w T>;
@@ -253,8 +279,8 @@ impl<'w, T: SimComponent> WorldQuery<'w> for Option<&'w T> {
         )
     }
 
-    fn collect_terms(out: &mut TermSpecBuffer) {
-        out.push(T::COMPONENT_ID, false, false);
+    fn collect_terms(out: &mut TermSpecBuffer) -> EcsResult<()> {
+        out.push(T::COMPONENT_ID, false, false)
     }
 
     fn build_state(slots: &mut [ColumnBorrow<'w>], cursor: &mut usize) -> Self::State {
@@ -279,12 +305,16 @@ impl<'w, T: SimComponent> WorldQuery<'w> for Option<&'w T> {
     unsafe fn fetch(state: &mut Self::State, entity: EntityId) -> Option<Self::Item> {
         let item = state.0.as_ref().and_then(|col| {
             let dense_idx = col.dense_index_of(entity)?;
-            // SAFETY: `validate` verified `T`'s layout and `dense_idx < len`.
+            // SAFETY: `execute_query` validated both `T`'s layout against the sealed registry
+            // and the backing `ComponentColumn`'s `(component_id, stride, align)` at runtime,
+            // and `dense_index_of` verified `dense_idx < len`.
             Some(unsafe { col.get_typed_at::<T>(dense_idx) })
         });
         Some(item)
     }
 }
+
+impl<T: SimComponent> sealed::Sealed for Option<&mut T> {}
 
 impl<'w, T: SimComponent> WorldQuery<'w> for Option<&'w mut T> {
     type Item = Option<&'w mut T>;
@@ -298,8 +328,8 @@ impl<'w, T: SimComponent> WorldQuery<'w> for Option<&'w mut T> {
         )
     }
 
-    fn collect_terms(out: &mut TermSpecBuffer) {
-        out.push(T::COMPONENT_ID, true, false);
+    fn collect_terms(out: &mut TermSpecBuffer) -> EcsResult<()> {
+        out.push(T::COMPONENT_ID, true, false)
     }
 
     fn build_state(slots: &mut [ColumnBorrow<'w>], cursor: &mut usize) -> Self::State {
@@ -324,10 +354,12 @@ impl<'w, T: SimComponent> WorldQuery<'w> for Option<&'w mut T> {
     unsafe fn fetch(state: &mut Self::State, entity: EntityId) -> Option<Self::Item> {
         let item = state.0.as_mut().and_then(|col| {
             let dense_idx = col.dense_index_of(entity)?;
-            // SAFETY: `validate` verified `T`'s layout, `dense_idx < len`, aliasing checks
-            // guaranteed exclusive access to this column, and caller guarantees `entity` is
-            // never fetched twice. Dirty bits are only marked inside `get_typed_mut_at` when
-            // `Some` and `size_of::<T>() > 0`.
+            // SAFETY: `execute_query` validated both `T`'s layout against the sealed registry
+            // and the backing `ComponentColumn`'s `(component_id, stride, align)` at runtime,
+            // `dense_index_of` verified `dense_idx < len`, aliasing checks guaranteed
+            // exclusive access to this column, and caller guarantees `entity` is never fetched
+            // twice. Dirty bits are only marked inside `get_typed_mut_at` when `Some` and
+            // `size_of::<T>() > 0`.
             Some(unsafe { col.get_typed_mut_at::<T>(dense_idx) })
         });
         Some(item)
@@ -336,6 +368,8 @@ impl<'w, T: SimComponent> WorldQuery<'w> for Option<&'w mut T> {
 
 macro_rules! impl_world_query_tuple {
     ($(($name:ident, $idx:tt)),+ $(,)?) => {
+        impl<$($name: sealed::Sealed),+> sealed::Sealed for ($($name,)+) {}
+
         impl<'w, $($name: WorldQuery<'w>),+> WorldQuery<'w> for ($($name,)+) {
             type Item = ($($name::Item,)+);
             type State = ($($name::State,)+);
@@ -345,8 +379,9 @@ macro_rules! impl_world_query_tuple {
                 Ok(())
             }
 
-            fn collect_terms(out: &mut TermSpecBuffer) {
-                $($name::collect_terms(out);)+
+            fn collect_terms(out: &mut TermSpecBuffer) -> EcsResult<()> {
+                $($name::collect_terms(out)?;)+
+                Ok(())
             }
 
             fn build_state(slots: &mut [ColumnBorrow<'w>], cursor: &mut usize) -> Self::State {
@@ -452,13 +487,36 @@ impl<'w, Q: WorldQuery<'w>> Iterator for QueryIter<'w, Q> {
     }
 }
 
+fn validate_column_against_registry(
+    col_id: ComponentId,
+    col: &ComponentColumn,
+    registry: &ComponentRegistry,
+) -> EcsResult<()> {
+    let desc = registry
+        .get(col_id)
+        .ok_or(EcsError::UnregisteredComponent { id: col_id.0 })?;
+    if col.component_id() != col_id || col.stride() != desc.size || col.align() != desc.align {
+        return Err(EcsError::ComponentLayoutMismatch {
+            id: col_id.0,
+            expected_size: desc.size,
+            expected_align: desc.align,
+            actual_size: col.stride(),
+            actual_align: col.align(),
+        });
+    }
+    Ok(())
+}
+
 /// Validates and executes a deterministic, zero-allocation [`WorldQuery`] over ECS storage.
 ///
 /// Preconditions checked in exact order:
 /// 1. `registry` must be sealed.
 /// 2. Every component term (required and `Option<...>`) must be registered with exact `(size, align)`.
-/// 3. No two terms may reference the same [`ComponentId`] if either borrow is mutable
-///    (multiple shared borrows of the same [`ComponentId`] are permitted).
+/// 3. Flattened component terms must not exceed 6, and no two terms may reference the same
+///    [`ComponentId`] if either borrow is mutable (multiple shared borrows of the same
+///    [`ComponentId`] are permitted).
+/// 4. Every present referenced [`ComponentColumn`] in `columns` must match the registered
+///    `(component_id, size, align)` (including empty columns before the fast-path return).
 ///
 /// Iteration is driven by the required component column with minimum `(len, ComponentId)`, or by
 /// `allocator.iter_alive()` in ascending slot-index order when `Q` has zero required component terms.
@@ -482,19 +540,25 @@ pub fn execute_query<'w, Q: WorldQuery<'w>>(
 
     // 3. Collect stack-only term metadata and enforce disjoint mutable borrowing.
     let mut spec_buf = TermSpecBuffer::new();
-    Q::collect_terms(&mut spec_buf);
+    Q::collect_terms(&mut spec_buf)?;
     spec_buf.check_aliasing()?;
 
-    // 4. Select driving column from required component terms only, minimizing `(col_len, id)`.
+    // 4. Validate every present referenced column against the registry (including empty columns
+    //    before the empty fast path) and select the driving column from required terms only,
+    //    minimizing `(col_len, id)`.
     let mut has_required_component = false;
     let mut best_driver: Option<(u32, ComponentId)> = None;
     for slot in spec_buf.as_slice() {
         let term = slot.expect("term index in bounds");
+        let existing_col = columns.get(&term.id);
+        if let Some(col) = existing_col {
+            validate_column_against_registry(term.id, col, registry)?;
+        }
         if !term.is_required {
             continue;
         }
         has_required_component = true;
-        let col_len = columns.get(&term.id).map_or(0, ComponentColumn::len);
+        let col_len = existing_col.map_or(0, ComponentColumn::len);
         let candidate = (col_len, term.id);
         if best_driver.is_none_or(|best| candidate < best) {
             best_driver = Some(candidate);
@@ -539,6 +603,9 @@ pub fn execute_query<'w, Q: WorldQuery<'w>>(
             if !matched_any {
                 continue;
             }
+
+            // Re-verify runtime `(component_id, stride, align)` parity before splitting any view.
+            validate_column_against_registry(col_id, col, registry)?;
 
             if let Some(slot_idx) = mutable_slot {
                 let qm = col.split_query_mut();
@@ -1068,5 +1135,307 @@ mod tests {
                 Some(Pos { x: 1, y: 2 }),
             )]
         );
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+    struct Aligned8 {
+        v: i64,
+    }
+
+    impl SimComponent for Aligned8 {
+        const COMPONENT_ID: ComponentId = ComponentId(4);
+        const NAME: &'static str = "Aligned8";
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+    struct CompE(u32);
+
+    impl SimComponent for CompE {
+        const COMPONENT_ID: ComponentId = ComponentId(5);
+        const NAME: &'static str = "CompE";
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+    struct CompF(u32);
+
+    impl SimComponent for CompF {
+        const COMPONENT_ID: ComponentId = ComponentId(6);
+        const NAME: &'static str = "CompF";
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+    struct CompG(u32);
+
+    impl SimComponent for CompG {
+        const COMPONENT_ID: ComponentId = ComponentId(7);
+        const NAME: &'static str = "CompG";
+    }
+
+    #[test]
+    fn mismatched_runtime_column_layout_or_id_is_rejected_including_when_empty() {
+        let mut reg = ComponentRegistry::new();
+        reg.register_native::<Pos>().unwrap();
+        reg.register_native::<Vel>().unwrap();
+        reg.register_native::<Health>().unwrap();
+        reg.register_native::<ZstTag>().unwrap();
+        reg.register_native::<Aligned8>().unwrap();
+        reg.seal().unwrap();
+
+        let mut alloc = EntityAllocator::new();
+        let e0 = alloc.spawn();
+
+        // 1. Wrong stride for non-ZST `Pos` (expected 8/4, actual 16/4), both empty and non-empty.
+        {
+            let mut cols = BTreeMap::new();
+            let mut bad = ComponentColumn::new(Pos::COMPONENT_ID, 16, 4).unwrap();
+            cols.insert(Pos::COMPONENT_ID, bad);
+
+            let expected = EcsError::ComponentLayoutMismatch {
+                id: Pos::COMPONENT_ID.0,
+                expected_size: 8,
+                expected_align: 4,
+                actual_size: 16,
+                actual_align: 4,
+            };
+            assert_eq!(
+                execute_query::<&Pos>(&reg, &alloc, &mut cols).unwrap_err(),
+                expected
+            );
+            assert_eq!(
+                execute_query::<&mut Pos>(&reg, &alloc, &mut cols).unwrap_err(),
+                expected
+            );
+
+            bad = cols.remove(&Pos::COMPONENT_ID).unwrap();
+            bad.insert_raw(e0, &[0u8; 16]).unwrap();
+            cols.insert(Pos::COMPONENT_ID, bad);
+            assert_eq!(
+                execute_query::<&Pos>(&reg, &alloc, &mut cols).unwrap_err(),
+                expected
+            );
+            assert_eq!(
+                execute_query::<&mut Pos>(&reg, &alloc, &mut cols).unwrap_err(),
+                expected
+            );
+        }
+
+        // 2. Wrong align: over-aligned `Pos` (expected 8/4, actual 8/8) and under-aligned
+        //    `Aligned8` (expected 8/8, actual 8/4), both empty and non-empty.
+        {
+            let mut cols = BTreeMap::new();
+            cols.insert(
+                Pos::COMPONENT_ID,
+                ComponentColumn::new(Pos::COMPONENT_ID, 8, 8).unwrap(),
+            );
+            let expected_pos = EcsError::ComponentLayoutMismatch {
+                id: Pos::COMPONENT_ID.0,
+                expected_size: 8,
+                expected_align: 4,
+                actual_size: 8,
+                actual_align: 8,
+            };
+            assert_eq!(
+                execute_query::<&Pos>(&reg, &alloc, &mut cols).unwrap_err(),
+                expected_pos
+            );
+            cols.get_mut(&Pos::COMPONENT_ID)
+                .unwrap()
+                .insert_raw(e0, &[0u8; 8])
+                .unwrap();
+            assert_eq!(
+                execute_query::<&mut Pos>(&reg, &alloc, &mut cols).unwrap_err(),
+                expected_pos
+            );
+
+            cols.clear();
+            cols.insert(
+                Aligned8::COMPONENT_ID,
+                ComponentColumn::new(Aligned8::COMPONENT_ID, 8, 4).unwrap(),
+            );
+            let expected_a8 = EcsError::ComponentLayoutMismatch {
+                id: Aligned8::COMPONENT_ID.0,
+                expected_size: 8,
+                expected_align: 8,
+                actual_size: 8,
+                actual_align: 4,
+            };
+            assert_eq!(
+                execute_query::<&Aligned8>(&reg, &alloc, &mut cols).unwrap_err(),
+                expected_a8
+            );
+            cols.get_mut(&Aligned8::COMPONENT_ID)
+                .unwrap()
+                .insert_raw(e0, &[0u8; 8])
+                .unwrap();
+            assert_eq!(
+                execute_query::<&mut Aligned8>(&reg, &alloc, &mut cols).unwrap_err(),
+                expected_a8
+            );
+        }
+
+        // 3. `stride == 0` for non-ZST `Pos` (expected 8/4, actual 0/1), both empty and non-empty.
+        {
+            let mut cols = BTreeMap::new();
+            cols.insert(
+                Pos::COMPONENT_ID,
+                ComponentColumn::new(Pos::COMPONENT_ID, 0, 1).unwrap(),
+            );
+            let expected = EcsError::ComponentLayoutMismatch {
+                id: Pos::COMPONENT_ID.0,
+                expected_size: 8,
+                expected_align: 4,
+                actual_size: 0,
+                actual_align: 1,
+            };
+            assert_eq!(
+                execute_query::<&Pos>(&reg, &alloc, &mut cols).unwrap_err(),
+                expected
+            );
+            cols.get_mut(&Pos::COMPONENT_ID)
+                .unwrap()
+                .insert_raw(e0, &[])
+                .unwrap();
+            assert_eq!(
+                execute_query::<&mut Pos>(&reg, &alloc, &mut cols).unwrap_err(),
+                expected
+            );
+        }
+
+        // 4. `stride > 0` for ZST `ZstTag` (expected 0/1, actual 4/4), both empty and non-empty.
+        {
+            let mut cols = BTreeMap::new();
+            cols.insert(
+                ZstTag::COMPONENT_ID,
+                ComponentColumn::new(ZstTag::COMPONENT_ID, 4, 4).unwrap(),
+            );
+            let expected = EcsError::ComponentLayoutMismatch {
+                id: ZstTag::COMPONENT_ID.0,
+                expected_size: 0,
+                expected_align: 1,
+                actual_size: 4,
+                actual_align: 4,
+            };
+            assert_eq!(
+                execute_query::<&ZstTag>(&reg, &alloc, &mut cols).unwrap_err(),
+                expected
+            );
+            cols.get_mut(&ZstTag::COMPONENT_ID)
+                .unwrap()
+                .insert_raw(e0, &[0u8; 4])
+                .unwrap();
+            assert_eq!(
+                execute_query::<&mut ZstTag>(&reg, &alloc, &mut cols).unwrap_err(),
+                expected
+            );
+        }
+
+        // 5. Wrong `col.component_id()` stored under `Pos::COMPONENT_ID`, both empty and non-empty.
+        {
+            let mut cols = BTreeMap::new();
+            cols.insert(
+                Pos::COMPONENT_ID,
+                ComponentColumn::new(Vel::COMPONENT_ID, 8, 4).unwrap(),
+            );
+            let expected = EcsError::ComponentLayoutMismatch {
+                id: Pos::COMPONENT_ID.0,
+                expected_size: 8,
+                expected_align: 4,
+                actual_size: 8,
+                actual_align: 4,
+            };
+            assert_eq!(
+                execute_query::<&Pos>(&reg, &alloc, &mut cols).unwrap_err(),
+                expected
+            );
+            cols.get_mut(&Pos::COMPONENT_ID)
+                .unwrap()
+                .insert_raw(e0, &[0u8; 8])
+                .unwrap();
+            assert_eq!(
+                execute_query::<&mut Pos>(&reg, &alloc, &mut cols).unwrap_err(),
+                expected
+            );
+        }
+
+        // 6. Optional mismatched column is still rejected when required term is empty/absent.
+        {
+            let mut cols = BTreeMap::new();
+            cols.insert(
+                Health::COMPONENT_ID,
+                ComponentColumn::new(Health::COMPONENT_ID, 8, 4).unwrap(),
+            );
+            let expected = EcsError::ComponentLayoutMismatch {
+                id: Health::COMPONENT_ID.0,
+                expected_size: 4,
+                expected_align: 4,
+                actual_size: 8,
+                actual_align: 4,
+            };
+            assert_eq!(
+                execute_query::<(&Pos, Option<&Health>)>(&reg, &alloc, &mut cols).unwrap_err(),
+                expected
+            );
+            cols.get_mut(&Health::COMPONENT_ID)
+                .unwrap()
+                .insert_raw(e0, &[0u8; 8])
+                .unwrap();
+            assert_eq!(
+                execute_query::<(&Pos, Option<&mut Health>)>(&reg, &alloc, &mut cols).unwrap_err(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn nested_tuple_exceeding_max_terms_returns_error_instead_of_panicking() {
+        let mut reg = ComponentRegistry::new();
+        reg.register_native::<Pos>().unwrap();
+        reg.register_native::<Vel>().unwrap();
+        reg.register_native::<Health>().unwrap();
+        reg.register_native::<ZstTag>().unwrap();
+        reg.register_native::<CompE>().unwrap();
+        reg.register_native::<CompF>().unwrap();
+        reg.register_native::<CompG>().unwrap();
+        reg.seal().unwrap();
+
+        let mut alloc = EntityAllocator::new();
+        let e0 = alloc.spawn();
+        let mut cols = BTreeMap::new();
+        insert_comp(&mut cols, e0, Pos { x: 1, y: 2 });
+        insert_comp(&mut cols, e0, Vel { dx: 3, dy: 4 });
+        insert_comp(&mut cols, e0, Health { hp: 50 });
+        insert_comp(&mut cols, e0, ZstTag);
+        insert_comp(&mut cols, e0, CompE(5));
+        insert_comp(&mut cols, e0, CompF(6));
+        insert_comp(&mut cols, e0, CompG(7));
+
+        // 7 flattened component terms via nested tuples must return Err instead of panicking.
+        let err = execute_query::<((&Pos, &Vel, &Health), (&ZstTag, &CompE, &CompF), &CompG)>(
+            &reg, &alloc, &mut cols,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            EcsError::InvalidComponentLayout {
+                name: "WorldQuery".into(),
+                size: MAX_QUERY_TERMS,
+                align: 1,
+                reason: "query exceeds maximum of 6 flattened component terms",
+            }
+        );
+
+        // Nested tuple with exactly 6 flattened component terms + EntityId succeeds cleanly.
+        let rows: Vec<(EntityId, i32, u32)> =
+            execute_query::<((EntityId, &Pos, &Vel), (&Health, &ZstTag), (&CompE, &CompF))>(
+                &reg, &alloc, &mut cols,
+            )
+            .unwrap()
+            .map(|((e, p, _v), (h, _t), (ce, cf))| (e, p.x + h.hp, ce.0 + cf.0))
+            .collect();
+        assert_eq!(rows, vec![(e0, 51, 11)]);
     }
 }
