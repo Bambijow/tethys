@@ -1,16 +1,19 @@
 //! Core deterministic types, math, and simulation primitives for Tethys.
+//!
+//! `tethys-core` has zero mutable global singletons and enforces cross-ISA floating-point,
+//! PRNG, handle, timestep, and state-hashing determinism across `x86_64` and `aarch64`.
 
 #![deny(missing_docs)]
 
-// Keep workspace foundation dependencies wired until T2 populates core modules.
-#[allow(unused_imports)]
-use {blake3 as _, bytemuck as _, glam as _, rand_chacha as _, rand_core as _, thiserror as _};
+pub mod error;
+pub mod handle;
+pub mod hash;
+pub mod math;
+pub mod rng;
+pub mod tick;
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn workspace_smoke_test() {
-        let v = glam::Vec3::new(1.0, 2.0, 3.0);
-        assert_eq!(v.x + v.y, v.z);
-    }
-}
+pub use error::{CoreError, CoreResult};
+pub use handle::Handle;
+pub use hash::{StateHash, StateHasher};
+pub use rng::{SimRng, SimRngState};
+pub use tick::FixedTick;
