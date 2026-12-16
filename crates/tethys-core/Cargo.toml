@@ -1,0 +1,19 @@
+[package]
+name = "tethys-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+blake3.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+rand_chacha.workspace = true
+rand_core.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

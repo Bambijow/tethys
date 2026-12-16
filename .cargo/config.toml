@@ -1,0 +1,10 @@
+# WARNING: CI workflows and build scripts MUST NOT set raw `RUSTFLAGS`
+# environment variables! Setting raw `RUSTFLAGS` silently overrides
+# `[target.*.rustflags]` in `.cargo/config.toml` and re-enables non-portable
+# hardware FMA contraction, breaking cross-ISA floating-point determinism.
+
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-feature=-fma"]
+
+[target.'cfg(target_arch = "x86")']
+rustflags = ["-C", "target-feature=+sse2,-fma"]

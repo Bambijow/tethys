@@ -1,0 +1,35 @@
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+version = 2
+ignore = []
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Zlib",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+]
+confidence-threshold = 0.8
+unused-allowed-license = "allow"
+
+# Build-time proc-macro dependency (`proc-macro2` / `syn` via `bytemuck_derive`
+# and `thiserror-impl`) embeds Unicode UAX#31 tables under OSI-approved Unicode-3.0.
+[[licenses.exceptions]]
+allow = ["Unicode-3.0"]
+crate = "unicode-ident"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
