@@ -142,7 +142,14 @@ impl SimRng {
             return Err(CoreError::InvalidRange { label: "range_f32" });
         }
         let t = self.next_f32();
-        Ok(min + t * span)
+        let mut value = min + t * span;
+        if value >= max {
+            value = prev_finite_f32(max);
+        }
+        if value < min {
+            value = min;
+        }
+        Ok(value)
     }
 
     /// Feeds this generator's canonical snapshot state into `hasher`.
@@ -159,5 +166,19 @@ impl SimRng {
                 return candidate % span;
             }
         }
+    }
+}
+
+/// Returns the greatest finite `f32` strictly less than `x` (MSRV 1.85.0 compatible).
+///
+/// Caller must guarantee `x` is finite and strictly greater than `f32::MIN`.
+#[inline]
+fn prev_finite_f32(x: f32) -> f32 {
+    if x == 0.0 {
+        f32::from_bits(0x8000_0001)
+    } else if x > 0.0 {
+        f32::from_bits(x.to_bits() - 1)
+    } else {
+        f32::from_bits(x.to_bits() + 1)
     }
 }

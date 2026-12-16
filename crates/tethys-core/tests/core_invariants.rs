@@ -349,6 +349,66 @@ fn sim_rng_snapshot_restore_and_lock_free_fork() {
 }
 
 #[test]
+fn sim_rng_range_f32_strict_half_open_bounds() {
+    let mut rng = SimRng::from_seed_u64(0xCAFE_BABE_1234_5678);
+
+    // Narrow offset range where `min + t * span` can round up to `max`.
+    let (offset_min, offset_max) = (1000.0_f32, 1000.001_f32);
+    for _ in 0..4_096 {
+        let v = rng
+            .range_f32(offset_min, offset_max)
+            .expect("narrow offset range");
+        assert!(
+            v >= offset_min && v < offset_max,
+            "expected {v} in [{offset_min}, {offset_max})"
+        );
+    }
+
+    // Adjacent positive floats: only `1.0_f32` is strictly in `[min, max)`.
+    let pos_min = 1.0_f32;
+    let pos_max = f32::from_bits(pos_min.to_bits() + 1);
+    for _ in 0..256 {
+        let v = rng
+            .range_f32(pos_min, pos_max)
+            .expect("adjacent positive floats");
+        assert_eq!(v, pos_min);
+        assert!(v >= pos_min && v < pos_max);
+    }
+
+    // Adjacent negative floats: only `neg_min` is strictly in `[min, max)`.
+    let neg_max = -1.0_f32;
+    let neg_min = f32::from_bits(neg_max.to_bits() + 1);
+    for _ in 0..256 {
+        let v = rng
+            .range_f32(neg_min, neg_max)
+            .expect("adjacent negative floats");
+        assert_eq!(v, neg_min);
+        assert!(v >= neg_min && v < neg_max);
+    }
+
+    // Negative subnormal upper bound at zero.
+    let subnormal_min = f32::from_bits(0x8000_0001);
+    for _ in 0..256 {
+        let v = rng
+            .range_f32(subnormal_min, 0.0_f32)
+            .expect("negative subnormal to zero");
+        assert_eq!(v, subnormal_min);
+        assert!(v >= subnormal_min && v < 0.0_f32);
+    }
+
+    let neg_small_min = -1e-6_f32;
+    for _ in 0..256 {
+        let v = rng
+            .range_f32(neg_small_min, 0.0_f32)
+            .expect("negative small range to zero");
+        assert!(
+            v >= neg_small_min && v < 0.0_f32,
+            "expected {v} in [{neg_small_min}, 0.0)"
+        );
+    }
+}
+
+#[test]
 fn state_hasher_canonical_floats_and_length_prefix_framing() {
     // Canonical f32 zero & NaN normalization.
     let mut h_neg_zero = StateHasher::new();
