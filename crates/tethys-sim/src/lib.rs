@@ -13,6 +13,7 @@
 //!   ([`PhysicsBackend2D`], [`PhysicsBackend3D`], [`PhysicsWorld`]), and exact-generation
 //!   `.clone_from(...)` rollback pools ([`PhysicsSnapshotPool`]).
 //! - The 9-phase [`SimWorld`] simulation facade with paired ECS + Physics rollback checkpoints.
+//! - Deterministic headless Flexbox/Grid/Block UI layout ([`ui::UiTree`], [`ui::UiRect`]).
 
 #![deny(missing_docs)]
 
@@ -25,6 +26,7 @@ pub mod hierarchy;
 pub mod physics;
 pub mod schedule;
 pub mod sim_world;
+pub mod ui;
 
 pub use character::{
     CharacterMoveResult2D, CharacterMoveResult3D, MAX_SLIDE_ITERS, MIN_CONTACT_SKIN,
@@ -50,3 +52,8 @@ pub use physics::{
 };
 pub use schedule::{FixedMainSchedule, FixedMainScheduleBuilder, FnSystem, SimPhase, SimSystem};
 pub use sim_world::{SimWorld, SimWorldBuilder};
+pub use ui::{
+    DeterministicMonospaceMetrics, FocusDirection, FocusNeighborsSpec, MAX_UI_DEPTH,
+    TextMetricsProvider, UiDocument, UiNodeIndex, UiNodeRecord, UiNodeSpec, UiRect, UiStyleSpec,
+    UiTextSpec, UiTree, UiTreeSnapshot, hash_ui_node_id,
+};
