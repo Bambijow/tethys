@@ -23,10 +23,14 @@ use tethys_core::math::{
 use tethys_core::{StateHash, StateHasher};
 use tethys_ecs::{ComponentColumn, EntityId, SimComponent, World};
 
+use crate::character::{
+    CharacterScratch2D, StagedCharacterMove2D, solve_character_move_2d,
+    sort_character_collision_events, validate_character_controller_2d,
+};
 use crate::components::{
-    Collider, ColliderFlags, ColliderShapeKind, CollisionEvent, CollisionEventFlags,
-    CollisionEventKind, GlobalTransform3D, Parent, PhysicsPlane, RigidBody, RigidBodyFlags,
-    RigidBodyType, Transform3D,
+    CharacterController2D, Collider, ColliderFlags, ColliderShapeKind, CollisionEvent,
+    CollisionEventFlags, CollisionEventKind, GlobalTransform3D, Parent, PhysicsPlane, RigidBody,
+    RigidBodyFlags, RigidBodyType, Transform3D,
 };
 use crate::error::{SimError, SimResult};
 use crate::hierarchy::HierarchyCache;
@@ -333,6 +337,7 @@ pub struct PhysicsBackend2D {
     candidates_scratch: Vec<EntityId>,
     next_tracked_scratch: Vec<EntityId>,
     emitted_events_scratch: Vec<CanonicalCollisionEntry>,
+    character_scratch: CharacterScratch2D,
     event_collector: DeterministicEventCollector2D,
 }
 
@@ -404,6 +409,7 @@ impl PhysicsBackend2D {
             candidates_scratch: Vec::new(),
             next_tracked_scratch: Vec::new(),
             emitted_events_scratch: Vec::new(),
+            character_scratch: CharacterScratch2D::default(),
             event_collector: DeterministicEventCollector2D::default(),
         }
     }
@@ -590,13 +596,185 @@ impl PhysicsBackend2D {
         self.candidates_scratch.clear();
         self.next_tracked_scratch.clear();
         self.emitted_events_scratch.clear();
+        self.character_scratch.clear();
         self.clear_event_collector();
     }
 
-    /// Stage 4 character-controller hook seam executed right after Stage 3 incremental
+    /// Stage 4 character-controller step executed right after Stage 3 incremental
     /// `QueryPipeline` update and right before Stage 5 `PhysicsPipeline::step`.
-    pub fn step_characters(&mut self, _world: &mut World, _dt: f32) -> SimResult<()> {
-        Ok(())
+    ///
+    /// Solves every live `(CharacterController2D, Transform3D, Collider)` entity in strictly
+    /// ascending [`EntityId`] order against the **frozen start-of-step** `QueryPipeline`, stages
+    /// all target poses and [`CharacterCollisionEvent`](crate::CharacterCollisionEvent)s before
+    /// mutating Rapier or ECS state, then commits kinematic targets via
+    /// [`Self::commit_kinematic_target`] (`set_next_kinematic_translation`), updates standalone
+    /// characters, and emits globally sorted character collision events.
+    pub fn step_characters(&mut self, world: &mut World, dt: f32) -> SimResult<()> {
+        let mut scratch = core::mem::take(&mut self.character_scratch);
+        scratch.clear();
+
+        {
+            let Some(cc_col) = world.column(CharacterController2D::COMPONENT_ID) else {
+                self.character_scratch = scratch;
+                return Ok(());
+            };
+            if cc_col.is_empty() {
+                self.character_scratch = scratch;
+                return Ok(());
+            }
+            let (Some(tf_col), Some(col_col)) = (
+                world.column(Transform3D::COMPONENT_ID),
+                world.column(Collider::COMPONENT_ID),
+            ) else {
+                self.character_scratch = scratch;
+                return Ok(());
+            };
+            for &entity in cc_col.dense_entities().iter() {
+                if world.is_alive(entity) && tf_col.contains(entity) && col_col.contains(entity) {
+                    scratch.entities.push(entity);
+                }
+            }
+        }
+
+        if scratch.entities.is_empty() {
+            self.character_scratch = scratch;
+            return Ok(());
+        }
+
+        let result = (|| -> SimResult<()> {
+            scratch.entities.sort_unstable();
+
+            // Validate every participating character upfront before mutating any state.
+            for &entity in &scratch.entities {
+                let ctrl = world.get::<CharacterController2D>(entity)?.unwrap();
+                validate_character_controller_2d(ctrl)?;
+                let tf = world.get::<Transform3D>(entity)?.unwrap();
+                tf.validate()?;
+                let col = world.get::<Collider>(entity)?.unwrap();
+                validate_collider_2d(col, self.plane)?;
+            }
+
+            // Phase A: Solve EVERY character against the frozen start-of-step QueryPipeline
+            // via immutable borrow `&*self` (zero first-mover asymmetry).
+            {
+                let frozen_backend: &PhysicsBackend2D = &*self;
+                for &entity in &scratch.entities {
+                    let ctrl = *world.get::<CharacterController2D>(entity)?.unwrap();
+                    let tf = *world.get::<Transform3D>(entity)?.unwrap();
+                    let col = *world.get::<Collider>(entity)?.unwrap();
+
+                    let has_parent = has_effective_transform_parent(world, entity)?;
+                    let global = if has_parent {
+                        world
+                            .get::<GlobalTransform3D>(entity)?
+                            .copied()
+                            .unwrap_or_else(|| GlobalTransform3D::from_mat4(tf.to_mat4()))
+                    } else {
+                        GlobalTransform3D::IDENTITY
+                    };
+                    let (entity_iso, _) =
+                        compute_entity_iso_2d(&tf, has_parent, &global, frozen_backend.plane)?;
+                    let start_pos = Vec2::new(
+                        canonicalize_zero_f32(entity_iso.translation.vector.x),
+                        canonicalize_zero_f32(entity_iso.translation.vector.y),
+                    );
+                    let has_kinematic_body = frozen_backend
+                        .body_handle_of(entity)
+                        .and_then(|bh| frozen_backend.rigid_bodies.get(bh))
+                        .is_some_and(|rb| rb.is_kinematic());
+
+                    let solved = solve_character_move_2d(
+                        frozen_backend,
+                        entity,
+                        start_pos,
+                        entity_iso.rotation,
+                        &col,
+                        &ctrl,
+                        dt,
+                        has_kinematic_body,
+                        &mut scratch.candidates,
+                        &mut scratch.probe_candidates,
+                        &mut scratch.events,
+                    );
+
+                    scratch.staged.push(StagedCharacterMove2D {
+                        entity,
+                        target_pos: solved.target_pos,
+                        controller: solved.controller,
+                        has_kinematic_body,
+                    });
+                }
+            }
+
+            // Phase B: Commit staged controller state, kinematic targets, standalone transforms,
+            // and deterministically sorted CharacterCollisionEvents.
+            for staged in &scratch.staged {
+                let entity = staged.entity;
+                if let Some(cc_ref) = world.get::<CharacterController2D>(entity)? {
+                    if bytemuck::bytes_of(&staged.controller) != bytemuck::bytes_of(cc_ref) {
+                        if let Some(cc_mut) = world.get_mut::<CharacterController2D>(entity)? {
+                            *cc_mut = staged.controller;
+                        }
+                    }
+                }
+
+                if staged.has_kinematic_body {
+                    let _ = self.commit_kinematic_target(entity, staged.target_pos);
+                } else if self.body_handle_of(entity).is_none() {
+                    if let Some(cur_tf) = world.get::<Transform3D>(entity)?.copied() {
+                        let mut new_tf = cur_tf;
+                        match self.plane {
+                            PhysicsPlane::XY => {
+                                new_tf.pos[0] = canonicalize_zero_f32(staged.target_pos.x);
+                                new_tf.pos[1] = canonicalize_zero_f32(staged.target_pos.y);
+                            }
+                            PhysicsPlane::XZ => {
+                                new_tf.pos[0] = canonicalize_zero_f32(staged.target_pos.x);
+                                new_tf.pos[2] = canonicalize_zero_f32(staged.target_pos.y);
+                            }
+                        }
+                        new_tf.canonicalize();
+                        if bytemuck::bytes_of(&new_tf) != bytemuck::bytes_of(&cur_tf) {
+                            if let Some(tf_mut) = world.get_mut::<Transform3D>(entity)? {
+                                *tf_mut = new_tf;
+                            }
+                            let slot_idx = entity.index as usize;
+                            if let Some(Some(cslot)) = self.collider_slots.get_mut(slot_idx) {
+                                if cslot.generation == entity.generation
+                                    && cslot.attached_body.is_none()
+                                {
+                                    if let Some(rapier_co) = self.colliders.get_mut(cslot.handle) {
+                                        let (base_iso, _) = compute_entity_iso_2d(
+                                            &new_tf,
+                                            false,
+                                            &GlobalTransform3D::IDENTITY,
+                                            self.plane,
+                                        )?;
+                                        let offset_iso = collider_offset_iso_2d(
+                                            &cslot.last_collider,
+                                            self.plane,
+                                        );
+                                        rapier_co.set_position(base_iso * offset_iso);
+                                    }
+                                    cslot.last_standalone_transform = new_tf;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            sort_character_collision_events(&mut scratch.events);
+            for &ev in &scratch.events {
+                world.send_event(ev)?;
+            }
+
+            Ok(())
+        })();
+
+        scratch.clear();
+        self.character_scratch = scratch;
+        result
     }
 
     /// Executes Stages 1–6 of Phase 5 (`PhysicsStep`) against `world` and `hierarchy`.
@@ -1671,7 +1849,7 @@ fn validate_collider_2d(col: &Collider, plane: PhysicsPlane) -> SimResult<()> {
 ///   `Cuboid`'s `(hx, hz)` projection).
 /// - [`ColliderShapeKind::CapsuleX`]: X-aligned `SharedShape::capsule_x(half_height, radius)` on
 ///   both planes.
-fn build_shared_shape_2d(col: &Collider, plane: PhysicsPlane) -> SimResult<SharedShape> {
+pub(crate) fn build_shared_shape_2d(col: &Collider, plane: PhysicsPlane) -> SimResult<SharedShape> {
     match col.kind()? {
         ColliderShapeKind::Cuboid => {
             let [hx, hy] = cuboid_extents_2d(col, plane);
@@ -1764,7 +1942,7 @@ fn apply_rigid_body_diff_2d(
 }
 
 #[inline]
-fn collider_offset_iso_2d(col: &Collider, plane: PhysicsPlane) -> Isometry<f32> {
+pub(crate) fn collider_offset_iso_2d(col: &Collider, plane: PhysicsPlane) -> Isometry<f32> {
     let off = project_vec3_to_2d(col.offset, plane);
     Isometry::from_parts(Translation2::new(off[0], off[1]), UnitComplex::identity())
 }

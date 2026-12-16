@@ -18,6 +18,7 @@
 
 use {bincode as _, serde as _};
 
+pub mod character;
 pub mod components;
 pub mod error;
 pub mod hierarchy;
@@ -25,6 +26,10 @@ pub mod physics;
 pub mod schedule;
 pub mod sim_world;
 
+pub use character::{
+    CharacterMoveResult2D, CharacterMoveResult3D, MAX_SLIDE_ITERS, MIN_CONTACT_SKIN,
+    solve_character_move_2d, solve_character_move_3d, sort_character_collision_events,
+};
 pub use components::{
     CharacterCollisionEvent, CharacterController2D, CharacterController2DFlags,
     CharacterController3D, CharacterController3DFlags, Collider, ColliderFlags, ColliderShapeKind,
