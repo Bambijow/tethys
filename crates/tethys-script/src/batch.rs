@@ -92,7 +92,10 @@ impl StagedCommitQueue {
 
     /// Appends a modified component batch, reusing pooled `Vec` allocations when available.
     pub fn push(&mut self, component_id: ComponentId, entities: &[EntityId], bytes: &[u8]) {
-        self.push_inner(component_id, entities, bytes);
+        let mut slot = self.take_pooled_slot(component_id);
+        slot.entities.extend_from_slice(entities);
+        slot.bytes.extend_from_slice(bytes);
+        self.active.push(slot);
         self.needs_canonicalize = true;
         self.all_from_live_query = false;
     }
@@ -117,13 +120,6 @@ impl StagedCommitQueue {
 
     fn push_live_query_slot(&mut self, slot: StagedBatchWrite) {
         debug_assert!(!slot.entities.is_empty());
-        self.active.push(slot);
-    }
-
-    fn push_inner(&mut self, component_id: ComponentId, entities: &[EntityId], bytes: &[u8]) {
-        let mut slot = self.take_pooled_slot(component_id);
-        slot.entities.extend_from_slice(entities);
-        slot.bytes.extend_from_slice(bytes);
         self.active.push(slot);
     }
 
@@ -809,38 +805,23 @@ impl BatchBufferCache {
                 // 4096 / size_of::<EntityId>(8) == 512 entities per 4 KiB page.
                 const ENTITIES_PER_PAGE: usize = tethys_ecs::PAGE_SIZE / ENTITY_BATCH_STRIDE;
 
-                if term_count == 1 {
-                    // `World::despawn` removes dead entities from every `ComponentColumn`, so
-                    // `driver_col.dense_entities()` already contains exclusively live entities.
-                    for page_idx in 0..live_pages {
-                        let items_on_page = if page_idx + 1 < live_pages {
-                            ENTITIES_PER_PAGE
-                        } else {
-                            let rem = driver_len % ENTITIES_PER_PAGE;
-                            if rem == 0 { ENTITIES_PER_PAGE } else { rem }
-                        };
-                        let page_bytes = dense_ents
-                            .page_bytes(page_idx)
-                            .expect("live dense_entities page must exist");
-                        let page_slice: &[EntityId] = bytemuck::cast_slice(
-                            &page_bytes[..items_on_page * ENTITY_BATCH_STRIDE],
-                        );
+                // `World::despawn` removes dead entities from every `ComponentColumn`, so
+                // `driver_col.dense_entities()` already contains exclusively live entities.
+                for page_idx in 0..live_pages {
+                    let items_on_page = if page_idx + 1 < live_pages {
+                        ENTITIES_PER_PAGE
+                    } else {
+                        let rem = driver_len % ENTITIES_PER_PAGE;
+                        if rem == 0 { ENTITIES_PER_PAGE } else { rem }
+                    };
+                    let page_bytes = dense_ents
+                        .page_bytes(page_idx)
+                        .expect("live dense_entities page must exist");
+                    let page_slice: &[EntityId] =
+                        bytemuck::cast_slice(&page_bytes[..items_on_page * ENTITY_BATCH_STRIDE]);
+                    if term_count == 1 {
                         self.entities_scratch.extend_from_slice(page_slice);
-                    }
-                } else {
-                    for page_idx in 0..live_pages {
-                        let items_on_page = if page_idx + 1 < live_pages {
-                            ENTITIES_PER_PAGE
-                        } else {
-                            let rem = driver_len % ENTITIES_PER_PAGE;
-                            if rem == 0 { ENTITIES_PER_PAGE } else { rem }
-                        };
-                        let page_bytes = dense_ents
-                            .page_bytes(page_idx)
-                            .expect("live dense_entities page must exist");
-                        let page_slice: &[EntityId] = bytemuck::cast_slice(
-                            &page_bytes[..items_on_page * ENTITY_BATCH_STRIDE],
-                        );
+                    } else {
                         for &entity in page_slice {
                             let mut all_present = true;
                             if term_count <= 8 {
@@ -935,11 +916,13 @@ impl BatchBufferCache {
         scratch_idx: usize,
         new_bytes: usize,
     ) -> mlua::Result<()> {
-        let current_cap = self
-            .components
-            .get(&comp_id)
-            .expect("component cache entry must be pre-initialized")
-            .capacity_bytes;
+        let (current_cap, prev_valid) = {
+            let entry = self
+                .components
+                .get(&comp_id)
+                .expect("component cache entry must be pre-initialized");
+            (entry.capacity_bytes, entry.prev_valid_byte_len)
+        };
 
         if new_bytes > current_cap {
             let next_cap = next_buffer_capacity(current_cap, new_bytes);
@@ -962,11 +945,6 @@ impl BatchBufferCache {
             return Ok(());
         }
 
-        let prev_valid = self
-            .components
-            .get(&comp_id)
-            .expect("component cache entry must be pre-initialized")
-            .prev_valid_byte_len;
         if new_bytes < prev_valid {
             self.ensure_zero_scratch(prev_valid - new_bytes);
         }
@@ -1034,8 +1012,8 @@ impl BatchBufferCache {
                 continue;
             }
 
-            let dense_f32 = layout.is_dense_f32_only();
-            let needs_row_canon = !dense_f32 && layout.needs_canonicalization();
+            let needs_canon = layout.needs_canonicalization();
+            let dense_f32 = needs_canon && layout.is_dense_f32_only();
             let mut slot = staged_commits.take_pooled_slot(comp_id);
 
             // Diff in 32-row chunks first so untouched blocks (e.g. sleeping entities) skip both
@@ -1056,13 +1034,12 @@ impl BatchBufferCache {
                         if out_row == in_row {
                             continue;
                         }
-                        if dense_f32 {
-                            layout.canonicalize_dense_f32_batch_unchecked(out_row);
-                            if out_row == in_row {
-                                continue;
+                        if needs_canon {
+                            if dense_f32 {
+                                layout.canonicalize_dense_f32_batch_unchecked(out_row);
+                            } else {
+                                layout.canonicalize_row_bytes_unchecked(out_row);
                             }
-                        } else if needs_row_canon {
-                            layout.canonicalize_row_bytes_unchecked(out_row);
                             if out_row == in_row {
                                 continue;
                             }
@@ -1263,7 +1240,13 @@ pub(crate) fn execute_bridged_query(
         let cache_mut = batch_cache
             .as_mut()
             .expect("BatchBufferCache must be present during active phase lease");
-        cache_mut.prepare_query_batch(lua, world, catalog_ref, staged_commits, comps_tbl)?
+        match cache_mut.prepare_query_batch(lua, world, catalog_ref, staged_commits, comps_tbl) {
+            Ok(pair) => pair,
+            Err(err) => {
+                cache_mut.mark_rollback_dirty();
+                return Err(err);
+            }
+        }
     };
 
     let cb_res = callback.call::<()>(batch_tbl);
@@ -1388,7 +1371,7 @@ fn overlay_prior_staged_writes(
         }
         let mut prior_rows: BTreeMap<EntityId, usize> = BTreeMap::new();
         for (src_row, &entity) in prior.entities.iter().enumerate() {
-            prior_rows.entry(entity).or_insert(src_row);
+            prior_rows.insert(entity, src_row);
         }
         for (dst_row, &entity) in query_entities.iter().enumerate() {
             if let Some(&src_row) = prior_rows.get(&entity) {
