@@ -558,11 +558,15 @@ fn ac2_tick0_pre_step_hash_rollback_cache_parity_and_32_rayon_worlds() {
     // and text/font mutations DO update measured rect dimensions and state_hash.
     let mut hash_before_text_mut = tick0_hash;
     let mut rect_before_text_mut = initial_label_rect;
+    let mut rect_before_font_mut = initial_label_rect;
     for tick in 0..64 {
         let resolves_before = continuous.ui_tree().layout_resolve_count();
         if tick == 12 {
             hash_before_text_mut = continuous.state_hash();
             rect_before_text_mut = continuous.ui_rect("WrappedLabel").unwrap();
+        }
+        if tick == 20 {
+            rect_before_font_mut = continuous.ui_rect("WrappedLabel").unwrap();
         }
         execute_ac2_tick(&mut continuous, tick);
         let resolves_after = continuous.ui_tree().layout_resolve_count();
@@ -582,7 +586,15 @@ fn ac2_tick0_pre_step_hash_rollback_cache_parity_and_32_rayon_worlds() {
         if tick == 20 {
             assert_eq!(resolves_after, resolves_before + 1);
             let rect_after = continuous.ui_rect("WrappedLabel").unwrap();
-            assert!(rect_after.h > continuous.ui_rect("GridCell0").unwrap().h * 0.1);
+            assert!(
+                rect_after.h > rect_before_font_mut.h,
+                "set_font_size must grow WrappedLabel height: before={rect_before_font_mut:?}, after={rect_after:?}"
+            );
+            assert!(
+                rect_after.w >= rect_before_font_mut.w,
+                "set_font_size must not shrink WrappedLabel width: before={rect_before_font_mut:?}, after={rect_after:?}"
+            );
+            assert_ne!(rect_bits(rect_after), rect_bits(rect_before_font_mut));
         }
     }
 
@@ -706,7 +718,7 @@ fn ac2_tick0_pre_step_hash_rollback_cache_parity_and_32_rayon_worlds() {
 // 3. Rev 1: Hidden ancestor ghost button guard & Phase 7 focus reconciliation
 // =============================================================================
 
-fn build_ghost_button_doc() -> UiDocument {
+fn build_ghost_button_doc(pause_modal_visible: bool) -> UiDocument {
     let mut root = UiNodeSpec::new("Root");
     root.style.width = UiDimension::Px(800.0);
     root.style.height = UiDimension::Px(600.0);
@@ -730,7 +742,7 @@ fn build_ghost_button_doc() -> UiDocument {
 
     let mut pause_modal = UiNodeSpec::new("PauseModal");
     pause_modal.z_index = Some(100);
-    pause_modal.visible = true;
+    pause_modal.visible = pause_modal_visible;
     pause_modal.interactive = true;
     pause_modal.modal = true;
     pause_modal.style.position = UiPosition::Absolute;
@@ -761,15 +773,23 @@ fn rev1_hidden_ancestor_ghost_button_guard_and_phase7_focus_reconciliation() {
     let mut sim = SimWorld::builder()
         .seed(77)
         .ui_viewport(800.0, 600.0)
-        .ui_document(build_ghost_button_doc())
+        .ui_document(build_ghost_button_doc(true))
         .build()
         .unwrap();
 
-    // Clean baseline world with the exact same initial document, explicitly unfocused before hide.
+    // Identical control world that does NOT hide PauseModal on tick 0.
+    let mut still_visible_control = SimWorld::builder()
+        .seed(77)
+        .ui_viewport(800.0, 600.0)
+        .ui_document(build_ghost_button_doc(true))
+        .build()
+        .unwrap();
+
+    // Clean baseline world built with PauseModal.visible = false from Tick 0 (genuinely never focused).
     let mut clean_unfocused = SimWorld::builder()
         .seed(77)
         .ui_viewport(800.0, 600.0)
-        .ui_document(build_ghost_button_doc())
+        .ui_document(build_ghost_button_doc(false))
         .build()
         .unwrap();
 
@@ -779,6 +799,7 @@ fn rev1_hidden_ancestor_ghost_button_guard_and_phase7_focus_reconciliation() {
     // Focus ResumeBtn while PauseModal is visible and record its active coordinates.
     assert_eq!(sim.ui_router().focused_node(), Some(resume_idx));
     assert!(sim.ui_tree().is_node_active(resume_idx));
+    assert_eq!(clean_unfocused.ui_router().focused_node(), None);
     let prev_resume_center = rect_center(sim.ui_rect("ResumeBtn").unwrap());
 
     // Hide PauseModal mid-tick inside ScriptPostPhysics while leaving ResumeBtn.visible == true.
@@ -790,45 +811,66 @@ fn rev1_hidden_ancestor_ghost_button_guard_and_phase7_focus_reconciliation() {
     })
     .unwrap();
 
-    // Verify immediately after that tick ends (before next tick):
+    // Step the identical control world through tick 0 without hiding PauseModal.
+    still_visible_control.step().unwrap();
+
+    // Verify immediately after tick 0 ends (before next tick):
     assert_eq!(sim.ui_router().focused_node(), None);
     assert!(!sim.ui_tree().is_node_active(resume_idx));
     assert!(sim.ui_tree().node(resume_idx).unwrap().visible);
     assert!(!sim.ui_tree().node(resume_idx).unwrap().effective_visible);
+    assert_ne!(
+        sim.state_hash(),
+        still_visible_control.state_hash(),
+        "hiding PauseModal in Phase 7 must immediately change state_hash vs unhidden control"
+    );
 
-    // Step the clean unfocused baseline identically (hide PauseModal in UiLayoutResolve) and
-    // verify canonical state_hash parity once the transient tick-0 FocusChanged event clears.
+    // Step clean_unfocused through tick 0 with a harmless no-op dirty relayout so its
+    // layout_resolve_count matches sim (PauseModal stays visible=false and never receives focus).
     clean_unfocused
         .step_with_phase_hook(|phase, _world, ui_tree, _ui_router| {
-            if phase == SimPhase::UiLayoutResolve {
-                ui_tree.set_visible("PauseModal", false)?;
+            if phase == SimPhase::ScriptPostPhysics {
+                ui_tree.set_z_index("OutsideBtn", Some(1))?;
+                ui_tree.set_z_index("OutsideBtn", None)?;
             }
             Ok(())
         })
         .unwrap();
+    assert_eq!(clean_unfocused.ui_router().focused_node(), None);
+    assert_eq!(
+        sim.ui_tree().layout_resolve_count(),
+        clean_unfocused.ui_tree().layout_resolve_count()
+    );
+
+    // Advance one clean tick (tick 1) so tick-0 transient FocusChanged clears, then verify
+    // canonical state_hash parity against the genuinely never-focused world.
+    sim.step().unwrap();
+    clean_unfocused.step().unwrap();
+    assert!(sim.ui_events().is_empty());
+    assert!(clean_unfocused.ui_events().is_empty());
     assert_eq!(sim.state_hash(), clean_unfocused.state_hash());
 
-    // Subsequent tick 1: Pointer click at ResumeBtn's previous coordinates -> PassThrough!
+    // Subsequent tick 2: Pointer click at ResumeBtn's previous coordinates -> PassThrough!
     sim.stage_input_frame(
-        TickInputFrame::new(1).pointer_down(PointerButton::Primary, prev_resume_center),
+        TickInputFrame::new(2).pointer_down(PointerButton::Primary, prev_resume_center),
     );
     sim.step().unwrap();
     assert_eq!(sim.ui_traces().len(), 1);
     assert_eq!(sim.ui_traces()[0].outcome, InputTraceOutcome::PassThrough);
 
-    // Subsequent tick 2: Pressing Tab (ui_next) never focuses ResumeBtn (only OutsideBtn).
-    sim.stage_input_frame(TickInputFrame::new(2).key_down(KeyCode::Tab));
-    sim.step().unwrap();
-    assert_eq!(sim.ui_router().focused_node(), Some(outside_idx));
-
-    // Press Tab again -> stays on OutsideBtn, never visits hidden-ancestor ResumeBtn.
+    // Subsequent tick 3: Pressing Tab (ui_next) never focuses ResumeBtn (only OutsideBtn).
     sim.stage_input_frame(TickInputFrame::new(3).key_down(KeyCode::Tab));
     sim.step().unwrap();
     assert_eq!(sim.ui_router().focused_node(), Some(outside_idx));
 
-    // Subsequent tick 4: With OutsideBtn focused, press ArrowRight (explicit focus_neighbors.right
+    // Press Tab again -> stays on OutsideBtn, never visits hidden-ancestor ResumeBtn.
+    sim.stage_input_frame(TickInputFrame::new(4).key_down(KeyCode::Tab));
+    sim.step().unwrap();
+    assert_eq!(sim.ui_router().focused_node(), Some(outside_idx));
+
+    // Subsequent tick 5: With OutsideBtn focused, press ArrowRight (explicit focus_neighbors.right
     // targets ResumeBtn) -> must NOT move focus to ResumeBtn!
-    sim.stage_input_frame(TickInputFrame::new(4).key_down(KeyCode::ArrowRight));
+    sim.stage_input_frame(TickInputFrame::new(5).key_down(KeyCode::ArrowRight));
     sim.step().unwrap();
     assert_eq!(sim.ui_router().focused_node(), Some(outside_idx));
     assert_ne!(sim.ui_router().focused_node(), Some(resume_idx));
@@ -1076,7 +1118,7 @@ fn rev1_zero_offset_neg_zero_geometric_focus_tie_break() {
     root.children
         .push(make_btn("OverlapSameCenter", 100.0, 200.0));
     // Off-axis candidate placed earlier in tree with slightly smaller dx (dx=90, dy=80).
-    // Score = dx + 4*|dy| = 90 + 320 = 410.
+    // Score = dx + 2*|dy| = 90 + 160 = 250.
     root.children
         .push(make_btn("OffAxisCloserDx", 190.0, 280.0));
     // Exact axis-aligned candidate (dx=100, dy=0.0 / -0.0).
@@ -1146,11 +1188,13 @@ fn edge_cases_seams_overflow_clip_stacked_modals_metrics_and_invalid_json() {
 
         let mut left = UiNodeSpec::new("LeftBtn");
         left.interactive = true;
+        left.z_index = Some(10);
         left.style.width = UiDimension::Px(100.0);
         left.style.height = UiDimension::Px(60.0);
 
         let mut right = UiNodeSpec::new("RightBtn");
         right.interactive = true;
+        right.z_index = Some(0);
         right.style.width = UiDimension::Px(100.0);
         right.style.height = UiDimension::Px(60.0);
 
@@ -1162,6 +1206,20 @@ fn edge_cases_seams_overflow_clip_stacked_modals_metrics_and_invalid_json() {
             .ui_document(UiDocument::new(root))
             .build()
             .unwrap();
+
+        // Confirm LeftBtn is checked FIRST in hit_order so seam hit at x = 100.0 genuinely
+        // proves strict half-open exclusion (px < x + w) before falling through to RightBtn.
+        let left_idx = sim.ui_tree().index_of("LeftBtn").unwrap();
+        let right_idx = sim.ui_tree().index_of("RightBtn").unwrap();
+        let hit_order = sim.ui_tree().hit_order();
+        let left_pos = hit_order.iter().position(|&idx| idx == left_idx).unwrap();
+        let right_pos = hit_order.iter().position(|&idx| idx == right_idx).unwrap();
+        assert!(
+            left_pos < right_pos,
+            "LeftBtn must precede RightBtn in hit_order to prove half-open seam exclusion"
+        );
+        assert!(!sim.ui_rect("LeftBtn").unwrap().contains_point(100.0, 30.0));
+        assert!(sim.ui_rect("RightBtn").unwrap().contains_point(100.0, 30.0));
 
         sim.stage_input_frame(
             TickInputFrame::new(0).pointer_down(PointerButton::Primary, [100.0, 30.0]),
@@ -1175,6 +1233,15 @@ fn edge_cases_seams_overflow_clip_stacked_modals_metrics_and_invalid_json() {
                 z_index: 0,
             }
         );
+
+        // Clicking exact outer edge [200.0, 30.0] must exclude RightBtn [100, 200) -> PassThrough.
+        assert!(!sim.ui_rect("RightBtn").unwrap().contains_point(200.0, 30.0));
+        sim.stage_input_frame(
+            TickInputFrame::new(1).pointer_down(PointerButton::Primary, [200.0, 30.0]),
+        );
+        sim.step().unwrap();
+        assert_eq!(sim.ui_traces().len(), 1);
+        assert_eq!(sim.ui_traces()[0].outcome, InputTraceOutcome::PassThrough);
     }
 
     // --- B. Ancestor overflow: hidden clips child outside parent bounds ---
