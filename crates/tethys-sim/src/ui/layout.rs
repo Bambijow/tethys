@@ -249,6 +249,16 @@ impl UiTreeSnapshot {
     }
 }
 
+#[derive(Copy, Clone, Debug)]
+struct PropagateStackFrame {
+    idx: UiNodeIndex,
+    origin_x: f32,
+    origin_y: f32,
+    parent_vis: bool,
+    parent_z: i32,
+    parent_clip: UiRect,
+}
+
 /// Deterministic headless UI layout tree backed by `taffy::TaffyTree` with rounding disabled.
 ///
 /// All floating-point coordinates are canonicalized (`-0.0 -> +0.0`), all node lookup structures
@@ -266,6 +276,7 @@ pub struct UiTree {
     layout_resolve_count: u64,
     scratch_taffy_ids: Vec<taffy::NodeId>,
     scratch_child_buf: Vec<taffy::NodeId>,
+    scratch_propagate_stack: Vec<PropagateStackFrame>,
 }
 
 impl core::fmt::Debug for UiTree {
@@ -305,6 +316,7 @@ impl UiTree {
             layout_resolve_count: 0,
             scratch_taffy_ids: Vec::new(),
             scratch_child_buf: Vec::new(),
+            scratch_propagate_stack: Vec::new(),
         }
     }
 
@@ -465,6 +477,7 @@ impl UiTree {
             layout_resolve_count: 0,
             scratch_taffy_ids: Vec::new(),
             scratch_child_buf: child_buf,
+            scratch_propagate_stack: Vec::new(),
         })
     }
 
@@ -668,10 +681,25 @@ impl UiTree {
 
     fn propagate_resolved_tree(&mut self, root_idx: UiNodeIndex) -> SimResult<()> {
         let viewport_clip = UiRect::new(0.0, 0.0, self.viewport[0], self.viewport[1], 0);
-        // Explicit stack frame: (node_idx, origin_x, origin_y, parent_vis, parent_z, parent_clip)
-        let mut stack = vec![(root_idx, 0.0_f32, 0.0_f32, true, 0_i32, viewport_clip)];
+        self.scratch_propagate_stack.clear();
+        self.scratch_propagate_stack.push(PropagateStackFrame {
+            idx: root_idx,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            parent_vis: true,
+            parent_z: 0,
+            parent_clip: viewport_clip,
+        });
 
-        while let Some((idx, origin_x, origin_y, parent_vis, parent_z, parent_clip)) = stack.pop() {
+        while let Some(PropagateStackFrame {
+            idx,
+            origin_x,
+            origin_y,
+            parent_vis,
+            parent_z,
+            parent_clip,
+        }) = self.scratch_propagate_stack.pop()
+        {
             let (taffy_node, explicit_z, local_vis, display, overflow_x, overflow_y) = {
                 let n = &self.nodes[idx.as_usize()];
                 (
@@ -714,7 +742,14 @@ impl UiTree {
             node.clip_rect = clip_rect;
 
             for &child in node.children.iter().rev() {
-                stack.push((child, abs_x, abs_y, effective_vis, effective_z, child_clip));
+                self.scratch_propagate_stack.push(PropagateStackFrame {
+                    idx: child,
+                    origin_x: abs_x,
+                    origin_y: abs_y,
+                    parent_vis: effective_vis,
+                    parent_z: effective_z,
+                    parent_clip: child_clip,
+                });
             }
         }
         Ok(())

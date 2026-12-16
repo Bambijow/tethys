@@ -87,7 +87,6 @@ pub struct UiRouterSnapshot {
     pressed_pointer_target: Option<UiNodeIndex>,
     pressed_pointer_button: Option<PointerButton>,
     last_pointer_pos: Option<[f32; 2]>,
-    modal_active_prev: Option<UiNodeIndex>,
     held_keys: BTreeSet<KeyCode>,
     held_gamepad_buttons: BTreeSet<(u8, GamepadButton)>,
     held_pointer_buttons: BTreeSet<PointerButton>,
@@ -129,12 +128,6 @@ impl UiRouterSnapshot {
     pub const fn pressed_pointer_button(&self) -> Option<PointerButton> {
         self.pressed_pointer_button
     }
-
-    /// Returns the captured active modal node from the last reconcile/route pass, if any.
-    #[inline]
-    pub const fn modal_active_prev(&self) -> Option<UiNodeIndex> {
-        self.modal_active_prev
-    }
 }
 
 /// Deterministic headless UI input router, focus navigator, modal barrier, and Open-Argus
@@ -150,7 +143,6 @@ pub struct UiInputRouter {
     pressed_pointer_target: Option<UiNodeIndex>,
     pressed_pointer_button: Option<PointerButton>,
     last_pointer_pos: Option<[f32; 2]>,
-    modal_active_prev: Option<UiNodeIndex>,
     held_keys: BTreeSet<KeyCode>,
     held_gamepad_buttons: BTreeSet<(u8, GamepadButton)>,
     held_pointer_buttons: BTreeSet<PointerButton>,
@@ -167,6 +159,22 @@ impl UiInputRouter {
     /// Creates a new [`UiInputRouter`] with empty focus, hover, held-input, and trace buffers.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Clears node-index handles and transient per-document UI event/trace buffers prior to
+    /// swapping in a replacement [`UiTree`] while preserving physical held gameplay input state,
+    /// pending disarm records, the latest [`GameplayInputFrame`], and [`Self::last_pointer_pos`].
+    ///
+    /// Callers should invoke [`Self::reconcile_with_tree`] immediately after installing the new
+    /// tree so any active modal in the replacement document cleanly disarms held gameplay inputs.
+    pub fn reset_node_handles(&mut self) {
+        self.focused_node = None;
+        self.hovered_node = None;
+        self.pressed_pointer_target = None;
+        self.pressed_pointer_button = None;
+        self.last_traces.clear();
+        self.last_ui_events.clear();
+        self.scratch_focusables.clear();
     }
 
     /// Returns the currently focused [`UiNodeIndex`], if any.
@@ -364,7 +372,6 @@ impl UiInputRouter {
             self.route_single_event(tree, action_map, frame.tick, input_index, event, action);
         }
 
-        self.modal_active_prev = tree.active_modal();
         Ok(())
     }
 
@@ -969,8 +976,6 @@ impl UiInputRouter {
         if active_modal.is_some() && self.has_any_held_gameplay_input() {
             self.disarm_all_held_gameplay_inputs(record_pending_disarm);
         }
-
-        self.modal_active_prev = active_modal;
     }
 
     #[inline]
@@ -1187,20 +1192,20 @@ impl UiInputRouter {
         if self
             .held_keys
             .iter()
-            .any(|&code| action_map.key_resolves_to(code, target_action))
+            .any(|&code| action_map.key_matches_action(code, target_action))
         {
             return true;
         }
         if self
             .held_gamepad_buttons
             .iter()
-            .any(|&(_, btn)| action_map.gamepad_resolves_to(btn, target_action))
+            .any(|&(_, btn)| action_map.gamepad_matches_action(btn, target_action))
         {
             return true;
         }
         self.held_pointer_buttons
             .iter()
-            .any(|&btn| action_map.pointer_resolves_to(btn, target_action))
+            .any(|&btn| action_map.pointer_matches_action(btn, target_action))
     }
 
     /// Captures a bit-exact rollback snapshot of all router state into `dst`, reusing existing
@@ -1211,7 +1216,6 @@ impl UiInputRouter {
         dst.pressed_pointer_target = self.pressed_pointer_target;
         dst.pressed_pointer_button = self.pressed_pointer_button;
         dst.last_pointer_pos = self.last_pointer_pos;
-        dst.modal_active_prev = self.modal_active_prev;
         dst.held_keys.clone_from(&self.held_keys);
         dst.held_gamepad_buttons
             .clone_from(&self.held_gamepad_buttons);
@@ -1235,7 +1239,6 @@ impl UiInputRouter {
         self.pressed_pointer_target = src.pressed_pointer_target;
         self.pressed_pointer_button = src.pressed_pointer_button;
         self.last_pointer_pos = src.last_pointer_pos;
-        self.modal_active_prev = src.modal_active_prev;
         self.held_keys.clone_from(&src.held_keys);
         self.held_gamepad_buttons
             .clone_from(&src.held_gamepad_buttons);
@@ -1274,7 +1277,6 @@ impl UiInputRouter {
                 hasher.update_f32_canonical(pos[1]);
             }
         }
-        hash_opt_node(self.modal_active_prev, hasher);
 
         hasher.update_u64(self.held_keys.len() as u64);
         for &k in &self.held_keys {

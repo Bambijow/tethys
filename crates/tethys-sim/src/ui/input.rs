@@ -67,6 +67,30 @@ pub fn is_canonical_ui_action(action: &str) -> bool {
     )
 }
 
+#[inline]
+fn parse_canonical_u32(s: &str) -> Option<u32> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') {
+        return None;
+    }
+    if !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    s.parse::<u32>().ok()
+}
+
+#[inline]
+fn parse_canonical_u8(s: &str) -> Option<u8> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') {
+        return None;
+    }
+    if !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    s.parse::<u8>().ok()
+}
+
 /// Logical pointer (mouse / touch / pen) button identifier.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -95,12 +119,33 @@ impl PointerButton {
         }
     }
 
-    fn fallback_action_name(self) -> String {
+    const fn static_fallback_action_name(self) -> Option<&'static str> {
         match self {
-            Self::Primary => "pointer:primary".to_owned(),
-            Self::Secondary => "pointer:secondary".to_owned(),
-            Self::Middle => "pointer:middle".to_owned(),
-            Self::Aux(n) => format!("pointer:aux_{n}"),
+            Self::Primary => Some("pointer:primary"),
+            Self::Secondary => Some("pointer:secondary"),
+            Self::Middle => Some("pointer:middle"),
+            Self::Aux(_) => None,
+        }
+    }
+
+    fn fallback_action_name(self) -> String {
+        match (self.static_fallback_action_name(), self) {
+            (Some(s), _) => s.to_owned(),
+            (None, Self::Aux(n)) => format!("pointer:aux_{n}"),
+            (None, _) => unreachable!(),
+        }
+    }
+
+    fn matches_fallback_action(self, target_action: &str) -> bool {
+        match (self.static_fallback_action_name(), self) {
+            (Some(s), _) => s == target_action,
+            (None, Self::Aux(n)) => {
+                target_action
+                    .strip_prefix("pointer:aux_")
+                    .and_then(parse_canonical_u8)
+                    == Some(n)
+            }
+            (None, _) => unreachable!(),
         }
     }
 }
@@ -276,8 +321,8 @@ impl KeyCode {
         }
     }
 
-    fn fallback_action_name(self) -> String {
-        let static_label = match self {
+    const fn static_fallback_action_name(self) -> Option<&'static str> {
+        match self {
             Self::ArrowUp => Some("key:arrow_up"),
             Self::ArrowDown => Some("key:arrow_down"),
             Self::ArrowLeft => Some("key:arrow_left"),
@@ -328,10 +373,26 @@ impl KeyCode {
             Self::Digit8 => Some("key:digit_8"),
             Self::Digit9 => Some("key:digit_9"),
             Self::Scancode(_) => None,
-        };
-        match (static_label, self) {
+        }
+    }
+
+    fn fallback_action_name(self) -> String {
+        match (self.static_fallback_action_name(), self) {
             (Some(s), _) => s.to_owned(),
             (None, Self::Scancode(code)) => format!("key:scancode_{code}"),
+            (None, _) => unreachable!(),
+        }
+    }
+
+    fn matches_fallback_action(self, target_action: &str) -> bool {
+        match (self.static_fallback_action_name(), self) {
+            (Some(s), _) => s == target_action,
+            (None, Self::Scancode(code)) => {
+                target_action
+                    .strip_prefix("key:scancode_")
+                    .and_then(parse_canonical_u32)
+                    == Some(code)
+            }
             (None, _) => unreachable!(),
         }
     }
@@ -390,8 +451,8 @@ impl GamepadButton {
         hasher.update_u8(self.discriminant_u8());
     }
 
-    fn fallback_action_name(self) -> String {
-        let label = match self {
+    const fn static_fallback_action_name(self) -> &'static str {
+        match self {
             Self::South => "gamepad:south",
             Self::East => "gamepad:east",
             Self::West => "gamepad:west",
@@ -404,8 +465,16 @@ impl GamepadButton {
             Self::RightBumper => "gamepad:right_bumper",
             Self::Start => "gamepad:start",
             Self::Select => "gamepad:select",
-        };
-        label.to_owned()
+        }
+    }
+
+    fn fallback_action_name(self) -> String {
+        self.static_fallback_action_name().to_owned()
+    }
+
+    #[inline]
+    fn matches_fallback_action(self, target_action: &str) -> bool {
+        self.static_fallback_action_name() == target_action
     }
 }
 
@@ -955,27 +1024,41 @@ impl InputActionMap {
         }
     }
 
-    /// Checks whether keyboard `code` resolves (either via binding or fallback) to `target_action`.
-    pub(crate) fn key_resolves_to(&self, code: KeyCode, target_action: &str) -> bool {
+    /// Checks without heap allocation whether keyboard `code` resolves (either via binding or
+    /// fallback) to `target_action`.
+    #[inline]
+    pub(crate) fn key_matches_action(&self, code: KeyCode, target_action: &str) -> bool {
         match self.key_action(code) {
             Some(mapped) => mapped == target_action,
-            None => code.fallback_action_name() == target_action,
+            None => code.matches_fallback_action(target_action),
         }
     }
 
-    /// Checks whether gamepad `button` resolves (either via binding or fallback) to `target_action`.
-    pub(crate) fn gamepad_resolves_to(&self, button: GamepadButton, target_action: &str) -> bool {
+    /// Checks without heap allocation whether gamepad `button` resolves (either via binding or
+    /// fallback) to `target_action`.
+    #[inline]
+    pub(crate) fn gamepad_matches_action(
+        &self,
+        button: GamepadButton,
+        target_action: &str,
+    ) -> bool {
         match self.gamepad_action(button) {
             Some(mapped) => mapped == target_action,
-            None => button.fallback_action_name() == target_action,
+            None => button.matches_fallback_action(target_action),
         }
     }
 
-    /// Checks whether pointer `button` resolves (either via binding or fallback) to `target_action`.
-    pub(crate) fn pointer_resolves_to(&self, button: PointerButton, target_action: &str) -> bool {
+    /// Checks without heap allocation whether pointer `button` resolves (either via binding or
+    /// fallback) to `target_action`.
+    #[inline]
+    pub(crate) fn pointer_matches_action(
+        &self,
+        button: PointerButton,
+        target_action: &str,
+    ) -> bool {
         match self.pointer_action(button) {
             Some(mapped) => mapped == target_action,
-            None => button.fallback_action_name() == target_action,
+            None => button.matches_fallback_action(target_action),
         }
     }
 
@@ -1413,6 +1496,11 @@ impl GameplayInputEvent {
 
 /// Filtered per-tick gameplay input frame containing only `PassThrough` events plus deterministic
 /// held-input disarm notifications when a UI modal or capture interrupts held gameplay controls.
+///
+/// Within a single frame, `released_*` disarm notifications apply **after** `events` (for example,
+/// when a `PassThrough` press is later disarmed by a Phase 7 modal activation or stolen capture).
+/// Downstream gameplay systems needing current held state should treat
+/// [`crate::ui::UiInputRouter::held_actions`] as the canonical source of truth.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct GameplayInputFrame {
     /// Simulation tick index for this frame.
@@ -1692,5 +1780,21 @@ mod tests {
             }),
             "key:space"
         );
+
+        // Zero-alloc action matching parity for bound keys, unbound static fallbacks, and numeric fallbacks.
+        assert!(map_a.key_matches_action(KeyCode::KeyW, "move_forward"));
+        assert!(!map_a.key_matches_action(KeyCode::KeyW, "key:w"));
+        assert!(map_a.key_matches_action(KeyCode::Space, "key:space"));
+        assert!(map_a.key_matches_action(KeyCode::Scancode(0), "key:scancode_0"));
+        assert!(map_a.key_matches_action(KeyCode::Scancode(42), "key:scancode_42"));
+        assert!(!map_a.key_matches_action(KeyCode::Scancode(42), "key:scancode_042"));
+        assert!(!map_a.key_matches_action(KeyCode::Scancode(42), "key:scancode_+42"));
+        assert!(map_a.gamepad_matches_action(GamepadButton::North, "gamepad:north"));
+        assert!(map_a.gamepad_matches_action(GamepadButton::South, ACTION_UI_CONFIRM));
+        assert!(map_a.pointer_matches_action(PointerButton::Primary, ACTION_POINTER_PRIMARY));
+        assert!(map_a.pointer_matches_action(PointerButton::Aux(0), "pointer:aux_0"));
+        assert!(map_a.pointer_matches_action(PointerButton::Aux(4), "pointer:aux_4"));
+        assert!(!map_a.pointer_matches_action(PointerButton::Aux(4), "pointer:aux_04"));
+        assert!(!map_a.pointer_matches_action(PointerButton::Aux(4), "pointer:aux_+4"));
     }
 }

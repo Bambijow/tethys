@@ -560,9 +560,10 @@ impl SimWorld {
     }
 
     /// Replaces the active headless [`UiTree`] from `doc` while preserving the currently
-    /// configured logical viewport and [`TextMetricsProvider`], resets [`UiInputRouter`] so no
-    /// stale [`crate::ui::UiNodeIndex`] dangles, eagerly resolves the baseline layout, and
-    /// reconciles initial router state immediately.
+    /// configured logical viewport and [`TextMetricsProvider`], clears stale
+    /// [`crate::ui::UiNodeIndex`] handles on [`UiInputRouter`] while preserving held gameplay
+    /// input tracking, eagerly resolves the baseline layout, and reconciles router state
+    /// immediately (disarming held gameplay inputs if the new document contains an active modal).
     ///
     /// On validation or layout failure, leaves the existing UI tree and router untouched.
     pub fn load_ui_document(&mut self, doc: &UiDocument) -> SimResult<()> {
@@ -571,7 +572,7 @@ impl SimWorld {
         let mut next_tree = UiTree::from_document_with_metrics(doc, viewport, metrics)?;
         let _ = next_tree.resolve_if_dirty()?;
         self.ui_tree = next_tree;
-        self.ui_router = UiInputRouter::new();
+        self.ui_router.reset_node_handles();
         self.ui_router.reconcile_with_tree(&self.ui_tree);
         Ok(())
     }
@@ -594,6 +595,9 @@ impl SimWorld {
 
     /// Stages a deterministic [`TickInputFrame`] for routing during Phase 1 (`InputIngest`) of
     /// the next simulation tick.
+    ///
+    /// Callers should set `frame.tick` to match [`Self::tick`] so recorded traces and
+    /// [`GameplayInputFrame::tick`] align with the simulation clock.
     ///
     /// Canonicalizes `-0.0` float coordinates to `+0.0` immediately so pre-step
     /// [`Self::state_hash`] and [`Self::capture_checkpoint`] observe canonical payloads.

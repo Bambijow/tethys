@@ -1018,6 +1018,24 @@ fn rev1_modal_stuck_input_handoff_and_split_click_rejection() {
         );
     }
     assert!(sim.gameplay_inputs().events.is_empty());
+    // Phase-7 pending disarm from Tick 2 must be delivered across the tick boundary on Tick 3.
+    assert!(sim.gameplay_inputs().capture_interrupted);
+    assert!(sim.gameplay_inputs().released_keys.contains(&KeyCode::KeyD));
+    assert!(
+        sim.gameplay_inputs()
+            .released_gamepad_buttons
+            .contains(&(0, GamepadButton::North))
+    );
+    assert!(
+        sim.gameplay_inputs()
+            .released_actions
+            .contains(&"move_right".to_owned())
+    );
+    assert!(
+        sim.gameplay_inputs()
+            .released_actions
+            .contains(&"dash".to_owned())
+    );
 
     // Tick 4 (modal still open, clean tick with empty input): no spurious duplicate disarm or
     // FocusChanged events!
@@ -1081,12 +1099,104 @@ fn rev1_modal_stuck_input_handoff_and_split_click_rejection() {
     }));
 }
 
+#[test]
+fn rev1_load_ui_json_while_holding_input_disarms_cleanly() {
+    let visible_pause_modal_json = r#"{
+        "schema_version": 1,
+        "root": {
+            "id": "Root",
+            "style": {
+                "width": { "px": 1280.0 },
+                "height": { "px": 720.0 }
+            },
+            "children": [
+                {
+                    "id": "PauseModal",
+                    "z_index": 100,
+                    "visible": true,
+                    "interactive": true,
+                    "modal": true,
+                    "style": {
+                        "position": "absolute",
+                        "inset": {
+                            "left": { "px": 300.0 },
+                            "top": { "px": 160.0 },
+                            "right": "auto",
+                            "bottom": "auto"
+                        },
+                        "width": { "px": 400.0 },
+                        "height": { "px": 300.0 }
+                    }
+                }
+            ]
+        }
+    }"#;
+
+    let mut action_map = InputActionMap::default();
+    action_map.bind_key(KeyCode::KeyD, "move_right");
+
+    let mut sim = SimWorld::builder()
+        .ui_viewport(1280.0, 720.0)
+        .input_action_map(action_map)
+        .build()
+        .unwrap();
+
+    // Tick 0: press & hold KeyD ("move_right") in gameplay.
+    sim.stage_input_frame(TickInputFrame::new(0).key_down(KeyCode::KeyD));
+    assert_eq!(sim.step().unwrap(), 1);
+    assert!(sim.ui_router().is_action_held("move_right"));
+    assert!(sim.ui_router().held_keys().contains(&KeyCode::KeyD));
+
+    // Between ticks: host loads a UI document with a visible active modal via load_ui_json.
+    sim.load_ui_json(visible_pause_modal_json).unwrap();
+
+    // Immediately after load_ui_json: held gameplay input is disarmed cleanly.
+    assert!(sim.gameplay_inputs().capture_interrupted);
+    assert_eq!(sim.gameplay_inputs().released_keys, vec![KeyCode::KeyD]);
+    assert!(
+        sim.gameplay_inputs()
+            .released_actions
+            .contains(&"move_right".to_owned())
+    );
+    assert!(!sim.ui_router().is_action_held("move_right"));
+
+    // Tick 1: step with physical KeyUp(KeyD) -> consumed by PauseModal, z_index=100,
+    // blocked from gameplay events, AND pending disarm surfaced across the tick boundary.
+    sim.stage_input_frame(TickInputFrame::new(1).key_up(KeyCode::KeyD));
+    assert_eq!(sim.step().unwrap(), 2);
+    assert_eq!(sim.ui_traces().len(), 1);
+    assert_eq!(
+        sim.ui_traces()[0].outcome.to_string(),
+        "ConsumedBy: PauseModal, z_index=100"
+    );
+    assert!(sim.gameplay_inputs().events.is_empty());
+    assert!(sim.gameplay_inputs().capture_interrupted);
+    assert_eq!(sim.gameplay_inputs().released_keys, vec![KeyCode::KeyD]);
+    assert!(
+        sim.gameplay_inputs()
+            .released_actions
+            .contains(&"move_right".to_owned())
+    );
+
+    // Tick 2: hide PauseModal and step -> zero stuck held inputs and capture_interrupted cleared.
+    sim.ui_tree_mut().set_visible("PauseModal", false).unwrap();
+    assert_eq!(sim.step().unwrap(), 3);
+    assert!(sim.ui_router().held_keys().is_empty());
+    assert!(sim.ui_router().held_gamepad_buttons().is_empty());
+    assert!(sim.ui_router().held_pointer_buttons().is_empty());
+    assert!(sim.ui_router().held_actions().is_empty());
+    assert!(!sim.gameplay_inputs().capture_interrupted);
+}
+
 // =============================================================================
 // 5. Rev 1: Zero-offset / -0.0 geometric focus tie-break
 // =============================================================================
 
 #[test]
 fn rev1_zero_offset_neg_zero_geometric_focus_tie_break() {
+    // `-0.0 -> +0.0` bit canonicalization is proven directly via `canonical_focus_score_bits(-0.0)`,
+    // while the end-to-end navigation check below proves strict half-plane exclusion (`primary > 0.0`)
+    // and exact-axis preference over off-axis candidates.
     assert_eq!(canonical_focus_score_bits(-0.0), Some(0x0000_0000));
     assert_eq!(canonical_focus_score_bits(0.0), Some(0x0000_0000));
     assert_eq!(canonical_focus_score_bits(-0.001), None);
