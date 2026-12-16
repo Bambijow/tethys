@@ -255,12 +255,12 @@ fn cast_world_2d(
         if handle_in_slice(suppressed_seams, handle) {
             match ctx.plane {
                 PhysicsPlane::XY => {
-                    if normal.y < ctx.max_slope_climb_cos && normal.x * displacement.x < -1.0e-4 {
+                    if normal.y < 1.0 && normal.x * dir.x < -1.0e-4 {
                         continue;
                     }
                 }
                 PhysicsPlane::XZ => {
-                    if normal.x * displacement.x + normal.y * displacement.y < -1.0e-4 {
+                    if normal.x * dir.x + normal.y * dir.y < -1.0e-4 {
                         continue;
                     }
                 }
@@ -504,9 +504,9 @@ pub fn solve_character_move_2d(
         // ---------------------------------------------------------------------
         if plane == PhysicsPlane::XY
             && remaining.x.abs() > 1.0e-6
-            && normal.y < ctrl.max_slope_climb_cos
+            && normal.y < 1.0
             && normal.y > CEILING_NORMAL_COS
-            && normal.x * remaining.x < -1.0e-4
+            && normal.x * rem_dir.x < -1.0e-4
             && ghost_retries < MAX_GHOST_RETRIES
         {
             let impact_bottom_y = cur_pos.y + rem_dir.y * hit.dist + shape_bottom_offset;

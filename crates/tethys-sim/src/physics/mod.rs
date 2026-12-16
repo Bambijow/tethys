@@ -25,12 +25,13 @@ use tethys_core::math::{Quat, canonicalize_zero_f32};
 use tethys_core::{StateHash, StateHasher};
 use tethys_ecs::{ComponentColumn, EntityId, World};
 
-use crate::components::{Parent, SimClock, Transform3D, WorldProfile, WorldProfileConfig};
+use crate::components::{Parent, SimClock, WorldProfile, WorldProfileConfig};
 use crate::error::{SimError, SimResult};
 use crate::hierarchy::HierarchyCache;
 use crate::physics::backend_2d::quat_normalize_algebraic;
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const MIX_PRIME: u64 = 0x9e37_79b9_7f4a_7c15;
 
 #[derive(Copy, Clone, Debug, Default)]
 pub(crate) struct ColliderSlotMeta {
@@ -50,32 +51,145 @@ pub(crate) struct MembershipCacheState {
     pub(crate) valid: bool,
 }
 
+#[derive(Copy, Clone, Debug, Default)]
+pub(crate) struct ActiveScanOutcome {
+    pub(crate) needs_reconcile: bool,
+    pub(crate) rebuild_tracked: bool,
+}
+
 #[inline]
-fn mix_u64(hash: u64, value: u64) -> u64 {
-    let mut z = (hash ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+fn finalize_u64(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
 }
 
 pub(crate) fn column_entities_fingerprint(col: &ComponentColumn) -> u64 {
-    let mut hash = mix_u64(FNV_OFFSET_BASIS, u64::from(col.len()));
-    for &entity in col.dense_entities().iter() {
-        let word = (u64::from(entity.generation) << 32) | u64::from(entity.index);
-        hash = mix_u64(hash, word);
+    const ENTITY_BYTES: usize = core::mem::size_of::<EntityId>();
+    const SLOTS_PER_PAGE: usize = tethys_ecs::PAGE_SIZE / ENTITY_BYTES;
+    const _: () = assert!(ENTITY_BYTES == 8);
+
+    let entities = col.dense_entities();
+    let len = entities.len();
+    let mut hash = (FNV_OFFSET_BASIS ^ (len as u64)).wrapping_mul(MIX_PRIME);
+    if len == 0 {
+        return finalize_u64(hash);
     }
-    hash
+
+    let live_pages = entities.live_pages();
+    for page_idx in 0..live_pages {
+        let items = if page_idx + 1 < live_pages {
+            SLOTS_PER_PAGE
+        } else {
+            let rem = len % SLOTS_PER_PAGE;
+            if rem == 0 { SLOTS_PER_PAGE } else { rem }
+        };
+        if let Some(page) = entities.page_bytes(page_idx) {
+            let active = &page[..items * ENTITY_BYTES];
+            for chunk in active.chunks_exact(8) {
+                let word = u64::from_le_bytes([
+                    chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+                ]);
+                hash = (hash ^ word).wrapping_mul(MIX_PRIME);
+            }
+        }
+    }
+    finalize_u64(hash)
 }
 
-pub(crate) fn has_effective_transform_parent(world: &World, entity: EntityId) -> SimResult<bool> {
-    let Some(parent_comp) = world.get::<Parent>(entity)? else {
+#[inline]
+pub(crate) fn has_effective_transform_parent_cols(
+    world: &World,
+    parent_col: &ComponentColumn,
+    tf_col: &ComponentColumn,
+    entity: EntityId,
+) -> SimResult<bool> {
+    let Some(parent_comp) = parent_col.get::<Parent>(entity)? else {
         return Ok(false);
     };
     let parent_entity = parent_comp.entity;
     if !world.is_alive(parent_entity) {
         return Ok(false);
     }
-    Ok(world.get::<Transform3D>(parent_entity)?.is_some())
+    Ok(tf_col.contains(parent_entity))
+}
+
+pub(crate) fn column_dense_bytes_equal(col: Option<&ComponentColumn>, cached: &[u8]) -> bool {
+    let Some(col) = col else {
+        return cached.is_empty();
+    };
+    let dense = col.dense_data();
+    let total = dense.len();
+    let stride = dense.stride();
+    if total * stride != cached.len() {
+        return false;
+    }
+    if total == 0 || stride == 0 {
+        return true;
+    }
+    let slots_per_page = dense.slots_per_page();
+    let live_pages = dense.live_pages();
+    for page_idx in 0..live_pages {
+        let base_item = page_idx * slots_per_page;
+        let items = (total - base_item).min(slots_per_page);
+        let byte_len = items * stride;
+        let byte_start = base_item * stride;
+        let Some(page) = dense.page_bytes(page_idx) else {
+            return false;
+        };
+        if page[..byte_len] != cached[byte_start..byte_start + byte_len] {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn snapshot_column_dense_bytes(col: Option<&ComponentColumn>, out: &mut Vec<u8>) {
+    out.clear();
+    let Some(col) = col else {
+        return;
+    };
+    let dense = col.dense_data();
+    let total = dense.len();
+    let stride = dense.stride();
+    if total == 0 || stride == 0 {
+        return;
+    }
+    out.reserve(total * stride);
+    let slots_per_page = dense.slots_per_page();
+    let live_pages = dense.live_pages();
+    for page_idx in 0..live_pages {
+        let base_item = page_idx * slots_per_page;
+        let items = (total - base_item).min(slots_per_page);
+        let byte_len = items * stride;
+        if let Some(page) = dense.page_bytes(page_idx) {
+            out.extend_from_slice(&page[..byte_len]);
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn patch_cached_column_bytes(
+    col: Option<&ComponentColumn>,
+    entity: EntityId,
+    new_bytes: &[u8],
+    cached: &mut [u8],
+) -> bool {
+    let Some(col) = col else {
+        return false;
+    };
+    let Some(dense_idx) = col.dense_index_of(entity) else {
+        return false;
+    };
+    let stride = new_bytes.len();
+    let start = dense_idx * stride;
+    let end = start + stride;
+    if end <= cached.len() {
+        cached[start..end].copy_from_slice(new_bytes);
+        true
+    } else {
+        false
+    }
 }
 
 /// Extracts world-space `(translation, unit_rotation)` from a column-major 4x4 transform matrix

@@ -9,9 +9,9 @@ use rapier2d::dynamics::{
     RigidBodyHandle, RigidBodySet, RigidBodyType as RapierBodyType2D,
 };
 use rapier2d::geometry::{
-    ActiveCollisionTypes, Collider as RapierCollider2D, ColliderBuilder, ColliderHandle,
-    ColliderSet, CollisionEvent as RapierCollisionEvent2D, ContactPair, DefaultBroadPhase, Group,
-    InteractionGroups, NarrowPhase, SharedShape,
+    ActiveCollisionTypes, BroadPhase, BroadPhasePairEvent, Collider as RapierCollider2D,
+    ColliderBuilder, ColliderHandle, ColliderSet, CollisionEvent as RapierCollisionEvent2D,
+    ContactPair, DefaultBroadPhase, Group, InteractionGroups, NarrowPhase, SharedShape,
 };
 use rapier2d::math::Isometry;
 use rapier2d::na::{Translation2, UnitComplex, Vector2};
@@ -39,8 +39,9 @@ use crate::physics::static_set::{
     encode_entity_user_data,
 };
 use crate::physics::{
-    ColliderSlotMeta, MembershipCacheState, column_entities_fingerprint,
-    extract_pose_from_global_matrix, has_effective_transform_parent,
+    ActiveScanOutcome, ColliderSlotMeta, MembershipCacheState, column_dense_bytes_equal,
+    column_entities_fingerprint, extract_pose_from_global_matrix,
+    has_effective_transform_parent_cols, patch_cached_column_bytes, snapshot_column_dense_bytes,
 };
 
 // =============================================================================
@@ -210,6 +211,106 @@ type RawColliderParts = (u32, u32);
 type CanonicalCollisionEntry = (CollisionEvent, RawColliderParts, RawColliderParts);
 
 #[derive(Copy, Clone, Debug)]
+struct CachedBroadPhaseAabb2D {
+    generation: u32,
+    enabled: bool,
+    aabb_bits: [u32; 4],
+}
+
+/// Deterministic zero-allocation `BroadPhase` wrapper around Rapier's `DefaultBroadPhase`
+/// (`BroadPhaseMultiSap`) that filters out no-op modified colliders whose collision AABBs did not
+/// change and skips redundant full-world region scans once MultiSap's 2-step settle window completes.
+struct FilteredBroadPhase2D {
+    inner: DefaultBroadPhase,
+    aabb_cache: Vec<Option<CachedBroadPhaseAabb2D>>,
+    filtered_modified: Vec<ColliderHandle>,
+    settle_countdown: u8,
+}
+
+impl BroadPhase for FilteredBroadPhase2D {
+    fn update(
+        &mut self,
+        dt: f32,
+        prediction_distance: f32,
+        colliders: &mut ColliderSet,
+        bodies: &RigidBodySet,
+        modified_colliders: &[ColliderHandle],
+        removed_colliders: &[ColliderHandle],
+        events: &mut Vec<BroadPhasePairEvent>,
+    ) {
+        for &handle in removed_colliders {
+            let (idx, _) = handle.into_raw_parts();
+            if let Some(slot) = self.aabb_cache.get_mut(idx as usize) {
+                *slot = None;
+            }
+        }
+
+        self.filtered_modified.clear();
+        let half_pred = prediction_distance * 0.5;
+        for &handle in modified_colliders {
+            let Some(co) = colliders.get(handle) else {
+                continue;
+            };
+            let (idx, generation) = handle.into_raw_parts();
+            let slot_idx = idx as usize;
+            if self.aabb_cache.len() <= slot_idx {
+                self.aabb_cache.resize(slot_idx + 1, None);
+            }
+            let enabled = co.is_enabled();
+            let has_soft_ccd = co
+                .parent()
+                .and_then(|bh| bodies.get(bh))
+                .is_some_and(|rb| rb.soft_ccd_prediction() > 0.0);
+            let aabb = co.compute_collision_aabb(half_pred);
+            let aabb_bits = [
+                aabb.mins.x.to_bits(),
+                aabb.mins.y.to_bits(),
+                aabb.maxs.x.to_bits(),
+                aabb.maxs.y.to_bits(),
+            ];
+            let changed = has_soft_ccd
+                || !aabb.mins.x.is_finite()
+                || !aabb.mins.y.is_finite()
+                || !aabb.maxs.x.is_finite()
+                || !aabb.maxs.y.is_finite()
+                || match self.aabb_cache[slot_idx] {
+                    Some(prev) => {
+                        prev.generation != generation
+                            || prev.enabled != enabled
+                            || prev.aabb_bits != aabb_bits
+                    }
+                    None => true,
+                };
+            if changed {
+                self.aabb_cache[slot_idx] = Some(CachedBroadPhaseAabb2D {
+                    generation,
+                    enabled,
+                    aabb_bits,
+                });
+                self.filtered_modified.push(handle);
+            }
+        }
+
+        if !self.filtered_modified.is_empty() || !removed_colliders.is_empty() {
+            self.settle_countdown = 2;
+            self.inner.update(
+                dt,
+                prediction_distance,
+                colliders,
+                bodies,
+                &self.filtered_modified,
+                removed_colliders,
+                events,
+            );
+        } else if self.settle_countdown > 0 {
+            self.settle_countdown -= 1;
+            self.inner
+                .update(dt, prediction_distance, colliders, bodies, &[], &[], events);
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
 struct RawCollisionRecord2D {
     collider1: ColliderHandle,
     collider2: ColliderHandle,
@@ -331,10 +432,18 @@ pub struct PhysicsBackend2D {
     pub(crate) membership_cache: MembershipCacheState,
 
     // Pre-allocated transient per-tick scratch buffers (zero steady-state heap allocations).
+    bp_aabb_cache: Vec<Option<CachedBroadPhaseAabb2D>>,
+    bp_filtered_scratch: Vec<ColliderHandle>,
+    bp_settle_countdown: u8,
+    last_tf_bytes: Vec<u8>,
+    last_rb_bytes: Vec<u8>,
+    last_col_bytes: Vec<u8>,
+    last_scan_valid: bool,
     removed_this_tick: Vec<(ColliderHandle, EntityId, u8)>,
     touched_colliders_scratch: Vec<ColliderHandle>,
     removed_colliders_scratch: Vec<ColliderHandle>,
     candidates_scratch: Vec<EntityId>,
+    dirty_active_scratch: Vec<usize>,
     next_tracked_scratch: Vec<EntityId>,
     emitted_events_scratch: Vec<CanonicalCollisionEntry>,
     character_scratch: CharacterScratch2D,
@@ -403,10 +512,18 @@ impl PhysicsBackend2D {
             active_entities: Vec::new(),
             max_collider_arena_index: max_idx,
             membership_cache: MembershipCacheState::default(),
+            bp_aabb_cache: Vec::new(),
+            bp_filtered_scratch: Vec::new(),
+            bp_settle_countdown: 2,
+            last_tf_bytes: Vec::new(),
+            last_rb_bytes: Vec::new(),
+            last_col_bytes: Vec::new(),
+            last_scan_valid: false,
             removed_this_tick: Vec::new(),
             touched_colliders_scratch: Vec::new(),
             removed_colliders_scratch: Vec::new(),
             candidates_scratch: Vec::new(),
+            dirty_active_scratch: Vec::new(),
             next_tracked_scratch: Vec::new(),
             emitted_events_scratch: Vec::new(),
             character_scratch: CharacterScratch2D::default(),
@@ -590,10 +707,15 @@ impl PhysicsBackend2D {
 
     /// Clears transient per-tick event and removal scratch buffers (used on checkpoint restore).
     pub(crate) fn clear_transient_scratch(&mut self) {
+        self.bp_aabb_cache.clear();
+        self.bp_filtered_scratch.clear();
+        self.bp_settle_countdown = 2;
+        self.last_scan_valid = false;
         self.removed_this_tick.clear();
         self.touched_colliders_scratch.clear();
         self.removed_colliders_scratch.clear();
         self.candidates_scratch.clear();
+        self.dirty_active_scratch.clear();
         self.next_tracked_scratch.clear();
         self.emitted_events_scratch.clear();
         self.character_scratch.clear();
@@ -644,36 +766,52 @@ impl PhysicsBackend2D {
         let result = (|| -> SimResult<()> {
             scratch.entities.sort_unstable();
 
-            // Validate every participating character upfront before mutating any state.
-            for &entity in &scratch.entities {
-                if world.get::<Parent>(entity)?.is_some() {
-                    return Err(SimError::InvalidPhysicsConfig {
-                        reason: "character controller entities operate in world space and cannot have a Parent component",
-                    });
-                }
-                if let Some(rb) = world.get::<RigidBody>(entity)? {
-                    if !matches!(rb.kind(), Ok(RigidBodyType::KinematicPositionBased)) {
+            // Validate every participating character upfront before mutating any state, using direct
+            // column lookups (zero per-entity BTreeMap lookups).
+            {
+                let parent_col = world.column(Parent::COMPONENT_ID).filter(|c| !c.is_empty());
+                let rb_col = world.column(RigidBody::COMPONENT_ID);
+                let cc_col = world
+                    .column(CharacterController2D::COMPONENT_ID)
+                    .expect("checked non-empty character column");
+                let tf_col = world
+                    .column(Transform3D::COMPONENT_ID)
+                    .expect("checked Transform3D column");
+                let col_col = world
+                    .column(Collider::COMPONENT_ID)
+                    .expect("checked Collider column");
+
+                for &entity in &scratch.entities {
+                    if parent_col.is_some_and(|pc| pc.contains(entity)) {
                         return Err(SimError::InvalidPhysicsConfig {
-                            reason: "character controller requires either no RigidBody or RigidBodyType::KinematicPositionBased",
+                            reason: "character controller entities operate in world space and cannot have a Parent component",
                         });
                     }
+                    if let Some(rb) = rb_col
+                        .and_then(|c| c.get::<RigidBody>(entity).transpose())
+                        .transpose()?
+                    {
+                        if !matches!(rb.kind(), Ok(RigidBodyType::KinematicPositionBased)) {
+                            return Err(SimError::InvalidPhysicsConfig {
+                                reason: "character controller requires either no RigidBody or RigidBodyType::KinematicPositionBased",
+                            });
+                        }
+                    }
+                    let ctrl = cc_col.get::<CharacterController2D>(entity)?.unwrap();
+                    validate_character_controller_2d(ctrl)?;
+                    let tf = tf_col.get::<Transform3D>(entity)?.unwrap();
+                    tf.validate()?;
+                    let col = col_col.get::<Collider>(entity)?.unwrap();
+                    validate_collider_2d(col, self.plane)?;
                 }
-                let ctrl = world.get::<CharacterController2D>(entity)?.unwrap();
-                validate_character_controller_2d(ctrl)?;
-                let tf = world.get::<Transform3D>(entity)?.unwrap();
-                tf.validate()?;
-                let col = world.get::<Collider>(entity)?.unwrap();
-                validate_collider_2d(col, self.plane)?;
-            }
 
-            // Phase A: Solve EVERY character against the frozen start-of-step QueryPipeline
-            // via immutable borrow `&*self` (zero first-mover asymmetry).
-            {
+                // Phase A: Solve EVERY character against the frozen start-of-step QueryPipeline
+                // via immutable borrow `&*self` (zero first-mover asymmetry).
                 let frozen_backend: &PhysicsBackend2D = &*self;
                 for &entity in &scratch.entities {
-                    let ctrl = *world.get::<CharacterController2D>(entity)?.unwrap();
-                    let tf = *world.get::<Transform3D>(entity)?.unwrap();
-                    let col = *world.get::<Collider>(entity)?.unwrap();
+                    let ctrl = *cc_col.get::<CharacterController2D>(entity)?.unwrap();
+                    let tf = *tf_col.get::<Transform3D>(entity)?.unwrap();
+                    let col = *col_col.get::<Collider>(entity)?.unwrap();
 
                     let (entity_iso, _) = compute_entity_iso_2d(
                         &tf,
@@ -745,6 +883,16 @@ impl PhysicsBackend2D {
                             if let Some(tf_mut) = world.get_mut::<Transform3D>(entity)? {
                                 *tf_mut = new_tf;
                             }
+                            if self.last_scan_valid
+                                && !patch_cached_column_bytes(
+                                    world.column(Transform3D::COMPONENT_ID),
+                                    entity,
+                                    bytemuck::bytes_of(&new_tf),
+                                    &mut self.last_tf_bytes,
+                                )
+                            {
+                                self.last_scan_valid = false;
+                            }
                             let slot_idx = entity.index as usize;
                             if let Some(Some(cslot)) = self.collider_slots.get_mut(slot_idx) {
                                 if cslot.generation == entity.generation
@@ -797,15 +945,44 @@ impl PhysicsBackend2D {
         // Pre-stage: incrementally refresh dirty parent-child GlobalTransform3D chains.
         hierarchy.propagate_dirty_transforms(world)?;
 
-        // Refresh active physics entity list in deterministic ascending EntityId order and validate
-        // all physics invariants upfront before mutating Rapier state.
-        self.refresh_and_validate_active_entities(world)?;
+        // Refresh active physics entity list in deterministic ascending EntityId order, validate
+        // all new/changed physics invariants upfront before mutating Rapier state, and collect
+        // only dirty indices for Stage 2 synchronization.
+        let scan = self.refresh_validate_and_scan_dirty(world)?;
 
         // Stage 1: Reconcile despawns & component removals FIRST in ascending EntityId order.
-        self.reconcile_removals(world)?;
+        if scan.needs_reconcile {
+            self.reconcile_removals(world)?;
+        } else {
+            self.removed_this_tick.clear();
+            self.removed_colliders_scratch.clear();
+            self.touched_colliders_scratch.clear();
+        }
 
         // Stage 2: Dirty-only ECS -> Rapier synchronization in ascending EntityId order.
-        self.sync_ecs_to_rapier(world)?;
+        if !self.dirty_active_scratch.is_empty() || scan.rebuild_tracked {
+            self.sync_ecs_to_rapier(world, scan.rebuild_tracked)?;
+        }
+
+        if !self.last_scan_valid
+            && world
+                .column(Parent::COMPONENT_ID)
+                .is_none_or(ComponentColumn::is_empty)
+        {
+            snapshot_column_dense_bytes(
+                world.column(Transform3D::COMPONENT_ID),
+                &mut self.last_tf_bytes,
+            );
+            snapshot_column_dense_bytes(
+                world.column(RigidBody::COMPONENT_ID),
+                &mut self.last_rb_bytes,
+            );
+            snapshot_column_dense_bytes(
+                world.column(Collider::COMPONENT_ID),
+                &mut self.last_col_bytes,
+            );
+            self.last_scan_valid = true;
+        }
 
         // Stage 3: Incrementally update QueryPipeline for touched/removed colliders without
         // rebuilding the frozen static prefix.
@@ -822,11 +999,18 @@ impl PhysicsBackend2D {
         let gravity_vec = Vector2::new(self.gravity[0], self.gravity[1]);
         self.clear_event_collector();
 
+        let mut filtered_bp = FilteredBroadPhase2D {
+            inner: core::mem::replace(&mut self.broad_phase, DefaultBroadPhase::new()),
+            aabb_cache: core::mem::take(&mut self.bp_aabb_cache),
+            filtered_modified: core::mem::take(&mut self.bp_filtered_scratch),
+            settle_countdown: self.bp_settle_countdown,
+        };
+
         self.physics_pipeline.step(
             &gravity_vec,
             &integration_params,
             &mut self.islands,
-            &mut self.broad_phase,
+            &mut filtered_bp,
             &mut self.narrow_phase,
             &mut self.rigid_bodies,
             &mut self.colliders,
@@ -837,6 +1021,11 @@ impl PhysicsBackend2D {
             &(),
             &self.event_collector,
         );
+
+        self.broad_phase = filtered_bp.inner;
+        self.bp_aabb_cache = filtered_bp.aabb_cache;
+        self.bp_filtered_scratch = filtered_bp.filtered_modified;
+        self.bp_settle_countdown = filtered_bp.settle_countdown;
 
         // Stage 6: Active-island writeback & canonically sorted CollisionEvent emission.
         self.writeback_and_emit_events(world)?;
@@ -867,7 +1056,7 @@ impl PhysicsBackend2D {
         }
     }
 
-    fn refresh_and_validate_active_entities(&mut self, world: &World) -> SimResult<()> {
+    fn refresh_validate_and_scan_dirty(&mut self, world: &World) -> SimResult<ActiveScanOutcome> {
         let rb_col = world.column(RigidBody::COMPONENT_ID);
         let col_col = world.column(Collider::COMPONENT_ID);
         let tf_col = world.column(Transform3D::COMPONENT_ID);
@@ -923,13 +1112,33 @@ impl PhysicsBackend2D {
             };
         }
 
+        let parent_col = world.column(Parent::COMPONENT_ID).filter(|c| !c.is_empty());
+
+        // Page-level O(pages) fast exit when membership is unchanged, scene is flat (zero
+        // Parent components), and every dense byte of Transform3D, RigidBody, and Collider
+        // matches our last validated & synchronized snapshot.
+        if cache_hit
+            && parent_col.is_none()
+            && self.last_scan_valid
+            && column_dense_bytes_equal(tf_col, &self.last_tf_bytes)
+            && column_dense_bytes_equal(rb_col, &self.last_rb_bytes)
+            && column_dense_bytes_equal(col_col, &self.last_col_bytes)
+        {
+            self.dirty_active_scratch.clear();
+            return Ok(ActiveScanOutcome {
+                needs_reconcile: false,
+                rebuild_tracked: false,
+            });
+        }
+        self.last_scan_valid = false;
+
         // Validate parented-dynamic-body invariant in O(|Parent|) without sorting: find the
         // smallest live EntityId owning both Parent and a Dynamic RigidBody (including entities
         // lacking Transform3D so errors are never silently skipped).
-        if let (Some(parent_col), Some(rb_c)) = (world.column(Parent::COMPONENT_ID), rb_col) {
-            if !parent_col.is_empty() && !rb_c.is_empty() {
+        if let (Some(p_col), Some(rb_c)) = (parent_col, rb_col) {
+            if !rb_c.is_empty() {
                 let mut offending: Option<(EntityId, EntityId)> = None;
-                for &entity in parent_col.dense_entities().iter() {
+                for &entity in p_col.dense_entities().iter() {
                     if !world.is_alive(entity) || !rb_c.contains(entity) {
                         continue;
                     }
@@ -938,9 +1147,9 @@ impl PhysicsBackend2D {
                             continue;
                         }
                     }
-                    if let Some(rb) = world.get::<RigidBody>(entity)? {
+                    if let Some(rb) = rb_c.get::<RigidBody>(entity)? {
                         if matches!(rb.kind(), Ok(RigidBodyType::Dynamic)) {
-                            if let Some(parent) = world.get::<Parent>(entity)? {
+                            if let Some(parent) = p_col.get::<Parent>(entity)? {
                                 offending = Some((entity, parent.entity));
                             }
                         }
@@ -952,23 +1161,153 @@ impl PhysicsBackend2D {
             }
         }
 
-        // Validate remaining physics invariants in deterministic ascending EntityId order BEFORE
-        // mutating Rapier.
-        for &entity in &self.active_entities {
-            if let Some(tf) = world.get::<Transform3D>(entity)? {
-                tf.validate()?;
+        self.dirty_active_scratch.clear();
+        let mut needs_reconcile = !cache_hit;
+        let mut rebuild_tracked = !cache_hit;
+
+        let Some(tf_c) = tf_col else {
+            return Ok(ActiveScanOutcome {
+                needs_reconcile,
+                rebuild_tracked,
+            });
+        };
+        let global_col = if parent_col.is_some() {
+            world.column(GlobalTransform3D::COMPONENT_ID)
+        } else {
+            None
+        };
+
+        // Single fused pass over active entities using direct ComponentColumn lookups (zero
+        // BTreeMap lookups): skip already-validated byte-identical sleeping root entities in one
+        // branch, and validate all new/modified/parented entities upfront before Rapier mutation.
+        for (active_idx, &entity) in self.active_entities.iter().enumerate() {
+            let Some(tf) = tf_c.get::<Transform3D>(entity)? else {
+                continue;
+            };
+            let rb_opt = match rb_col {
+                Some(c) => c.get::<RigidBody>(entity)?,
+                None => None,
+            };
+            let col_raw = match col_col {
+                Some(c) => c.get::<Collider>(entity)?,
+                None => None,
+            };
+            let col_opt = col_raw.filter(|c| !c.is_static());
+
+            let slot_idx = entity.index as usize;
+            let bslot = self
+                .body_slots
+                .get(slot_idx)
+                .and_then(Option::as_ref)
+                .filter(|s| s.generation == entity.generation);
+            let cslot = self
+                .collider_slots
+                .get(slot_idx)
+                .and_then(Option::as_ref)
+                .filter(|s| s.generation == entity.generation);
+
+            let has_parent = match parent_col {
+                Some(pc) => has_effective_transform_parent_cols(world, pc, tf_c, entity)?,
+                None => false,
+            };
+
+            if !has_parent {
+                let body_unchanged = match (rb_opt, bslot) {
+                    (Some(rb), Some(bs)) => {
+                        !bs.has_parent
+                            && bytemuck::bytes_of(tf) == bytemuck::bytes_of(&bs.last_transform)
+                            && bytemuck::bytes_of(rb) == bytemuck::bytes_of(&bs.last_body)
+                    }
+                    (None, None) => true,
+                    _ => false,
+                };
+                let collider_unchanged = match (col_opt, cslot) {
+                    (Some(co), Some(cs)) => {
+                        !cs.has_parent
+                            && (rb_opt.is_some() == cs.attached_body.is_some())
+                            && bytemuck::bytes_of(co) == bytemuck::bytes_of(&cs.last_collider)
+                            && (rb_opt.is_some()
+                                || bytemuck::bytes_of(tf)
+                                    == bytemuck::bytes_of(&cs.last_standalone_transform))
+                    }
+                    (None, None) => true,
+                    _ => false,
+                };
+                if body_unchanged && collider_unchanged && (rb_opt.is_some() || col_opt.is_some()) {
+                    continue;
+                }
             }
-            if let Some(rb) = world.get::<RigidBody>(entity)? {
+
+            tf.validate()?;
+            if let Some(rb) = rb_opt {
                 validate_rigid_body_params(rb)?;
             }
-            if let Some(col) = world.get::<Collider>(entity)? {
-                if !col.is_static() {
-                    validate_collider_2d(col, self.plane)?;
+            if let Some(co) = col_opt {
+                validate_collider_2d(co, self.plane)?;
+            }
+
+            if let (Some(rb), Some(bs)) = (rb_opt, bslot) {
+                if rb.body_type != bs.last_body.body_type {
+                    needs_reconcile = true;
+                    rebuild_tracked = true;
                 }
+            } else if rb_opt.is_none() && bslot.is_some() {
+                needs_reconcile = true;
+                rebuild_tracked = true;
+            }
+            if let Some(cs) = cslot {
+                if col_opt.is_none() || (cs.attached_body.is_none() && rb_opt.is_some()) {
+                    needs_reconcile = true;
+                    rebuild_tracked = true;
+                }
+            }
+
+            let needs_sync = if rb_opt.is_none() && col_opt.is_none() {
+                false
+            } else if has_parent {
+                let current_global = global_col
+                    .and_then(|gc| gc.get::<GlobalTransform3D>(entity).ok().flatten())
+                    .copied()
+                    .unwrap_or_else(|| GlobalTransform3D::from_mat4(tf.to_mat4()));
+                let body_dirty = match (rb_opt, bslot) {
+                    (Some(rb), Some(bs)) => {
+                        !bs.has_parent
+                            || bytemuck::bytes_of(&current_global)
+                                != bytemuck::bytes_of(&bs.last_global)
+                            || bytemuck::bytes_of(rb) != bytemuck::bytes_of(&bs.last_body)
+                    }
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+                let col_dirty = match (col_opt, cslot) {
+                    (Some(co), Some(cs)) => {
+                        bytemuck::bytes_of(co) != bytemuck::bytes_of(&cs.last_collider)
+                            || (rb_opt.is_none()
+                                && (!cs.has_parent
+                                    || bytemuck::bytes_of(&current_global)
+                                        != bytemuck::bytes_of(&cs.last_standalone_global)))
+                            || (rb_opt.is_some() != cs.attached_body.is_some())
+                    }
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+                body_dirty || col_dirty
+            } else {
+                true
+            };
+
+            if needs_sync {
+                if (rb_opt.is_some() && bslot.is_none()) || (col_opt.is_some() && cslot.is_none()) {
+                    rebuild_tracked = true;
+                }
+                self.dirty_active_scratch.push(active_idx);
             }
         }
 
-        Ok(())
+        Ok(ActiveScanOutcome {
+            needs_reconcile,
+            rebuild_tracked,
+        })
     }
 
     fn reconcile_removals(&mut self, world: &World) -> SimResult<()> {
@@ -976,22 +1315,32 @@ impl PhysicsBackend2D {
         self.removed_colliders_scratch.clear();
         self.touched_colliders_scratch.clear();
 
+        let tf_col = world.column(Transform3D::COMPONENT_ID);
+        let rb_col = world.column(RigidBody::COMPONENT_ID);
+        let col_col = world.column(Collider::COMPONENT_ID);
+
         for i in 0..self.tracked_entities.len() {
             let entity = self.tracked_entities[i];
             let slot_idx = entity.index as usize;
             let alive_with_tf =
-                world.is_alive(entity) && world.get::<Transform3D>(entity)?.is_some();
+                world.is_alive(entity) && tf_col.is_some_and(|c| c.contains(entity));
 
             let current_rb = if alive_with_tf {
-                world.get::<RigidBody>(entity)?.copied()
+                match rb_col {
+                    Some(c) => c.get::<RigidBody>(entity)?.copied(),
+                    None => None,
+                }
             } else {
                 None
             };
             let current_col = if alive_with_tf {
-                world
-                    .get::<Collider>(entity)?
-                    .copied()
-                    .filter(|c| !c.is_static())
+                match col_col {
+                    Some(c) => c
+                        .get::<Collider>(entity)?
+                        .copied()
+                        .filter(|co| !co.is_static()),
+                    None => None,
+                }
             } else {
                 None
             };
@@ -1083,238 +1432,278 @@ impl PhysicsBackend2D {
         self.removed_colliders_scratch.push(handle);
     }
 
-    fn sync_ecs_to_rapier(&mut self, world: &World) -> SimResult<()> {
-        self.next_tracked_scratch.clear();
-        self.next_tracked_scratch
-            .reserve(self.active_entities.len());
+    fn sync_ecs_to_rapier(&mut self, world: &World, rebuild_tracked: bool) -> SimResult<()> {
+        let tf_col = world.column(Transform3D::COMPONENT_ID);
+        let rb_col = world.column(RigidBody::COMPONENT_ID);
+        let col_col = world.column(Collider::COMPONENT_ID);
+        let parent_col = world.column(Parent::COMPONENT_ID).filter(|c| !c.is_empty());
+        let global_col = if parent_col.is_some() {
+            world.column(GlobalTransform3D::COMPONENT_ID)
+        } else {
+            None
+        };
 
-        for i in 0..self.active_entities.len() {
-            let entity = self.active_entities[i];
-            let slot_idx = entity.index as usize;
-            let Some(tf) = world.get::<Transform3D>(entity)?.copied() else {
-                continue;
-            };
-            let rb_opt = world.get::<RigidBody>(entity)?.copied();
-            let col_opt = world
-                .get::<Collider>(entity)?
-                .copied()
-                .filter(|c| !c.is_static());
+        if let Some(tf_c) = tf_col {
+            for dirty_pos in 0..self.dirty_active_scratch.len() {
+                let active_idx = self.dirty_active_scratch[dirty_pos];
+                let entity = self.active_entities[active_idx];
+                let slot_idx = entity.index as usize;
+                let Some(tf) = tf_c.get::<Transform3D>(entity)?.copied() else {
+                    continue;
+                };
+                let rb_opt = match rb_col {
+                    Some(c) => c.get::<RigidBody>(entity)?.copied(),
+                    None => None,
+                };
+                let col_opt = match col_col {
+                    Some(c) => c
+                        .get::<Collider>(entity)?
+                        .copied()
+                        .filter(|co| !co.is_static()),
+                    None => None,
+                };
 
-            if rb_opt.is_none() && col_opt.is_none() {
-                continue;
-            }
-
-            if self.body_slots.len() <= slot_idx {
-                self.body_slots.resize(slot_idx + 1, None);
-            }
-            if self.collider_slots.len() <= slot_idx {
-                self.collider_slots.resize(slot_idx + 1, None);
-            }
-
-            let has_parent = has_effective_transform_parent(world, entity)?;
-            let current_global = if has_parent {
-                world
-                    .get::<GlobalTransform3D>(entity)?
-                    .copied()
-                    .unwrap_or_else(|| GlobalTransform3D::from_mat4(tf.to_mat4()))
-            } else {
-                GlobalTransform3D::IDENTITY
-            };
-
-            let mut active_body_handle: Option<RigidBodyHandle> = None;
-
-            if let Some(rb_comp) = rb_opt {
-                let existing_body = self.body_slots[slot_idx]
-                    .as_ref()
-                    .filter(|s| s.generation == entity.generation)
-                    .copied();
-
-                if let Some(mut bslot) = existing_body {
-                    let pose_changed = if has_parent {
-                        !bslot.has_parent
-                            || bytemuck::bytes_of(&current_global)
-                                != bytemuck::bytes_of(&bslot.last_global)
-                    } else {
-                        bslot.has_parent
-                            || bytemuck::bytes_of(&tf) != bytemuck::bytes_of(&bslot.last_transform)
-                    };
-                    let rb_changed =
-                        bytemuck::bytes_of(&rb_comp) != bytemuck::bytes_of(&bslot.last_body);
-
-                    if pose_changed {
-                        let (iso, tilt) =
-                            compute_entity_iso_2d(&tf, has_parent, &current_global, self.plane)?;
-                        if let Some(rapier_rb) = self.rigid_bodies.get_mut(bslot.handle) {
-                            if rb_comp.kind()? == RigidBodyType::KinematicPositionBased {
-                                rapier_rb.set_next_kinematic_position(iso);
-                            } else {
-                                rapier_rb.set_position(iso, true);
-                                let new_rb_pos = *rapier_rb.position();
-                                for &ch in rapier_rb.colliders() {
-                                    if let Some(co) = self.colliders.get_mut(ch) {
-                                        let rel = co
-                                            .position_wrt_parent()
-                                            .copied()
-                                            .unwrap_or_else(Isometry::identity);
-                                        co.set_position(new_rb_pos * rel);
-                                        self.touched_colliders_scratch.push(ch);
-                                    }
-                                }
-                            }
-                        }
-                        bslot.tilt_quat = tilt.to_array();
-                        bslot.last_transform = tf;
-                        bslot.has_parent = has_parent;
-                        bslot.last_global = current_global;
-                    }
-
-                    if rb_changed {
-                        if let Some(rapier_rb) = self.rigid_bodies.get_mut(bslot.handle) {
-                            apply_rigid_body_diff_2d(
-                                rapier_rb,
-                                &bslot.last_body,
-                                &rb_comp,
-                                self.plane,
-                            );
-                        }
-                        bslot.last_body = rb_comp;
-                    }
-
-                    if pose_changed || rb_changed {
-                        self.body_slots[slot_idx] = Some(bslot);
-                    }
-                    active_body_handle = Some(bslot.handle);
-                } else {
-                    let (iso, tilt) =
-                        compute_entity_iso_2d(&tf, has_parent, &current_global, self.plane)?;
-                    let rapier_rb = build_rapier_body_2d(entity, &rb_comp, iso, self.plane)?;
-                    let handle = self.rigid_bodies.insert(rapier_rb);
-                    self.body_slots[slot_idx] = Some(BodySlot2D {
-                        generation: entity.generation,
-                        handle,
-                        last_transform: tf,
-                        last_body: rb_comp,
-                        tilt_quat: tilt.to_array(),
-                        has_parent,
-                        last_global: current_global,
-                    });
-                    active_body_handle = Some(handle);
+                if rb_opt.is_none() && col_opt.is_none() {
+                    continue;
                 }
-            }
 
-            if let Some(col_comp) = col_opt {
-                let existing_col = self.collider_slots[slot_idx]
-                    .as_ref()
-                    .filter(|s| s.generation == entity.generation)
-                    .copied();
+                if self.body_slots.len() <= slot_idx {
+                    self.body_slots.resize(slot_idx + 1, None);
+                }
+                if self.collider_slots.len() <= slot_idx {
+                    self.collider_slots.resize(slot_idx + 1, None);
+                }
 
-                if let Some(mut cslot) = existing_col {
-                    let col_changed =
-                        bytemuck::bytes_of(&col_comp) != bytemuck::bytes_of(&cslot.last_collider);
-                    let standalone_pose_changed = if active_body_handle.is_none() {
-                        if has_parent {
-                            !cslot.has_parent
+                let has_parent = match parent_col {
+                    Some(pc) => has_effective_transform_parent_cols(world, pc, tf_c, entity)?,
+                    None => false,
+                };
+                let current_global = if has_parent {
+                    global_col
+                        .and_then(|gc| gc.get::<GlobalTransform3D>(entity).ok().flatten())
+                        .copied()
+                        .unwrap_or_else(|| GlobalTransform3D::from_mat4(tf.to_mat4()))
+                } else {
+                    GlobalTransform3D::IDENTITY
+                };
+
+                let mut active_body_handle: Option<RigidBodyHandle> = None;
+
+                if let Some(rb_comp) = rb_opt {
+                    let existing_body = self.body_slots[slot_idx]
+                        .as_ref()
+                        .filter(|s| s.generation == entity.generation)
+                        .copied();
+
+                    if let Some(mut bslot) = existing_body {
+                        let pose_changed = if has_parent {
+                            !bslot.has_parent
                                 || bytemuck::bytes_of(&current_global)
-                                    != bytemuck::bytes_of(&cslot.last_standalone_global)
+                                    != bytemuck::bytes_of(&bslot.last_global)
                         } else {
-                            cslot.has_parent
+                            bslot.has_parent
                                 || bytemuck::bytes_of(&tf)
-                                    != bytemuck::bytes_of(&cslot.last_standalone_transform)
-                        }
-                    } else {
-                        false
-                    };
+                                    != bytemuck::bytes_of(&bslot.last_transform)
+                        };
+                        let rb_changed =
+                            bytemuck::bytes_of(&rb_comp) != bytemuck::bytes_of(&bslot.last_body);
 
-                    if col_changed || standalone_pose_changed {
-                        if let Some(rapier_co) = self.colliders.get_mut(cslot.handle) {
-                            if col_changed {
-                                let offset_changed = cslot.last_collider.offset != col_comp.offset;
-                                apply_collider_diff_2d(
-                                    rapier_co,
-                                    &cslot.last_collider,
-                                    &col_comp,
-                                    self.plane,
-                                    active_body_handle.is_some(),
-                                )?;
-                                if offset_changed {
-                                    if let Some(body_h) = active_body_handle {
-                                        if let Some(parent_rb) = self.rigid_bodies.get(body_h) {
-                                            let rel = rapier_co
+                        if pose_changed {
+                            let (iso, tilt) = compute_entity_iso_2d(
+                                &tf,
+                                has_parent,
+                                &current_global,
+                                self.plane,
+                            )?;
+                            if let Some(rapier_rb) = self.rigid_bodies.get_mut(bslot.handle) {
+                                if rb_comp.kind()? == RigidBodyType::KinematicPositionBased {
+                                    rapier_rb.set_next_kinematic_position(iso);
+                                } else {
+                                    rapier_rb.set_position(iso, true);
+                                    let new_rb_pos = *rapier_rb.position();
+                                    for &ch in rapier_rb.colliders() {
+                                        if let Some(co) = self.colliders.get_mut(ch) {
+                                            let rel = co
                                                 .position_wrt_parent()
                                                 .copied()
                                                 .unwrap_or_else(Isometry::identity);
-                                            rapier_co.set_position(*parent_rb.position() * rel);
+                                            co.set_position(new_rb_pos * rel);
+                                            self.touched_colliders_scratch.push(ch);
                                         }
                                     }
                                 }
-                                set_collider_meta(
-                                    &mut self.collider_meta_by_slot,
-                                    cslot.handle,
-                                    col_comp.flags,
+                            }
+                            bslot.tilt_quat = tilt.to_array();
+                            bslot.last_transform = tf;
+                            bslot.has_parent = has_parent;
+                            bslot.last_global = current_global;
+                        }
+
+                        if rb_changed {
+                            if let Some(rapier_rb) = self.rigid_bodies.get_mut(bslot.handle) {
+                                apply_rigid_body_diff_2d(
+                                    rapier_rb,
+                                    &bslot.last_body,
+                                    &rb_comp,
+                                    self.plane,
                                 );
                             }
-                            if active_body_handle.is_none() {
-                                let (base_iso, _) = compute_entity_iso_2d(
-                                    &tf,
-                                    has_parent,
-                                    &current_global,
-                                    self.plane,
-                                )?;
-                                let offset_iso = collider_offset_iso_2d(&col_comp, self.plane);
-                                rapier_co.set_position(base_iso * offset_iso);
-                            }
-                            self.touched_colliders_scratch.push(cslot.handle);
+                            bslot.last_body = rb_comp;
                         }
-                        cslot.last_collider = col_comp;
-                        cslot.last_standalone_transform = tf;
-                        cslot.has_parent = has_parent;
-                        cslot.last_standalone_global = current_global;
-                        self.collider_slots[slot_idx] = Some(cslot);
-                    }
-                } else {
-                    let rapier_co = build_rapier_collider_2d(
-                        entity,
-                        &col_comp,
-                        &tf,
-                        has_parent,
-                        &current_global,
-                        self.plane,
-                        active_body_handle.is_some(),
-                    )?;
-                    let handle = if let Some(body_h) = active_body_handle {
-                        self.colliders
-                            .insert_with_parent(rapier_co, body_h, &mut self.rigid_bodies)
-                    } else {
-                        self.colliders.insert(rapier_co)
-                    };
-                    self.max_collider_arena_index =
-                        self.max_collider_arena_index.max(handle.into_raw_parts().0);
-                    set_collider_meta(&mut self.collider_meta_by_slot, handle, col_comp.flags);
-                    self.touched_colliders_scratch.push(handle);
-                    self.collider_slots[slot_idx] = Some(ColliderSlot2D {
-                        generation: entity.generation,
-                        handle,
-                        attached_body: active_body_handle,
-                        last_collider: col_comp,
-                        last_standalone_transform: tf,
-                        has_parent,
-                        last_standalone_global: current_global,
-                    });
-                }
-            }
 
-            if active_body_handle.is_some()
-                || self.collider_slots[slot_idx]
-                    .as_ref()
-                    .is_some_and(|s| s.generation == entity.generation)
-            {
-                self.next_tracked_scratch.push(entity);
+                        if pose_changed || rb_changed {
+                            self.body_slots[slot_idx] = Some(bslot);
+                        }
+                        active_body_handle = Some(bslot.handle);
+                    } else {
+                        let (iso, tilt) =
+                            compute_entity_iso_2d(&tf, has_parent, &current_global, self.plane)?;
+                        let rapier_rb = build_rapier_body_2d(entity, &rb_comp, iso, self.plane)?;
+                        let handle = self.rigid_bodies.insert(rapier_rb);
+                        self.body_slots[slot_idx] = Some(BodySlot2D {
+                            generation: entity.generation,
+                            handle,
+                            last_transform: tf,
+                            last_body: rb_comp,
+                            tilt_quat: tilt.to_array(),
+                            has_parent,
+                            last_global: current_global,
+                        });
+                        active_body_handle = Some(handle);
+                    }
+                }
+
+                if let Some(col_comp) = col_opt {
+                    let existing_col = self.collider_slots[slot_idx]
+                        .as_ref()
+                        .filter(|s| s.generation == entity.generation)
+                        .copied();
+
+                    if let Some(mut cslot) = existing_col {
+                        let col_changed = bytemuck::bytes_of(&col_comp)
+                            != bytemuck::bytes_of(&cslot.last_collider);
+                        let standalone_pose_changed = if active_body_handle.is_none() {
+                            if has_parent {
+                                !cslot.has_parent
+                                    || bytemuck::bytes_of(&current_global)
+                                        != bytemuck::bytes_of(&cslot.last_standalone_global)
+                            } else {
+                                cslot.has_parent
+                                    || bytemuck::bytes_of(&tf)
+                                        != bytemuck::bytes_of(&cslot.last_standalone_transform)
+                            }
+                        } else {
+                            false
+                        };
+
+                        if col_changed || standalone_pose_changed {
+                            if let Some(rapier_co) = self.colliders.get_mut(cslot.handle) {
+                                if col_changed {
+                                    let offset_changed =
+                                        cslot.last_collider.offset != col_comp.offset;
+                                    apply_collider_diff_2d(
+                                        rapier_co,
+                                        &cslot.last_collider,
+                                        &col_comp,
+                                        self.plane,
+                                        active_body_handle.is_some(),
+                                    )?;
+                                    if offset_changed {
+                                        if let Some(body_h) = active_body_handle {
+                                            if let Some(parent_rb) = self.rigid_bodies.get(body_h) {
+                                                let rel = rapier_co
+                                                    .position_wrt_parent()
+                                                    .copied()
+                                                    .unwrap_or_else(Isometry::identity);
+                                                rapier_co.set_position(*parent_rb.position() * rel);
+                                            }
+                                        }
+                                    }
+                                    set_collider_meta(
+                                        &mut self.collider_meta_by_slot,
+                                        cslot.handle,
+                                        col_comp.flags,
+                                    );
+                                }
+                                if active_body_handle.is_none() {
+                                    let (base_iso, _) = compute_entity_iso_2d(
+                                        &tf,
+                                        has_parent,
+                                        &current_global,
+                                        self.plane,
+                                    )?;
+                                    let offset_iso = collider_offset_iso_2d(&col_comp, self.plane);
+                                    rapier_co.set_position(base_iso * offset_iso);
+                                }
+                                self.touched_colliders_scratch.push(cslot.handle);
+                            }
+                            cslot.last_collider = col_comp;
+                            cslot.last_standalone_transform = tf;
+                            cslot.has_parent = has_parent;
+                            cslot.last_standalone_global = current_global;
+                            self.collider_slots[slot_idx] = Some(cslot);
+                        }
+                    } else {
+                        let rapier_co = build_rapier_collider_2d(
+                            entity,
+                            &col_comp,
+                            &tf,
+                            has_parent,
+                            &current_global,
+                            self.plane,
+                            active_body_handle.is_some(),
+                        )?;
+                        let handle = if let Some(body_h) = active_body_handle {
+                            self.colliders.insert_with_parent(
+                                rapier_co,
+                                body_h,
+                                &mut self.rigid_bodies,
+                            )
+                        } else {
+                            self.colliders.insert(rapier_co)
+                        };
+                        self.max_collider_arena_index =
+                            self.max_collider_arena_index.max(handle.into_raw_parts().0);
+                        set_collider_meta(&mut self.collider_meta_by_slot, handle, col_comp.flags);
+                        self.touched_colliders_scratch.push(handle);
+                        self.collider_slots[slot_idx] = Some(ColliderSlot2D {
+                            generation: entity.generation,
+                            handle,
+                            attached_body: active_body_handle,
+                            last_collider: col_comp,
+                            last_standalone_transform: tf,
+                            has_parent,
+                            last_standalone_global: current_global,
+                        });
+                    }
+                }
             }
         }
 
-        self.tracked_entities.clear();
-        self.tracked_entities
-            .extend_from_slice(&self.next_tracked_scratch);
+        if rebuild_tracked {
+            self.next_tracked_scratch.clear();
+            self.next_tracked_scratch
+                .reserve(self.active_entities.len());
+            for &entity in &self.active_entities {
+                let slot_idx = entity.index as usize;
+                let has_body = self
+                    .body_slots
+                    .get(slot_idx)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|s| s.generation == entity.generation);
+                let has_col = self
+                    .collider_slots
+                    .get(slot_idx)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|s| s.generation == entity.generation);
+                if has_body || has_col {
+                    self.next_tracked_scratch.push(entity);
+                }
+            }
+            self.tracked_entities.clear();
+            self.tracked_entities
+                .extend_from_slice(&self.next_tracked_scratch);
+        }
         Ok(())
     }
 
@@ -1349,6 +1738,16 @@ impl PhysicsBackend2D {
                 if let Some(tf_mut) = world.get_mut::<Transform3D>(entity)? {
                     *tf_mut = new_tf;
                 }
+                if self.last_scan_valid
+                    && !patch_cached_column_bytes(
+                        world.column(Transform3D::COMPONENT_ID),
+                        entity,
+                        bytemuck::bytes_of(&new_tf),
+                        &mut self.last_tf_bytes,
+                    )
+                {
+                    self.last_scan_valid = false;
+                }
                 bslot.last_transform = new_tf;
             }
 
@@ -1356,6 +1755,16 @@ impl PhysicsBackend2D {
             if bytemuck::bytes_of(&new_rb) != bytemuck::bytes_of(&bslot.last_body) {
                 if let Some(rb_mut) = world.get_mut::<RigidBody>(entity)? {
                     *rb_mut = new_rb;
+                }
+                if self.last_scan_valid
+                    && !patch_cached_column_bytes(
+                        world.column(RigidBody::COMPONENT_ID),
+                        entity,
+                        bytemuck::bytes_of(&new_rb),
+                        &mut self.last_rb_bytes,
+                    )
+                {
+                    self.last_scan_valid = false;
                 }
                 bslot.last_body = new_rb;
             }
@@ -1395,6 +1804,16 @@ impl PhysicsBackend2D {
             if bytemuck::bytes_of(&new_tf) != bytemuck::bytes_of(&bslot.last_transform) {
                 if let Some(tf_mut) = world.get_mut::<Transform3D>(entity)? {
                     *tf_mut = new_tf;
+                }
+                if self.last_scan_valid
+                    && !patch_cached_column_bytes(
+                        world.column(Transform3D::COMPONENT_ID),
+                        entity,
+                        bytemuck::bytes_of(&new_tf),
+                        &mut self.last_tf_bytes,
+                    )
+                {
+                    self.last_scan_valid = false;
                 }
                 bslot.last_transform = new_tf;
                 self.body_slots[slot_idx] = Some(bslot);
@@ -2267,11 +2686,13 @@ mod tests {
 
         // Run Stages 1-3 ONLY (before Stage 4 character sweeps and before Stage 5 PhysicsPipeline::step).
         hierarchy.propagate_dirty_transforms(&mut world).unwrap();
+        let scan = backend.refresh_validate_and_scan_dirty(&world).unwrap();
+        if scan.needs_reconcile {
+            backend.reconcile_removals(&world).unwrap();
+        }
         backend
-            .refresh_and_validate_active_entities(&world)
+            .sync_ecs_to_rapier(&world, scan.rebuild_tracked)
             .unwrap();
-        backend.reconcile_removals(&world).unwrap();
-        backend.sync_ecs_to_rapier(&world).unwrap();
         backend.update_query_pipeline_incremental();
 
         // Stage 4 queries MUST immediately see the new pose, NOT the old pose, and preserve statics!
@@ -2294,11 +2715,13 @@ mod tests {
         // Also verify attached-collider offset update propagates immediately before Stage 5.
         world.get_mut::<Collider>(e).unwrap().unwrap().offset = [0.0, 5.0, 0.0];
         hierarchy.propagate_dirty_transforms(&mut world).unwrap();
+        let scan = backend.refresh_validate_and_scan_dirty(&world).unwrap();
+        if scan.needs_reconcile {
+            backend.reconcile_removals(&world).unwrap();
+        }
         backend
-            .refresh_and_validate_active_entities(&world)
+            .sync_ecs_to_rapier(&world, scan.rebuild_tracked)
             .unwrap();
-        backend.reconcile_removals(&world).unwrap();
-        backend.sync_ecs_to_rapier(&world).unwrap();
         backend.update_query_pipeline_incremental();
         assert_eq!(cast(&backend, 12.0, 5.0).map(|(h, _)| h), Some(dyn_handle));
         let ray_old_y = Ray::new(Point2::new(12.0, 0.0), Vector2::new(1.0, 0.0));
@@ -2317,11 +2740,13 @@ mod tests {
         // Also verify despawn removes the collider in Stage 3 while preserving the frozen static prefix.
         world.despawn(e).unwrap();
         hierarchy.propagate_dirty_transforms(&mut world).unwrap();
+        let scan = backend.refresh_validate_and_scan_dirty(&world).unwrap();
+        if scan.needs_reconcile {
+            backend.reconcile_removals(&world).unwrap();
+        }
         backend
-            .refresh_and_validate_active_entities(&world)
+            .sync_ecs_to_rapier(&world, scan.rebuild_tracked)
             .unwrap();
-        backend.reconcile_removals(&world).unwrap();
-        backend.sync_ecs_to_rapier(&world).unwrap();
         backend.update_query_pipeline_incremental();
         assert_eq!(cast(&backend, 12.0, 5.0), None);
         assert_eq!(

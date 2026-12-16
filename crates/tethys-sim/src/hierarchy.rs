@@ -8,11 +8,13 @@ use tethys_ecs::{ComponentColumn, EntityId, PAGE_SIZE, SimComponent, World};
 
 use crate::components::{GlobalTransform3D, Parent, Transform3D};
 use crate::error::{SimError, SimResult};
+use crate::physics::column_entities_fingerprint;
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const MIX_PRIME: u64 = 0x9e37_79b9_7f4a_7c15;
 
-const TRANSFORM_SLOTS_PER_PAGE: usize = PAGE_SIZE / core::mem::size_of::<Transform3D>();
-const ENTITY_SLOTS_PER_PAGE: usize = PAGE_SIZE / core::mem::size_of::<EntityId>();
+const TRANSFORM_SIZE: usize = core::mem::size_of::<Transform3D>();
+const TRANSFORM_SLOTS_PER_PAGE: usize = PAGE_SIZE / TRANSFORM_SIZE;
 
 /// Single validated node inside [`HierarchyCache`]'s cached topological execution order.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -41,6 +43,14 @@ pub struct HierarchyCache {
     needs_rebuild: bool,
     rebuild_count: u64,
 
+    // Cached local transform snapshots for skipping untouched entities' Mat4 rebuilds.
+    last_tf_dense: Vec<Transform3D>,
+    last_local_transforms: Vec<Transform3D>,
+    last_global_populated: Vec<bool>,
+    all_globals_populated: bool,
+    cached_global_len: u32,
+    cached_global_fp: u64,
+
     // Reusable scratch buffers (zero steady-state allocations after warm-up).
     entities_scratch: Vec<EntityId>,
     parent_idx_scratch: Vec<Option<usize>>,
@@ -50,6 +60,8 @@ pub struct HierarchyCache {
     sorted_indices_scratch: Vec<usize>,
     inv_order_scratch: Vec<usize>,
     dirty_scratch: Vec<bool>,
+    flat_changed_scratch: Vec<(usize, EntityId, Transform3D)>,
+    dirty_eval_scratch: Vec<(usize, Transform3D)>,
 }
 
 impl Default for HierarchyCache {
@@ -70,6 +82,12 @@ impl HierarchyCache {
             cached_parent_fingerprint: 0,
             needs_rebuild: true,
             rebuild_count: 0,
+            last_tf_dense: Vec::new(),
+            last_local_transforms: Vec::new(),
+            last_global_populated: Vec::new(),
+            all_globals_populated: false,
+            cached_global_len: 0,
+            cached_global_fp: 0,
             entities_scratch: Vec::new(),
             parent_idx_scratch: Vec::new(),
             depth_scratch: Vec::new(),
@@ -78,6 +96,8 @@ impl HierarchyCache {
             sorted_indices_scratch: Vec::new(),
             inv_order_scratch: Vec::new(),
             dirty_scratch: Vec::new(),
+            flat_changed_scratch: Vec::new(),
+            dirty_eval_scratch: Vec::new(),
         }
     }
 
@@ -86,6 +106,9 @@ impl HierarchyCache {
     /// Must be invoked after rollback or keyframe restoration.
     pub fn invalidate(&mut self) {
         self.needs_rebuild = true;
+        self.all_globals_populated = false;
+        self.cached_global_len = 0;
+        self.cached_global_fp = 0;
     }
 
     /// Returns the currently cached topological execution order sorted by `(depth, EntityId)`.
@@ -108,6 +131,12 @@ impl HierarchyCache {
             let changed = self.needs_rebuild || !self.order.is_empty();
             self.order.clear();
             self.parent_order_idx.clear();
+            self.last_tf_dense.clear();
+            self.last_local_transforms.clear();
+            self.last_global_populated.clear();
+            self.all_globals_populated = false;
+            self.cached_global_len = 0;
+            self.cached_global_fp = 0;
             self.cached_transform_len = 0;
             self.cached_transform_fingerprint = 0;
             self.cached_parent_len = 0;
@@ -123,7 +152,7 @@ impl HierarchyCache {
         let parent_col = world.column(Parent::COMPONENT_ID);
         let parent_len = parent_col.map_or(0, ComponentColumn::len);
 
-        let transform_fp = transform_entities_fingerprint(transform_col);
+        let transform_fp = column_entities_fingerprint(transform_col);
         let parent_fp = if parent_len == 0 {
             0
         } else {
@@ -155,6 +184,9 @@ impl HierarchyCache {
     ) -> SimResult<()> {
         // Keep needs_rebuild = true until validation succeeds so cycle errors leave cache dirty.
         self.needs_rebuild = true;
+        self.all_globals_populated = false;
+        self.cached_global_len = 0;
+        self.cached_global_fp = 0;
 
         let n = transform_col.len() as usize;
         self.entities_scratch.clear();
@@ -182,6 +214,9 @@ impl HierarchyCache {
                 });
                 self.parent_order_idx.push(None);
             }
+            self.last_tf_dense.clear();
+            self.last_local_transforms.clear();
+            self.last_global_populated.clear();
             self.cached_transform_len = transform_col.len();
             self.cached_transform_fingerprint = transform_fp;
             self.cached_parent_len = 0;
@@ -279,6 +314,13 @@ impl HierarchyCache {
                 .push(parent_orig.map(|p| self.inv_order_scratch[p]));
         }
 
+        self.last_tf_dense.clear();
+        self.last_local_transforms.clear();
+        self.last_local_transforms
+            .resize(live_n, Transform3D::IDENTITY);
+        self.last_global_populated.clear();
+        self.last_global_populated.resize(live_n, false);
+
         self.cached_transform_len = transform_col.len();
         self.cached_transform_fingerprint = transform_fp;
         self.cached_parent_len = parent_len;
@@ -294,24 +336,16 @@ impl HierarchyCache {
     /// Existing [`GlobalTransform3D`] components whose canonical bytes did not change are left
     /// untouched so clean pages remain clean for incremental delta snapshots.
     pub fn propagate(&mut self, world: &mut World) -> SimResult<()> {
-        let _ = self.rebuild_if_needed(world)?;
+        let rebuilt = self.rebuild_if_needed(world)?;
         if self.order.is_empty() {
             return Ok(());
         }
 
-        for idx in 0..self.order.len() {
-            let node = self.order[idx];
-            let Some(local) = world.get::<Transform3D>(node.entity)?.copied() else {
-                // Defensive fallback if an unexpected cache mismatch hid membership replacement.
-                self.invalidate();
-                return self.propagate(world);
-            };
-            let world_mat = compute_world_matrix(world, node.parent, &local)?;
-            let new_global = GlobalTransform3D::from_mat4(world_mat);
-            write_global_if_changed(world, node.entity, new_global)?;
+        if self.cached_parent_len == 0 {
+            return self.propagate_flat(world, rebuilt, false);
         }
 
-        Ok(())
+        self.propagate_hierarchical(world, rebuilt)
     }
 
     /// Incrementally refreshes [`GlobalTransform3D`] for dirty parent-child chains mutated during
@@ -326,38 +360,189 @@ impl HierarchyCache {
         let transform_has_dirty = world
             .column(Transform3D::COMPONENT_ID)
             .is_some_and(ComponentColumn::has_dirty_pages);
-        let global_len = world
-            .column(GlobalTransform3D::COMPONENT_ID)
-            .map_or(0, ComponentColumn::len);
+        let global_col = world.column(GlobalTransform3D::COMPONENT_ID);
+        let global_len = global_col.map_or(0, ComponentColumn::len);
 
         // Fast O(1) exit when topology is cached, no Transform3D pages are dirty, and every
         // Transform3D entity already has a GlobalTransform3D.
-        if !rebuilt && !transform_has_dirty && global_len >= self.cached_transform_len {
+        if !rebuilt
+            && !transform_has_dirty
+            && self.all_globals_populated
+            && global_len == self.cached_global_len
+            && global_col.is_some_and(|gc| column_entities_fingerprint(gc) == self.cached_global_fp)
+        {
             return Ok(());
         }
 
+        if self.cached_parent_len == 0 {
+            return self.propagate_flat(world, rebuilt, true);
+        }
+
+        self.propagate_hierarchical(world, rebuilt)
+    }
+
+    fn propagate_flat(
+        &mut self,
+        world: &mut World,
+        rebuilt: bool,
+        only_dirty_pages: bool,
+    ) -> SimResult<()> {
+        let global_col = world.column(GlobalTransform3D::COMPONENT_ID);
+        let global_len = global_col.map_or(0, ComponentColumn::len);
+        let tf_len = world
+            .column(Transform3D::COMPONENT_ID)
+            .map_or(0, ComponentColumn::len) as usize;
+
+        let globals_intact = !rebuilt
+            && self.all_globals_populated
+            && self.last_tf_dense.len() == tf_len
+            && global_len == self.cached_global_len
+            && global_col
+                .is_some_and(|gc| column_entities_fingerprint(gc) == self.cached_global_fp);
+
+        if globals_intact {
+            self.flat_changed_scratch.clear();
+            {
+                let Some(tf_col) = world.column(Transform3D::COMPONENT_ID) else {
+                    self.invalidate();
+                    return self.propagate(world);
+                };
+                if only_dirty_pages && !tf_col.has_dirty_pages() {
+                    return Ok(());
+                }
+                let dense_data = tf_col.dense_data();
+                let dense_entities = tf_col.dense_entities();
+                let total = dense_data.len();
+                let live_pages = dense_data.live_pages();
+
+                for page_idx in 0..live_pages {
+                    let base = page_idx * TRANSFORM_SLOTS_PER_PAGE;
+                    let items = (total - base).min(TRANSFORM_SLOTS_PER_PAGE);
+                    let Some(page) = dense_data.page_bytes(page_idx) else {
+                        continue;
+                    };
+                    let active_bytes = &page[..items * TRANSFORM_SIZE];
+                    let cached_bytes = bytemuck::cast_slice::<Transform3D, u8>(
+                        &self.last_tf_dense[base..base + items],
+                    );
+                    if active_bytes == cached_bytes {
+                        continue;
+                    }
+                    for offset_idx in 0..items {
+                        let dense_idx = base + offset_idx;
+                        let raw = &active_bytes
+                            [offset_idx * TRANSFORM_SIZE..(offset_idx + 1) * TRANSFORM_SIZE];
+                        if raw != bytemuck::bytes_of(&self.last_tf_dense[dense_idx]) {
+                            if let Some(entity) = dense_entities.get(dense_idx) {
+                                if world.is_alive(entity) {
+                                    let local = *bytemuck::from_bytes::<Transform3D>(raw);
+                                    self.flat_changed_scratch.push((dense_idx, entity, local));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for &(dense_idx, entity, local) in &self.flat_changed_scratch {
+                let new_global = GlobalTransform3D::from_mat4(local.to_mat4());
+                write_global_if_changed(world, entity, new_global)?;
+                self.last_tf_dense[dense_idx] = local;
+            }
+            return Ok(());
+        }
+
+        // Full flat pass in deterministic ascending EntityId order (`self.order`).
+        for idx in 0..self.order.len() {
+            let entity = self.order[idx].entity;
+            let Some(local) = world.get::<Transform3D>(entity)?.copied() else {
+                self.invalidate();
+                return self.propagate(world);
+            };
+            let new_global = GlobalTransform3D::from_mat4(local.to_mat4());
+            write_global_if_changed(world, entity, new_global)?;
+        }
+
+        // Snapshot dense Transform3D storage page-by-page for O(pages) steady-state memcmp.
+        if let Some(tf_col) = world.column(Transform3D::COMPONENT_ID) {
+            let dense_data = tf_col.dense_data();
+            let total = dense_data.len();
+            self.last_tf_dense.clear();
+            self.last_tf_dense.reserve(total);
+            let live_pages = dense_data.live_pages();
+            for page_idx in 0..live_pages {
+                let base = page_idx * TRANSFORM_SLOTS_PER_PAGE;
+                let items = (total - base).min(TRANSFORM_SLOTS_PER_PAGE);
+                if let Some(page) = dense_data.page_bytes(page_idx) {
+                    let active_bytes = &page[..items * TRANSFORM_SIZE];
+                    for chunk in active_bytes.chunks_exact(TRANSFORM_SIZE) {
+                        self.last_tf_dense
+                            .push(*bytemuck::from_bytes::<Transform3D>(chunk));
+                    }
+                }
+            }
+        }
+        if let Some(gc) = world.column(GlobalTransform3D::COMPONENT_ID) {
+            self.cached_global_len = gc.len();
+            self.cached_global_fp = column_entities_fingerprint(gc);
+            self.all_globals_populated = true;
+        }
+        Ok(())
+    }
+
+    fn propagate_hierarchical(&mut self, world: &mut World, rebuilt: bool) -> SimResult<()> {
         let count = self.order.len();
         self.dirty_scratch.clear();
         self.dirty_scratch.resize(count, false);
+        self.dirty_eval_scratch.clear();
 
-        for idx in 0..count {
-            let node = self.order[idx];
-            let parent_changed = self.parent_order_idx[idx].is_some_and(|p| self.dirty_scratch[p]);
-
-            let needs_eval =
-                rebuilt || parent_changed || is_entity_transform_dirty(world, node.entity);
-            if !needs_eval {
-                continue;
-            }
-
-            let Some(local) = world.get::<Transform3D>(node.entity)?.copied() else {
+        let mut missing_transform = false;
+        {
+            let Some(tf_col) = world.column(Transform3D::COMPONENT_ID) else {
                 self.invalidate();
-                return self.propagate_dirty_transforms(world);
+                return self.propagate(world);
             };
+            let global_col = world.column(GlobalTransform3D::COMPONENT_ID);
+
+            for idx in 0..count {
+                let node = self.order[idx];
+                let Some(local) = tf_col.get::<Transform3D>(node.entity)?.copied() else {
+                    missing_transform = true;
+                    break;
+                };
+                let parent_changed =
+                    self.parent_order_idx[idx].is_some_and(|p| self.dirty_scratch[p]);
+                let global_exists = global_col.is_some_and(|gc| gc.contains(node.entity));
+                let local_changed = !self.last_global_populated[idx]
+                    || bytemuck::bytes_of(&local)
+                        != bytemuck::bytes_of(&self.last_local_transforms[idx]);
+
+                if rebuilt || parent_changed || !global_exists || local_changed {
+                    self.dirty_scratch[idx] = true;
+                    self.dirty_eval_scratch.push((idx, local));
+                }
+            }
+        }
+
+        if missing_transform {
+            self.invalidate();
+            return self.propagate(world);
+        }
+
+        for &(idx, local) in &self.dirty_eval_scratch {
+            let node = self.order[idx];
             let world_mat = compute_world_matrix(world, node.parent, &local)?;
             let new_global = GlobalTransform3D::from_mat4(world_mat);
-            if write_global_if_changed(world, node.entity, new_global)? {
-                self.dirty_scratch[idx] = true;
+            write_global_if_changed(world, node.entity, new_global)?;
+            self.last_local_transforms[idx] = local;
+            self.last_global_populated[idx] = true;
+        }
+
+        if rebuilt || !self.all_globals_populated {
+            if let Some(gc) = world.column(GlobalTransform3D::COMPONENT_ID) {
+                self.cached_global_len = gc.len();
+                self.cached_global_fp = column_entities_fingerprint(gc);
+                self.all_globals_populated = true;
             }
         }
 
@@ -402,42 +587,21 @@ fn write_global_if_changed(
     Ok(true)
 }
 
-fn is_entity_transform_dirty(world: &World, entity: EntityId) -> bool {
-    let Some(global_col) = world.column(GlobalTransform3D::COMPONENT_ID) else {
-        return true;
-    };
-    if !global_col.contains(entity) {
-        return true;
-    }
-    let Some(transform_col) = world.column(Transform3D::COMPONENT_ID) else {
-        return false;
-    };
-    let Some(dense_idx) = transform_col.dense_index_of(entity) else {
-        return true;
-    };
-    let data_page = dense_idx / TRANSFORM_SLOTS_PER_PAGE;
-    let entity_page = dense_idx / ENTITY_SLOTS_PER_PAGE;
-    transform_col.dirty_data_pages().is_dirty(data_page)
-        || transform_col.dirty_entity_pages().is_dirty(entity_page)
+#[inline]
+fn mix_step(hash: u64, value: u64) -> u64 {
+    (hash ^ value).wrapping_mul(MIX_PRIME)
 }
 
-fn mix_u64(hash: u64, value: u64) -> u64 {
-    let mut z = (hash ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+#[inline]
+fn finalize_u64(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
 }
 
+#[inline]
 fn entity_word(e: EntityId) -> u64 {
     (u64::from(e.generation) << 32) | u64::from(e.index)
-}
-
-fn transform_entities_fingerprint(transform_col: &ComponentColumn) -> u64 {
-    let mut hash = mix_u64(FNV_OFFSET_BASIS, u64::from(transform_col.len()));
-    for &entity in transform_col.dense_entities().iter() {
-        hash = mix_u64(hash, entity_word(entity));
-    }
-    hash
 }
 
 fn parent_column_fingerprint(
@@ -446,7 +610,7 @@ fn parent_column_fingerprint(
     transform_col: &ComponentColumn,
 ) -> u64 {
     let len = parent_col.len() as usize;
-    let mut hash = mix_u64(FNV_OFFSET_BASIS, len as u64);
+    let mut hash = mix_step(FNV_OFFSET_BASIS, len as u64);
     for i in 0..len {
         let Some(entity) = parent_col.dense_entities().get(i) else {
             continue;
@@ -457,11 +621,11 @@ fn parent_column_fingerprint(
         let parent = bytemuck::from_bytes::<Parent>(raw);
         let parent_alive = u64::from(world.is_alive(parent.entity));
         let parent_has_tf = u64::from(transform_col.contains(parent.entity));
-        hash = mix_u64(hash, entity_word(entity));
-        hash = mix_u64(hash, entity_word(parent.entity));
-        hash = mix_u64(hash, (parent_alive << 1) | parent_has_tf);
+        hash = mix_step(hash, entity_word(entity));
+        hash = mix_step(hash, entity_word(parent.entity));
+        hash = mix_step(hash, (parent_alive << 1) | parent_has_tf);
     }
-    hash
+    finalize_u64(hash)
 }
 
 #[cfg(test)]
