@@ -601,10 +601,11 @@ impl World {
     }
 
     /// Copies raw component bytes for a batch of live `entities` into `out` in a single column
-    /// lookup.
+    /// lookup with atomic pre-validation.
     ///
-    /// Verifies that `id` is registered, `out.len() == entities.len() * stride`, every entity is
-    /// currently alive, and every entity owns component `id`. Returns `Ok(entities.len())`.
+    /// Pre-validates that `id` is registered, `out.len() == entities.len() * stride`, every entity
+    /// is currently alive, and every entity owns component `id` before writing any bytes into
+    /// `out`. Returns `Ok(entities.len())`.
     pub fn copy_raw_batch_out(
         &self,
         id: ComponentId,
@@ -650,20 +651,19 @@ impl World {
                 generation: failing.generation,
             });
         };
-        for (i, &entity) in entities.iter().enumerate() {
-            if !self.allocator.is_alive(entity) {
+        for &entity in entities {
+            if !self.allocator.is_alive(entity) || !column.contains(entity) {
                 return Err(EcsError::StaleEntity {
                     index: entity.index,
                     generation: entity.generation,
                 });
             }
-            let Some(raw) = column.get_raw(entity) else {
-                return Err(EcsError::StaleEntity {
-                    index: entity.index,
-                    generation: entity.generation,
-                });
-            };
-            if stride > 0 {
+        }
+        if stride > 0 {
+            for (i, &entity) in entities.iter().enumerate() {
+                let raw = column
+                    .get_raw(entity)
+                    .expect("pre-validated entity must exist in component column");
                 out[i * stride..(i + 1) * stride].copy_from_slice(raw);
             }
         }
@@ -1493,19 +1493,21 @@ mod tests {
             })
         ));
 
-        // Dead entity in batch must fail atomically without modifying e0 or dirtying pages.
+        // Dead entity in batch must fail atomically without modifying out, e0, or dirtying pages.
+        let sentinel = vec![0xA5u8; 2 * stride];
+        let mut out_dead = sentinel.clone();
         assert_eq!(
             world
-                .copy_raw_batch_out(
-                    Pos24::COMPONENT_ID,
-                    &[e0, e_dead],
-                    &mut vec![0u8; 2 * stride]
-                )
+                .copy_raw_batch_out(Pos24::COMPONENT_ID, &[e0, e_dead], &mut out_dead)
                 .unwrap_err(),
             EcsError::StaleEntity {
                 index: e_dead.index,
                 generation: e_dead.generation,
             }
+        );
+        assert_eq!(
+            out_dead, sentinel,
+            "copy_raw_batch_out must leave out buffer unchanged on dead-entity error"
         );
         assert_eq!(
             world
@@ -1519,19 +1521,20 @@ mod tests {
         assert_eq!(world.get::<Pos24>(e0).unwrap(), Some(&orig0));
         assert!(!world.column(Pos24::COMPONENT_ID).unwrap().has_dirty_pages());
 
-        // Alive entity missing component must fail atomically without modifying e0 or dirtying pages.
+        // Alive entity missing component must fail atomically without modifying out, e0, or dirtying pages.
+        let mut out_missing = sentinel.clone();
         assert_eq!(
             world
-                .copy_raw_batch_out(
-                    Pos24::COMPONENT_ID,
-                    &[e0, e_missing],
-                    &mut vec![0u8; 2 * stride]
-                )
+                .copy_raw_batch_out(Pos24::COMPONENT_ID, &[e0, e_missing], &mut out_missing)
                 .unwrap_err(),
             EcsError::StaleEntity {
                 index: e_missing.index,
                 generation: e_missing.generation,
             }
+        );
+        assert_eq!(
+            out_missing, sentinel,
+            "copy_raw_batch_out must leave out buffer unchanged on missing-component error"
         );
         assert_eq!(
             world

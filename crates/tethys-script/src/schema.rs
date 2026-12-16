@@ -233,7 +233,44 @@ pub struct ComponentSchemaFile {
     /// Schema format version (must equal [`COMPONENT_SCHEMA_VERSION`]).
     pub schema_version: u32,
     /// Deterministic map of gameplay component names to their POD schema definitions.
+    #[serde(deserialize_with = "deserialize_components_no_duplicates")]
     pub components: BTreeMap<String, ComponentSchemaDef>,
+}
+
+fn deserialize_components_no_duplicates<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, ComponentSchemaDef>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct UniqueComponentsVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for UniqueComponentsVisitor {
+        type Value = BTreeMap<String, ComponentSchemaDef>;
+
+        fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            formatter
+                .write_str("a JSON object mapping unique component names to schema definitions")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut components = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry::<String, ComponentSchemaDef>()? {
+                if components.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate component definition '{key}'"
+                    )));
+                }
+                components.insert(key, value);
+            }
+            Ok(components)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueComponentsVisitor)
 }
 
 struct ComputedPodLayout {
@@ -241,6 +278,7 @@ struct ComputedPodLayout {
     align: usize,
     fields: Vec<FieldLayout>,
     float_offsets: Vec<FloatFieldOffset>,
+    bool_offsets: Vec<usize>,
     padding_ranges: Vec<Range<usize>>,
     default_bytes: Vec<u8>,
 }
@@ -311,6 +349,8 @@ pub struct ComponentLayout {
     pub fields: Vec<FieldLayout>,
     /// Exact byte offsets of every `f32` and `f64` scalar inside the component row.
     pub float_offsets: Vec<FloatFieldOffset>,
+    /// Exact byte offsets of every `bool` scalar inside the component row.
+    pub bool_offsets: Vec<usize>,
     /// Explicit internal and tail padding byte ranges to be zeroed during canonicalization.
     pub padding_ranges: Vec<Range<usize>>,
     /// Canonical default byte representation of length `size`.
@@ -323,12 +363,25 @@ impl ComponentLayout {
         self.fields.iter().find(|field| field.name == name)
     }
 
-    /// Canonicalizes a single component row in place: zeroes all padding bytes and normalizes
-    /// every float scalar (`-0.0 -> +0.0`, any `NaN` -> canonical quiet `NaN`).
-    pub fn canonicalize_row_bytes(&self, row_bytes: &mut [u8]) {
-        debug_assert_eq!(row_bytes.len(), self.size);
+    /// Canonicalizes a single component row in place: zeroes all padding bytes, clamps every
+    /// `bool` byte (`b != 0 -> 1`), and normalizes every float scalar (`-0.0 -> +0.0`, any `NaN`
+    /// -> canonical quiet `NaN`).
+    pub fn canonicalize_row_bytes(&self, row_bytes: &mut [u8]) -> ScriptResult<()> {
+        if row_bytes.len() != self.size {
+            return Err(ScriptError::InvalidFieldLayout(format!(
+                "component '{}' expects {} bytes per row, got {}",
+                self.name,
+                self.size,
+                row_bytes.len()
+            )));
+        }
         for range in &self.padding_ranges {
             row_bytes[range.clone()].fill(0);
+        }
+        for &offset in &self.bool_offsets {
+            if row_bytes[offset] != 0 {
+                row_bytes[offset] = 1;
+            }
         }
         for float_field in &self.float_offsets {
             match float_field.kind {
@@ -353,6 +406,7 @@ impl ComponentLayout {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -412,6 +466,7 @@ impl ComponentCatalog {
                     is_native: false,
                     fields: computed.fields,
                     float_offsets: computed.float_offsets,
+                    bool_offsets: computed.bool_offsets,
                     padding_ranges: computed.padding_ranges,
                     default_bytes: computed.default_bytes,
                 };
@@ -473,16 +528,7 @@ impl ComponentCatalog {
             .by_id
             .get(&id)
             .ok_or_else(|| ScriptError::UnknownComponent(format!("ComponentId({})", id.0)))?;
-        if row_bytes.len() != layout.size {
-            return Err(ScriptError::InvalidFieldLayout(format!(
-                "component '{}' expects {} bytes per row, got {}",
-                layout.name,
-                layout.size,
-                row_bytes.len()
-            )));
-        }
-        layout.canonicalize_row_bytes(row_bytes);
-        Ok(())
+        layout.canonicalize_row_bytes(row_bytes)
     }
 
     /// Canonicalizes a tightly packed batch of rows for component `id` in place.
@@ -514,7 +560,7 @@ impl ComponentCatalog {
             )));
         }
         for row in batch_bytes.chunks_exact_mut(layout.size) {
-            layout.canonicalize_row_bytes(row);
+            layout.canonicalize_row_bytes(row)?;
         }
         Ok(())
     }
@@ -558,7 +604,7 @@ impl ComponentCatalog {
                 &mut staged[field.offset..field.offset + field.size],
             )?;
         }
-        layout.canonicalize_row_bytes(&mut staged);
+        layout.canonicalize_row_bytes(&mut staged)?;
         row_bytes.copy_from_slice(&staged);
         Ok(())
     }
@@ -610,6 +656,7 @@ fn compute_schema_component_layout(
     let mut seen_fields = BTreeSet::new();
     let mut fields = Vec::with_capacity(def.fields.len());
     let mut float_offsets = Vec::new();
+    let mut bool_offsets = Vec::new();
     let mut padding_ranges = Vec::new();
 
     let mut cursor = 0usize;
@@ -664,6 +711,9 @@ fn compute_schema_component_layout(
         field
             .field_type
             .push_float_offsets(aligned_offset, &mut float_offsets);
+        if field.field_type == PodFieldType::Bool {
+            bool_offsets.push(aligned_offset);
+        }
         cursor = end;
     }
 
@@ -704,6 +754,10 @@ fn compute_schema_component_layout(
             dst[4..8].copy_from_slice(&0.0_f32.to_le_bytes());
             dst[8..12].copy_from_slice(&0.0_f32.to_le_bytes());
             dst[12..16].copy_from_slice(&1.0_f32.to_le_bytes());
+        } else if field_def.field_type == PodFieldType::Entity {
+            // Canonical invalid sentinel (`EntityId::INVALID`).
+            dst[0..4].copy_from_slice(&EntityId::INVALID.index.to_le_bytes());
+            dst[4..8].copy_from_slice(&EntityId::INVALID.generation.to_le_bytes());
         }
     }
 
@@ -733,6 +787,7 @@ fn compute_schema_component_layout(
         align: max_align,
         fields,
         float_offsets,
+        bool_offsets,
         padding_ranges,
         default_bytes,
     })
@@ -913,10 +968,7 @@ fn encode_json_value_into(
         }
         PodFieldType::Entity => {
             let entity = match value {
-                serde_json::Value::Null => EntityId {
-                    index: 0,
-                    generation: 0,
-                },
+                serde_json::Value::Null => EntityId::INVALID,
                 serde_json::Value::Array(arr) if arr.len() == 2 => {
                     let index =
                         u32::try_from(json_to_u64(comp, field, &arr[0])?).map_err(|_| {
@@ -983,26 +1035,94 @@ fn build_native_layout<T: SimComponent + Default>(
     fields: Vec<FieldLayout>,
     padding_ranges: Vec<Range<usize>>,
 ) -> ComponentLayout {
+    let total_size = size_of::<T>();
+    let mut covered = vec![false; total_size];
+    let mut total_covered = 0usize;
     let mut float_offsets = Vec::new();
+    let mut bool_offsets = Vec::new();
     for field in &fields {
+        assert_eq!(
+            field.size,
+            field.field_type.size(),
+            "native component '{}' field '{}' size mismatch",
+            T::NAME,
+            field.name
+        );
+        let end = field
+            .offset
+            .checked_add(field.size)
+            .expect("native component field offset overflow");
+        assert!(
+            end <= total_size,
+            "native component '{}' field '{}' ({}..{end}) exceeds size_of::<T>() ({total_size})",
+            T::NAME,
+            field.name,
+            field.offset
+        );
+        for slot in &mut covered[field.offset..end] {
+            assert!(
+                !*slot,
+                "native component '{}' field '{}' overlaps another declared byte range",
+                T::NAME,
+                field.name
+            );
+            *slot = true;
+        }
+        total_covered += field.size;
         field
             .field_type
             .push_float_offsets(field.offset, &mut float_offsets);
+        if field.field_type == PodFieldType::Bool {
+            bool_offsets.push(field.offset);
+        }
     }
+    for range in &padding_ranges {
+        assert!(
+            range.start <= range.end && range.end <= total_size,
+            "native component '{}' padding range {:?} out of bounds 0..{total_size}",
+            T::NAME,
+            range
+        );
+        for slot in &mut covered[range.clone()] {
+            assert!(
+                !*slot,
+                "native component '{}' padding range {:?} overlaps another declared byte range",
+                T::NAME,
+                range
+            );
+            *slot = true;
+        }
+        total_covered += range.end - range.start;
+    }
+    assert_eq!(
+        total_covered,
+        total_size,
+        "native component '{}' declared fields + padding ({total_covered}) != size_of::<T>() ({total_size})",
+        T::NAME
+    );
+    assert!(
+        covered.iter().all(|&b| b),
+        "native component '{}' layout does not cover every byte 0..{total_size}",
+        T::NAME
+    );
+
     let default_val = T::default();
     let mut default_bytes = bytemuck::bytes_of(&default_val).to_vec();
     let layout = ComponentLayout {
         id: T::COMPONENT_ID,
         name: T::NAME.to_owned(),
-        size: size_of::<T>(),
+        size: total_size,
         align: align_of::<T>(),
         is_native: true,
         fields,
         float_offsets,
+        bool_offsets,
         padding_ranges,
         default_bytes: Vec::new(),
     };
-    layout.canonicalize_row_bytes(&mut default_bytes);
+    layout
+        .canonicalize_row_bytes(&mut default_bytes)
+        .expect("native default_bytes length matches size_of::<T>()");
     ComponentLayout {
         default_bytes,
         ..layout
@@ -1656,5 +1776,87 @@ mod tests {
             );
             assert_eq!(layout.default_bytes.len(), size);
         }
+    }
+
+    #[test]
+    fn entity_defaults_encode_canonical_invalid_for_omitted_and_null() {
+        let json = r#"{
+            "schema_version": 1,
+            "components": {
+                "EntityLinks": {
+                    "fields": [
+                        { "name": "omitted_target", "type": "entity" },
+                        { "name": "null_target", "type": "entity", "default": null }
+                    ]
+                }
+            }
+        }"#;
+        let schema = ComponentSchemaFile::from_json_str(json).unwrap();
+        let mut world = World::new();
+        schema.stage_into_world(&mut world).unwrap();
+        world.seal().unwrap();
+
+        let catalog = ComponentCatalog::from_sealed_world(&world, Some(&schema)).unwrap();
+        let layout = catalog.by_name("EntityLinks").unwrap();
+        let expected_invalid = [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
+        assert_eq!(&layout.default_bytes[0..8], &expected_invalid);
+        assert_eq!(&layout.default_bytes[8..16], &expected_invalid);
+
+        // Explicit JSON null override also encodes EntityId::INVALID.
+        let mut row = vec![0x11u8; layout.size];
+        let mut overrides = BTreeMap::new();
+        overrides.insert("omitted_target".to_owned(), serde_json::Value::Null);
+        overrides.insert("null_target".to_owned(), serde_json::Value::Null);
+        catalog
+            .encode_field_overrides(layout.id, &mut row, &overrides)
+            .unwrap();
+        assert_eq!(&row[0..8], &expected_invalid);
+        assert_eq!(&row[8..16], &expected_invalid);
+    }
+
+    #[test]
+    fn schema_rejects_duplicate_component_keys() {
+        let dup_json = r#"{
+            "schema_version": 1,
+            "components": {
+                "Health": { "fields": [{ "name": "hp", "type": "f32" }] },
+                "Health": { "fields": [{ "name": "hp", "type": "i32" }] }
+            }
+        }"#;
+        let err = ComponentSchemaFile::from_json_str(dup_json).unwrap_err();
+        assert!(
+            matches!(err, ScriptError::SchemaError(ref msg) if msg.contains("duplicate component definition 'Health'")),
+            "expected duplicate component error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn canonicalize_row_bytes_clamps_nonzero_bool_and_validates_length() {
+        let schema = ComponentSchemaFile::from_json_str(SAMPLE_SCHEMA_JSON).unwrap();
+        let mut world = World::new();
+        schema.stage_into_world(&mut world).unwrap();
+        world.seal().unwrap();
+
+        let catalog = ComponentCatalog::from_sealed_world(&world, Some(&schema)).unwrap();
+        let zeta = catalog.by_name("ZetaStats").unwrap();
+        assert_eq!(zeta.bool_offsets, vec![0]);
+
+        // Raw non-zero bool byte (e.g. Luau buffer.writeu8(buf, 0, 42)) clamps to 1.
+        let mut row = zeta.default_bytes.clone();
+        row[0] = 42;
+        zeta.canonicalize_row_bytes(&mut row).unwrap();
+        assert_eq!(row[0], 1);
+
+        // Zero bool byte remains 0.
+        row[0] = 0;
+        zeta.canonicalize_row_bytes(&mut row).unwrap();
+        assert_eq!(row[0], 0);
+
+        // Wrong row length returns InvalidFieldLayout error instead of panicking.
+        let mut short = vec![0u8; zeta.size - 1];
+        assert!(matches!(
+            zeta.canonicalize_row_bytes(&mut short),
+            Err(ScriptError::InvalidFieldLayout(_))
+        ));
     }
 }
