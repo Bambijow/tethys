@@ -432,15 +432,14 @@ impl World {
 
     fn get_or_create_column(&mut self, id: ComponentId) -> EcsResult<&mut ComponentColumn> {
         self.seal()?;
-        let desc = self
-            .registry
-            .get(id)
-            .ok_or(EcsError::UnregisteredComponent { id: id.0 })?
-            .clone();
         match self.columns.entry(id) {
             std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let col = ComponentColumn::from_descriptor(&desc)?;
+                let desc = self
+                    .registry
+                    .get(id)
+                    .ok_or(EcsError::UnregisteredComponent { id: id.0 })?;
+                let col = ComponentColumn::from_descriptor(desc)?;
                 Ok(entry.insert(col))
             }
         }
@@ -900,15 +899,14 @@ impl World {
         if !self.is_sealed() {
             return Err(EcsError::RegistryNotSealed);
         }
-        let desc = self
-            .registry
-            .get(id)
-            .ok_or(EcsError::UnregisteredComponent { id: id.0 })?
-            .clone();
         match self.columns.entry(id) {
             std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
             std::collections::btree_map::Entry::Vacant(entry) => {
-                let col = ComponentColumn::from_descriptor(&desc)?;
+                let desc = self
+                    .registry
+                    .get(id)
+                    .ok_or(EcsError::UnregisteredComponent { id: id.0 })?;
+                let col = ComponentColumn::from_descriptor(desc)?;
                 Ok(entry.insert(col))
             }
         }
