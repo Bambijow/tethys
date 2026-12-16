@@ -646,6 +646,18 @@ impl PhysicsBackend2D {
 
             // Validate every participating character upfront before mutating any state.
             for &entity in &scratch.entities {
+                if world.get::<Parent>(entity)?.is_some() {
+                    return Err(SimError::InvalidPhysicsConfig {
+                        reason: "character controller entities operate in world space and cannot have a Parent component",
+                    });
+                }
+                if let Some(rb) = world.get::<RigidBody>(entity)? {
+                    if !matches!(rb.kind(), Ok(RigidBodyType::KinematicPositionBased)) {
+                        return Err(SimError::InvalidPhysicsConfig {
+                            reason: "character controller requires either no RigidBody or RigidBodyType::KinematicPositionBased",
+                        });
+                    }
+                }
                 let ctrl = world.get::<CharacterController2D>(entity)?.unwrap();
                 validate_character_controller_2d(ctrl)?;
                 let tf = world.get::<Transform3D>(entity)?.unwrap();
@@ -663,17 +675,12 @@ impl PhysicsBackend2D {
                     let tf = *world.get::<Transform3D>(entity)?.unwrap();
                     let col = *world.get::<Collider>(entity)?.unwrap();
 
-                    let has_parent = has_effective_transform_parent(world, entity)?;
-                    let global = if has_parent {
-                        world
-                            .get::<GlobalTransform3D>(entity)?
-                            .copied()
-                            .unwrap_or_else(|| GlobalTransform3D::from_mat4(tf.to_mat4()))
-                    } else {
-                        GlobalTransform3D::IDENTITY
-                    };
-                    let (entity_iso, _) =
-                        compute_entity_iso_2d(&tf, has_parent, &global, frozen_backend.plane)?;
+                    let (entity_iso, _) = compute_entity_iso_2d(
+                        &tf,
+                        false,
+                        &GlobalTransform3D::IDENTITY,
+                        frozen_backend.plane,
+                    )?;
                     let start_pos = Vec2::new(
                         canonicalize_zero_f32(entity_iso.translation.vector.x),
                         canonicalize_zero_f32(entity_iso.translation.vector.y),
@@ -2489,5 +2496,73 @@ mod tests {
                 parent: root,
             }
         );
+    }
+
+    #[test]
+    fn step_characters_2d_rejects_parented_character_controller() {
+        let static_set = StaticColliderSet2D::builder().build_arc().unwrap();
+        let mut backend = PhysicsBackend2D::new(PhysicsPlane::XY, [0.0, 0.0, 0.0], static_set);
+        let mut world = make_test_world_2d(PhysicsPlane::XY);
+        let mut hierarchy = HierarchyCache::new();
+
+        let root = world.spawn();
+        world.insert(root, Transform3D::IDENTITY).unwrap();
+
+        let character = world.spawn();
+        world.insert(character, Transform3D::IDENTITY).unwrap();
+        world
+            .insert(character, RigidBody::kinematic_position())
+            .unwrap();
+        world
+            .insert(character, Collider::cuboid_2d(0.4, 0.5))
+            .unwrap();
+        world
+            .insert(character, CharacterController2D::default())
+            .unwrap();
+        world.insert(character, Parent::new(root)).unwrap();
+
+        let err = backend
+            .step(&mut world, &mut hierarchy, 1.0 / 60.0, [0.0, 0.0, 0.0])
+            .unwrap_err();
+        assert_eq!(
+            err,
+            SimError::InvalidPhysicsConfig {
+                reason: "character controller entities operate in world space and cannot have a Parent component",
+            }
+        );
+    }
+
+    #[test]
+    fn step_characters_2d_rejects_unsupported_rigid_body_types() {
+        for invalid_rb in [
+            RigidBody::dynamic(),
+            RigidBody::fixed(),
+            RigidBody::kinematic_velocity(),
+        ] {
+            let static_set = StaticColliderSet2D::builder().build_arc().unwrap();
+            let mut backend = PhysicsBackend2D::new(PhysicsPlane::XY, [0.0, 0.0, 0.0], static_set);
+            let mut world = make_test_world_2d(PhysicsPlane::XY);
+            let mut hierarchy = HierarchyCache::new();
+
+            let character = world.spawn();
+            world.insert(character, Transform3D::IDENTITY).unwrap();
+            world.insert(character, invalid_rb).unwrap();
+            world
+                .insert(character, Collider::cuboid_2d(0.4, 0.5))
+                .unwrap();
+            world
+                .insert(character, CharacterController2D::default())
+                .unwrap();
+
+            let err = backend
+                .step(&mut world, &mut hierarchy, 1.0 / 60.0, [0.0, 0.0, 0.0])
+                .unwrap_err();
+            assert_eq!(
+                err,
+                SimError::InvalidPhysicsConfig {
+                    reason: "character controller requires either no RigidBody or RigidBodyType::KinematicPositionBased",
+                }
+            );
+        }
     }
 }

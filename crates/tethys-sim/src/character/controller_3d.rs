@@ -372,26 +372,56 @@ pub fn solve_character_move_3d(
         let rem_dir = remaining * (1.0 / rem_len);
         let cur_iso = make_shape_iso(cur_pos);
 
+        let mut pass_dyn_hits: [Option<CastHit3D>; MAX_DYNAMIC_PUSH_EVENTS] =
+            [None; MAX_DYNAMIC_PUSH_EVENTS];
+        let mut pass_dyn_count = 0usize;
+
         let mut on_dyn = |dyn_hit: CastHit3D| {
-            if pushed_count < MAX_DYNAMIC_PUSH_EVENTS
+            if pass_dyn_count < MAX_DYNAMIC_PUSH_EVENTS
                 && !handle_in_slice(&pushed_dynamics[..pushed_count], dyn_hit.handle)
+                && !pass_dyn_hits[..pass_dyn_count]
+                    .iter()
+                    .flatten()
+                    .any(|h| h.handle == dyn_hit.handle)
             {
-                pushed_dynamics[pushed_count] = dyn_hit.handle;
-                pushed_count += 1;
-                let toi = if desired_len > 1.0e-6 {
-                    ((traveled_dist + dyn_hit.dist) / desired_len).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                events_out.push(CharacterCollisionEvent::canonical(
-                    entity,
-                    dyn_hit.other_entity,
-                    dyn_hit.normal.to_array(),
-                    toi,
-                    0,
-                ));
+                pass_dyn_hits[pass_dyn_count] = Some(dyn_hit);
+                pass_dyn_count += 1;
             }
         };
+
+        let emit_staged_dynamic_hits =
+            |pass_hits: &[Option<CastHit3D>],
+             blocking_toi: f32,
+             blocking_dist: f32,
+             traveled_before_hit: f32,
+             pushed_dynamics: &mut [ColliderHandle; MAX_DYNAMIC_PUSH_EVENTS],
+             pushed_count: &mut usize,
+             events_out: &mut Vec<CharacterCollisionEvent>| {
+                for dyn_hit in pass_hits.iter().flatten() {
+                    if dyn_hit.dist > blocking_dist {
+                        continue;
+                    }
+                    let dyn_toi = if desired_len > 1.0e-6 {
+                        ((traveled_before_hit + dyn_hit.dist) / desired_len).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    if dyn_toi <= blocking_toi
+                        && *pushed_count < MAX_DYNAMIC_PUSH_EVENTS
+                        && !handle_in_slice(&pushed_dynamics[..*pushed_count], dyn_hit.handle)
+                    {
+                        pushed_dynamics[*pushed_count] = dyn_hit.handle;
+                        *pushed_count += 1;
+                        events_out.push(CharacterCollisionEvent::canonical(
+                            entity,
+                            dyn_hit.other_entity,
+                            dyn_hit.normal.to_array(),
+                            dyn_toi,
+                            0,
+                        ));
+                    }
+                }
+            };
 
         let Some(hit) = cast_world_3d(
             &ctx,
@@ -403,6 +433,15 @@ pub fn solve_character_move_3d(
             candidates_scratch,
             Some(&mut on_dyn),
         ) else {
+            emit_staged_dynamic_hits(
+                &pass_dyn_hits[..pass_dyn_count],
+                1.0,
+                f32::INFINITY,
+                traveled_dist,
+                &mut pushed_dynamics,
+                &mut pushed_count,
+                events_out,
+            );
             cur_pos += remaining;
             break;
         };
@@ -459,6 +498,7 @@ pub fn solve_character_move_3d(
             }
         }
 
+        let traveled_before_hit = traveled_dist;
         // Advance cleanly up to contact (target_distance preserves contact_skin).
         let advance = rem_dir * hit.dist;
         cur_pos += advance;
@@ -489,6 +529,15 @@ pub fn solve_character_move_3d(
         } else {
             0.0
         };
+        emit_staged_dynamic_hits(
+            &pass_dyn_hits[..pass_dyn_count],
+            toi,
+            hit.dist,
+            traveled_before_hit,
+            &mut pushed_dynamics,
+            &mut pushed_count,
+            events_out,
+        );
         events_out.push(CharacterCollisionEvent::canonical(
             entity,
             hit.other_entity,
@@ -539,7 +588,7 @@ pub fn solve_character_move_3d(
         // ---------------------------------------------------------------------
         let mut next_rem = if cos_angle >= ctrl.max_slope_climb_cos {
             if remaining.y <= 0.0 {
-                if post_horiz_len_sq <= 1.0e-12 {
+                if post_horiz_len_sq <= 1.0e-12 || normal.y <= 1.0e-6 {
                     Vec3::ZERO
                 } else {
                     let post_horiz_len = post_horiz_len_sq.sqrt();
@@ -1150,6 +1199,60 @@ mod tests {
             (tf.pos[0] - 1.59).abs() < 0.02,
             "standalone 3D character must stop cleanly at wall (~1.59), got {:?}",
             tf.pos
+        );
+    }
+
+    #[test]
+    fn dynamic_body_occluded_behind_solid_wall_emits_no_push_event_3d() {
+        // Solid wall at x in [1.0..1.5], dynamic body behind it at x in [1.7..2.3].
+        let mut builder = StaticColliderSet3D::builder();
+        builder.add_cuboid(Vec3::new(1.25, 0.5, 0.0), Vec3::new(0.25, 2.0, 2.0));
+        let static_set = builder.build_arc().unwrap();
+
+        let mut backend = PhysicsBackend3D::new([0.0, 0.0, 0.0], static_set);
+        let mut world = make_world_3d();
+        let mut hierarchy = HierarchyCache::new();
+
+        let mut ctrl = CharacterController3D::default();
+        ctrl.set_desired_translation(Vec3::new(3.0, 0.0, 0.0));
+        let player = spawn_kinematic_char_3d(
+            &mut world,
+            Vec3::new(0.0, 0.5, 0.0),
+            Collider::cuboid(0.4, 0.4, 0.4),
+            ctrl,
+        );
+
+        let occluded_dyn = world.spawn();
+        world
+            .insert(
+                occluded_dyn,
+                Transform3D::from_translation(Vec3::new(2.0, 0.5, 0.0)),
+            )
+            .unwrap();
+        world.insert(occluded_dyn, RigidBody::dynamic()).unwrap();
+        world
+            .insert(occluded_dyn, Collider::cuboid(0.3, 0.3, 0.3))
+            .unwrap();
+
+        backend
+            .step(&mut world, &mut hierarchy, DT, [0.0, 0.0, 0.0])
+            .unwrap();
+
+        let events: Vec<_> = world
+            .events::<CharacterCollisionEvent>()
+            .unwrap()
+            .iter_current()
+            .copied()
+            .collect();
+        assert!(
+            !events.is_empty(),
+            "wall contact must emit a CharacterCollisionEvent"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|ev| ev.character == player && ev.other != occluded_dyn),
+            "occluded dynamic body behind solid wall must not emit a push event: {events:?}"
         );
     }
 }

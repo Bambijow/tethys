@@ -102,14 +102,17 @@ pub(crate) fn validate_character_controller_2d(ctrl: &CharacterController2D) -> 
         ctrl.desired_translation[1],
         "CharacterController2D::desired_translation.y",
     )?;
-    let _ = ensure_finite_f32(
-        ctrl.max_slope_climb_cos,
-        "CharacterController2D::max_slope_climb_cos",
-    )?;
-    let _ = ensure_finite_f32(
-        ctrl.min_slope_slide_cos,
-        "CharacterController2D::min_slope_slide_cos",
-    )?;
+    if !(ctrl.max_slope_climb_cos.is_finite()
+        && ctrl.max_slope_climb_cos > 0.0
+        && ctrl.max_slope_climb_cos <= 1.0)
+        || !(ctrl.min_slope_slide_cos.is_finite()
+            && ctrl.min_slope_slide_cos > 0.0
+            && ctrl.min_slope_slide_cos <= 1.0)
+    {
+        return Err(SimError::InvalidPhysicsConfig {
+            reason: "2D character controller slope cosines must be finite and in (0.0, 1.0]",
+        });
+    }
     let snap = ensure_finite_f32(
         ctrl.snap_to_ground_dist,
         "CharacterController2D::snap_to_ground_dist",
@@ -145,14 +148,17 @@ pub(crate) fn validate_character_controller_3d(ctrl: &CharacterController3D) -> 
         ctrl.desired_translation[2],
         "CharacterController3D::desired_translation.z",
     )?;
-    let _ = ensure_finite_f32(
-        ctrl.max_slope_climb_cos,
-        "CharacterController3D::max_slope_climb_cos",
-    )?;
-    let _ = ensure_finite_f32(
-        ctrl.min_slope_slide_cos,
-        "CharacterController3D::min_slope_slide_cos",
-    )?;
+    if !(ctrl.max_slope_climb_cos.is_finite()
+        && ctrl.max_slope_climb_cos > 0.0
+        && ctrl.max_slope_climb_cos <= 1.0)
+        || !(ctrl.min_slope_slide_cos.is_finite()
+            && ctrl.min_slope_slide_cos > 0.0
+            && ctrl.min_slope_slide_cos <= 1.0)
+    {
+        return Err(SimError::InvalidPhysicsConfig {
+            reason: "3D character controller slope cosines must be finite and in (0.0, 1.0]",
+        });
+    }
     let step_h = ensure_finite_f32(ctrl.step_height, "CharacterController3D::step_height")?;
     let step_w = ensure_finite_f32(ctrl.step_min_width, "CharacterController3D::step_min_width")?;
     let snap = ensure_finite_f32(
@@ -179,4 +185,77 @@ pub fn sort_character_collision_events(events: &mut [CharacterCollisionEvent]) {
             canonical_f32_bits(ev.normal[2]),
         )
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slope_cosine_range_validation_rejects_non_positive_gt_one_and_non_finite() {
+        for bad in [-0.5, 0.0, -0.0, 1.0001, 2.0, f32::NAN, f32::INFINITY] {
+            let c2_climb = CharacterController2D {
+                max_slope_climb_cos: bad,
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    validate_character_controller_2d(&c2_climb),
+                    Err(SimError::InvalidPhysicsConfig { .. })
+                ),
+                "2D max_slope_climb_cos={bad} must be rejected"
+            );
+
+            let c2_slide = CharacterController2D {
+                min_slope_slide_cos: bad,
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    validate_character_controller_2d(&c2_slide),
+                    Err(SimError::InvalidPhysicsConfig { .. })
+                ),
+                "2D min_slope_slide_cos={bad} must be rejected"
+            );
+
+            let c3_climb = CharacterController3D {
+                max_slope_climb_cos: bad,
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    validate_character_controller_3d(&c3_climb),
+                    Err(SimError::InvalidPhysicsConfig { .. })
+                ),
+                "3D max_slope_climb_cos={bad} must be rejected"
+            );
+
+            let c3_slide = CharacterController3D {
+                min_slope_slide_cos: bad,
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    validate_character_controller_3d(&c3_slide),
+                    Err(SimError::InvalidPhysicsConfig { .. })
+                ),
+                "3D min_slope_slide_cos={bad} must be rejected"
+            );
+        }
+
+        // Valid boundary values (small positive and exact 1.0) must be accepted.
+        let ok2 = CharacterController2D {
+            max_slope_climb_cos: 1.0,
+            min_slope_slide_cos: 1.0e-4,
+            ..Default::default()
+        };
+        assert!(validate_character_controller_2d(&ok2).is_ok());
+
+        let ok3 = CharacterController3D {
+            max_slope_climb_cos: 1.0,
+            min_slope_slide_cos: 1.0e-4,
+            ..Default::default()
+        };
+        assert!(validate_character_controller_3d(&ok3).is_ok());
+    }
 }
