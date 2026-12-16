@@ -168,64 +168,6 @@ impl EntityAllocator {
         self.dirty = false;
     }
 
-    /// Validates and restores allocator tables in-place without freeing retained capacity.
-    ///
-    /// Uses a stack-allocated `[u64; 256]` bitset (covering up to 16,384 entity slots) for
-    /// zero-allocation duplicate free-list detection, falling back to a heap bitset only above
-    /// 16,384 slots. Leaves the allocator untouched on error and clears `dirty` upon success.
-    #[allow(dead_code)]
-    pub(crate) fn restore_from_parts(
-        &mut self,
-        generations: &[u32],
-        alive: &[bool],
-        free_list: &[u32],
-    ) -> EcsResult<()> {
-        if generations.len() != alive.len() {
-            return Err(EcsError::SnapshotCorrupt {
-                reason: "entity allocator generations and alive table lengths differ",
-            });
-        }
-        let slot_count = generations.len();
-        if u32::try_from(slot_count).is_err() {
-            return Err(EcsError::SnapshotCorrupt {
-                reason: "entity allocator slot count exceeds u32::MAX",
-            });
-        }
-
-        let mut alive_count: u32 = 0;
-        for (&generation, &is_alive) in generations.iter().zip(alive.iter()) {
-            if is_alive {
-                if generation == 0 {
-                    return Err(EcsError::SnapshotCorrupt {
-                        reason: "live entity slot has zero generation",
-                    });
-                }
-                alive_count += 1;
-            }
-        }
-
-        const STACK_BITSET_WORDS: usize = 256;
-        const STACK_BITSET_BITS: usize = STACK_BITSET_WORDS * 64;
-
-        if slot_count <= STACK_BITSET_BITS {
-            let mut seen = [0u64; STACK_BITSET_WORDS];
-            Self::validate_free_list_with_bitset(generations, alive, free_list, &mut seen)?;
-        } else {
-            let mut seen = vec![0u64; slot_count.div_ceil(64)];
-            Self::validate_free_list_with_bitset(generations, alive, free_list, &mut seen)?;
-        }
-
-        self.generations.clear();
-        self.generations.extend_from_slice(generations);
-        self.alive.clear();
-        self.alive.extend_from_slice(alive);
-        self.free_list.clear();
-        self.free_list.extend(free_list.iter().copied());
-        self.alive_count = alive_count;
-        self.dirty = false;
-        Ok(())
-    }
-
     /// Restores allocator tables in-place directly from already-validated wire byte slices.
     ///
     /// Decodes `gen_bytes` (`slot_count * 4` LE `u32`), `alive_bytes` (`slot_count` `0/1` bytes),
@@ -271,43 +213,6 @@ impl EntityAllocator {
 
         self.alive_count = alive_count;
         self.dirty = false;
-    }
-
-    fn validate_free_list_with_bitset(
-        generations: &[u32],
-        alive: &[bool],
-        free_list: &[u32],
-        seen: &mut [u64],
-    ) -> EcsResult<()> {
-        let slot_count = generations.len();
-        for &slot in free_list {
-            let idx = slot as usize;
-            if idx >= slot_count {
-                return Err(EcsError::SnapshotCorrupt {
-                    reason: "entity allocator free_list index out of bounds",
-                });
-            }
-            if alive[idx] {
-                return Err(EcsError::SnapshotCorrupt {
-                    reason: "entity allocator free_list references an alive slot",
-                });
-            }
-            let generation = generations[idx];
-            if generation == 0 || generation == u32::MAX {
-                return Err(EcsError::SnapshotCorrupt {
-                    reason: "entity allocator free_list slot has invalid or retired generation",
-                });
-            }
-            let word = idx / 64;
-            let bit = 1u64 << (idx % 64);
-            if (seen[word] & bit) != 0 {
-                return Err(EcsError::SnapshotCorrupt {
-                    reason: "duplicate slot index in entity allocator free_list",
-                });
-            }
-            seen[word] |= bit;
-        }
-        Ok(())
     }
 
     #[cfg(test)]
@@ -561,7 +466,6 @@ impl StableNameTable {
     /// Replaces all name bindings from `entries`, recycling existing string and vector capacities
     /// for zero steady-state allocations, validating strict name and entity uniqueness, and
     /// clearing the dirty flag upon success.
-    #[allow(dead_code)]
     pub(crate) fn restore_from_entries<'a>(
         &mut self,
         entries: impl Iterator<Item = (&'a str, EntityId)>,
@@ -922,88 +826,6 @@ mod tests {
                 .code(),
             "ECS_SNAPSHOT_CORRUPT"
         );
-    }
-
-    #[test]
-    fn allocator_restore_from_parts_validates_invariants_and_reuses_capacity() {
-        let mut alloc = EntityAllocator::new();
-        let e0 = alloc.spawn();
-        let e1 = alloc.spawn();
-        let e2 = alloc.spawn();
-        alloc.despawn(e1).unwrap();
-        assert!(alloc.is_dirty());
-
-        let gen_cap = alloc.generations.capacity();
-        let alive_cap = alloc.alive.capacity();
-        let free_cap = alloc.free_list.capacity();
-
-        // Valid in-place restore clears dirty and retains capacities.
-        alloc
-            .restore_from_parts(&[1, 2, 1], &[true, false, true], &[1])
-            .unwrap();
-        assert!(!alloc.is_dirty());
-        assert_eq!(alloc.alive_count(), 2);
-        assert_eq!(alloc.generations.capacity(), gen_cap);
-        assert_eq!(alloc.alive.capacity(), alive_cap);
-        assert_eq!(alloc.free_list.capacity(), free_cap);
-        assert!(alloc.is_alive(e0));
-        assert!(!alloc.is_alive(e1));
-        assert!(alloc.is_alive(e2));
-
-        // Length mismatch rejected without mutating existing state.
-        assert_eq!(
-            alloc
-                .restore_from_parts(&[1, 2], &[true], &[])
-                .unwrap_err()
-                .code(),
-            "ECS_SNAPSHOT_CORRUPT"
-        );
-        // Zero generation on live slot rejected.
-        assert_eq!(
-            alloc
-                .restore_from_parts(&[0], &[true], &[])
-                .unwrap_err()
-                .code(),
-            "ECS_SNAPSHOT_CORRUPT"
-        );
-        // Out-of-bounds free_list index rejected.
-        assert_eq!(
-            alloc
-                .restore_from_parts(&[1], &[false], &[5])
-                .unwrap_err()
-                .code(),
-            "ECS_SNAPSHOT_CORRUPT"
-        );
-        // Alive slot in free_list rejected.
-        assert_eq!(
-            alloc
-                .restore_from_parts(&[1], &[true], &[0])
-                .unwrap_err()
-                .code(),
-            "ECS_SNAPSHOT_CORRUPT"
-        );
-        // Retired (u32::MAX) slot in free_list rejected.
-        assert_eq!(
-            alloc
-                .restore_from_parts(&[u32::MAX], &[false], &[0])
-                .unwrap_err()
-                .code(),
-            "ECS_SNAPSHOT_CORRUPT"
-        );
-        // Duplicate free_list index rejected.
-        assert_eq!(
-            alloc
-                .restore_from_parts(&[2, 2], &[false, false], &[0, 0])
-                .unwrap_err()
-                .code(),
-            "ECS_SNAPSHOT_CORRUPT"
-        );
-
-        // State remained untouched across all failed restores.
-        assert_eq!(alloc.slot_count(), 3);
-        assert_eq!(alloc.alive_count(), 2);
-        assert!(alloc.is_alive(e0));
-        assert!(alloc.is_alive(e2));
     }
 
     #[test]

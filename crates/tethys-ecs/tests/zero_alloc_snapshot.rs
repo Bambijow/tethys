@@ -377,7 +377,7 @@ fn mutate_steady_state(world: &mut World, entities: &[EntityId], tick: u64) {
 
 #[test]
 fn hot_path_snapshot_operations_perform_zero_heap_allocations() {
-    let _guard = TEST_SERIALIZE.lock().unwrap();
+    let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
 
     let mut world = build_sealed_world(0xA110_C001);
     let entities = populate_world(&mut world);
@@ -499,7 +499,7 @@ fn hot_path_snapshot_operations_perform_zero_heap_allocations() {
 #[cfg(not(miri))]
 #[test]
 fn restore_keyframe_above_16384_slots_performs_zero_allocations_in_steady_state() {
-    let _guard = TEST_SERIALIZE.lock().unwrap();
+    let _guard = TEST_SERIALIZE.lock().unwrap_or_else(|e| e.into_inner());
 
     const LARGE_SLOTS: usize = 17_000;
 

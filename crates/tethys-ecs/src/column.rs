@@ -431,20 +431,17 @@ impl ComponentColumn {
     }
 
     /// Writes a full 4 KiB component data page directly without marking dirty.
-    #[allow(dead_code)]
     pub(crate) fn write_data_page_bytes(&mut self, page_idx: usize, src: &[u8; PAGE_SIZE]) {
         self.dense_data.write_page_bytes(page_idx, src);
     }
 
     /// Writes a full 4 KiB dense entity page directly without marking dirty.
-    #[allow(dead_code)]
     pub(crate) fn write_entity_page_bytes(&mut self, page_idx: usize, src: &[u8; PAGE_SIZE]) {
         self.dense_entities.write_page_bytes(page_idx, src);
     }
 
     /// Restores sparse page `page_idx` in-place, reusing any existing `Box<[u32; 1024]>` without
     /// marking dirty.
-    #[allow(dead_code)]
     pub(crate) fn restore_sparse_page(&mut self, page_idx: usize, slots: &[u32; SPARSE_PAGE_LEN]) {
         if page_idx >= self.sparse_pages.len() {
             self.sparse_pages.resize_with(page_idx + 1, || None);
@@ -456,7 +453,6 @@ impl ComponentColumn {
 
     /// Resets an allocated sparse page to all [`SPARSE_EMPTY`] without dropping its `Box` or
     /// marking dirty.
-    #[allow(dead_code)]
     pub(crate) fn clear_sparse_page_retaining_capacity(&mut self, page_idx: usize) {
         if let Some(Some(page)) = self.sparse_pages.get_mut(page_idx) {
             page.fill(SPARSE_EMPTY);
@@ -466,7 +462,6 @@ impl ComponentColumn {
     /// Finalizes column length after snapshot/delta page restoration, zeroing partial-page tail
     /// slack and vacated full dense pages, clearing allocated sparse pages at
     /// `active_sparse_pages..`, and clearing all dirty bits without freeing capacity.
-    #[allow(dead_code)]
     pub(crate) fn set_len_after_restore(&mut self, new_len: usize, active_sparse_pages: usize) {
         self.dense_entities.restore_len_and_zero_trailing(new_len);
         self.dense_data.restore_len_and_zero_trailing(new_len);
@@ -484,7 +479,6 @@ impl ComponentColumn {
     /// Resets this column to `len == 0` while retaining all allocated dense and sparse page
     /// capacity, zeroing live dense pages, filling allocated sparse pages with [`SPARSE_EMPTY`],
     /// and clearing dirty bits.
-    #[allow(dead_code)]
     pub(crate) fn reset_empty_retaining_capacity(&mut self) {
         self.dense_entities.clear_retaining_capacity();
         self.dense_data.clear_retaining_capacity();

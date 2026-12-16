@@ -1149,7 +1149,6 @@ impl EventStore {
     }
 
     /// Restores event queue `id` from `bytes` without leaving `dirty = true` upon success.
-    #[allow(dead_code)]
     pub(crate) fn restore_event_queue_clean(&mut self, id: EventId, bytes: &[u8]) -> EcsResult<()> {
         let entry = self
             .entries

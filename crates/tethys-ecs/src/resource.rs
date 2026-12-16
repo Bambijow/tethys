@@ -796,7 +796,6 @@ impl ResourceStore {
     }
 
     /// Restores resource `id` from `bytes` without leaving `dirty = true` upon success.
-    #[allow(dead_code)]
     pub(crate) fn restore_resource_clean(&mut self, id: ResourceId, bytes: &[u8]) -> EcsResult<()> {
         self.restore_resource_inner(id, bytes, false)
     }

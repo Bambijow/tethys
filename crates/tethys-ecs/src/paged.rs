@@ -445,7 +445,6 @@ impl PagedByteBuffer {
 
     /// Writes a full 4 KiB page directly into `page_idx` without marking dirty, allocating
     /// zeroed pages only if `page_idx >= self.pages.len()`.
-    #[allow(dead_code)]
     pub(crate) fn write_page_bytes(&mut self, page_idx: usize, src: &[u8; PAGE_SIZE]) {
         while self.pages.len() <= page_idx {
             self.pages.push(Self::alloc_zeroed_page());
@@ -462,7 +461,6 @@ impl PagedByteBuffer {
     /// Updates `self.len` after snapshot/delta page writes and zeroes all trailing inactive bytes
     /// on the last partial live page as well as any previously live pages beyond `new_live_pages`,
     /// without freeing allocated pages or marking dirty.
-    #[allow(dead_code)]
     pub(crate) fn restore_len_and_zero_trailing(&mut self, new_len: usize) {
         let old_live = self.live_pages();
         self.len = new_len;
@@ -511,7 +509,6 @@ impl PagedByteBuffer {
 
     /// Zeroes all currently live pages, resets `len` to `0`, and clears dirty bits without
     /// freeing allocated pages.
-    #[allow(dead_code)]
     pub(crate) fn clear_retaining_capacity(&mut self) {
         if self.stride > 0 {
             let live = self.live_pages().min(self.pages.len());
@@ -552,14 +549,12 @@ impl PagedByteBuffer {
     }
 
     /// Exposes the raw page pointer slice for internal query iteration.
-    #[allow(dead_code)]
     pub(crate) fn page_ptrs(&self) -> &[NonNull<Page4K>] {
         &self.pages
     }
 
     /// Splits mutable access into `(page_ptrs, dirty_pages, stride, slots_per_page)` for
     /// zero-allocation, Miri-clean internal query iteration.
-    #[allow(dead_code)]
     pub(crate) fn split_query_mut(
         &mut self,
     ) -> (&[NonNull<Page4K>], &mut DirtyPageSet, usize, usize) {
@@ -720,27 +715,18 @@ impl<T: Copy + bytemuck::Pod + bytemuck::Zeroable + 'static> PagedBuffer<T> {
     }
 
     /// Writes a full 4 KiB page directly into `page_idx` without marking dirty.
-    #[allow(dead_code)]
     pub(crate) fn write_page_bytes(&mut self, page_idx: usize, src: &[u8; PAGE_SIZE]) {
         self.inner.write_page_bytes(page_idx, src);
     }
 
     /// Updates `len` after restore and zeroes partial-page tail slack and vacated full pages.
-    #[allow(dead_code)]
     pub(crate) fn restore_len_and_zero_trailing(&mut self, new_len: usize) {
         self.inner.restore_len_and_zero_trailing(new_len);
     }
 
     /// Zeroes live pages, resets `len` to `0`, and clears dirty bits while retaining capacity.
-    #[allow(dead_code)]
     pub(crate) fn clear_retaining_capacity(&mut self) {
         self.inner.clear_retaining_capacity();
-    }
-
-    /// Streams exact active element bytes into `sink`.
-    #[allow(dead_code)]
-    pub(crate) fn hash_active_bytes(&self, sink: &mut dyn ByteSink) -> EcsResult<()> {
-        self.inner.hash_active_bytes(sink)
     }
 
     /// Iterates over all live elements in deterministic ascending index order.
