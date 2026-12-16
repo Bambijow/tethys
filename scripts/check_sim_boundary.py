@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify the Simulation Plane vs Presentation Plane dependency boundary.
 
-Inspects `cargo metadata --format-version 1 --all-features` (or a supplied
+Inspects `cargo metadata --format-version 1 --all-features --locked` (or a supplied
 metadata JSON file) and ensures no Simulation Plane crate transitively depends
 on any internal presentation-plane crate or external GPU/windowing/audio/UI
 crate via `normal` or `build` dependency edges. `dev`-only edges are ignored.
@@ -91,7 +91,7 @@ def is_active_dep_edge(dep: dict[str, Any]) -> bool:
 
 
 def load_cargo_metadata(manifest_path: str | None) -> dict[str, Any]:
-    cmd = ["cargo", "metadata", "--format-version", "1", "--all-features"]
+    cmd = ["cargo", "metadata", "--format-version", "1", "--all-features", "--locked"]
     if manifest_path:
         cmd.extend(["--manifest-path", manifest_path])
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
