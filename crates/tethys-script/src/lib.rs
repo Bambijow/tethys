@@ -12,18 +12,40 @@
 //! - Fast, pure-Rust `--!strict` Luau static validation, hardened stateless purity analysis, and
 //!   optional `luau-analyze` integration ([`validate_script`], [`ValidatorConfig`],
 //!   [`LuauAnalyzeMode`], [`ValidatedScript`], [`generate_tethys_definitions`]).
+//! - Hardened sandboxed Luau VM with uncatchable `pcall`/`xpcall` fuel metering ([`ScriptVm`],
+//!   [`ScriptVmConfig`], [`FuelState`], [`DEFAULT_FUEL_BUDGET`],
+//!   [`DEFAULT_FUEL_COST_PER_INTERRUPT`], [`freeze_table_recursive`]).
+//! - Zero-GC cached Luau `buffer` batch query and collision views ([`BatchBufferCache`],
+//!   [`StagedBatchWrite`], [`StagedCommitQueue`], [`ENTITY_BATCH_STRIDE`],
+//!   [`COLLISION_EVENT_STRIDE`]).
+//! - Deferred [`CommandBuffer`] and [`PrefabSpawner`] / [`DefaultPrefabSpawner`] execution
+//!   ([`ScriptCommand`], [`ComponentOverrideMap`]).
+//! - Transactional [`ScriptRuntime`], atomic `<= 5 ms` bytecode hot-reload, and
+//!   [`tethys_sim::SimWorld`] / [`ScriptPhaseSystem`] integration ([`ScriptPhase`]).
 
 #![deny(missing_docs)]
 
+pub mod batch;
+pub mod command_buffer;
 pub mod error;
 pub mod events;
+pub mod runtime;
 pub mod schema;
 pub mod validator;
+pub mod vm;
 
+pub use batch::{
+    BatchBufferCache, COLLISION_EVENT_STRIDE, ENTITY_BATCH_STRIDE, StagedBatchWrite,
+    StagedCommitQueue,
+};
+pub use command_buffer::{
+    CommandBuffer, ComponentOverrideMap, DefaultPrefabSpawner, PrefabSpawner, ScriptCommand,
+};
 pub use error::{
     DiagnosticSeverity, ScriptDiagnostic, ScriptError, ScriptFuelExhausted, ScriptResult,
 };
 pub use events::{AUDIO_CMD_EVENT_ID, AudioCmd, GuardBuffer, GuardEval, register_script_events};
+pub use runtime::{ScriptPhase, ScriptPhaseSystem, ScriptRuntime};
 pub use schema::{
     CANONICAL_F32_NAN_BITS, CANONICAL_F64_NAN_BITS, COMPONENT_SCHEMA_VERSION, ComponentCatalog,
     ComponentLayout, ComponentSchemaDef, ComponentSchemaFile, FieldLayout, FieldSchemaDef,
@@ -31,6 +53,10 @@ pub use schema::{
 };
 pub use validator::{
     LuauAnalyzeMode, ValidatedScript, ValidatorConfig, generate_tethys_definitions, validate_script,
+};
+pub use vm::{
+    DEFAULT_FUEL_BUDGET, DEFAULT_FUEL_COST_PER_INTERRUPT, FuelState, ScriptVm, ScriptVmConfig,
+    freeze_table_recursive,
 };
 
 #[cfg(test)]
