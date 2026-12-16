@@ -1,21 +1,59 @@
 //! Top-level deterministic 9-phase [`SimWorld`] simulation facade, checkpoint/rollback engine,
 //! and combined ECS + Physics canonical state digest.
 
+use std::sync::Arc;
+
 use tethys_core::{StateHash, StateHasher};
 use tethys_ecs::{EntityId, World, WorldKeyframe};
 
-use crate::components::{SimClock, WorldProfileConfig, register_sim_defaults};
+use crate::components::{SimClock, UiInputTraceEvent, WorldProfileConfig, register_sim_defaults};
 use crate::error::{SimError, SimResult};
 use crate::hierarchy::HierarchyCache;
 use crate::physics::{
     PhysicsBackend2D, PhysicsBackend3D, PhysicsSnapshotPool, PhysicsWorld, StaticColliders,
 };
 use crate::schedule::{FixedMainSchedule, SimPhase};
+use crate::ui::{
+    DEFAULT_UI_VIEWPORT_HEIGHT, DEFAULT_UI_VIEWPORT_WIDTH, DeterministicMonospaceMetrics,
+    GameplayInputFrame, InputActionMap, InputTrace, TextMetricsProvider, TickInputFrame,
+    UiDocument, UiInputRouter, UiInteractionEvent, UiRect, UiRouterSnapshot, UiTree,
+    UiTreeSnapshot,
+};
 
 #[derive(Copy, Clone, Debug)]
 enum SeedKind {
     U64(u64),
     Bytes([u8; 32]),
+}
+
+#[derive(Debug)]
+enum UiBuilderSource {
+    Document(Box<UiDocument>),
+    Json(String),
+}
+
+#[derive(Clone, Debug)]
+struct UiCheckpointSlot {
+    tick: u64,
+    tree: UiTreeSnapshot,
+    router: UiRouterSnapshot,
+    action_map: InputActionMap,
+    staged_input: Option<TickInputFrame>,
+}
+
+fn clone_option_tick_input_frame(dst: &mut Option<TickInputFrame>, src: &Option<TickInputFrame>) {
+    match (dst, src) {
+        (Some(d), Some(s)) => {
+            d.tick = s.tick;
+            d.events.clone_from(&s.events);
+        }
+        (dst_slot, Some(s)) => {
+            *dst_slot = Some(s.clone());
+        }
+        (dst_slot, None) => {
+            *dst_slot = None;
+        }
+    }
 }
 
 /// Ergonomic builder for configuring and constructing a [`SimWorld`] (sealed or unsealed).
@@ -27,6 +65,10 @@ pub struct SimWorldBuilder {
     schedule: FixedMainSchedule,
     static_colliders: StaticColliders,
     checkpoint_slots: usize,
+    ui_source: Option<UiBuilderSource>,
+    ui_viewport: Option<[f32; 2]>,
+    ui_text_metrics: Option<Arc<dyn TextMetricsProvider>>,
+    input_action_map: InputActionMap,
 }
 
 impl Default for SimWorldBuilder {
@@ -37,7 +79,8 @@ impl Default for SimWorldBuilder {
 
 impl SimWorldBuilder {
     /// Creates a [`SimWorldBuilder`] with seed `0`, 60 Hz [`SimClock`], [`WorldProfileConfig::full_3d`],
-    /// an empty schedule, empty static colliders, and `8` checkpoint slots.
+    /// an empty schedule, empty static colliders, `8` checkpoint slots, an empty [`UiTree`], and
+    /// default [`InputActionMap`] bindings.
     pub fn new() -> Self {
         Self {
             seed: SeedKind::U64(0),
@@ -46,6 +89,10 @@ impl SimWorldBuilder {
             schedule: FixedMainSchedule::empty(),
             static_colliders: StaticColliders::None,
             checkpoint_slots: 8,
+            ui_source: None,
+            ui_viewport: None,
+            ui_text_metrics: None,
+            input_action_map: InputActionMap::default(),
         }
     }
 
@@ -91,10 +138,48 @@ impl SimWorldBuilder {
         self
     }
 
+    /// Attaches a declarative [`UiDocument`] that is validated and eagerly resolved at Tick 0
+    /// during [`Self::build`] or [`Self::build_unsealed`].
+    pub fn ui_document(mut self, doc: UiDocument) -> Self {
+        self.ui_source = Some(UiBuilderSource::Document(Box::new(doc)));
+        self
+    }
+
+    /// Attaches a declarative `ui/*.ui.json` payload that is parsed, validated, and eagerly
+    /// resolved at Tick 0 during [`Self::build`] or [`Self::build_unsealed`].
+    pub fn ui_json(mut self, json: impl Into<String>) -> Self {
+        self.ui_source = Some(UiBuilderSource::Json(json.into()));
+        self
+    }
+
+    /// Configures the initial logical UI viewport dimensions `[width, height]` applied before
+    /// eager Tick-0 layout resolution.
+    pub fn ui_viewport(mut self, width: f32, height: f32) -> Self {
+        self.ui_viewport = Some([width, height]);
+        self
+    }
+
+    /// Configures a custom pluggable [`TextMetricsProvider`] applied before eager Tick-0 layout
+    /// resolution.
+    pub fn ui_text_metrics(mut self, metrics: Arc<dyn TextMetricsProvider>) -> Self {
+        self.ui_text_metrics = Some(metrics);
+        self
+    }
+
+    /// Replaces the deterministic [`InputActionMap`] used for Phase 1 input routing.
+    pub fn input_action_map(mut self, map: InputActionMap) -> Self {
+        self.input_action_map = map;
+        self
+    }
+
     /// Builds an unsealed [`SimWorld`] so gameplay components, resources, or events can be
     /// registered on [`SimWorld::world_mut`] prior to calling [`SimWorld::seal`] or [`SimWorld::step`].
+    ///
+    /// If a UI document or JSON payload was configured, validates the document, eagerly resolves
+    /// Tick-0 baseline layout (`resolve_if_dirty`), and reconciles the initial [`UiInputRouter`]
+    /// state before returning.
     pub fn build_unsealed(self) -> SimResult<SimWorld> {
-        match self.seed {
+        let mut sim = match self.seed {
             SeedKind::U64(seed) => SimWorld::with_seed_unsealed(
                 seed,
                 self.clock,
@@ -102,7 +187,7 @@ impl SimWorldBuilder {
                 self.schedule,
                 self.static_colliders,
                 self.checkpoint_slots,
-            ),
+            )?,
             SeedKind::Bytes(seed) => SimWorld::with_seed_bytes_unsealed(
                 seed,
                 self.clock,
@@ -110,8 +195,37 @@ impl SimWorldBuilder {
                 self.schedule,
                 self.static_colliders,
                 self.checkpoint_slots,
-            ),
+            )?,
+        };
+
+        sim.input_action_map = self.input_action_map;
+
+        if let Some(source) = self.ui_source {
+            let doc = match source {
+                UiBuilderSource::Document(doc) => *doc,
+                UiBuilderSource::Json(json) => UiDocument::from_json_str(&json)?,
+            };
+            let viewport = self
+                .ui_viewport
+                .unwrap_or([DEFAULT_UI_VIEWPORT_WIDTH, DEFAULT_UI_VIEWPORT_HEIGHT]);
+            let metrics = self
+                .ui_text_metrics
+                .unwrap_or_else(|| Arc::new(DeterministicMonospaceMetrics::default()));
+            let mut ui_tree = UiTree::from_document_with_metrics(&doc, viewport, metrics)?;
+            let _ = ui_tree.resolve_if_dirty()?;
+            sim.ui_tree = ui_tree;
+            sim.ui_router.reconcile_with_tree(&sim.ui_tree);
+        } else {
+            if let Some([width, height]) = self.ui_viewport {
+                sim.ui_tree.set_viewport(width, height)?;
+                let _ = sim.ui_tree.resolve_if_dirty()?;
+            }
+            if let Some(metrics) = self.ui_text_metrics {
+                sim.ui_tree.set_text_metrics_provider(metrics);
+            }
         }
+
+        Ok(sim)
     }
 
     /// Builds and seals a [`SimWorld`].
@@ -124,7 +238,8 @@ impl SimWorldBuilder {
 
 /// Deterministic, single-threaded (`Send + !Sync`) simulation world facade combining
 /// `tethys_ecs::World`, the 9-phase [`FixedMainSchedule`], topological [`HierarchyCache`],
-/// dual 2D/3D Rapier [`PhysicsWorld`], and pre-allocated rollback checkpoint slots.
+/// dual 2D/3D Rapier [`PhysicsWorld`], headless [`UiTree`] + [`UiInputRouter`], and
+/// pre-allocated rollback checkpoint slots.
 pub struct SimWorld {
     world: World,
     schedule: FixedMainSchedule,
@@ -132,6 +247,11 @@ pub struct SimWorld {
     physics: PhysicsWorld,
     physics_pool: PhysicsSnapshotPool,
     ecs_keyframes: Vec<Option<WorldKeyframe>>,
+    ui_tree: UiTree,
+    ui_router: UiInputRouter,
+    input_action_map: InputActionMap,
+    staged_input: Option<TickInputFrame>,
+    ui_snapshots: Vec<Option<UiCheckpointSlot>>,
 }
 
 impl core::fmt::Debug for SimWorld {
@@ -140,6 +260,9 @@ impl core::fmt::Debug for SimWorld {
             .field("world", &self.world)
             .field("schedule", &self.schedule)
             .field("physics", &self.physics)
+            .field("ui_tree", &self.ui_tree)
+            .field("ui_router", &self.ui_router)
+            .field("has_staged_input", &self.staged_input.is_some())
             .field("checkpoint_capacity", &self.ecs_keyframes.len())
             .finish()
     }
@@ -283,6 +406,8 @@ impl SimWorld {
             PhysicsWorld::from_profile_with_pool(profile, static_colliders, checkpoint_slots)?;
         let mut ecs_keyframes = Vec::with_capacity(checkpoint_slots);
         ecs_keyframes.resize_with(checkpoint_slots, || None);
+        let mut ui_snapshots = Vec::with_capacity(checkpoint_slots);
+        ui_snapshots.resize_with(checkpoint_slots, || None);
 
         Ok(Self {
             world,
@@ -291,6 +416,11 @@ impl SimWorld {
             physics,
             physics_pool,
             ecs_keyframes,
+            ui_tree: UiTree::new_empty(),
+            ui_router: UiInputRouter::new(),
+            input_action_map: InputActionMap::default(),
+            staged_input: None,
+            ui_snapshots,
         })
     }
 
@@ -429,11 +559,138 @@ impl SimWorld {
         self.ecs_keyframes.len()
     }
 
+    /// Replaces the active headless [`UiTree`] from `doc` while preserving the currently
+    /// configured logical viewport and [`TextMetricsProvider`], clears stale
+    /// [`crate::ui::UiNodeIndex`] handles on [`UiInputRouter`] while preserving held gameplay
+    /// input tracking, eagerly resolves the baseline layout, and reconciles router state
+    /// immediately (disarming held gameplay inputs if the new document contains an active modal).
+    ///
+    /// On validation or layout failure, leaves the existing UI tree and router untouched.
+    pub fn load_ui_document(&mut self, doc: &UiDocument) -> SimResult<()> {
+        let viewport = self.ui_tree.viewport();
+        let metrics = Arc::clone(self.ui_tree.metrics());
+        let mut next_tree = UiTree::from_document_with_metrics(doc, viewport, metrics)?;
+        let _ = next_tree.resolve_if_dirty()?;
+        self.ui_tree = next_tree;
+        self.ui_router.reset_node_handles();
+        self.ui_router.reconcile_with_tree(&self.ui_tree);
+        Ok(())
+    }
+
+    /// Parses a `ui/*.ui.json` payload and loads it via [`Self::load_ui_document`].
+    pub fn load_ui_json(&mut self, json: &str) -> SimResult<()> {
+        let doc = UiDocument::from_json_str(json)?;
+        self.load_ui_document(&doc)
+    }
+
+    /// Updates the logical UI viewport `[width, height]` on [`Self::ui_tree`].
+    ///
+    /// Marks the tree dirty on change without eagerly running Taffy so callers and incremental
+    /// layout tests can observe resolution during Phase 1 (`InputIngest` lazy guard) or Phase 7
+    /// (`UiLayoutResolve`). Use [`SimWorldBuilder::ui_viewport`] to apply an initial viewport
+    /// before eager Tick-0 baseline resolution.
+    pub fn set_ui_viewport(&mut self, width: f32, height: f32) -> SimResult<()> {
+        self.ui_tree.set_viewport(width, height)
+    }
+
+    /// Stages a deterministic [`TickInputFrame`] for routing during Phase 1 (`InputIngest`) of
+    /// the next simulation tick.
+    ///
+    /// Callers should set `frame.tick` to match [`Self::tick`] so recorded traces and
+    /// [`GameplayInputFrame::tick`] align with the simulation clock.
+    ///
+    /// Canonicalizes `-0.0` float coordinates to `+0.0` immediately so pre-step
+    /// [`Self::state_hash`] and [`Self::capture_checkpoint`] observe canonical payloads.
+    pub fn stage_input_frame(&mut self, mut frame: TickInputFrame) {
+        frame.canonicalize();
+        self.staged_input = Some(frame);
+    }
+
+    /// Returns a shared reference to the headless [`UiTree`].
+    #[inline]
+    pub fn ui_tree(&self) -> &UiTree {
+        &self.ui_tree
+    }
+
+    /// Returns a mutable reference to the headless [`UiTree`].
+    #[inline]
+    pub fn ui_tree_mut(&mut self) -> &mut UiTree {
+        &mut self.ui_tree
+    }
+
+    /// Returns a shared reference to the deterministic [`UiInputRouter`].
+    #[inline]
+    pub fn ui_router(&self) -> &UiInputRouter {
+        &self.ui_router
+    }
+
+    /// Returns a mutable reference to the deterministic [`UiInputRouter`].
+    #[inline]
+    pub fn ui_router_mut(&mut self) -> &mut UiInputRouter {
+        &mut self.ui_router
+    }
+
+    /// Returns a shared reference to the deterministic [`InputActionMap`].
+    #[inline]
+    pub fn input_action_map(&self) -> &InputActionMap {
+        &self.input_action_map
+    }
+
+    /// Returns a mutable reference to the deterministic [`InputActionMap`].
+    #[inline]
+    pub fn input_action_map_mut(&mut self) -> &mut InputActionMap {
+        &mut self.input_action_map
+    }
+
+    /// Returns the resolved bounding [`UiRect`] for `node_id`, if present in [`Self::ui_tree`].
+    #[inline]
+    pub fn ui_rect(&self, node_id: &str) -> Option<UiRect> {
+        self.ui_tree.rect_by_id(node_id)
+    }
+
+    /// Returns the causal [`InputTrace`] entries recorded during the most recent Phase 1 routing pass.
+    #[inline]
+    pub fn ui_traces(&self) -> &[InputTrace] {
+        self.ui_router.last_traces()
+    }
+
+    /// Returns the semantic [`UiInteractionEvent`]s emitted during the most recent tick
+    /// (including post-layout Phase 7 reconciliation transitions).
+    #[inline]
+    pub fn ui_events(&self) -> &[UiInteractionEvent] {
+        self.ui_router.last_ui_events()
+    }
+
+    /// Returns the filtered [`GameplayInputFrame`] produced for downstream gameplay systems.
+    #[inline]
+    pub fn gameplay_inputs(&self) -> &GameplayInputFrame {
+        self.ui_router.last_gameplay_inputs()
+    }
+
+    #[inline]
+    fn can_skip_ui_ingest(&self) -> bool {
+        self.ui_tree.is_empty()
+            && !self.ui_tree.is_dirty()
+            && self.staged_input.is_none()
+            && self.ui_router.last_traces().is_empty()
+            && self.ui_router.last_ui_events().is_empty()
+            && self.ui_router.last_gameplay_inputs().is_empty()
+            && self.ui_router.held_keys().is_empty()
+            && self.ui_router.held_gamepad_buttons().is_empty()
+            && self.ui_router.held_pointer_buttons().is_empty()
+            && self.ui_router.held_actions().is_empty()
+            && self.ui_router.focused_node().is_none()
+            && self.ui_router.hovered_node().is_none()
+            && self.ui_router.pressed_pointer_target().is_none()
+    }
+
     /// Executes one full 9-phase fixed-timestep simulation tick (RFC-002 §1) and returns the
     /// incremented [`SimClock`] tick counter.
     ///
     /// Canonical phase order:
-    /// 1. [`SimPhase::InputIngest`]: `world.swap_event_buffers()`, then `InputIngest` systems.
+    /// 1. [`SimPhase::InputIngest`]: `world.swap_event_buffers()`, lazy UI resolve + deterministic
+    ///    [`UiInputRouter::route_frame`] + POD [`UiInputTraceEvent`] emission (zero-cost fast path
+    ///    when no UI tree, staged input, or router state is active), then `InputIngest` systems.
     /// 2. [`SimPhase::ScriptPrePhysics`]: pre-physics gameplay systems.
     /// 3. [`SimPhase::AnimationTick`]: deterministic animation systems.
     /// 4. [`SimPhase::NavigationStep`]: deterministic pathfinding/steering systems.
@@ -442,51 +699,144 @@ impl SimWorld {
     ///    update, character-controller seam, `PhysicsPipeline::step`, active-island writeback, and
     ///    sorted `CollisionEvent` emission).
     /// 6. [`SimPhase::ScriptPostPhysics`]: post-physics gameplay systems.
-    /// 7. [`SimPhase::UiLayoutResolve`]: headless UI layout systems.
+    /// 7. [`SimPhase::UiLayoutResolve`]: headless UI layout systems, followed by incremental
+    ///    `ui_tree.resolve_if_dirty()` and `ui_router.reconcile_with_tree(&ui_tree)`.
     /// 8. [`SimPhase::TransformPropagate`]: `hierarchy.propagate`, then `TransformPropagate` systems.
     /// 9. [`SimPhase::SnapshotAndEmit`]: `SnapshotAndEmit` systems, followed by explicit
     ///    `SimClock` tick increment.
     pub fn step(&mut self) -> SimResult<u64> {
+        self.step_with_phase_hook(|_, _, _, _| Ok(()))
+    }
+
+    /// Executes one full 9-phase fixed-timestep simulation tick while invoking `on_phase` once per
+    /// [`SimPhase`] with mutable access to the ECS [`World`], [`UiTree`], and [`UiInputRouter`].
+    ///
+    /// Enables host harnesses, deterministic tests, and future scripting runtimes to inspect or
+    /// mutate UI state mid-tick (for example, hiding or showing a modal in `ScriptPostPhysics` or
+    /// `UiLayoutResolve`) before Phase 7 post-layout resolution and reconciliation execute.
+    pub fn step_with_phase_hook<F>(&mut self, mut on_phase: F) -> SimResult<u64>
+    where
+        F: FnMut(SimPhase, &mut World, &mut UiTree, &mut UiInputRouter) -> SimResult<()>,
+    {
         self.world.seal()?;
 
         // Phase 1: InputIngest (tick-barrier double-buffered event swap first).
         self.world.swap_event_buffers()?;
+        if !self.can_skip_ui_ingest() {
+            let tick = self.world.resource::<SimClock>()?.tick();
+            if self.ui_tree.is_dirty() {
+                let _ = self.ui_tree.resolve_if_dirty()?;
+            }
+            let frame = self
+                .staged_input
+                .take()
+                .unwrap_or_else(|| TickInputFrame::new(tick));
+            self.ui_router
+                .route_frame(&mut self.ui_tree, &self.input_action_map, &frame)?;
+            for trace in self.ui_router.last_traces() {
+                self.world
+                    .send_event(UiInputTraceEvent::from_trace(trace))?;
+            }
+        }
+        on_phase(
+            SimPhase::InputIngest,
+            &mut self.world,
+            &mut self.ui_tree,
+            &mut self.ui_router,
+        )?;
         self.schedule
             .run_phase(SimPhase::InputIngest, &mut self.world)?;
 
         // Phase 2: ScriptPrePhysics.
         self.schedule
             .run_phase(SimPhase::ScriptPrePhysics, &mut self.world)?;
+        on_phase(
+            SimPhase::ScriptPrePhysics,
+            &mut self.world,
+            &mut self.ui_tree,
+            &mut self.ui_router,
+        )?;
 
         // Phase 3: AnimationTick.
         self.schedule
             .run_phase(SimPhase::AnimationTick, &mut self.world)?;
+        on_phase(
+            SimPhase::AnimationTick,
+            &mut self.world,
+            &mut self.ui_tree,
+            &mut self.ui_router,
+        )?;
 
         // Phase 4: NavigationStep.
         self.schedule
             .run_phase(SimPhase::NavigationStep, &mut self.world)?;
+        on_phase(
+            SimPhase::NavigationStep,
+            &mut self.world,
+            &mut self.ui_tree,
+            &mut self.ui_router,
+        )?;
 
         // Phase 5: PhysicsStep.
         self.schedule
             .run_phase(SimPhase::PhysicsStep, &mut self.world)?;
         self.physics.step(&mut self.world, &mut self.hierarchy)?;
+        on_phase(
+            SimPhase::PhysicsStep,
+            &mut self.world,
+            &mut self.ui_tree,
+            &mut self.ui_router,
+        )?;
 
         // Phase 6: ScriptPostPhysics.
         self.schedule
             .run_phase(SimPhase::ScriptPostPhysics, &mut self.world)?;
+        on_phase(
+            SimPhase::ScriptPostPhysics,
+            &mut self.world,
+            &mut self.ui_tree,
+            &mut self.ui_router,
+        )?;
 
-        // Phase 7: UiLayoutResolve.
+        // Phase 7: UiLayoutResolve + post-layout router reconciliation.
         self.schedule
             .run_phase(SimPhase::UiLayoutResolve, &mut self.world)?;
+        on_phase(
+            SimPhase::UiLayoutResolve,
+            &mut self.world,
+            &mut self.ui_tree,
+            &mut self.ui_router,
+        )?;
+        if !self.ui_tree.is_empty()
+            || self.ui_tree.is_dirty()
+            || self.ui_router.focused_node().is_some()
+            || self.ui_router.hovered_node().is_some()
+            || self.ui_router.pressed_pointer_target().is_some()
+        {
+            let _ = self.ui_tree.resolve_if_dirty()?;
+            self.ui_router.reconcile_with_tree(&self.ui_tree);
+        }
 
         // Phase 8: TransformPropagate.
         self.hierarchy.propagate(&mut self.world)?;
         self.schedule
             .run_phase(SimPhase::TransformPropagate, &mut self.world)?;
+        on_phase(
+            SimPhase::TransformPropagate,
+            &mut self.world,
+            &mut self.ui_tree,
+            &mut self.ui_router,
+        )?;
 
         // Phase 9: SnapshotAndEmit + explicit SimClock tick advance.
         self.schedule
             .run_phase(SimPhase::SnapshotAndEmit, &mut self.world)?;
+        on_phase(
+            SimPhase::SnapshotAndEmit,
+            &mut self.world,
+            &mut self.ui_tree,
+            &mut self.ui_router,
+        )?;
         let new_tick = {
             let clock = self.world.resource_mut::<SimClock>()?;
             clock.advance_in_place()?;
@@ -505,9 +855,10 @@ impl SimWorld {
         Ok(latest)
     }
 
-    /// Captures a full ECS + Physics rollback checkpoint into pre-allocated `slot` in-place
-    /// (`World::capture_keyframe_into` + `PhysicsSnapshotPool::capture_slot` via `.clone_from`),
-    /// returning the captured [`SimClock`] tick.
+    /// Captures a full ECS + Physics + UI rollback checkpoint into pre-allocated `slot` in-place
+    /// (`World::capture_keyframe_into`, `PhysicsSnapshotPool::capture_slot`,
+    /// `UiTree::capture_snapshot_into`, and `UiInputRouter::capture_snapshot_into`), returning the
+    /// captured [`SimClock`] tick.
     pub fn capture_checkpoint(&mut self, slot: usize) -> SimResult<u64> {
         let capacity = self.ecs_keyframes.len();
         if slot >= capacity {
@@ -526,11 +877,33 @@ impl SimWorld {
         }
 
         self.physics_pool.capture_slot(slot, tick, &self.physics)?;
+
+        if let Some(ui_slot) = &mut self.ui_snapshots[slot] {
+            ui_slot.tick = tick;
+            self.ui_tree.capture_snapshot_into(&mut ui_slot.tree);
+            self.ui_router.capture_snapshot_into(&mut ui_slot.router);
+            ui_slot.action_map.clone_from(&self.input_action_map);
+            clone_option_tick_input_frame(&mut ui_slot.staged_input, &self.staged_input);
+        } else {
+            let mut tree = UiTreeSnapshot::new();
+            self.ui_tree.capture_snapshot_into(&mut tree);
+            let mut router = UiRouterSnapshot::new();
+            self.ui_router.capture_snapshot_into(&mut router);
+            self.ui_snapshots[slot] = Some(UiCheckpointSlot {
+                tick,
+                tree,
+                router,
+                action_map: self.input_action_map.clone(),
+                staged_input: self.staged_input.clone(),
+            });
+        }
+
         Ok(tick)
     }
 
-    /// Validates `slot` and static topology upfront, restores both the ECS [`WorldKeyframe`] and
-    /// exact-generation Rapier physics state in-place via `.clone_from`, invalidates the
+    /// Validates `slot`, static topology, and synchronized ECS/Physics/UI checkpoint ticks
+    /// upfront, restores the ECS [`WorldKeyframe`], exact-generation Rapier physics state, and
+    /// headless UI tree/router/action-map/staged-input state in-place, invalidates the
     /// [`HierarchyCache`], and returns the restored [`SimClock`] tick.
     pub fn restore_checkpoint(&mut self, slot: usize) -> SimResult<u64> {
         let capacity = self.ecs_keyframes.len();
@@ -544,21 +917,29 @@ impl SimWorld {
         let Some(kf) = &self.ecs_keyframes[slot] else {
             return Err(SimError::SnapshotSlotEmpty { slot });
         };
-        if kf.tick() != physics_tick {
+        let Some(ui_slot) = &self.ui_snapshots[slot] else {
+            return Err(SimError::SnapshotSlotEmpty { slot });
+        };
+        if kf.tick() != physics_tick || ui_slot.tick != physics_tick {
             return Err(SimError::Serialization {
-                reason: "checkpoint ECS keyframe tick and physics snapshot tick diverged",
+                reason: "checkpoint ECS keyframe, physics snapshot, and UI snapshot ticks diverged",
             });
         }
 
         self.world.restore_keyframe(kf)?;
         let restored_tick = self.physics_pool.restore_slot(slot, &mut self.physics)?;
+        self.ui_tree.restore_snapshot(&ui_slot.tree)?;
+        self.ui_router.restore_snapshot(&ui_slot.router);
+        self.input_action_map.clone_from(&ui_slot.action_map);
+        clone_option_tick_input_frame(&mut self.staged_input, &ui_slot.staged_input);
         self.hierarchy.invalidate();
         Ok(restored_tick)
     }
 
     /// Computes a deterministic 256-bit BLAKE3 digest combining domain tag
-    /// `b"tethys.sim.world_state_hash.v1"`, `self.world.state_hash()`, and canonical dynamic
-    /// physics state (including narrow-phase warm-start impulses).
+    /// `b"tethys.sim.world_state_hash.v1"`, `self.world.state_hash()`, canonical dynamic physics
+    /// state (including narrow-phase warm-start impulses), and canonical headless UI tree, input
+    /// router, action map, and staged input state.
     ///
     /// # Panics
     ///
@@ -569,6 +950,16 @@ impl SimWorld {
         hasher.update_bytes(b"tethys.sim.world_state_hash.v1");
         hasher.update_hash(&self.world.state_hash());
         self.physics.hash_state(&mut hasher);
+        self.ui_tree.hash_state(&mut hasher);
+        self.ui_router.hash_state(&mut hasher);
+        self.input_action_map.hash_state(&mut hasher);
+        match &self.staged_input {
+            None => hasher.update_bool(false),
+            Some(frame) => {
+                hasher.update_bool(true);
+                frame.hash_state(&mut hasher);
+            }
+        }
         hasher.finish()
     }
 }
@@ -1543,6 +1934,412 @@ mod tests {
                 .pos[0]
                 > 1.2,
             "woken dynamic body must be displaced by kinematic push"
+        );
+    }
+
+    fn make_test_ui_document(modal_visible: bool) -> UiDocument {
+        use crate::ui::{UiDimension, UiLengthPercentAuto, UiNodeSpec, UiPosition};
+
+        let mut root = UiNodeSpec::new("root");
+        root.style.width = UiDimension::Percent(1.0);
+        root.style.height = UiDimension::Percent(1.0);
+
+        let mut hud_btn = UiNodeSpec::new("hud_btn");
+        hud_btn.z_index = Some(10);
+        hud_btn.interactive = true;
+        hud_btn.focusable = true;
+        hud_btn.style.position = UiPosition::Absolute;
+        hud_btn.style.inset.left = UiLengthPercentAuto::Px(20.0);
+        hud_btn.style.inset.top = UiLengthPercentAuto::Px(20.0);
+        hud_btn.style.width = UiDimension::Px(120.0);
+        hud_btn.style.height = UiDimension::Px(40.0);
+
+        let mut resume_btn = UiNodeSpec::new("resume_btn");
+        resume_btn.interactive = true;
+        resume_btn.focusable = true;
+        resume_btn.style.width = UiDimension::Px(160.0);
+        resume_btn.style.height = UiDimension::Px(44.0);
+
+        let mut pause_modal = UiNodeSpec::new("PauseModal");
+        pause_modal.z_index = Some(100);
+        pause_modal.visible = modal_visible;
+        pause_modal.interactive = true;
+        pause_modal.modal = true;
+        pause_modal.style.position = UiPosition::Absolute;
+        pause_modal.style.inset.left = UiLengthPercentAuto::Px(200.0);
+        pause_modal.style.inset.top = UiLengthPercentAuto::Px(120.0);
+        pause_modal.style.width = UiDimension::Px(400.0);
+        pause_modal.style.height = UiDimension::Px(300.0);
+        pause_modal.children.push(resume_btn);
+
+        root.children.push(hud_btn);
+        root.children.push(pause_modal);
+        UiDocument::new(root)
+    }
+
+    #[test]
+    fn ui_eager_tick_zero_baseline_layout_state_hash_and_checkpoint_parity() {
+        let doc = make_test_ui_document(false);
+        let json = serde_json::to_string(&doc).unwrap();
+
+        let mut sim_a = SimWorld::builder()
+            .seed(7)
+            .ui_viewport(800.0, 600.0)
+            .ui_document(doc.clone())
+            .checkpoint_slots(2)
+            .build()
+            .unwrap();
+
+        let mut sim_b = SimWorld::builder()
+            .seed(7)
+            .ui_viewport(800.0, 600.0)
+            .checkpoint_slots(2)
+            .build()
+            .unwrap();
+        sim_b.load_ui_json(&json).unwrap();
+
+        let sim_c = SimWorld::builder()
+            .seed(7)
+            .ui_viewport(800.0, 600.0)
+            .ui_json(&json)
+            .checkpoint_slots(2)
+            .build()
+            .unwrap();
+        assert_eq!(sim_a.state_hash(), sim_c.state_hash());
+
+        // Eager Tick-0 baseline resolution occurred before first step().
+        assert_eq!(sim_a.tick().unwrap(), 0);
+        assert_eq!(sim_a.ui_tree().layout_resolve_count(), 1);
+        assert!(!sim_a.ui_tree().is_dirty());
+        assert_eq!(sim_b.ui_tree().layout_resolve_count(), 1);
+        assert!(!sim_b.ui_tree().is_dirty());
+
+        let hud_rect = sim_a.ui_rect("hud_btn").unwrap();
+        assert_eq!(hud_rect, UiRect::new(20.0, 20.0, 120.0, 40.0, 10));
+        assert_eq!(sim_b.ui_rect("hud_btn").unwrap(), hud_rect);
+        assert!(sim_a.ui_rect("PauseModal").unwrap().is_empty());
+        assert_eq!(sim_a.state_hash(), sim_b.state_hash());
+
+        // Capture Tick-0 checkpoint before stepping, mutate viewport (dirty only), step, then restore.
+        let tick0_hash = sim_a.state_hash();
+        assert_eq!(sim_a.capture_checkpoint(0).unwrap(), 0);
+
+        sim_a.set_ui_viewport(1024.0, 768.0).unwrap();
+        assert!(sim_a.ui_tree().is_dirty());
+        assert_eq!(sim_a.ui_tree().layout_resolve_count(), 1);
+        sim_a.step().unwrap();
+        assert!(!sim_a.ui_tree().is_dirty());
+        assert_eq!(sim_a.ui_tree().layout_resolve_count(), 2);
+        assert_ne!(sim_a.state_hash(), tick0_hash);
+
+        assert_eq!(sim_a.restore_checkpoint(0).unwrap(), 0);
+        assert_eq!(sim_a.ui_tree().viewport(), [800.0, 600.0]);
+        assert_eq!(sim_a.ui_tree().layout_resolve_count(), 1);
+        assert_eq!(sim_a.ui_rect("hud_btn").unwrap(), hud_rect);
+        assert_eq!(sim_a.state_hash(), tick0_hash);
+    }
+
+    #[test]
+    fn ui_phase1_routing_emits_traces_and_pod_events_while_blocking_gameplay() {
+        use crate::components::{
+            UI_TRACE_NODE_NONE, UI_TRACE_OUTCOME_CONSUMED, UI_TRACE_OUTCOME_PASS_THROUGH,
+        };
+        use crate::ui::{InputTraceOutcome, KeyCode, PointerButton, UiInputKind, hash_ui_node_id};
+
+        let mut action_map = InputActionMap::default();
+        action_map.bind_key(KeyCode::Space, "jump");
+
+        let mut sim = SimWorld::builder()
+            .ui_viewport(800.0, 600.0)
+            .ui_document(make_test_ui_document(false))
+            .input_action_map(action_map)
+            .build()
+            .unwrap();
+
+        // Stage pointer click on hud_btn (consumed) + Space press (pass-through to gameplay).
+        let frame = TickInputFrame::new(0)
+            .pointer_down(PointerButton::Primary, [50.0, 35.0])
+            .key_down(KeyCode::Space);
+        sim.stage_input_frame(frame);
+
+        assert_eq!(sim.step().unwrap(), 1);
+
+        // 1. Rich InputTrace inspection.
+        let traces = sim.ui_traces();
+        assert_eq!(traces.len(), 2);
+        assert_eq!(
+            traces[0].outcome,
+            InputTraceOutcome::ConsumedBy {
+                node_id: "hud_btn".to_owned(),
+                z_index: 10,
+            }
+        );
+        assert_eq!(traces[1].outcome, InputTraceOutcome::PassThrough);
+
+        // 2. Compact 32-byte POD UiInputTraceEvent emitted into ECS event store.
+        let pod_events: Vec<UiInputTraceEvent> = sim
+            .world()
+            .events::<UiInputTraceEvent>()
+            .unwrap()
+            .iter_current()
+            .copied()
+            .collect();
+        assert_eq!(pod_events.len(), 2);
+        assert_eq!(pod_events[0], UiInputTraceEvent::from_trace(&traces[0]));
+        assert_eq!(pod_events[0].outcome, UI_TRACE_OUTCOME_CONSUMED);
+        assert_eq!(pod_events[0].node_id_hash, hash_ui_node_id("hud_btn"));
+        assert_eq!(
+            pod_events[0].node_index,
+            sim.ui_tree().index_of("hud_btn").unwrap().0
+        );
+        assert_eq!(pod_events[0].z_index, 10);
+        assert_eq!(pod_events[0].input_kind, UiInputKind::PointerButton.as_u8());
+        assert_eq!(pod_events[0]._pad, [0; 6]);
+
+        assert_eq!(pod_events[1], UiInputTraceEvent::from_trace(&traces[1]));
+        assert_eq!(pod_events[1].outcome, UI_TRACE_OUTCOME_PASS_THROUGH);
+        assert_eq!(pod_events[1].node_id_hash, 0);
+        assert_eq!(pod_events[1].node_index, UI_TRACE_NODE_NONE);
+        assert_eq!(pod_events[1].z_index, 0);
+        assert_eq!(pod_events[1].input_kind, UiInputKind::Key.as_u8());
+        assert_eq!(pod_events[1]._pad, [0; 6]);
+
+        // 3. Gameplay input frame received ONLY the non-consumed "jump" action.
+        assert_eq!(sim.gameplay_inputs().events.len(), 1);
+        assert_eq!(sim.gameplay_inputs().events[0].action, "jump");
+        assert!(sim.ui_router().is_action_held("jump"));
+
+        // 4. Subsequent idle tick clears traces/events and rotates POD events to previous buffer.
+        assert_eq!(sim.step().unwrap(), 2);
+        assert!(sim.ui_traces().is_empty());
+        assert!(sim.gameplay_inputs().events.is_empty());
+        assert_eq!(
+            sim.world()
+                .events::<UiInputTraceEvent>()
+                .unwrap()
+                .iter_current()
+                .count(),
+            0
+        );
+        assert_eq!(
+            sim.world()
+                .events::<UiInputTraceEvent>()
+                .unwrap()
+                .iter_previous()
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn ui_phase7_mid_tick_mutation_resolves_and_reconciles_before_state_hash() {
+        use crate::ui::KeyCode;
+
+        let mut action_map = InputActionMap::default();
+        action_map.bind_key(KeyCode::KeyD, "move_right");
+
+        // Start with PauseModal visible: eager Tick-0 resolve + reconcile focuses `resume_btn`.
+        let mut sim = SimWorld::builder()
+            .ui_viewport(800.0, 600.0)
+            .ui_document(make_test_ui_document(true))
+            .input_action_map(action_map)
+            .build()
+            .unwrap();
+
+        assert_eq!(sim.ui_tree().layout_resolve_count(), 1);
+        assert_eq!(
+            sim.ui_router().focused_node_id(sim.ui_tree()),
+            Some("resume_btn")
+        );
+
+        // Tick 0: hide PauseModal during Phase 6 (`ScriptPostPhysics`); verify Phase 7 resolves
+        // Taffy and clears `focused_node` BEFORE Phase 8 (`TransformPropagate`) and `state_hash()`.
+        let mut saw_reconciled_in_phase8 = false;
+        sim.step_with_phase_hook(|phase, _world, ui_tree, ui_router| {
+            if phase == SimPhase::ScriptPostPhysics {
+                ui_tree.set_visible("PauseModal", false)?;
+                assert!(ui_tree.is_dirty());
+            } else if phase == SimPhase::TransformPropagate {
+                assert!(!ui_tree.is_dirty());
+                assert_eq!(ui_tree.layout_resolve_count(), 2);
+                assert!(ui_tree.rect_by_id("PauseModal").unwrap().is_empty());
+                assert_eq!(ui_router.focused_node(), None);
+                saw_reconciled_in_phase8 = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(saw_reconciled_in_phase8);
+        assert_eq!(sim.ui_router().focused_node(), None);
+
+        // Tick 1: press `KeyD` ("move_right") in Phase 1 (PassThrough), then re-open `PauseModal`
+        // mid-tick during Phase 7 (`UiLayoutResolve`). Verify Phase 7 resolves layout, focuses
+        // `resume_btn`, and disarms held `KeyD` BEFORE Phase 9 (`SnapshotAndEmit`)!
+        sim.stage_input_frame(TickInputFrame::new(1).key_down(KeyCode::KeyD));
+        let mut saw_disarm_in_phase9 = false;
+        sim.step_with_phase_hook(|phase, _world, ui_tree, ui_router| {
+            if phase == SimPhase::UiLayoutResolve {
+                assert!(ui_router.is_action_held("move_right"));
+                ui_tree.set_visible("PauseModal", true)?;
+            } else if phase == SimPhase::SnapshotAndEmit {
+                assert!(!ui_tree.is_dirty());
+                assert_eq!(ui_tree.layout_resolve_count(), 3);
+                assert_eq!(ui_router.focused_node_id(ui_tree), Some("resume_btn"));
+                assert!(ui_router.held_keys().is_empty());
+                assert!(ui_router.last_gameplay_inputs().capture_interrupted);
+                assert_eq!(
+                    ui_router.last_gameplay_inputs().released_keys,
+                    vec![KeyCode::KeyD]
+                );
+                saw_disarm_in_phase9 = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(saw_disarm_in_phase9);
+
+        // Tick 2: pending disarm surfaces cleanly across the tick boundary to Phase 2 gameplay.
+        sim.step().unwrap();
+        assert!(sim.gameplay_inputs().capture_interrupted);
+        assert_eq!(sim.gameplay_inputs().released_keys, vec![KeyCode::KeyD]);
+        assert_eq!(sim.ui_tree().layout_resolve_count(), 3);
+    }
+
+    #[test]
+    fn ui_rollback_checkpoint_restores_tree_router_resolve_count_and_state_hash_bit_exact() {
+        use crate::ui::{KeyCode, PointerButton};
+
+        let make_sim = || {
+            let mut action_map = InputActionMap::default();
+            action_map.bind_key(KeyCode::Space, "jump");
+            SimWorld::builder()
+                .seed(4242)
+                .profile(WorldProfileConfig::pure_2d(PhysicsPlane::XY))
+                .ui_viewport(800.0, 600.0)
+                .ui_document(make_test_ui_document(false))
+                .input_action_map(action_map)
+                .checkpoint_slots(4)
+                .build()
+                .unwrap()
+        };
+
+        let mut continuous = make_sim();
+        let mut rolled_back = make_sim();
+        assert_eq!(continuous.state_hash(), rolled_back.state_hash());
+
+        // Advance both 2 ticks with identical UI + gameplay inputs.
+        for tick in 0..2u64 {
+            let frame = if tick == 0 {
+                TickInputFrame::new(tick)
+                    .pointer_down(PointerButton::Primary, [40.0, 30.0])
+                    .key_down(KeyCode::Space)
+            } else {
+                TickInputFrame::new(tick).pointer_up(PointerButton::Primary, [40.0, 30.0])
+            };
+            continuous.stage_input_frame(frame.clone());
+            rolled_back.stage_input_frame(frame);
+            continuous.step().unwrap();
+            rolled_back.step().unwrap();
+        }
+        assert_eq!(continuous.state_hash(), rolled_back.state_hash());
+        let expected_focus = continuous.ui_router().focused_node();
+        let expected_resolves = continuous.ui_tree().layout_resolve_count();
+
+        // Capture checkpoint at tick 2 (twice to verify in-place slot reuse).
+        assert_eq!(rolled_back.capture_checkpoint(1).unwrap(), 2);
+        assert_eq!(rolled_back.capture_checkpoint(1).unwrap(), 2);
+
+        // Speculatively diverge rolled_back: mutate UI, action map, viewport, and step 5 ticks.
+        rolled_back
+            .ui_tree_mut()
+            .set_visible("PauseModal", true)
+            .unwrap();
+        rolled_back.set_ui_viewport(1280.0, 720.0).unwrap();
+        rolled_back
+            .input_action_map_mut()
+            .bind_key(KeyCode::KeyQ, "speculative_action");
+        rolled_back.stage_input_frame(TickInputFrame::new(2).key_down(KeyCode::Enter));
+        rolled_back.step_n(5).unwrap();
+        assert_ne!(continuous.state_hash(), rolled_back.state_hash());
+        assert_ne!(
+            rolled_back.ui_tree().layout_resolve_count(),
+            expected_resolves
+        );
+
+        // Restore slot 1 back to tick 2!
+        assert_eq!(rolled_back.restore_checkpoint(1).unwrap(), 2);
+        assert_eq!(rolled_back.tick().unwrap(), 2);
+        assert_eq!(
+            rolled_back.ui_tree().layout_resolve_count(),
+            expected_resolves
+        );
+        assert_eq!(rolled_back.ui_router().focused_node(), expected_focus);
+        assert_eq!(
+            rolled_back.ui_rect("hud_btn"),
+            continuous.ui_rect("hud_btn")
+        );
+        assert_eq!(
+            rolled_back.input_action_map().key_action(KeyCode::KeyQ),
+            None
+        );
+        assert_eq!(continuous.state_hash(), rolled_back.state_hash());
+
+        // Continue both worlds for 10 more ticks with identical UI + input mutations.
+        for offset in 0..10u64 {
+            let tick = 2 + offset;
+            if offset == 3 {
+                continuous
+                    .ui_tree_mut()
+                    .set_visible("PauseModal", true)
+                    .unwrap();
+                rolled_back
+                    .ui_tree_mut()
+                    .set_visible("PauseModal", true)
+                    .unwrap();
+            }
+            if offset == 4 {
+                let f = TickInputFrame::new(tick).key_down(KeyCode::Enter);
+                continuous.stage_input_frame(f.clone());
+                rolled_back.stage_input_frame(f);
+            }
+            continuous.step().unwrap();
+            rolled_back.step().unwrap();
+            assert_eq!(continuous.state_hash(), rolled_back.state_hash());
+        }
+    }
+
+    #[test]
+    fn non_ui_fast_path_skips_taffy_and_emits_no_ui_trace_events() {
+        let mut sim = SimWorld::builder()
+            .seed(9)
+            .profile(WorldProfileConfig::full_3d())
+            .build()
+            .unwrap();
+
+        assert!(sim.ui_tree().is_empty());
+        assert_eq!(sim.ui_tree().layout_resolve_count(), 0);
+        sim.step_n(30).unwrap();
+
+        assert!(sim.ui_tree().is_empty());
+        assert_eq!(sim.ui_tree().layout_resolve_count(), 0);
+        assert!(sim.ui_traces().is_empty());
+        assert!(sim.ui_events().is_empty());
+        assert!(sim.gameplay_inputs().is_empty());
+        assert_eq!(
+            sim.world()
+                .events::<UiInputTraceEvent>()
+                .unwrap()
+                .iter_current()
+                .count(),
+            0
+        );
+        assert_eq!(
+            sim.world()
+                .events::<UiInputTraceEvent>()
+                .unwrap()
+                .iter_previous()
+                .count(),
+            0
         );
     }
 }

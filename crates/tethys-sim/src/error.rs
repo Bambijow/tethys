@@ -122,6 +122,48 @@ pub enum SimError {
         /// Static description of the serialization failure.
         reason: &'static str,
     },
+
+    /// A declarative UI JSON document failed to parse or serialize.
+    #[error("invalid UI JSON: {reason}")]
+    InvalidUiJson {
+        /// Description of the JSON parse or serialization failure.
+        reason: String,
+    },
+
+    /// Two nodes in a UI document declared the same unique identifier.
+    #[error("duplicate UI node id '{id}'")]
+    DuplicateUiNodeId {
+        /// Duplicate node identifier.
+        id: String,
+    },
+
+    /// An operation or focus neighbor referenced a UI node identifier that does not exist.
+    #[error("unknown UI node id '{id}'")]
+    UnknownUiNodeId {
+        /// Missing node identifier.
+        id: String,
+    },
+
+    /// A UI style, text specification, or viewport parameter was invalid.
+    #[error("invalid UI style: {reason}")]
+    InvalidUiStyle {
+        /// Static description of why the UI style or parameter was rejected.
+        reason: &'static str,
+    },
+
+    /// A UI hierarchy exceeded the maximum supported nesting depth.
+    #[error("UI hierarchy depth exceeded maximum of {max_depth}")]
+    UiDepthExceeded {
+        /// Maximum permitted hierarchy depth.
+        max_depth: usize,
+    },
+
+    /// An input mapping or configuration parameter was invalid.
+    #[error("invalid input configuration: {reason}")]
+    InvalidInputConfig {
+        /// Static description of why the input configuration was rejected.
+        reason: &'static str,
+    },
 }
 
 impl SimError {
@@ -142,6 +184,12 @@ impl SimError {
             Self::SnapshotSlotEmpty { .. } => "SIM_SNAPSHOT_SLOT_EMPTY",
             Self::StaticTopologyMismatch => "SIM_STATIC_TOPOLOGY_MISMATCH",
             Self::Serialization { .. } => "SIM_SERIALIZATION_ERROR",
+            Self::InvalidUiJson { .. } => "SIM_INVALID_UI_JSON",
+            Self::DuplicateUiNodeId { .. } => "SIM_DUPLICATE_UI_NODE_ID",
+            Self::UnknownUiNodeId { .. } => "SIM_UNKNOWN_UI_NODE_ID",
+            Self::InvalidUiStyle { .. } => "SIM_INVALID_UI_STYLE",
+            Self::UiDepthExceeded { .. } => "SIM_UI_DEPTH_EXCEEDED",
+            Self::InvalidInputConfig { .. } => "SIM_INVALID_INPUT_CONFIG",
         }
     }
 }
@@ -229,10 +277,46 @@ mod tests {
                 SimError::Serialization { reason: "bad" },
                 "SIM_SERIALIZATION_ERROR",
             ),
+            (
+                SimError::InvalidUiJson {
+                    reason: "syntax".to_owned(),
+                },
+                "SIM_INVALID_UI_JSON",
+            ),
+            (
+                SimError::DuplicateUiNodeId {
+                    id: "btn".to_owned(),
+                },
+                "SIM_DUPLICATE_UI_NODE_ID",
+            ),
+            (
+                SimError::UnknownUiNodeId {
+                    id: "missing".to_owned(),
+                },
+                "SIM_UNKNOWN_UI_NODE_ID",
+            ),
+            (
+                SimError::InvalidUiStyle { reason: "nan" },
+                "SIM_INVALID_UI_STYLE",
+            ),
+            (
+                SimError::UiDepthExceeded { max_depth: 64 },
+                "SIM_UI_DEPTH_EXCEEDED",
+            ),
+            (
+                SimError::InvalidInputConfig { reason: "bad" },
+                "SIM_INVALID_INPUT_CONFIG",
+            ),
         ];
 
+        let mut seen = std::collections::BTreeSet::new();
         for (err, expected) in cases {
             assert_eq!(err.code(), *expected);
+            assert!(
+                seen.insert(err.code()),
+                "duplicate error code: {}",
+                err.code()
+            );
             assert!(!err.to_string().is_empty());
         }
     }
