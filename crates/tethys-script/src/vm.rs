@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 use tethys_core::{SimRng, SimRngState};
 use tethys_ecs::EntityId;
 
-use crate::batch::BatchBufferCache;
+use crate::batch::{
+    BatchBufferCache, SharedPhaseBridge, execute_bridged_collisions, execute_bridged_query,
+};
 use crate::command_buffer::{
     CommandBuffer, caller_line, lua_table_to_component_overrides, lua_table_to_guard_metrics,
     parse_despawn_args, parse_emit_audio_args,
@@ -30,6 +32,18 @@ pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 /// per-system test budgets still allow loading pure module headers while cutting off top-level
 /// infinite loops in `< 2 ms`.
 const MIN_MODULE_LOAD_FUEL_BUDGET: u64 = 4_096;
+
+/// Luau fastcall builtins disabled so stripped sandbox globals and our deterministic address-free
+/// `tostring` wrapper can never be bypassed by inline `LOP_FASTCALL` bytecode instructions.
+const DISABLED_FASTCALL_BUILTINS: &[&str] = &[
+    "rawset",
+    "rawget",
+    "rawequal",
+    "rawlen",
+    "getmetatable",
+    "setmetatable",
+    "tostring",
+];
 
 /// Top-level Luau / `mlua` globals stripped prior to `lua.sandbox(true)` lockdown.
 const FORBIDDEN_SANDBOX_GLOBALS: &[&str] = &[
@@ -116,14 +130,17 @@ struct FuelDetails {
 /// Lock-free hot-path instruction-fuel counter shared with the Luau VM interrupt callback and
 /// uncatchable `pcall`/`xpcall` wrappers.
 ///
-/// The internal `Mutex` is only accessed at system/load start and once upon actual fuel exhaustion,
-/// keeping the per-interrupt hot path strictly atomic (`Ordering::Relaxed`).
+/// The internal `Mutex` is only accessed upon actual fuel exhaustion (or explicit script-tagged
+/// resets), keeping both per-tick resets and the per-interrupt hot path strictly atomic
+/// (`Ordering::Relaxed`).
 #[derive(Debug)]
 pub struct FuelState {
     used: AtomicU64,
     budget: AtomicU64,
+    effective_limit: AtomicU64,
     cost_per_interrupt: AtomicU64,
     exhausted: AtomicBool,
+    details_dirty: AtomicBool,
     details: Mutex<FuelDetails>,
 }
 
@@ -133,8 +150,10 @@ impl FuelState {
         Self {
             used: AtomicU64::new(0),
             budget: AtomicU64::new(budget),
+            effective_limit: AtomicU64::new(budget),
             cost_per_interrupt: AtomicU64::new(cost_per_interrupt.max(1)),
             exhausted: AtomicBool::new(false),
+            details_dirty: AtomicBool::new(false),
             details: Mutex::new(FuelDetails::default()),
         }
     }
@@ -150,7 +169,29 @@ impl FuelState {
             details.active_script.push_str(script_id);
             details.triggered = None;
         }
+        self.details_dirty.store(true, Ordering::Relaxed);
         self.budget.store(budget, Ordering::Relaxed);
+        self.effective_limit.store(budget, Ordering::Relaxed);
+        self.cost_per_interrupt
+            .store(cost_per_interrupt.max(1), Ordering::Relaxed);
+        self.used.store(0, Ordering::Relaxed);
+        self.exhausted.store(false, Ordering::Relaxed);
+    }
+
+    /// Fast lock-free per-system fuel reset used by [`crate::runtime::ScriptRuntime`] when the
+    /// caller supplies `script_id` directly to error mapping on the cold failure path.
+    #[inline]
+    pub(crate) fn reset_fast(&self, budget: u64, cost_per_interrupt: u64) {
+        if self.details_dirty.swap(false, Ordering::Relaxed) {
+            let mut details = self
+                .details
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            details.active_script.clear();
+            details.triggered = None;
+        }
+        self.budget.store(budget, Ordering::Relaxed);
+        self.effective_limit.store(budget, Ordering::Relaxed);
         self.cost_per_interrupt
             .store(cost_per_interrupt.max(1), Ordering::Relaxed);
         self.used.store(0, Ordering::Relaxed);
@@ -158,13 +199,21 @@ impl FuelState {
     }
 
     /// Clears any latched exhaustion flag and payload after handling an execution result.
+    #[inline]
     pub fn clear_exhausted(&self) {
         self.exhausted.store(false, Ordering::Relaxed);
-        let mut details = self
-            .details
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        details.triggered = None;
+        self.effective_limit
+            .store(self.budget.load(Ordering::Relaxed), Ordering::Relaxed);
+        if self.details_dirty.load(Ordering::Relaxed) {
+            let mut details = self
+                .details
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            details.triggered = None;
+            if details.active_script.is_empty() {
+                self.details_dirty.store(false, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Returns the instruction fuel consumed since the last [`Self::reset`].
@@ -187,11 +236,39 @@ impl FuelState {
 
     /// Takes the structured [`ScriptFuelExhausted`] payload if fuel exhaustion occurred.
     pub fn take_triggered(&self) -> Option<ScriptFuelExhausted> {
+        if !self.details_dirty.load(Ordering::Relaxed) {
+            return None;
+        }
         let mut details = self
             .details
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         details.triggered.take()
+    }
+
+    /// Ultra-fast interrupt hook fuel charge avoiding `compare_exchange_weak` and redundant loads
+    /// on every Luau loop backedge.
+    #[inline]
+    pub(crate) fn charge_interrupt(&self, lua: &mlua::Lua) -> mlua::Result<()> {
+        let cost = self.cost_per_interrupt.load(Ordering::Relaxed);
+        if cost > (1u64 << 60) {
+            return self.charge(lua, cost);
+        }
+        let prev = self.used.fetch_add(cost, Ordering::Relaxed);
+        let new_used = prev.saturating_add(cost);
+        if new_used > self.effective_limit.load(Ordering::Relaxed) {
+            return self.handle_limit_exceeded(lua);
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn handle_limit_exceeded(&self, lua: &mlua::Lua) -> mlua::Result<()> {
+        if !self.exhausted.load(Ordering::Relaxed) {
+            let budget = self.budget.load(Ordering::Relaxed);
+            self.trip(lua, budget);
+        }
+        Err(mlua::Error::external(FuelExhaustedSentinel))
     }
 
     /// Charges `amount` instruction-fuel units against the active budget, tripping
@@ -201,15 +278,22 @@ impl FuelState {
         if self.exhausted.load(Ordering::Relaxed) {
             return Err(mlua::Error::external(FuelExhaustedSentinel));
         }
-        let mut cur = self.used.load(Ordering::Relaxed);
-        let new_used = loop {
-            let next = cur.saturating_add(amount);
-            match self
-                .used
-                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(_) => break next,
-                Err(actual) => cur = actual,
+        let new_used = if amount <= (1u64 << 60) {
+            let prev = self.used.fetch_add(amount, Ordering::Relaxed);
+            prev.saturating_add(amount)
+        } else {
+            let mut cur = self.used.load(Ordering::Relaxed);
+            loop {
+                let next = cur.saturating_add(amount);
+                match self.used.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break next,
+                    Err(actual) => cur = actual,
+                }
             }
         };
         let budget = self.budget.load(Ordering::Relaxed);
@@ -220,12 +304,15 @@ impl FuelState {
         Ok(())
     }
 
+    #[cold]
     fn trip(&self, lua: &mlua::Lua, budget: u64) {
         self.exhausted.store(true, Ordering::Relaxed);
+        self.effective_limit.store(0, Ordering::Relaxed);
+        self.details_dirty.store(true, Ordering::Relaxed);
 
         let mut found_line: u32 = 0;
         let mut fallback_script: Option<String> = None;
-        for level in 0..4 {
+        for level in 0..8 {
             let Some((src, line_opt)) = lua.inspect_stack(level, |d| {
                 let src_info = d.source();
                 let src_str = src_info
@@ -275,10 +362,22 @@ impl FuelState {
 pub(crate) struct StagedHostData {
     pub(crate) active: bool,
     pub(crate) active_script: String,
+    pub(crate) base_rng_state: SimRngState,
     pub(crate) staged_rng: SimRng,
     pub(crate) rng_touched: bool,
     pub(crate) staged_cmd_buf: CommandBuffer,
     pub(crate) staged_guards: Vec<GuardEval>,
+}
+
+impl StagedHostData {
+    #[inline]
+    fn touch_rng(&mut self) -> &mut SimRng {
+        if !self.rng_touched {
+            self.staged_rng.restore(&self.base_rng_state);
+            self.rng_touched = true;
+        }
+        &mut self.staged_rng
+    }
 }
 
 /// Shared host execution context bridging `tethys.rng`, `tethys.guard`, `tethys.tick`,
@@ -288,19 +387,24 @@ pub(crate) struct HostContext {
     pub(crate) current_tick: AtomicU64,
     pub(crate) current_dt_bits: AtomicU32,
     pub(crate) guards_enabled: AtomicBool,
+    pub(crate) host_dirty: AtomicBool,
     pub(crate) staged: Mutex<StagedHostData>,
 }
 
 impl HostContext {
     fn new(guards_enabled: bool) -> Self {
+        let init_rng = SimRng::from_seed_u64(0);
+        let base_rng_state = init_rng.snapshot();
         Self {
             current_tick: AtomicU64::new(0),
             current_dt_bits: AtomicU32::new(0.0_f32.to_bits()),
             guards_enabled: AtomicBool::new(guards_enabled),
+            host_dirty: AtomicBool::new(false),
             staged: Mutex::new(StagedHostData {
                 active: false,
                 active_script: String::new(),
-                staged_rng: SimRng::from_seed_u64(0),
+                base_rng_state,
+                staged_rng: init_rng,
                 rng_touched: false,
                 staged_cmd_buf: CommandBuffer::new(),
                 staged_guards: Vec::new(),
@@ -308,32 +412,50 @@ impl HostContext {
         }
     }
 
-    pub(crate) fn begin_system(
-        &self,
-        script_id: &str,
-        tick: u64,
-        dt: f32,
-        rng_state: &SimRngState,
-    ) {
+    pub(crate) fn begin_phase(&self, tick: u64, dt: f32, rng_state: &SimRngState) {
         self.current_tick.store(tick, Ordering::Relaxed);
         let canonical_dt = if dt == 0.0 { 0.0 } else { dt };
         self.current_dt_bits
             .store(canonical_dt.to_bits(), Ordering::Relaxed);
+        self.host_dirty.store(false, Ordering::Relaxed);
 
         let mut staged = self
             .staged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         staged.active = true;
-        staged.active_script.clear();
-        staged.active_script.push_str(script_id);
-        staged.staged_rng = SimRng::from_state(rng_state);
+        staged.base_rng_state = *rng_state;
         staged.rng_touched = false;
         staged.staged_cmd_buf.clear();
         staged.staged_guards.clear();
     }
 
-    pub(crate) fn abort_system(&self) {
+    #[inline]
+    pub(crate) fn prepare_slot(&self, script_id: &str) {
+        if self.guards_enabled.load(Ordering::Relaxed) {
+            let mut staged = self
+                .staged
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            staged.active_script.clear();
+            staged.active_script.push_str(script_id);
+        }
+    }
+
+    pub(crate) fn abort_slot(&self) {
+        if self.host_dirty.swap(false, Ordering::Relaxed) {
+            let mut staged = self
+                .staged
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            staged.rng_touched = false;
+            staged.staged_cmd_buf.clear();
+            staged.staged_guards.clear();
+        }
+    }
+
+    pub(crate) fn end_phase(&self) {
+        self.host_dirty.store(false, Ordering::Relaxed);
         let mut staged = self
             .staged
             .lock()
@@ -391,7 +513,9 @@ pub struct ScriptVm {
     config: ScriptVmConfig,
     fuel_state: Arc<FuelState>,
     host_ctx: Arc<HostContext>,
-    batch_cache: BatchBufferCache,
+    phase_bridge: Arc<SharedPhaseBridge>,
+    batch_cache: Option<BatchBufferCache>,
+    world_proxy_key: mlua::RegistryKey,
     cmd_proxy_key: mlua::RegistryKey,
     last_fuel_used: u64,
 }
@@ -419,10 +543,9 @@ impl ScriptVm {
             config.fuel_cost_per_interrupt,
         ));
         let host_ctx = Arc::new(HostContext::new(config.guards_enabled));
+        let phase_bridge = Arc::new(SharedPhaseBridge::new());
 
-        let compiler = mlua::Compiler::new()
-            .set_optimization_level(config.optimization_level)
-            .set_debug_level(config.debug_level);
+        let compiler = Self::build_compiler(&config);
         lua.set_compiler(compiler);
 
         Self::install_sandbox_and_globals(&lua, &fuel_state, &host_ctx).map_err(|err| {
@@ -431,6 +554,14 @@ impl ScriptVm {
                 message: err.to_string(),
             }
         })?;
+
+        let world_proxy_key =
+            Self::install_world_proxy(&lua, &fuel_state, &phase_bridge).map_err(|err| {
+                ScriptError::RuntimeError {
+                    script: "<vm_init>".to_owned(),
+                    message: err.to_string(),
+                }
+            })?;
 
         let cmd_proxy_key =
             Self::install_cmd_proxy(&lua, &host_ctx).map_err(|err| ScriptError::RuntimeError {
@@ -458,7 +589,9 @@ impl ScriptVm {
             config,
             fuel_state,
             host_ctx,
-            batch_cache,
+            phase_bridge,
+            batch_cache: Some(batch_cache),
+            world_proxy_key,
             cmd_proxy_key,
             last_fuel_used: 0,
         })
@@ -643,10 +776,22 @@ impl ScriptVm {
         let tethys_tbl = Self::build_tethys_global(lua, host_ctx)?;
         globals.set("tethys", tethys_tbl)?;
 
-        // 6. Enable Luau sandbox mode and freeze the thread global table against runtime writes.
+        // 6. Enable Luau sandbox mode, freeze the thread global table against runtime writes, and
+        //    keep `safeenv` active so `LOP_GETIMPORT` and `LOP_FASTCALL*` (`buffer.*`, `math.*`)
+        //    execute on their inline VM fast paths.
         lua.sandbox(true)?;
-        lua.globals().set_readonly(true);
+        let sandboxed_globals = lua.globals();
+        sandboxed_globals.set_readonly(true);
+        sandboxed_globals.set_safeenv(true);
         Ok(())
+    }
+
+    fn build_compiler(config: &ScriptVmConfig) -> mlua::Compiler {
+        mlua::Compiler::new()
+            .set_optimization_level(config.optimization_level)
+            .set_debug_level(config.debug_level)
+            .set_type_info_level(1)
+            .set_disabled_builtins(DISABLED_FASTCALL_BUILTINS.iter().copied())
     }
 
     fn build_tethys_global(
@@ -669,8 +814,8 @@ impl ScriptVm {
                             "tethys.rng cannot be called outside system execution".to_owned(),
                         ));
                     }
-                    staged.rng_touched = true;
-                    let v = staged.staged_rng.next_f32();
+                    let v = staged.touch_rng().next_f32();
+                    ctx.host_dirty.store(true, Ordering::Relaxed);
                     Ok(if v == 0.0 { 0.0 } else { v })
                 })?,
             )?;
@@ -689,8 +834,8 @@ impl ScriptVm {
                             "tethys.rng cannot be called outside system execution".to_owned(),
                         ));
                     }
-                    staged.rng_touched = true;
-                    let v = staged.staged_rng.next_f64();
+                    let v = staged.touch_rng().next_f64();
+                    ctx.host_dirty.store(true, Ordering::Relaxed);
                     Ok(if v == 0.0 { 0.0 } else { v })
                 })?,
             )?;
@@ -709,8 +854,9 @@ impl ScriptVm {
                             "tethys.rng cannot be called outside system execution".to_owned(),
                         ));
                     }
-                    staged.rng_touched = true;
-                    Ok(staged.staged_rng.next_u32())
+                    let out = staged.touch_rng().next_u32();
+                    ctx.host_dirty.store(true, Ordering::Relaxed);
+                    Ok(out)
                 })?,
             )?;
         }
@@ -728,8 +874,9 @@ impl ScriptVm {
                             "tethys.rng cannot be called outside system execution".to_owned(),
                         ));
                     }
-                    staged.rng_touched = true;
-                    Ok(staged.staged_rng.next_u64())
+                    let out = staged.touch_rng().next_u64();
+                    ctx.host_dirty.store(true, Ordering::Relaxed);
+                    Ok(out)
                 })?,
             )?;
         }
@@ -745,8 +892,9 @@ impl ScriptVm {
                         "tethys.rng cannot be called outside system execution".to_owned(),
                     ));
                 }
-                staged.rng_touched = true;
-                Ok(staged.staged_rng.next_bool())
+                let out = staged.touch_rng().next_bool();
+                ctx.host_dirty.store(true, Ordering::Relaxed);
+                Ok(out)
             })?;
             rng_tbl.set("next_bool", next_bool_fn.clone())?;
             rng_tbl.set("bool", next_bool_fn)?;
@@ -765,11 +913,18 @@ impl ScriptVm {
                             "tethys.rng cannot be called outside system execution".to_owned(),
                         ));
                     }
-                    let val = staged
-                        .staged_rng
-                        .range_u32(min, max)
-                        .map_err(|err| mlua::Error::RuntimeError(err.to_string()))?;
-                    staged.rng_touched = true;
+                    // Check invalid range before advancing/marking `rng_touched`, or restore base if untouched before error!
+                    let was_touched = staged.rng_touched;
+                    let val = match staged.touch_rng().range_u32(min, max) {
+                        Ok(val) => val,
+                        Err(err) => {
+                            if !was_touched {
+                                staged.rng_touched = false;
+                            }
+                            return Err(mlua::Error::RuntimeError(err.to_string()));
+                        }
+                    };
+                    ctx.host_dirty.store(true, Ordering::Relaxed);
                     Ok(val)
                 })?,
             )?;
@@ -788,11 +943,17 @@ impl ScriptVm {
                             "tethys.rng cannot be called outside system execution".to_owned(),
                         ));
                     }
-                    let val = staged
-                        .staged_rng
-                        .range_i32(min, max)
-                        .map_err(|err| mlua::Error::RuntimeError(err.to_string()))?;
-                    staged.rng_touched = true;
+                    let was_touched = staged.rng_touched;
+                    let val = match staged.touch_rng().range_i32(min, max) {
+                        Ok(val) => val,
+                        Err(err) => {
+                            if !was_touched {
+                                staged.rng_touched = false;
+                            }
+                            return Err(mlua::Error::RuntimeError(err.to_string()));
+                        }
+                    };
+                    ctx.host_dirty.store(true, Ordering::Relaxed);
                     Ok(val)
                 })?,
             )?;
@@ -811,11 +972,17 @@ impl ScriptVm {
                             "tethys.rng cannot be called outside system execution".to_owned(),
                         ));
                     }
-                    let v = staged
-                        .staged_rng
-                        .range_f32(min, max)
-                        .map_err(|err| mlua::Error::RuntimeError(err.to_string()))?;
-                    staged.rng_touched = true;
+                    let was_touched = staged.rng_touched;
+                    let v = match staged.touch_rng().range_f32(min, max) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            if !was_touched {
+                                staged.rng_touched = false;
+                            }
+                            return Err(mlua::Error::RuntimeError(err.to_string()));
+                        }
+                    };
+                    ctx.host_dirty.store(true, Ordering::Relaxed);
                     Ok(if v == 0.0 { 0.0 } else { v })
                 })?,
             )?;
@@ -859,6 +1026,7 @@ impl ScriptVm {
                         staged.staged_guards.push(GuardEval::new(
                             tick, script, line, guard_name, condition, metrics,
                         ));
+                        ctx.host_dirty.store(true, Ordering::Relaxed);
                         Ok(condition)
                     },
                 )?,
@@ -882,6 +1050,42 @@ impl ScriptVm {
         }
         tethys_tbl.set_readonly(true);
         Ok(tethys_tbl)
+    }
+
+    fn install_world_proxy(
+        lua: &mlua::Lua,
+        fuel_state: &Arc<FuelState>,
+        phase_bridge: &Arc<SharedPhaseBridge>,
+    ) -> mlua::Result<mlua::RegistryKey> {
+        let world_tbl = lua.create_table_with_capacity(0, 2)?;
+        {
+            let bridge = Arc::clone(phase_bridge);
+            let fuel = Arc::clone(fuel_state);
+            world_tbl.raw_set(
+                "query",
+                lua.create_function(
+                    move |lua,
+                          (_self_world, comps_tbl, callback): (
+                        mlua::Value,
+                        mlua::Table,
+                        mlua::Function,
+                    )| {
+                        execute_bridged_query(lua, &bridge, &fuel, &comps_tbl, &callback)
+                    },
+                )?,
+            )?;
+        }
+        {
+            let bridge = Arc::clone(phase_bridge);
+            world_tbl.raw_set(
+                "collisions",
+                lua.create_function(move |lua, _self_world: mlua::Value| {
+                    execute_bridged_collisions(lua, &bridge)
+                })?,
+            )?;
+        }
+        world_tbl.set_readonly(true);
+        lua.create_registry_value(world_tbl)
     }
 
     fn install_cmd_proxy(
@@ -921,6 +1125,7 @@ impl ScriptVm {
                             ));
                         }
                         staged.staged_cmd_buf.push_spawn(prefab_name, overrides);
+                        ctx.host_dirty.store(true, Ordering::Relaxed);
                         Ok(())
                     },
                 )?,
@@ -942,6 +1147,7 @@ impl ScriptVm {
                         ));
                     }
                     staged.staged_cmd_buf.push_despawn(entity);
+                    ctx.host_dirty.store(true, Ordering::Relaxed);
                     Ok(())
                 })?,
             )?;
@@ -962,6 +1168,7 @@ impl ScriptVm {
                         ));
                     }
                     staged.staged_cmd_buf.push_emit_audio(event_id, pos, entity);
+                    ctx.host_dirty.store(true, Ordering::Relaxed);
                     Ok(())
                 })?,
             )?;
@@ -1001,6 +1208,7 @@ impl ScriptVm {
                         staged.staged_cmd_buf.push_guard(GuardEval::new(
                             tick, script, line, guard_name, condition, metrics,
                         ));
+                        ctx.host_dirty.store(true, Ordering::Relaxed);
                         Ok(())
                     },
                 )?,
@@ -1013,8 +1221,7 @@ impl ScriptVm {
 
     fn install_fuel_interrupt(lua: &mlua::Lua, fuel_state: Arc<FuelState>) {
         lua.set_interrupt(move |lua| {
-            let cost = fuel_state.cost_per_interrupt.load(Ordering::Relaxed);
-            fuel_state.charge(lua, cost)?;
+            fuel_state.charge_interrupt(lua)?;
             Ok(mlua::VmState::Continue)
         });
     }
@@ -1029,6 +1236,11 @@ impl ScriptVm {
     pub fn set_fuel_budget(&mut self, budget: u64) {
         self.config.fuel_budget = budget;
         self.fuel_state.budget.store(budget, Ordering::Relaxed);
+        if !self.fuel_state.is_exhausted() {
+            self.fuel_state
+                .effective_limit
+                .store(budget, Ordering::Relaxed);
+        }
     }
 
     /// Enables or disables `tethys.guard` and `cmd:guard` capture on the VM.
@@ -1064,19 +1276,20 @@ impl ScriptVm {
     /// Returns a shared reference to the cached [`BatchBufferCache`].
     #[inline]
     pub fn batch_cache(&self) -> &BatchBufferCache {
-        &self.batch_cache
+        self.batch_cache
+            .as_ref()
+            .expect("BatchBufferCache is always present outside active phase execution")
     }
 
     /// Returns a mutable reference to the cached [`BatchBufferCache`].
     #[inline]
     pub fn batch_cache_mut(&mut self) -> &mut BatchBufferCache {
-        &mut self.batch_cache
+        self.batch_cache
+            .as_mut()
+            .expect("BatchBufferCache is always present outside active phase execution")
     }
 
-    pub(crate) fn host_context(&self) -> &Arc<HostContext> {
-        &self.host_ctx
-    }
-
+    #[allow(clippy::type_complexity)]
     pub(crate) fn split_execution_parts(
         &mut self,
     ) -> (
@@ -1084,14 +1297,18 @@ impl ScriptVm {
         &ScriptVmConfig,
         &Arc<FuelState>,
         &Arc<HostContext>,
+        &Arc<SharedPhaseBridge>,
         &mlua::RegistryKey,
-        &mut BatchBufferCache,
+        &mlua::RegistryKey,
+        &mut Option<BatchBufferCache>,
     ) {
         (
             &self.lua,
             &self.config,
             &self.fuel_state,
             &self.host_ctx,
+            &self.phase_bridge,
+            &self.world_proxy_key,
             &self.cmd_proxy_key,
             &mut self.batch_cache,
         )
@@ -1101,9 +1318,7 @@ impl ScriptVm {
     /// the configured optimization and debug levels.
     pub fn compile_bytecode(&self, script_id: &str, source: &str) -> ScriptResult<Vec<u8>> {
         let source_no_bom = source.strip_prefix('\u{FEFF}').unwrap_or(source);
-        mlua::Compiler::new()
-            .set_optimization_level(self.config.optimization_level)
-            .set_debug_level(self.config.debug_level)
+        Self::build_compiler(&self.config)
             .compile(source_no_bom)
             .map_err(|err| ScriptError::RuntimeError {
                 script: script_id.to_owned(),
@@ -1183,8 +1398,11 @@ pub(crate) fn map_vm_error(
     active_budget: u64,
     err: &mlua::Error,
 ) -> ScriptError {
-    if let Some(exhausted) = fuel_state.take_triggered() {
+    if let Some(mut exhausted) = fuel_state.take_triggered() {
         fuel_state.clear_exhausted();
+        if exhausted.script.is_empty() {
+            exhausted.script = script_id.to_owned();
+        }
         return ScriptError::FuelExhausted(exhausted);
     }
     if fuel_state.is_exhausted() {

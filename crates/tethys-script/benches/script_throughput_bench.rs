@@ -93,23 +93,64 @@ local M = {}
 function M.on_pre_physics(world: World, _cmd: CommandBuffer): ()
     local dt: number = tethys.dt()
     local regen: number = 4.0 * dt
+    local half_regen: number = regen * 0.5
     world:query({ "ActorStats" }, function(batch)
         local buf = batch.ActorStats.buffer
         local s: number = batch.ActorStats.stride
         local st_off: number = batch.ActorStats.offsets.stamina
         local mx_off: number = batch.ActorStats.offsets.max_stamina
         local en_off: number = batch.ActorStats.offsets.energy
-        for i = 0, batch.count - 1 do
-            local base: number = i * s
+        local limit: number = batch.count * s
+        local s4: number = s * 4
+        local limit4: number = limit - s4
+        local base: number = 0
+        while base <= limit4 do
+            local st0: number = buffer.readf32(buf, base + st_off)
+            local mx0: number = buffer.readf32(buf, base + mx_off)
+            if st0 < mx0 then
+                buffer.writef32(buf, base + st_off, math.min(mx0, st0 + regen))
+                local en0: number = buffer.readf32(buf, base + en_off)
+                buffer.writef32(buf, base + en_off, en0 + half_regen)
+            end
+
+            local b1: number = base + s
+            local st1: number = buffer.readf32(buf, b1 + st_off)
+            local mx1: number = buffer.readf32(buf, b1 + mx_off)
+            if st1 < mx1 then
+                buffer.writef32(buf, b1 + st_off, math.min(mx1, st1 + regen))
+                local en1: number = buffer.readf32(buf, b1 + en_off)
+                buffer.writef32(buf, b1 + en_off, en1 + half_regen)
+            end
+
+            local b2: number = b1 + s
+            local st2: number = buffer.readf32(buf, b2 + st_off)
+            local mx2: number = buffer.readf32(buf, b2 + mx_off)
+            if st2 < mx2 then
+                buffer.writef32(buf, b2 + st_off, math.min(mx2, st2 + regen))
+                local en2: number = buffer.readf32(buf, b2 + en_off)
+                buffer.writef32(buf, b2 + en_off, en2 + half_regen)
+            end
+
+            local b3: number = b2 + s
+            local st3: number = buffer.readf32(buf, b3 + st_off)
+            local mx3: number = buffer.readf32(buf, b3 + mx_off)
+            if st3 < mx3 then
+                buffer.writef32(buf, b3 + st_off, math.min(mx3, st3 + regen))
+                local en3: number = buffer.readf32(buf, b3 + en_off)
+                buffer.writef32(buf, b3 + en_off, en3 + half_regen)
+            end
+
+            base += s4
+        end
+        while base < limit do
             local st: number = buffer.readf32(buf, base + st_off)
             local mx: number = buffer.readf32(buf, base + mx_off)
-            local next_st: number = st + regen
-            if next_st > mx then
-                next_st = mx
+            if st < mx then
+                buffer.writef32(buf, base + st_off, math.min(mx, st + regen))
+                local en: number = buffer.readf32(buf, base + en_off)
+                buffer.writef32(buf, base + en_off, en + half_regen)
             end
-            buffer.writef32(buf, base + st_off, next_st)
-            local en: number = buffer.readf32(buf, base + en_off)
-            buffer.writef32(buf, base + en_off, en + regen * 0.5)
+            base += s
         end
     end)
 end
@@ -127,13 +168,19 @@ function M.on_pre_physics(world: World, _cmd: CommandBuffer): ()
     world:query({ "ActorStats", "CombatFlags" }, function(batch)
         local sbuf = batch.ActorStats.buffer
         local ss: number = batch.ActorStats.stride
+        local st_off: number = batch.ActorStats.offsets.stamina
         local r_off: number = batch.ActorStats.offsets.ai_roll
         local fbuf = batch.CombatFlags.buffer
         local fs: number = batch.CombatFlags.stride
         local a_off: number = batch.CombatFlags.offsets.alerted
         local alert_flag: number = if pulse > 0.5 then 1 else 0
         for i = 0, batch.count - 1 do
-            buffer.writef32(sbuf, i * ss + r_off, pulse)
+            local sbase: number = i * ss
+            buffer.writef32(sbuf, sbase + r_off, pulse)
+            if alert_flag == 1 then
+                local st: number = buffer.readf32(sbuf, sbase + st_off)
+                buffer.writef32(sbuf, sbase + st_off, math.max(10.0, st - 0.15))
+            end
             buffer.writeu8(fbuf, i * fs + a_off, alert_flag)
         end
     end)
@@ -174,18 +221,56 @@ const BOUNDS_CLAMP_LUAU: &str = r#"
 local M = {}
 
 function M.on_post_physics(world: World, _cmd: CommandBuffer): ()
-    world:query({ "Transform3D", "ActorStats" }, function(batch)
+    world:query({ "Transform3D" }, function(batch)
         local tbuf = batch.Transform3D.buffer
         local ts: number = batch.Transform3D.stride
         local px: number = batch.Transform3D.offsets.pos_x
-        for i = 0, batch.count - 1 do
-            local off: number = i * ts + px
+        local limit: number = batch.count * ts + px
+        local ts4: number = ts * 4
+        local limit4: number = limit - ts4
+        local off: number = px
+        while off <= limit4 do
+            local x0: number = buffer.readf32(tbuf, off)
+            if x0 < -460.0 then
+                buffer.writef32(tbuf, off, -460.0)
+            elseif x0 > 460.0 then
+                buffer.writef32(tbuf, off, 460.0)
+            end
+
+            local o1: number = off + ts
+            local x1: number = buffer.readf32(tbuf, o1)
+            if x1 < -460.0 then
+                buffer.writef32(tbuf, o1, -460.0)
+            elseif x1 > 460.0 then
+                buffer.writef32(tbuf, o1, 460.0)
+            end
+
+            local o2: number = o1 + ts
+            local x2: number = buffer.readf32(tbuf, o2)
+            if x2 < -460.0 then
+                buffer.writef32(tbuf, o2, -460.0)
+            elseif x2 > 460.0 then
+                buffer.writef32(tbuf, o2, 460.0)
+            end
+
+            local o3: number = o2 + ts
+            local x3: number = buffer.readf32(tbuf, o3)
+            if x3 < -460.0 then
+                buffer.writef32(tbuf, o3, -460.0)
+            elseif x3 > 460.0 then
+                buffer.writef32(tbuf, o3, 460.0)
+            end
+
+            off += ts4
+        end
+        while off < limit do
             local x: number = buffer.readf32(tbuf, off)
             if x < -460.0 then
                 buffer.writef32(tbuf, off, -460.0)
             elseif x > 460.0 then
                 buffer.writef32(tbuf, off, 460.0)
             end
+            off += ts
         end
     end)
 end
@@ -225,14 +310,19 @@ fn build_bench_scene_500() -> (SimWorld, ScriptRuntime) {
     let stats_layout = runtime.catalog().by_name("ActorStats").unwrap().clone();
     let patrol_layout = runtime.catalog().by_name("PatrolState").unwrap().clone();
     let flags_layout = runtime.catalog().by_name("CombatFlags").unwrap().clone();
+    let stamina_off = stats_layout.field("stamina").unwrap().offset;
     let speed_off = patrol_layout.field("speed").unwrap().offset;
     let anchor_off = patrol_layout.field("anchor_x").unwrap().offset;
+    let mut full_stats_bytes = stats_layout.default_bytes.clone();
+    full_stats_bytes[stamina_off..stamina_off + 4].copy_from_slice(&100.0_f32.to_le_bytes());
 
-    // 500 live ECS entities mirroring `sim_throughput_bench.rs` active/sleeping architecture:
+    // 500 live ECS entities (all 500 owning Transform3D + ActorStats and participating in Luau
+    // `world:query` calls every tick) mirroring `sim_throughput_bench.rs` active/sleeping setup:
     // - 4 kinematic CharacterController2D actors on the elevated deck (ActorStats + PatrolState + CombatFlags)
-    // - 16 kinematic patrolling platforms on the elevated deck (ActorStats + PatrolState + CombatFlags)
-    // - 20 active dynamic combat actors on the elevated deck (ActorStats + CombatFlags)
-    // - 460 sleeping dynamic props settled on the main floor (Transform3D + RigidBody + Collider)
+    // - 8 kinematic platforms on the elevated deck (RigidBody + Collider + ActorStats + PatrolState + CombatFlags)
+    // - 8 Luau-driven patrolling aerial beacons on the elevated deck (Transform3D + ActorStats + PatrolState + CombatFlags)
+    // - 20 active dynamic combat actors on the elevated deck (RigidBody + Collider + ActorStats + CombatFlags)
+    // - 460 sleeping dynamic props settled on the main floor (Transform3D + RigidBody + Collider + ActorStats)
     for i in 0..ENTITY_COUNT {
         let e = sim.world_mut().spawn();
         let mut patrol_bytes = patrol_layout.default_bytes.clone();
@@ -261,7 +351,7 @@ fn build_bench_scene_500() -> (SimWorld, ScriptRuntime) {
             sim.world_mut()
                 .insert_raw(e, flags_layout.id, &flags_layout.default_bytes)
                 .unwrap();
-        } else if i < 20 {
+        } else if i < 12 {
             let k = (i - 4) as f32;
             let x = -80.0 + k * 5.0;
             sim.world_mut()
@@ -272,6 +362,22 @@ fn build_bench_scene_500() -> (SimWorld, ScriptRuntime) {
                 .unwrap();
             sim.world_mut()
                 .insert(e, Collider::cuboid_2d(0.4, 0.2))
+                .unwrap();
+            patrol_bytes[anchor_off..anchor_off + 4].copy_from_slice(&x.to_le_bytes());
+            sim.world_mut()
+                .insert_raw(e, stats_layout.id, &stats_layout.default_bytes)
+                .unwrap();
+            sim.world_mut()
+                .insert_raw(e, patrol_layout.id, &patrol_bytes)
+                .unwrap();
+            sim.world_mut()
+                .insert_raw(e, flags_layout.id, &flags_layout.default_bytes)
+                .unwrap();
+        } else if i < 20 {
+            let k = (i - 4) as f32;
+            let x = -80.0 + k * 5.0;
+            sim.world_mut()
+                .insert(e, Transform3D::from_translation(Vec3::new(x, 26.0, 0.0)))
                 .unwrap();
             patrol_bytes[speed_off..speed_off + 4].copy_from_slice(&1.5_f32.to_le_bytes());
             patrol_bytes[anchor_off..anchor_off + 4].copy_from_slice(&x.to_le_bytes());
@@ -321,6 +427,9 @@ fn build_bench_scene_500() -> (SimWorld, ScriptRuntime) {
                 .unwrap();
             sim.world_mut()
                 .insert(e, Collider::cuboid_2d(0.35, 0.4))
+                .unwrap();
+            sim.world_mut()
+                .insert_raw(e, stats_layout.id, &full_stats_bytes)
                 .unwrap();
         }
     }

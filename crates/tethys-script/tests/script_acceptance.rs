@@ -303,6 +303,178 @@ return M
     assert_eq!(sim.world().rng_state(), rng_before);
     assert!(runtime.guards().entries().is_empty());
     assert!(runtime.audio_cmds().is_empty());
+
+    // 3. Mutual-recursion infinite-loop adversarial payloads:
+    //    (a) Direct mutual recursion under `fuel_budget < LUAI_MAXCALLS * fuel_cost_per_interrupt`
+    //        (Luau intentionally omits tail-call optimization and caps stack depth at 20,000 frames,
+    //        so `fuel_budget = 128_000` / 8,000 `LOP_CALL` interrupts proves function-entry fuel
+    //        metering aborts with `FuelExhausted` even without loop backedges).
+    //    (b) Direct mutual recursion under `DEFAULT_FUEL_BUDGET` (400,000 / 25,000 interrupts)
+    //        aborts deterministically at Luau's 20,000-frame stack ceiling under 2 ms with zero
+    //        committed mutation.
+    //    (c) `pcall`-wrapped mutual recursion (`while true do pcall(a) end`) attempting to catch
+    //        stack overflow and recurse forever cannot escape fuel metering and aborts with
+    //        `FuelExhausted` under 2 ms with zero committed mutation.
+    let mutual_rec_src = r#"
+--!strict
+local M = {}
+
+function M.on_pre_physics(world: World, cmd: CommandBuffer): ()
+    local _r: number = tethys.rng:next_f32()
+    tethys.guard("mutual_recursion_should_not_commit", true)
+    world:query({ "Transform3D" }, function(batch)
+        buffer.writef32(batch.Transform3D.buffer, 0, 777.0)
+    end)
+    cmd:emit_audio(3, 4.0, 5.0, 6.0)
+
+    local b: () -> () = function(): () end
+    local function a(): ()
+        return b()
+    end
+    b = function(): ()
+        return a()
+    end
+    a()
+end
+
+return M
+"#;
+    {
+        let low_fuel_cfg = ScriptVmConfig {
+            fuel_budget: 128_000,
+            ..ScriptVmConfig::default()
+        };
+        let (mut rec_sim, mut rec_rt) = build_sim_and_runtime(0xAC01_002A, low_fuel_cfg);
+        let rec_e = rec_sim.world_mut().spawn();
+        rec_sim
+            .world_mut()
+            .insert(
+                rec_e,
+                Transform3D::from_translation(Vec3::new(1.0, 2.0, 0.0)),
+            )
+            .unwrap();
+        let rec_hash_before = rec_sim.state_hash();
+        let rec_rng_before = rec_sim.world().rng_state();
+        rec_rt
+            .load_script("mutual_rec.luau", ScriptPhase::PrePhysics, mutual_rec_src)
+            .unwrap();
+        let _ = rec_rt.run_pre_physics(rec_sim.world_mut()).unwrap_err();
+
+        let t2a = std::time::Instant::now();
+        let err_direct_fuel = rec_rt.run_pre_physics(rec_sim.world_mut()).unwrap_err();
+        let elapsed_direct_fuel = t2a.elapsed();
+        assert!(
+            matches!(err_direct_fuel, ScriptError::FuelExhausted(_)),
+            "direct mutual recursion below LUAI_MAXCALLS must return FuelExhausted, got {err_direct_fuel:?}"
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            elapsed_direct_fuel < std::time::Duration::from_millis(2),
+            "direct mutual-recursion fuel cutoff took {:?} (expected < 2 ms)",
+            elapsed_direct_fuel
+        );
+        #[cfg(debug_assertions)]
+        assert!(
+            elapsed_direct_fuel < std::time::Duration::from_millis(25),
+            "direct mutual-recursion fuel cutoff in debug took {:?}",
+            elapsed_direct_fuel
+        );
+        assert_eq!(rec_sim.state_hash(), rec_hash_before);
+        assert_eq!(rec_sim.world().rng_state(), rec_rng_before);
+        assert!(rec_rt.guards().entries().is_empty());
+        assert!(rec_rt.audio_cmds().is_empty());
+    }
+
+    runtime
+        .hot_reload("pcall_dos.luau", mutual_rec_src)
+        .unwrap();
+    let _ = runtime.run_pre_physics(sim.world_mut()).unwrap_err();
+
+    let t2 = std::time::Instant::now();
+    let err_mutual = runtime.run_pre_physics(sim.world_mut()).unwrap_err();
+    let elapsed_mutual = t2.elapsed();
+
+    assert!(
+        matches!(&err_mutual, ScriptError::FuelExhausted(_))
+            || matches!(
+                &err_mutual,
+                ScriptError::RuntimeError { message, .. } if message.contains("stack overflow")
+            ),
+        "mutual-recursion under default budget must abort via stack overflow or FuelExhausted, got {err_mutual:?}"
+    );
+    #[cfg(not(debug_assertions))]
+    assert!(
+        elapsed_mutual < std::time::Duration::from_millis(2),
+        "mutual-recursion cutoff took {:?} (expected < 2 ms)",
+        elapsed_mutual
+    );
+    #[cfg(debug_assertions)]
+    assert!(
+        elapsed_mutual < std::time::Duration::from_millis(25),
+        "mutual-recursion cutoff in debug took {:?}",
+        elapsed_mutual
+    );
+
+    assert_eq!(sim.state_hash(), hash_before);
+    assert_eq!(sim.world().rng_state(), rng_before);
+    assert!(runtime.guards().entries().is_empty());
+    assert!(runtime.audio_cmds().is_empty());
+
+    let pcall_mutual_rec_src = r#"
+--!strict
+local M = {}
+
+function M.on_pre_physics(world: World, cmd: CommandBuffer): ()
+    local _r: number = tethys.rng:next_u32()
+    world:query({ "Transform3D" }, function(batch)
+        buffer.writef32(batch.Transform3D.buffer, 4, 333.0)
+    end)
+    cmd:emit_audio(4, 1.0, 1.0, 1.0)
+
+    local b: () -> () = function(): () end
+    local function a(): ()
+        return b()
+    end
+    b = function(): ()
+        return a()
+    end
+    while true do
+        pcall(a)
+    end
+end
+
+return M
+"#;
+    runtime
+        .hot_reload("pcall_dos.luau", pcall_mutual_rec_src)
+        .unwrap();
+    let _ = runtime.run_pre_physics(sim.world_mut()).unwrap_err();
+
+    let t3 = std::time::Instant::now();
+    let err_pcall_mutual = runtime.run_pre_physics(sim.world_mut()).unwrap_err();
+    let elapsed_pcall_mutual = t3.elapsed();
+
+    assert!(
+        matches!(err_pcall_mutual, ScriptError::FuelExhausted(_)),
+        "pcall-wrapped mutual-recursion infinite loop must return FuelExhausted, got {err_pcall_mutual:?}"
+    );
+    #[cfg(not(debug_assertions))]
+    assert!(
+        elapsed_pcall_mutual < std::time::Duration::from_millis(2),
+        "pcall mutual-recursion cutoff took {:?} (expected < 2 ms)",
+        elapsed_pcall_mutual
+    );
+    #[cfg(debug_assertions)]
+    assert!(
+        elapsed_pcall_mutual < std::time::Duration::from_millis(25),
+        "pcall mutual-recursion cutoff in debug took {:?}",
+        elapsed_pcall_mutual
+    );
+
+    assert_eq!(sim.state_hash(), hash_before);
+    assert_eq!(sim.world().rng_state(), rng_before);
+    assert!(runtime.guards().entries().is_empty());
+    assert!(runtime.audio_cmds().is_empty());
 }
 
 #[test]
@@ -369,170 +541,170 @@ fn ac2_static_validation_rejects_invalid_and_bypass_scripts_under_10ms() {
     )
     .unwrap();
 
-    let cases: &[(&str, &str, Option<&str>)] = &[
+    let cases: &[(&str, &str, &str)] = &[
         // Missing / forbidden strict directives
         (
             "missing_strict.luau",
             "local M = {}\nfunction M.tick() end\nreturn M\n",
-            Some("MISSING_STRICT_DIRECTIVE"),
+            "MISSING_STRICT_DIRECTIVE",
         ),
         (
             "nonstrict.luau",
             "--!nonstrict\nlocal M = {}\nfunction M.tick() end\nreturn M\n",
-            Some("MISSING_STRICT_DIRECTIVE"),
+            "MISSING_STRICT_DIRECTIVE",
         ),
         (
             "strict_then_nocheck.luau",
             "--!strict\n--!nocheck extra\nlocal M = {}\nfunction M.tick() end\nreturn M\n",
-            Some("MISSING_STRICT_DIRECTIVE"),
+            "MISSING_STRICT_DIRECTIVE",
         ),
         // Mutable module-level scalar (top-level reassignment & upvalue reassignment)
         (
             "mut_scalar_top.luau",
             "--!strict\nlocal x: number = 1\nx = 2\nlocal M = {}\nreturn M\n",
-            Some("MUTABLE_MODULE_STATE"),
+            "MUTABLE_MODULE_STATE",
         ),
         (
             "mut_scalar_upvalue.luau",
             "--!strict\nlocal counter: number = 0\nlocal M = {}\nfunction M.tick() counter += 1 end\nreturn M\n",
-            Some("MUTABLE_MODULE_STATE"),
+            "MUTABLE_MODULE_STATE",
         ),
         // Mutable module-level table variants
         (
             "mut_table_field.luau",
             "--!strict\nlocal state = { hp = 10 }\nlocal M = {}\nfunction M.tick() state.hp = 5 end\nreturn M\n",
-            Some("MUTABLE_MODULE_STATE"),
+            "MUTABLE_MODULE_STATE",
         ),
         (
             "mut_table_index.luau",
             "--!strict\nlocal arr = { 1, 2 }\nlocal M = {}\nfunction M.tick() arr[1] = 9 end\nreturn M\n",
-            Some("MUTABLE_MODULE_STATE"),
+            "MUTABLE_MODULE_STATE",
         ),
         (
             "mut_table_insert.luau",
             "--!strict\nlocal arr = { 1 }\nlocal M = {}\nfunction M.tick() table.insert(arr, 2) end\nreturn M\n",
-            Some("MUTABLE_MODULE_STATE"),
+            "MUTABLE_MODULE_STATE",
         ),
         (
             "mut_table_self_method.luau",
             "--!strict\nlocal M = { n = 0 }\nfunction M:bump() self.n = 1 end\nreturn M\n",
-            Some("MUTABLE_MODULE_STATE"),
+            "MUTABLE_MODULE_STATE",
         ),
         (
             "mut_table_arg_alias.luau",
             "--!strict\nlocal M = { n = 0 }\nlocal function bump(t) t.n = 1 end\nfunction M.tick() bump(M) end\nreturn M\n",
-            Some("MUTABLE_MODULE_STATE"),
+            "MUTABLE_MODULE_STATE",
         ),
         (
             "mut_unfrozen_non_export.luau",
             "--!strict\nlocal cache = { a = 1 }\nlocal M = {}\nfunction M.tick(): number return cache.a end\nreturn M\n",
-            Some("MUTABLE_MODULE_STATE"),
+            "MUTABLE_MODULE_STATE",
         ),
         // Module-scope factory closure / IIFE & module-level buffer.create
         (
             "mut_factory_iife.luau",
             "--!strict\nlocal next_id = (function() local n = 0; return function() n += 1; return n end end)()\nlocal M = {}\nfunction M.tick(): number return next_id() end\nreturn M\n",
-            Some("MUTABLE_MODULE_STATE"),
+            "MUTABLE_MODULE_STATE",
         ),
         (
             "mut_module_buffer.luau",
             "--!strict\nlocal scratch = buffer.create(16)\nlocal M = {}\nfunction M.tick(): number return buffer.len(scratch) end\nreturn M\n",
-            Some("MUTABLE_MODULE_STATE"),
+            "MUTABLE_MODULE_STATE",
         ),
         // Global assignment & undeclared global read
         (
             "global_assign.luau",
             "--!strict\nlocal M = {}\nfunction M.tick() g = 1 end\nreturn M\n",
-            Some("GLOBAL_ASSIGNMENT"),
+            "GLOBAL_ASSIGNMENT",
         ),
         (
             "undeclared_global_read.luau",
             "--!strict\nlocal M = {}\nfunction M.tick(): number return mystery_global end\nreturn M\n",
-            Some("UNDECLARED_GLOBAL"),
+            "UNDECLARED_GLOBAL",
         ),
         // Forbidden sandbox globals & APIs
         (
             "forbid_coroutine.luau",
             "--!strict\nlocal M = {}\nfunction M.tick() local _c = coroutine.create(function() end) end\nreturn M\n",
-            None,
+            "FORBIDDEN_API",
         ),
         (
             "forbid_setmetatable.luau",
             "--!strict\nlocal M = {}\nfunction M.tick() local _t = setmetatable({}, {}) end\nreturn M\n",
-            None,
+            "FORBIDDEN_GLOBAL",
         ),
         (
             "forbid_getmetatable.luau",
             "--!strict\nlocal M = {}\nfunction M.tick() local _m = getmetatable({}) end\nreturn M\n",
-            None,
+            "FORBIDDEN_GLOBAL",
         ),
         (
             "forbid_rawequal.luau",
             "--!strict\nlocal M = {}\nfunction M.tick() local _b = rawequal(1, 1) end\nreturn M\n",
-            None,
+            "FORBIDDEN_GLOBAL",
         ),
         (
             "forbid_rawset.luau",
             "--!strict\nlocal M = {}\nfunction M.tick() rawset({}, 'a', 1) end\nreturn M\n",
-            None,
+            "FORBIDDEN_GLOBAL",
         ),
         (
             "forbid_os_clock.luau",
             "--!strict\nlocal M = {}\nfunction M.tick(): number return os.clock() end\nreturn M\n",
-            None,
+            "FORBIDDEN_API",
         ),
         (
             "forbid_os_time.luau",
             "--!strict\nlocal M = {}\nfunction M.tick(): number return os.time() end\nreturn M\n",
-            None,
+            "FORBIDDEN_API",
         ),
         (
             "forbid_math_random.luau",
             "--!strict\nlocal M = {}\nfunction M.tick(): number return math.random() end\nreturn M\n",
-            None,
+            "FORBIDDEN_API",
         ),
         (
             "forbid_math_random_alias.luau",
             "--!strict\nlocal function id(x) return x end\nlocal M = {}\nfunction M.tick(): number return id(math).random() end\nreturn M\n",
-            None,
+            "FORBIDDEN_API",
         ),
         (
             "forbid_io_open.luau",
             "--!strict\nlocal M = {}\nfunction M.tick() local _f = io.open('a', 'r') end\nreturn M\n",
-            None,
+            "FORBIDDEN_API",
         ),
         (
             "forbid_debug_info.luau",
             "--!strict\nlocal M = {}\nfunction M.tick() local _i = debug.info(1, 'l') end\nreturn M\n",
-            None,
+            "FORBIDDEN_API",
         ),
         // `--!strict` type mismatches
         (
             "type_mismatch_local.luau",
             "--!strict\nlocal M = {}\nfunction M.tick() local x: number = \"oops\" local _y = x end\nreturn M\n",
-            Some("TYPE_MISMATCH"),
+            "TYPE_MISMATCH",
         ),
         (
             "type_mismatch_return.luau",
             "--!strict\nlocal M = {}\nfunction M.tick(): number return \"bad\" end\nreturn M\n",
-            Some("TYPE_MISMATCH"),
+            "TYPE_MISMATCH",
         ),
         (
             "type_mismatch_arith.luau",
             "--!strict\nlocal M = {}\nfunction M.tick(): number return 1 + \"a\" end\nreturn M\n",
-            Some("TYPE_MISMATCH"),
+            "TYPE_MISMATCH",
         ),
         // Unsupported grammar construct
         (
             "unsupported_generic.luau",
             "--!strict\nlocal M = {}\nfunction f<T>(x: T): T return x end\nreturn M\n",
-            Some("UNSUPPORTED_SYNTAX"),
+            "UNSUPPORTED_SYNTAX",
         ),
         // Unknown component in world:query
         (
             "unknown_component.luau",
             "--!strict\nlocal M = {}\nfunction M.tick(world: World) world:query({ \"DoesNotExist\" }, function(_b) end) end\nreturn M\n",
-            Some("UNKNOWN_COMPONENT"),
+            "UNKNOWN_COMPONENT",
         ),
     ];
 
@@ -553,12 +725,10 @@ fn ac2_static_validation_rejects_invalid_and_bypass_scripts_under_10ms() {
                     !diagnostics.is_empty(),
                     "expected non-empty diagnostics for '{name}'"
                 );
-                if let Some(code) = expected_code {
-                    assert!(
-                        diagnostics.iter().any(|d| d.code == code),
-                        "expected diagnostic code '{code}' for '{name}', got: {diagnostics:?}"
-                    );
-                }
+                assert!(
+                    diagnostics.iter().any(|d| d.code == expected_code),
+                    "expected diagnostic code '{expected_code}' for '{name}', got: {diagnostics:?}"
+                );
             }
             other => panic!("expected StaticValidationFailed for '{name}', got {other:?}"),
         }
@@ -1093,23 +1263,20 @@ function M.on_pre_physics(world: World, _cmd: CommandBuffer): ()
     world:query({ "ActorStats" }, function(batch)
         local elen: number = buffer.len(batch.entities)
         local e_used: number = batch.count * 8
-        if elen >= e_used + 8 then
-            buffer.writeu32(batch.entities, e_used, 0xdeadbeef)
-            buffer.writeu32(batch.entities, e_used + 4, 0xcafebabe)
-        end
+        assert(elen >= e_used + 8, "entities buffer must have slack tail capacity")
+        buffer.writeu32(batch.entities, e_used, 0xdeadbeef)
+        buffer.writeu32(batch.entities, e_used + 4, 0xcafebabe)
 
         local clen: number = buffer.len(batch.ActorStats.buffer)
         local c_used: number = batch.count * batch.ActorStats.stride
-        if clen >= c_used + 4 then
-            buffer.writeu32(batch.ActorStats.buffer, c_used, 0xbaadf00d)
-        end
+        assert(clen >= c_used + 4, "ActorStats buffer must have slack tail capacity")
+        buffer.writeu32(batch.ActorStats.buffer, c_used, 0xbaadf00d)
     end)
 
     local col = world:collisions()
     local col_used: number = col.count * col.stride
-    if buffer.len(col.buffer) >= col_used + 4 then
-        buffer.writeu32(col.buffer, col_used, 0xfeedface)
-    end
+    assert(buffer.len(col.buffer) >= col_used + 4, "collisions buffer must have slack tail capacity")
+    buffer.writeu32(col.buffer, col_used, 0xfeedface)
 end
 
 return M
@@ -1171,18 +1338,15 @@ local M = {}
 function M.on_pre_physics(world: World, _cmd: CommandBuffer): ()
     world:query({ "ActorStats" }, function(batch)
         local e_used: number = batch.count * 8
-        if buffer.len(batch.entities) >= e_used + 4 then
-            buffer.writeu32(batch.entities, e_used, 0x11223344)
-        end
+        assert(buffer.len(batch.entities) >= e_used + 4, "entities buffer must have slack tail capacity")
+        buffer.writeu32(batch.entities, e_used, 0x11223344)
         local c_used: number = batch.count * batch.ActorStats.stride
-        if buffer.len(batch.ActorStats.buffer) >= c_used + 4 then
-            buffer.writeu32(batch.ActorStats.buffer, c_used, 0x55667788)
-        end
+        assert(buffer.len(batch.ActorStats.buffer) >= c_used + 4, "ActorStats buffer must have slack tail capacity")
+        buffer.writeu32(batch.ActorStats.buffer, c_used, 0x55667788)
     end)
     local col = world:collisions()
-    if buffer.len(col.buffer) >= 4 then
-        buffer.writeu32(col.buffer, 0, 0x99aabbcc)
-    end
+    assert(buffer.len(col.buffer) >= 4, "collisions buffer must have capacity >= 4")
+    buffer.writeu32(col.buffer, 0, 0x99aabbcc)
     error("force rollback after tail pollution")
 end
 
@@ -1217,6 +1381,7 @@ fn build_5_system_2d_determinism_fixture(seed: u64) -> (SimWorld, ScriptRuntime)
         "Transform3D".to_owned(),
         BTreeMap::from([("pos".to_owned(), serde_json::json!([0.0, 5.0, 0.0]))]),
     );
+    spark_prefab.insert("ActorStats".to_owned(), BTreeMap::new());
     runtime.register_prefab("Spark", spark_prefab);
 
     for i in 0..48usize {
@@ -1334,6 +1499,11 @@ function M.on_post_physics(world: World, cmd: CommandBuffer): ()
         local a_gen: number = buffer.readu32(col.buffer, col.offsets.entity_a + 4)
         cmd:emit_audio(10, 0.0, 0.0, 0.0, a_idx, a_gen)
     end
+    if tethys.tick() == 17 then
+        cmd:spawn("Spark", {
+            Transform3D = { pos = { 1.25, 6.0, 0.0 } },
+        })
+    end
 end
 
 return M
@@ -1418,7 +1588,9 @@ fn ac5_rollback_and_16_thread_rayon_determinism_parity() {
             rt_rb.step_sim_world(&mut sim_rb).unwrap();
         }
     }
+    assert_eq!(sim_continuous.world().entity_count(), 49);
     assert_eq!(sim_rb.clock().unwrap().tick(), 200);
+    assert_eq!(sim_rb.world().entity_count(), 49);
     assert_eq!(
         sim_rb.state_hash(),
         reference_hash,

@@ -363,17 +363,40 @@ impl ComponentLayout {
         self.fields.iter().find(|field| field.name == name)
     }
 
-    /// Canonicalizes a single component row in place: zeroes all padding bytes, clamps every
-    /// `bool` byte (`b != 0 -> 1`), and normalizes every float scalar (`-0.0 -> +0.0`, any `NaN`
-    /// -> canonical quiet `NaN`).
-    pub fn canonicalize_row_bytes(&self, row_bytes: &mut [u8]) -> ScriptResult<()> {
-        if row_bytes.len() != self.size {
-            return Err(ScriptError::InvalidFieldLayout(format!(
-                "component '{}' expects {} bytes per row, got {}",
-                self.name,
-                self.size,
-                row_bytes.len()
-            )));
+    /// Returns `true` if this layout contains any padding bytes, `bool` fields, or float scalars
+    /// requiring byte-level canonicalization on writeback.
+    #[inline]
+    pub(crate) fn needs_canonicalization(&self) -> bool {
+        !self.padding_ranges.is_empty()
+            || !self.bool_offsets.is_empty()
+            || !self.float_offsets.is_empty()
+    }
+
+    /// Returns `true` if every 4-byte word in this component row is an `f32` scalar with zero
+    /// padding, `bool`, `f64`, or integer fields.
+    #[inline]
+    pub(crate) fn is_dense_f32_only(&self) -> bool {
+        self.size > 0
+            && self.padding_ranges.is_empty()
+            && self.bool_offsets.is_empty()
+            && self.float_offsets.len() * 4 == self.size
+    }
+
+    /// Canonicalizes a contiguous batch byte slice of a dense `f32`-only component in place.
+    #[inline]
+    pub(crate) fn canonicalize_dense_f32_batch_unchecked(&self, batch_bytes: &mut [u8]) {
+        debug_assert!(self.is_dense_f32_only());
+        canonicalize_f32_slice_in_place(batch_bytes);
+    }
+
+    /// Canonicalizes a single component row of known exact length `self.size` in place without
+    /// repeating length checks.
+    #[inline]
+    pub(crate) fn canonicalize_row_bytes_unchecked(&self, row_bytes: &mut [u8]) {
+        debug_assert_eq!(row_bytes.len(), self.size);
+        if self.is_dense_f32_only() {
+            canonicalize_f32_slice_in_place(row_bytes);
+            return;
         }
         for range in &self.padding_ranges {
             row_bytes[range.clone()].fill(0);
@@ -405,6 +428,23 @@ impl ComponentLayout {
                     }
                 }
             }
+        }
+    }
+
+    /// Canonicalizes a single component row in place: zeroes all padding bytes, clamps every
+    /// `bool` byte (`b != 0 -> 1`), and normalizes every float scalar (`-0.0 -> +0.0`, any `NaN`
+    /// -> canonical quiet `NaN`).
+    pub fn canonicalize_row_bytes(&self, row_bytes: &mut [u8]) -> ScriptResult<()> {
+        if row_bytes.len() != self.size {
+            return Err(ScriptError::InvalidFieldLayout(format!(
+                "component '{}' expects {} bytes per row, got {}",
+                self.name,
+                self.size,
+                row_bytes.len()
+            )));
+        }
+        if self.needs_canonicalization() {
+            self.canonicalize_row_bytes_unchecked(row_bytes);
         }
         Ok(())
     }
@@ -559,8 +599,15 @@ impl ComponentCatalog {
                 layout.size
             )));
         }
+        if !layout.needs_canonicalization() || batch_bytes.is_empty() {
+            return Ok(());
+        }
+        if layout.is_dense_f32_only() {
+            canonicalize_f32_slice_in_place(batch_bytes);
+            return Ok(());
+        }
         for row in batch_bytes.chunks_exact_mut(layout.size) {
-            layout.canonicalize_row_bytes(row)?;
+            layout.canonicalize_row_bytes_unchecked(row);
         }
         Ok(())
     }
@@ -611,11 +658,23 @@ impl ComponentCatalog {
 }
 
 #[inline]
+fn canonicalize_f32_slice_in_place(bytes: &mut [u8]) {
+    for chunk in bytes.chunks_exact_mut(4) {
+        let bits = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if bits == 0x8000_0000 {
+            chunk.copy_from_slice(&0u32.to_le_bytes());
+        } else if (bits & 0x7fff_ffff) > 0x7f80_0000 && bits != CANONICAL_F32_NAN_BITS {
+            chunk.copy_from_slice(&CANONICAL_F32_NAN_BITS.to_le_bytes());
+        }
+    }
+}
+
+#[inline]
 fn canonicalize_f32_bits(bits: u32) -> u32 {
-    if f32::from_bits(bits).is_nan() {
-        CANONICAL_F32_NAN_BITS
-    } else if bits == 0x8000_0000 {
+    if bits == 0x8000_0000 {
         0u32
+    } else if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+        CANONICAL_F32_NAN_BITS
     } else {
         bits
     }
@@ -623,10 +682,10 @@ fn canonicalize_f32_bits(bits: u32) -> u32 {
 
 #[inline]
 fn canonicalize_f64_bits(bits: u64) -> u64 {
-    if f64::from_bits(bits).is_nan() {
-        CANONICAL_F64_NAN_BITS
-    } else if bits == 0x8000_0000_0000_0000 {
+    if bits == 0x8000_0000_0000_0000 {
         0u64
+    } else if (bits & 0x7fff_ffff_ffff_ffff) > 0x7ff0_0000_0000_0000 {
+        CANONICAL_F64_NAN_BITS
     } else {
         bits
     }

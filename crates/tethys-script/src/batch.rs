@@ -2,9 +2,10 @@
 //! reentrancy guard, `(len, ComponentId)` driving-column selection, stale-tail zeroing, and
 //! pooled transactional write staging.
 
-use core::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::Read as _;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tethys_ecs::{ComponentColumn, ComponentId, EntityId, World};
 use tethys_sim::CollisionEvent;
@@ -22,6 +23,9 @@ pub const COLLISION_EVENT_STRIDE: usize = 36;
 /// Minimum initial byte capacity allocated for cached Luau `buffer` instances.
 const INITIAL_BUFFER_CAPACITY: usize = 64;
 
+/// Maximum number of frozen query-spec tables pinned in the fast pointer-lookup cache.
+const MAX_FROZEN_QUERY_SPECS: usize = 32;
+
 /// A single component batch modification staged during `world:query` and committed only if the
 /// enclosing system completes without error or fuel exhaustion.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,11 +40,23 @@ pub struct StagedBatchWrite {
 
 /// Pooled FIFO queue of [`StagedBatchWrite`] entries accumulated across `world:query` calls within
 /// a single Luau system invocation.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct StagedCommitQueue {
     active: Vec<StagedBatchWrite>,
     pool: Vec<StagedBatchWrite>,
     needs_canonicalize: bool,
+    all_from_live_query: bool,
+}
+
+impl Default for StagedCommitQueue {
+    fn default() -> Self {
+        Self {
+            active: Vec::new(),
+            pool: Vec::new(),
+            needs_canonicalize: false,
+            all_from_live_query: true,
+        }
+    }
 }
 
 impl StagedCommitQueue {
@@ -67,22 +83,21 @@ impl StagedCommitQueue {
         &self.active
     }
 
+    /// Returns `true` if every queued write was produced and canonicalized directly from an
+    /// immutable live [`World`] query during the current system invocation.
+    #[inline]
+    pub(crate) fn is_all_from_live_query(&self) -> bool {
+        self.all_from_live_query && !self.needs_canonicalize
+    }
+
     /// Appends a modified component batch, reusing pooled `Vec` allocations when available.
     pub fn push(&mut self, component_id: ComponentId, entities: &[EntityId], bytes: &[u8]) {
         self.push_inner(component_id, entities, bytes);
         self.needs_canonicalize = true;
+        self.all_from_live_query = false;
     }
 
-    pub(crate) fn push_canonicalized(
-        &mut self,
-        component_id: ComponentId,
-        entities: &[EntityId],
-        bytes: &[u8],
-    ) {
-        self.push_inner(component_id, entities, bytes);
-    }
-
-    fn push_inner(&mut self, component_id: ComponentId, entities: &[EntityId], bytes: &[u8]) {
+    fn take_pooled_slot(&mut self, component_id: ComponentId) -> StagedBatchWrite {
         let mut slot = self.pool.pop().unwrap_or_else(|| StagedBatchWrite {
             component_id,
             entities: Vec::new(),
@@ -90,8 +105,24 @@ impl StagedCommitQueue {
         });
         slot.component_id = component_id;
         slot.entities.clear();
-        slot.entities.extend_from_slice(entities);
         slot.bytes.clear();
+        slot
+    }
+
+    fn return_pooled_slot(&mut self, mut slot: StagedBatchWrite) {
+        slot.entities.clear();
+        slot.bytes.clear();
+        self.pool.push(slot);
+    }
+
+    fn push_live_query_slot(&mut self, slot: StagedBatchWrite) {
+        debug_assert!(!slot.entities.is_empty());
+        self.active.push(slot);
+    }
+
+    fn push_inner(&mut self, component_id: ComponentId, entities: &[EntityId], bytes: &[u8]) {
+        let mut slot = self.take_pooled_slot(component_id);
+        slot.entities.extend_from_slice(entities);
         slot.bytes.extend_from_slice(bytes);
         self.active.push(slot);
     }
@@ -104,6 +135,7 @@ impl StagedCommitQueue {
             self.pool.push(slot);
         }
         self.needs_canonicalize = false;
+        self.all_from_live_query = true;
     }
 
     /// Pre-validates every staged write against `catalog` and `world` without mutating `world`
@@ -174,17 +206,9 @@ impl StagedCommitQueue {
         Ok(())
     }
 
-    /// Commits all staged writes into `world` atomically after pre-validating against `world` and
-    /// `catalog`, then recycles all buffers back into the pool.
-    pub fn commit_into(
-        &mut self,
-        world: &mut World,
-        catalog: &ComponentCatalog,
-    ) -> ScriptResult<()> {
-        if let Err(err) = self.validate(world, catalog) {
-            self.clear();
-            return Err(err);
-        }
+    /// Commits already pre-validated (or live-query-sourced) staged writes directly into `world`
+    /// without repeating redundant `validate` passes, then recycles all buffers into the pool.
+    pub(crate) fn commit_prevalidated_into(&mut self, world: &mut World) -> ScriptResult<()> {
         let mut result = Ok(());
         for slot in &self.active {
             if result.is_ok() {
@@ -197,6 +221,20 @@ impl StagedCommitQueue {
         self.clear();
         result
     }
+
+    /// Commits all staged writes into `world` atomically after pre-validating against `world` and
+    /// `catalog`, then recycles all buffers back into the pool.
+    pub fn commit_into(
+        &mut self,
+        world: &mut World,
+        catalog: &ComponentCatalog,
+    ) -> ScriptResult<()> {
+        if let Err(err) = self.validate(world, catalog) {
+            self.clear();
+            return Err(err);
+        }
+        self.commit_prevalidated_into(world)
+    }
 }
 
 struct CachedComponentBuffer {
@@ -208,22 +246,39 @@ struct CachedComponentBuffer {
     prev_valid_byte_len: usize,
 }
 
-/// Persistent per-VM cache of Luau `buffer` objects, frozen `offsets` tables, and Rust byte
-/// scratch buffers enabling zero-GC steady-state `world:query` and `world:collisions` execution.
+struct CachedBatchTable {
+    ids: QueriedComponentIds,
+    table_key: mlua::RegistryKey,
+    last_count: usize,
+    realloc_epoch: u64,
+}
+
+/// Persistent per-VM cache of Luau `buffer` objects, frozen `offsets` tables, frozen `batch`
+/// tables, and Rust byte scratch buffers enabling zero-GC steady-state `world:query` and
+/// `world:collisions` execution.
 pub struct BatchBufferCache {
+    realloc_epoch: u64,
+
     entities_buffer_key: mlua::RegistryKey,
     entities_capacity_bytes: usize,
     entities_prev_valid_byte_len: usize,
 
     components: BTreeMap<ComponentId, CachedComponentBuffer>,
+    batch_tables: Vec<CachedBatchTable>,
+    frozen_query_specs: Vec<CachedFrozenQuerySpec>,
 
     collisions_buffer_key: mlua::RegistryKey,
     collisions_offsets_key: mlua::RegistryKey,
+    collisions_view_key: mlua::RegistryKey,
     collisions_capacity_bytes: usize,
     collisions_prev_valid_byte_len: usize,
+    collisions_last_count: usize,
+    collisions_view_epoch: u64,
+    collisions_realloc_epoch: u64,
 
     queried_ids_scratch: Vec<ComponentId>,
     entities_scratch: Vec<EntityId>,
+    #[cfg(not(target_endian = "little"))]
     entity_bytes_scratch: Vec<u8>,
     comp_in_scratch: Vec<Vec<u8>>,
     comp_out_scratch: Vec<u8>,
@@ -246,10 +301,17 @@ impl core::fmt::Debug for BatchBufferCache {
 }
 
 /// Stack-inlined list of queried [`ComponentId`]s avoiding heap allocation for up to 8 terms.
+#[derive(Clone)]
 pub(crate) struct QueriedComponentIds {
     inline: [ComponentId; 8],
     len: usize,
     spill: Vec<ComponentId>,
+}
+
+struct CachedFrozenQuerySpec {
+    table_ptr: usize,
+    _pin_key: mlua::RegistryKey,
+    ids: QueriedComponentIds,
 }
 
 impl QueriedComponentIds {
@@ -280,11 +342,11 @@ impl QueriedComponentIds {
     }
 }
 
-struct ReentrancyReset<'a>(&'a Cell<bool>);
+struct AtomicReentrancyReset<'a>(&'a AtomicBool);
 
-impl Drop for ReentrancyReset<'_> {
+impl Drop for AtomicReentrancyReset<'_> {
     fn drop(&mut self) {
-        self.0.set(false);
+        self.0.store(false, Ordering::Relaxed);
     }
 }
 
@@ -295,21 +357,37 @@ impl BatchBufferCache {
         let entities_buffer_key = lua.create_registry_value(entities_buf)?;
 
         let collisions_buf = lua.create_buffer_with_capacity(INITIAL_BUFFER_CAPACITY)?;
-        let collisions_buffer_key = lua.create_registry_value(collisions_buf)?;
         let collisions_offsets = build_collision_offsets_table(lua)?;
+        let collisions_view = lua.create_table_with_capacity(0, 4)?;
+        collisions_view.raw_set("count", 0usize)?;
+        collisions_view.raw_set("stride", COLLISION_EVENT_STRIDE)?;
+        collisions_view.raw_set("buffer", collisions_buf.clone())?;
+        collisions_view.raw_set("offsets", collisions_offsets.clone())?;
+        collisions_view.set_readonly(true);
+
+        let collisions_buffer_key = lua.create_registry_value(collisions_buf)?;
         let collisions_offsets_key = lua.create_registry_value(collisions_offsets)?;
+        let collisions_view_key = lua.create_registry_value(collisions_view)?;
 
         Ok(Self {
+            realloc_epoch: 1,
             entities_buffer_key,
             entities_capacity_bytes: INITIAL_BUFFER_CAPACITY,
             entities_prev_valid_byte_len: 0,
             components: BTreeMap::new(),
+            batch_tables: Vec::with_capacity(8),
+            frozen_query_specs: Vec::with_capacity(8),
             collisions_buffer_key,
             collisions_offsets_key,
+            collisions_view_key,
             collisions_capacity_bytes: INITIAL_BUFFER_CAPACITY,
             collisions_prev_valid_byte_len: 0,
+            collisions_last_count: 0,
+            collisions_view_epoch: 1,
+            collisions_realloc_epoch: 1,
             queried_ids_scratch: Vec::with_capacity(8),
             entities_scratch: Vec::new(),
+            #[cfg(not(target_endian = "little"))]
             entity_bytes_scratch: Vec::new(),
             comp_in_scratch: Vec::new(),
             comp_out_scratch: Vec::new(),
@@ -413,21 +491,39 @@ impl BatchBufferCache {
         Ok(())
     }
 
-    fn write_entities_buffer_from_scratch(
-        &mut self,
-        lua: &mlua::Lua,
-        new_bytes: usize,
-    ) -> mlua::Result<mlua::Buffer> {
+    fn write_entities_buffer_from_scratch(&mut self, lua: &mlua::Lua) -> mlua::Result<()> {
+        let count = self.entities_scratch.len();
+        let new_bytes = count * ENTITY_BATCH_STRIDE;
+
+        #[cfg(not(target_endian = "little"))]
+        {
+            if self.entity_bytes_scratch.len() < new_bytes {
+                self.entity_bytes_scratch.resize(new_bytes, 0);
+            }
+            for (i, entity) in self.entities_scratch.iter().enumerate() {
+                let base = i * ENTITY_BATCH_STRIDE;
+                self.entity_bytes_scratch[base..base + 4]
+                    .copy_from_slice(&entity.index.to_le_bytes());
+                self.entity_bytes_scratch[base + 4..base + 8]
+                    .copy_from_slice(&entity.generation.to_le_bytes());
+            }
+        }
+
         if new_bytes > self.entities_capacity_bytes {
-            let next_cap = next_geometric_capacity(self.entities_capacity_bytes, new_bytes);
+            let next_cap = next_buffer_capacity(self.entities_capacity_bytes, new_bytes);
             let new_buf = lua.create_buffer_with_capacity(next_cap)?;
             if new_bytes > 0 {
-                new_buf.write_bytes(0, &self.entity_bytes_scratch[..new_bytes]);
+                #[cfg(target_endian = "little")]
+                let entity_bytes: &[u8] = bytemuck::cast_slice(&self.entities_scratch);
+                #[cfg(not(target_endian = "little"))]
+                let entity_bytes: &[u8] = &self.entity_bytes_scratch[..new_bytes];
+                new_buf.write_bytes(0, entity_bytes);
             }
-            lua.replace_registry_value(&mut self.entities_buffer_key, new_buf.clone())?;
+            lua.replace_registry_value(&mut self.entities_buffer_key, new_buf)?;
             self.entities_capacity_bytes = next_cap;
             self.entities_prev_valid_byte_len = new_bytes;
-            return Ok(new_buf);
+            self.realloc_epoch = self.realloc_epoch.wrapping_add(1);
+            return Ok(());
         }
 
         if new_bytes < self.entities_prev_valid_byte_len {
@@ -437,14 +533,224 @@ impl BatchBufferCache {
 
         let buf: mlua::Buffer = lua.registry_value(&self.entities_buffer_key)?;
         if new_bytes > 0 {
-            buf.write_bytes(0, &self.entity_bytes_scratch[..new_bytes]);
+            #[cfg(target_endian = "little")]
+            let entity_bytes: &[u8] = bytemuck::cast_slice(&self.entities_scratch);
+            #[cfg(not(target_endian = "little"))]
+            let entity_bytes: &[u8] = &self.entity_bytes_scratch[..new_bytes];
+            buf.write_bytes(0, entity_bytes);
         }
         if new_bytes < self.entities_prev_valid_byte_len {
             let tail_len = self.entities_prev_valid_byte_len - new_bytes;
             buf.write_bytes(new_bytes, &self.zero_scratch[..tail_len]);
         }
         self.entities_prev_valid_byte_len = new_bytes;
-        Ok(buf)
+        Ok(())
+    }
+
+    fn parse_query_component_ids(
+        &mut self,
+        lua: &mlua::Lua,
+        catalog: &ComponentCatalog,
+        comps_tbl: &mlua::Table,
+    ) -> mlua::Result<QueriedComponentIds> {
+        let is_frozen = comps_tbl.is_readonly();
+        let table_ptr = if is_frozen {
+            let ptr = comps_tbl.to_pointer() as usize;
+            if let Some(hit) = self
+                .frozen_query_specs
+                .iter()
+                .find(|entry| entry.table_ptr == ptr)
+            {
+                return Ok(hit.ids.clone());
+            }
+            ptr
+        } else {
+            0
+        };
+
+        let seq_len = comps_tbl.raw_len();
+        if seq_len == 0 {
+            return Err(mlua::Error::RuntimeError(
+                "world:query requires a non-empty array of component names".to_owned(),
+            ));
+        }
+
+        enum ParsedElem {
+            Known(ComponentId),
+            Unknown(String),
+            BadType(&'static str),
+        }
+
+        let mut total_pairs = 0usize;
+        let mut dense_ok = true;
+        let mut inline_elems: [Option<ParsedElem>; 8] = [const { None }; 8];
+        let mut spill_elems: Vec<Option<ParsedElem>> = if seq_len > 8 {
+            let mut v = Vec::with_capacity(seq_len);
+            v.resize_with(seq_len, || None);
+            v
+        } else {
+            Vec::new()
+        };
+
+        comps_tbl.for_each::<mlua::Value, mlua::Value>(|k, v| {
+            total_pairs += 1;
+            let idx_opt = match k {
+                mlua::Value::Integer(i) => usize::try_from(i).ok(),
+                mlua::Value::Number(f)
+                    if f.fract() == 0.0 && f >= 1.0 && f <= (usize::MAX as f64) =>
+                {
+                    Some(f as usize)
+                }
+                _ => None,
+            };
+            match idx_opt {
+                Some(idx) if idx >= 1 && idx <= seq_len => {
+                    let parsed = match v {
+                        mlua::Value::String(s) => {
+                            let comp_name = s.to_str()?;
+                            match catalog.by_name(&comp_name) {
+                                Some(layout) => ParsedElem::Known(layout.id),
+                                None => ParsedElem::Unknown(comp_name.to_owned()),
+                            }
+                        }
+                        other => ParsedElem::BadType(other.type_name()),
+                    };
+                    if seq_len <= 8 {
+                        inline_elems[idx - 1] = Some(parsed);
+                    } else {
+                        spill_elems[idx - 1] = Some(parsed);
+                    }
+                }
+                _ => {
+                    dense_ok = false;
+                }
+            }
+            Ok(())
+        })?;
+
+        if !dense_ok || total_pairs != seq_len {
+            return Err(mlua::Error::RuntimeError(
+                "world:query component list must be a dense 1-based string array".to_owned(),
+            ));
+        }
+
+        self.queried_ids_scratch.clear();
+        for idx in 1..=seq_len {
+            let elem = if seq_len <= 8 {
+                inline_elems[idx - 1].take()
+            } else {
+                spill_elems[idx - 1].take()
+            };
+            let Some(elem) = elem else {
+                return Err(mlua::Error::RuntimeError(
+                    "world:query component list must be a dense 1-based string array".to_owned(),
+                ));
+            };
+            let comp_id = match elem {
+                ParsedElem::Known(id) => id,
+                ParsedElem::Unknown(name) => {
+                    return Err(mlua::Error::external(ScriptError::UnknownComponent(name)));
+                }
+                ParsedElem::BadType(type_name) => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "world:query component #{idx} must be a string, got {type_name}"
+                    )));
+                }
+            };
+            let layout = catalog
+                .by_id(comp_id)
+                .expect("resolved ComponentId must exist in ComponentCatalog");
+            if self.queried_ids_scratch.contains(&comp_id) {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "duplicate component '{}' in world:query",
+                    layout.name
+                )));
+            }
+            self.queried_ids_scratch.push(comp_id);
+            self.ensure_component_entry(lua, layout)?;
+        }
+
+        let resolved = QueriedComponentIds::from_slice(&self.queried_ids_scratch);
+        if is_frozen && self.frozen_query_specs.len() < MAX_FROZEN_QUERY_SPECS {
+            let pin_key = lua.create_registry_value(comps_tbl.clone())?;
+            self.frozen_query_specs.push(CachedFrozenQuerySpec {
+                table_ptr,
+                _pin_key: pin_key,
+                ids: resolved.clone(),
+            });
+        }
+
+        Ok(resolved)
+    }
+
+    fn resolve_or_update_batch_table(
+        &mut self,
+        lua: &mlua::Lua,
+        catalog: &ComponentCatalog,
+        ids_slice: &[ComponentId],
+        count: usize,
+    ) -> mlua::Result<mlua::Table> {
+        let current_epoch = self.realloc_epoch;
+        if let Some(cached) = self
+            .batch_tables
+            .iter_mut()
+            .find(|entry| entry.ids.as_slice() == ids_slice)
+        {
+            let tbl: mlua::Table = lua.registry_value(&cached.table_key)?;
+            if cached.realloc_epoch == current_epoch
+                && cached.last_count == count
+                && tbl.is_readonly()
+            {
+                return Ok(tbl);
+            }
+
+            tbl.set_readonly(false);
+            tbl.raw_set("count", count)?;
+            if cached.realloc_epoch != current_epoch {
+                let entities_buf: mlua::Buffer = lua.registry_value(&self.entities_buffer_key)?;
+                tbl.raw_set("entities", entities_buf)?;
+                for &comp_id in ids_slice {
+                    let layout = catalog
+                        .by_id(comp_id)
+                        .expect("queried ComponentId must exist in ComponentCatalog");
+                    let entry = self
+                        .components
+                        .get(&comp_id)
+                        .expect("component cache entry must exist");
+                    let view_tbl: mlua::Table = lua.registry_value(&entry.view_table_key)?;
+                    tbl.raw_set(layout.name.as_str(), view_tbl)?;
+                }
+                cached.realloc_epoch = current_epoch;
+            }
+            tbl.set_readonly(true);
+            cached.last_count = count;
+            return Ok(tbl);
+        }
+
+        let entities_buf: mlua::Buffer = lua.registry_value(&self.entities_buffer_key)?;
+        let batch_tbl = lua.create_table_with_capacity(0, ids_slice.len() + 2)?;
+        batch_tbl.raw_set("count", count)?;
+        batch_tbl.raw_set("entities", entities_buf)?;
+        for &comp_id in ids_slice {
+            let layout = catalog
+                .by_id(comp_id)
+                .expect("queried ComponentId must exist in ComponentCatalog");
+            let entry = self
+                .components
+                .get(&comp_id)
+                .expect("component cache entry must exist");
+            let view_tbl: mlua::Table = lua.registry_value(&entry.view_table_key)?;
+            batch_tbl.raw_set(layout.name.as_str(), view_tbl)?;
+        }
+        batch_tbl.set_readonly(true);
+        let table_key = lua.create_registry_value(batch_tbl.clone())?;
+        self.batch_tables.push(CachedBatchTable {
+            ids: QueriedComponentIds::from_slice(ids_slice),
+            table_key,
+            last_count: count,
+            realloc_epoch: current_epoch,
+        });
+        Ok(batch_tbl)
     }
 
     fn prepare_query_batch(
@@ -455,56 +761,29 @@ impl BatchBufferCache {
         staged_commits: &StagedCommitQueue,
         comps_tbl: &mlua::Table,
     ) -> mlua::Result<(mlua::Table, QueriedComponentIds)> {
-        let seq_len = comps_tbl.raw_len();
-        if seq_len == 0 {
-            return Err(mlua::Error::RuntimeError(
-                "world:query requires a non-empty array of component names".to_owned(),
-            ));
-        }
-
-        let mut total_pairs = 0usize;
-        comps_tbl.for_each::<mlua::Value, mlua::Value>(|_, _| {
-            total_pairs += 1;
-            Ok(())
-        })?;
-        if total_pairs != seq_len {
-            return Err(mlua::Error::RuntimeError(
-                "world:query component list must be a dense 1-based string array".to_owned(),
-            ));
-        }
-
-        self.queried_ids_scratch.clear();
-        for idx in 1..=seq_len {
-            let raw_val: mlua::Value = comps_tbl.raw_get(idx)?;
-            let mlua::Value::String(name_str) = raw_val else {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "world:query component #{idx} must be a string, got {}",
-                    raw_val.type_name()
-                )));
-            };
-            let comp_name = name_str.to_str()?;
-            let layout = catalog.by_name(&comp_name).ok_or_else(|| {
-                mlua::Error::external(ScriptError::UnknownComponent(comp_name.to_owned()))
-            })?;
-            if self.queried_ids_scratch.contains(&layout.id) {
-                return Err(mlua::Error::RuntimeError(format!(
-                    "duplicate component '{}' in world:query",
-                    layout.name
-                )));
-            }
-            self.queried_ids_scratch.push(layout.id);
-            self.ensure_component_entry(lua, layout)?;
-        }
-
-        let queried_ids = QueriedComponentIds::from_slice(&self.queried_ids_scratch);
+        let queried_ids = self.parse_query_component_ids(lua, catalog, comps_tbl)?;
         let ids_slice = queried_ids.as_slice();
+        let term_count = ids_slice.len();
 
-        // Deterministic driving-column selection minimizing `(col.len(), comp_id)`.
+        // Look up every queried column once upfront and select the deterministic driving column
+        // minimizing `(col.len(), comp_id)`.
+        let mut inline_cols: [Option<&ComponentColumn>; 8] = [None; 8];
+        let mut spill_cols: Vec<&ComponentColumn> = if term_count > 8 {
+            Vec::with_capacity(term_count)
+        } else {
+            Vec::new()
+        };
         let mut best_driver: Option<((u32, ComponentId), usize, &ComponentColumn)> = None;
         let mut any_missing_or_empty = false;
+
         for (term_idx, &comp_id) in ids_slice.iter().enumerate() {
             match world.column(comp_id) {
                 Some(col) if !col.is_empty() => {
+                    if term_count <= 8 {
+                        inline_cols[term_idx] = Some(col);
+                    } else {
+                        spill_cols.push(col);
+                    }
                     let key = (col.len(), comp_id);
                     if best_driver.is_none_or(|(best_key, _, _)| key < best_key) {
                         best_driver = Some((key, term_idx, col));
@@ -518,87 +797,134 @@ impl BatchBufferCache {
         }
 
         self.entities_scratch.clear();
+        let mut driver_idx_and_full_match: Option<(usize, &ComponentColumn, bool)> = None;
+
         if !any_missing_or_empty {
-            if let Some(((_, _), driver_idx, driver_col)) = best_driver {
-                for &entity in driver_col.dense_entities().iter() {
-                    if !world.is_alive(entity) {
-                        continue;
+            if let Some(((driver_len_u32, _), driver_idx, driver_col)) = best_driver {
+                let driver_len = driver_len_u32 as usize;
+                self.entities_scratch.reserve(driver_len);
+
+                let dense_ents = driver_col.dense_entities();
+                let live_pages = dense_ents.live_pages();
+                // 4096 / size_of::<EntityId>(8) == 512 entities per 4 KiB page.
+                const ENTITIES_PER_PAGE: usize = tethys_ecs::PAGE_SIZE / ENTITY_BATCH_STRIDE;
+
+                if term_count == 1 {
+                    // `World::despawn` removes dead entities from every `ComponentColumn`, so
+                    // `driver_col.dense_entities()` already contains exclusively live entities.
+                    for page_idx in 0..live_pages {
+                        let items_on_page = if page_idx + 1 < live_pages {
+                            ENTITIES_PER_PAGE
+                        } else {
+                            let rem = driver_len % ENTITIES_PER_PAGE;
+                            if rem == 0 { ENTITIES_PER_PAGE } else { rem }
+                        };
+                        let page_bytes = dense_ents
+                            .page_bytes(page_idx)
+                            .expect("live dense_entities page must exist");
+                        let page_slice: &[EntityId] = bytemuck::cast_slice(
+                            &page_bytes[..items_on_page * ENTITY_BATCH_STRIDE],
+                        );
+                        self.entities_scratch.extend_from_slice(page_slice);
                     }
-                    let mut all_present = true;
-                    for (idx, &comp_id) in ids_slice.iter().enumerate() {
-                        if idx != driver_idx
-                            && !world
-                                .column(comp_id)
-                                .is_some_and(|col| col.contains(entity))
-                        {
-                            all_present = false;
-                            break;
+                } else {
+                    for page_idx in 0..live_pages {
+                        let items_on_page = if page_idx + 1 < live_pages {
+                            ENTITIES_PER_PAGE
+                        } else {
+                            let rem = driver_len % ENTITIES_PER_PAGE;
+                            if rem == 0 { ENTITIES_PER_PAGE } else { rem }
+                        };
+                        let page_bytes = dense_ents
+                            .page_bytes(page_idx)
+                            .expect("live dense_entities page must exist");
+                        let page_slice: &[EntityId] = bytemuck::cast_slice(
+                            &page_bytes[..items_on_page * ENTITY_BATCH_STRIDE],
+                        );
+                        for &entity in page_slice {
+                            let mut all_present = true;
+                            if term_count <= 8 {
+                                for (idx, col_opt) in inline_cols[..term_count].iter().enumerate() {
+                                    if idx != driver_idx
+                                        && !col_opt
+                                            .expect("pre-checked non-empty column")
+                                            .contains(entity)
+                                    {
+                                        all_present = false;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                for (idx, &col) in spill_cols.iter().enumerate() {
+                                    if idx != driver_idx && !col.contains(entity) {
+                                        all_present = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if all_present {
+                                self.entities_scratch.push(entity);
+                            }
                         }
                     }
-                    if all_present {
-                        self.entities_scratch.push(entity);
-                    }
                 }
+
+                let full_driver_match = self.entities_scratch.len() == driver_len;
+                driver_idx_and_full_match = Some((driver_idx, driver_col, full_driver_match));
             }
         }
 
         let count = self.entities_scratch.len();
+        self.write_entities_buffer_from_scratch(lua)?;
 
-        // Pack `batch.entities` as tightly packed little-endian `(index: u32, generation: u32)`.
-        let entity_byte_len = count * ENTITY_BATCH_STRIDE;
-        if self.entity_bytes_scratch.len() < entity_byte_len {
-            self.entity_bytes_scratch.resize(entity_byte_len, 0);
+        if self.comp_in_scratch.len() < term_count {
+            self.comp_in_scratch.resize_with(term_count, Vec::new);
         }
-        for (i, entity) in self.entities_scratch.iter().enumerate() {
-            let base = i * ENTITY_BATCH_STRIDE;
-            self.entity_bytes_scratch[base..base + 4].copy_from_slice(&entity.index.to_le_bytes());
-            self.entity_bytes_scratch[base + 4..base + 8]
-                .copy_from_slice(&entity.generation.to_le_bytes());
-        }
-        let entities_buf = self.write_entities_buffer_from_scratch(lua, entity_byte_len)?;
-
-        if self.comp_in_scratch.len() < ids_slice.len() {
-            self.comp_in_scratch.resize_with(ids_slice.len(), Vec::new);
-        }
-
-        let batch_tbl = lua.create_table_with_capacity(0, ids_slice.len() + 2)?;
-        batch_tbl.set("count", count)?;
-        batch_tbl.set("entities", entities_buf)?;
 
         for (k, &comp_id) in ids_slice.iter().enumerate() {
             let layout = catalog
                 .by_id(comp_id)
                 .expect("queried ComponentId must exist in ComponentCatalog");
-            let new_bytes = count * layout.size;
+            let stride = layout.size;
+            let new_bytes = count * stride;
             if self.comp_in_scratch[k].len() < new_bytes {
                 self.comp_in_scratch[k].resize(new_bytes, 0);
             }
-            if count > 0 && layout.size > 0 {
-                world
-                    .copy_raw_batch_out(
-                        comp_id,
-                        &self.entities_scratch,
-                        &mut self.comp_in_scratch[k][..new_bytes],
-                    )
-                    .map_err(|err| mlua::Error::external(ScriptError::Ecs(err)))?;
+            if count > 0 && stride > 0 {
+                let dst = &mut self.comp_in_scratch[k][..new_bytes];
+                if let Some((driver_idx, driver_col, true)) = driver_idx_and_full_match
+                    && k == driver_idx
+                {
+                    copy_full_column_dense_data(driver_col, count, stride, dst);
+                } else {
+                    let col = if term_count <= 8 {
+                        inline_cols[k].expect("matched entities require non-empty column")
+                    } else {
+                        spill_cols[k]
+                    };
+                    for (row_idx, &entity) in self.entities_scratch.iter().enumerate() {
+                        let raw = col
+                            .get_raw(entity)
+                            .expect("pre-filtered live entity must exist in queried column");
+                        dst[row_idx * stride..(row_idx + 1) * stride].copy_from_slice(raw);
+                    }
+                }
 
                 // Overlay any prior staged writes for `comp_id` from this same system
                 // (read-your-writes consistency within a single system).
                 overlay_prior_staged_writes(
                     comp_id,
-                    layout.size,
+                    stride,
                     &self.entities_scratch,
                     staged_commits,
-                    &mut self.comp_in_scratch[k][..new_bytes],
+                    dst,
                 );
             }
 
-            let view_tbl =
-                self.write_component_buffer_from_in_scratch(lua, comp_id, k, new_bytes)?;
-            batch_tbl.set(layout.name.as_str(), view_tbl)?;
+            self.write_component_buffer_from_in_scratch(lua, comp_id, k, new_bytes)?;
         }
 
-        batch_tbl.set_readonly(true);
+        let batch_tbl = self.resolve_or_update_batch_table(lua, catalog, ids_slice, count)?;
         Ok((batch_tbl, queried_ids))
     }
 
@@ -608,7 +934,7 @@ impl BatchBufferCache {
         comp_id: ComponentId,
         scratch_idx: usize,
         new_bytes: usize,
-    ) -> mlua::Result<mlua::Table> {
+    ) -> mlua::Result<()> {
         let current_cap = self
             .components
             .get(&comp_id)
@@ -616,7 +942,7 @@ impl BatchBufferCache {
             .capacity_bytes;
 
         if new_bytes > current_cap {
-            let next_cap = next_geometric_capacity(current_cap, new_bytes);
+            let next_cap = next_buffer_capacity(current_cap, new_bytes);
             let new_buf = lua.create_buffer_with_capacity(next_cap)?;
             if new_bytes > 0 {
                 new_buf.write_bytes(0, &self.comp_in_scratch[scratch_idx][..new_bytes]);
@@ -629,10 +955,11 @@ impl BatchBufferCache {
             let new_view_tbl =
                 build_component_view_table(lua, &new_buf, entry.stride, &offsets_tbl)?;
             lua.replace_registry_value(&mut entry.buffer_key, new_buf)?;
-            lua.replace_registry_value(&mut entry.view_table_key, new_view_tbl.clone())?;
+            lua.replace_registry_value(&mut entry.view_table_key, new_view_tbl)?;
             entry.capacity_bytes = next_cap;
             entry.prev_valid_byte_len = new_bytes;
-            return Ok(new_view_tbl);
+            self.realloc_epoch = self.realloc_epoch.wrapping_add(1);
+            return Ok(());
         }
 
         let prev_valid = self
@@ -657,7 +984,7 @@ impl BatchBufferCache {
             buf.write_bytes(new_bytes, &self.zero_scratch[..tail_len]);
         }
         entry.prev_valid_byte_len = new_bytes;
-        lua.registry_value(&entry.view_table_key)
+        Ok(())
     }
 
     fn stage_modified_query_buffers(
@@ -676,10 +1003,11 @@ impl BatchBufferCache {
             let layout = catalog
                 .by_id(comp_id)
                 .expect("queried ComponentId must exist in ComponentCatalog");
-            if layout.size == 0 {
+            let stride = layout.size;
+            if stride == 0 {
                 continue;
             }
-            let byte_len = count * layout.size;
+            let byte_len = count * stride;
             if self.comp_out_scratch.len() < byte_len {
                 self.comp_out_scratch.resize(byte_len, 0);
             }
@@ -689,29 +1017,74 @@ impl BatchBufferCache {
                 .get(&comp_id)
                 .expect("component cache entry must exist");
             let buf: mlua::Buffer = lua.registry_value(&entry.buffer_key)?;
-            buf.cursor()
-                .read_exact(&mut self.comp_out_scratch[..byte_len])
+            let read_len = buf
+                .cursor()
+                .read(&mut self.comp_out_scratch[..byte_len])
                 .map_err(|err| mlua::Error::RuntimeError(err.to_string()))?;
+            if read_len != byte_len {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "short read from cached Luau buffer for '{}' ({read_len} < {byte_len})",
+                    layout.name
+                )));
+            }
 
-            if self.comp_out_scratch[..byte_len] != self.comp_in_scratch[k][..byte_len] {
-                catalog
-                    .canonicalize_component_batch_bytes(
-                        comp_id,
-                        &mut self.comp_out_scratch[..byte_len],
-                    )
-                    .map_err(mlua::Error::external)?;
-                staged_commits.push_canonicalized(
-                    comp_id,
-                    &self.entities_scratch,
-                    &self.comp_out_scratch[..byte_len],
-                );
+            let out_bytes = &mut self.comp_out_scratch[..byte_len];
+            let in_bytes = &self.comp_in_scratch[k][..byte_len];
+            if out_bytes == in_bytes {
+                continue;
+            }
+
+            let dense_f32 = layout.is_dense_f32_only();
+            let needs_row_canon = !dense_f32 && layout.needs_canonicalization();
+            let mut slot = staged_commits.take_pooled_slot(comp_id);
+
+            // Diff in 32-row chunks first so untouched blocks (e.g. sleeping entities) skip both
+            // per-row comparison and float/bool/padding canonicalization via a single slice compare.
+            const CHUNK_ROWS: usize = 32;
+            let mut chunk_base_row = 0usize;
+            while chunk_base_row < count {
+                let rows_in_chunk = (count - chunk_base_row).min(CHUNK_ROWS);
+                let byte_start = chunk_base_row * stride;
+                let byte_end = byte_start + rows_in_chunk * stride;
+                if out_bytes[byte_start..byte_end] != in_bytes[byte_start..byte_end] {
+                    for r in 0..rows_in_chunk {
+                        let row_idx = chunk_base_row + r;
+                        let start = byte_start + r * stride;
+                        let end = start + stride;
+                        let out_row = &mut out_bytes[start..end];
+                        let in_row = &in_bytes[start..end];
+                        if out_row == in_row {
+                            continue;
+                        }
+                        if dense_f32 {
+                            layout.canonicalize_dense_f32_batch_unchecked(out_row);
+                            if out_row == in_row {
+                                continue;
+                            }
+                        } else if needs_row_canon {
+                            layout.canonicalize_row_bytes_unchecked(out_row);
+                            if out_row == in_row {
+                                continue;
+                            }
+                        }
+                        slot.entities.push(self.entities_scratch[row_idx]);
+                        slot.bytes.extend_from_slice(out_row);
+                    }
+                }
+                chunk_base_row += rows_in_chunk;
+            }
+
+            if slot.entities.is_empty() {
+                staged_commits.return_pooled_slot(slot);
+            } else {
+                staged_commits.push_live_query_slot(slot);
             }
         }
         Ok(())
     }
 
     /// Builds the frozen `world:collisions()` batch view from `world.events::<CollisionEvent>()`
-    /// (`iter_current()`) with stale-tail zeroing.
+    /// (`iter_current()`) with stale-tail zeroing and cached frozen view-table reuse.
     pub(crate) fn build_collisions_view(
         &mut self,
         lua: &mlua::Lua,
@@ -744,7 +1117,7 @@ impl BatchBufferCache {
 
         let new_bytes = count * COLLISION_EVENT_STRIDE;
         let buf = if new_bytes > self.collisions_capacity_bytes {
-            let next_cap = next_geometric_capacity(self.collisions_capacity_bytes, new_bytes);
+            let next_cap = next_buffer_capacity(self.collisions_capacity_bytes, new_bytes);
             let new_buf = lua.create_buffer_with_capacity(next_cap)?;
             if new_bytes > 0 {
                 new_buf.write_bytes(0, &self.collision_bytes_scratch[..new_bytes]);
@@ -752,6 +1125,7 @@ impl BatchBufferCache {
             lua.replace_registry_value(&mut self.collisions_buffer_key, new_buf.clone())?;
             self.collisions_capacity_bytes = next_cap;
             self.collisions_prev_valid_byte_len = next_cap;
+            self.collisions_realloc_epoch = self.collisions_realloc_epoch.wrapping_add(1);
             new_buf
         } else {
             let existing: mlua::Buffer = lua.registry_value(&self.collisions_buffer_key)?;
@@ -767,68 +1141,219 @@ impl BatchBufferCache {
             existing
         };
 
-        let offsets_tbl: mlua::Table = lua.registry_value(&self.collisions_offsets_key)?;
-        let out_tbl = lua.create_table_with_capacity(0, 4)?;
-        out_tbl.set("count", count)?;
-        out_tbl.set("stride", COLLISION_EVENT_STRIDE)?;
-        out_tbl.set("buffer", buf)?;
-        out_tbl.set("offsets", offsets_tbl)?;
-        out_tbl.set_readonly(true);
-        Ok(out_tbl)
+        let view_tbl: mlua::Table = lua.registry_value(&self.collisions_view_key)?;
+        if self.collisions_view_epoch == self.collisions_realloc_epoch
+            && self.collisions_last_count == count
+            && view_tbl.is_readonly()
+        {
+            return Ok(view_tbl);
+        }
+
+        view_tbl.set_readonly(false);
+        view_tbl.raw_set("count", count)?;
+        if self.collisions_view_epoch != self.collisions_realloc_epoch {
+            let offsets_tbl: mlua::Table = lua.registry_value(&self.collisions_offsets_key)?;
+            view_tbl.raw_set("stride", COLLISION_EVENT_STRIDE)?;
+            view_tbl.raw_set("buffer", buf)?;
+            view_tbl.raw_set("offsets", offsets_tbl)?;
+            self.collisions_view_epoch = self.collisions_realloc_epoch;
+        }
+        view_tbl.set_readonly(true);
+        self.collisions_last_count = count;
+        Ok(view_tbl)
     }
 }
 
-/// Shared context passed into [`execute_scoped_query`] inside a `Lua::scope`.
-pub(crate) struct ScopedQueryContext<'a, 's> {
-    pub(crate) script_id: &'s str,
-    pub(crate) world: &'a World,
-    pub(crate) catalog: &'a ComponentCatalog,
-    pub(crate) fuel_state: &'s FuelState,
-    pub(crate) in_query: &'s Cell<bool>,
-    pub(crate) scoped_state:
-        &'s core::cell::RefCell<(&'a mut BatchBufferCache, &'a mut StagedCommitQueue)>,
+/// Active phase state temporarily leased into [`SharedPhaseBridge`] during `ScriptRuntime::run_phase`
+/// so pre-registered `world:query` and `world:collisions` functions execute with zero per-tick
+/// `Lua::scope` userdata, C-closure, or table allocations.
+pub(crate) struct ActivePhaseState {
+    pub(crate) active: bool,
+    pub(crate) phase_scripts: Vec<Arc<str>>,
+    pub(crate) world: World,
+    pub(crate) catalog: Option<Arc<ComponentCatalog>>,
+    pub(crate) batch_cache: Option<BatchBufferCache>,
+    pub(crate) staged_commits: StagedCommitQueue,
 }
 
-/// Executes a single `world:query({ "CompA", ... }, callback)` call inside a `Lua::scope`,
-/// enforcing the reentrancy guard before touching the mutable [`BatchBufferCache`] borrow.
-pub(crate) fn execute_scoped_query(
+impl Default for ActivePhaseState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            phase_scripts: Vec::with_capacity(8),
+            world: World::new(),
+            catalog: None,
+            batch_cache: None,
+            staged_commits: StagedCommitQueue::new(),
+        }
+    }
+}
+
+/// Lock-minimal bridge connecting permanent `world:query` and `world:collisions` bindings in
+/// [`crate::vm::ScriptVm`] to the active `ScriptRuntime::run_phase` lease.
+pub(crate) struct SharedPhaseBridge {
+    pub(crate) in_query: AtomicBool,
+    pub(crate) has_staged_writes: AtomicBool,
+    pub(crate) active_slot: AtomicUsize,
+    pub(crate) state: Mutex<ActivePhaseState>,
+}
+
+impl SharedPhaseBridge {
+    pub(crate) fn new() -> Self {
+        Self {
+            in_query: AtomicBool::new(false),
+            has_staged_writes: AtomicBool::new(false),
+            active_slot: AtomicUsize::new(0),
+            state: Mutex::new(ActivePhaseState::default()),
+        }
+    }
+}
+
+/// Executes a single `world:query({ "CompA", ... }, callback)` call via [`SharedPhaseBridge`],
+/// enforcing the lock-free atomic reentrancy guard and exposing only immutable `&World` access
+/// while Luau executes.
+pub(crate) fn execute_bridged_query(
     lua: &mlua::Lua,
-    ctx: &ScopedQueryContext<'_, '_>,
+    bridge: &SharedPhaseBridge,
+    fuel_state: &FuelState,
     comps_tbl: &mlua::Table,
     callback: &mlua::Function,
 ) -> mlua::Result<()> {
-    if ctx.in_query.get() {
+    if bridge.in_query.swap(true, Ordering::Relaxed) {
+        let idx = bridge.active_slot.load(Ordering::Relaxed);
+        let guard = bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.active {
+            return Err(mlua::Error::RuntimeError(
+                "world:query cannot be called outside system execution".to_owned(),
+            ));
+        }
+        let script = guard
+            .phase_scripts
+            .get(idx)
+            .map_or_else(String::new, |s| (**s).to_owned());
         return Err(mlua::Error::external(ScriptError::ReentrantQuery {
-            script: ctx.script_id.to_owned(),
+            script,
         }));
     }
-    ctx.in_query.set(true);
-    let _reset = ReentrancyReset(ctx.in_query);
+    let _reset = AtomicReentrancyReset(&bridge.in_query);
 
     let (batch_tbl, queried_ids) = {
-        let mut guard = ctx.scoped_state.borrow_mut();
-        let (ref mut cache, ref mut staged_commits) = *guard;
-        cache.prepare_query_batch(lua, ctx.world, ctx.catalog, staged_commits, comps_tbl)?
+        let mut guard = bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.active {
+            return Err(mlua::Error::RuntimeError(
+                "world:query cannot be called outside system execution".to_owned(),
+            ));
+        }
+        let ActivePhaseState {
+            ref world,
+            ref catalog,
+            ref mut batch_cache,
+            ref mut staged_commits,
+            ..
+        } = *guard;
+        let catalog_ref = catalog
+            .as_deref()
+            .expect("ComponentCatalog must be present during active phase lease");
+        let cache_mut = batch_cache
+            .as_mut()
+            .expect("BatchBufferCache must be present during active phase lease");
+        cache_mut.prepare_query_batch(lua, world, catalog_ref, staged_commits, comps_tbl)?
     };
 
     let cb_res = callback.call::<()>(batch_tbl);
 
     {
-        let mut guard = ctx.scoped_state.borrow_mut();
-        let (ref mut cache, ref mut staged_commits) = *guard;
-        cache.mark_query_buffers_dirty(queried_ids.as_slice());
+        let mut guard = bridge
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ActivePhaseState {
+            ref catalog,
+            ref mut batch_cache,
+            ref mut staged_commits,
+            ..
+        } = *guard;
+        let catalog_ref = catalog
+            .as_deref()
+            .expect("ComponentCatalog must be present during active phase lease");
+        let cache_mut = batch_cache
+            .as_mut()
+            .expect("BatchBufferCache must be present during active phase lease");
+        cache_mut.mark_query_buffers_dirty(queried_ids.as_slice());
         cb_res?;
-        if !ctx.fuel_state.is_exhausted() {
-            cache.stage_modified_query_buffers(
+        if !fuel_state.is_exhausted() {
+            cache_mut.stage_modified_query_buffers(
                 lua,
-                ctx.catalog,
+                catalog_ref,
                 queried_ids.as_slice(),
                 staged_commits,
             )?;
+            if !staged_commits.is_empty() {
+                bridge.has_staged_writes.store(true, Ordering::Relaxed);
+            }
         }
     }
 
     Ok(())
+}
+
+/// Executes `world:collisions()` via [`SharedPhaseBridge`].
+pub(crate) fn execute_bridged_collisions(
+    lua: &mlua::Lua,
+    bridge: &SharedPhaseBridge,
+) -> mlua::Result<mlua::Table> {
+    let mut guard = bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !guard.active {
+        return Err(mlua::Error::RuntimeError(
+            "world:collisions cannot be called outside system execution".to_owned(),
+        ));
+    }
+    let ActivePhaseState {
+        ref world,
+        ref mut batch_cache,
+        ..
+    } = *guard;
+    let cache_mut = batch_cache
+        .as_mut()
+        .expect("BatchBufferCache must be present during active phase lease");
+    cache_mut.build_collisions_view(lua, world)
+}
+
+#[inline]
+fn copy_full_column_dense_data(
+    col: &ComponentColumn,
+    total_items: usize,
+    stride: usize,
+    dst: &mut [u8],
+) {
+    let dense_data = col.dense_data();
+    let slots_per_page = dense_data.slots_per_page();
+    let live_pages = dense_data.live_pages();
+    let mut dst_offset = 0usize;
+    for page_idx in 0..live_pages {
+        let items_on_page = if page_idx + 1 < live_pages {
+            slots_per_page
+        } else {
+            let rem = total_items % slots_per_page;
+            if rem == 0 { slots_per_page } else { rem }
+        };
+        let byte_count = items_on_page * stride;
+        let page = dense_data
+            .page_bytes(page_idx)
+            .expect("live dense_data page must exist");
+        dst[dst_offset..dst_offset + byte_count].copy_from_slice(&page[..byte_count]);
+        dst_offset += byte_count;
+    }
+    debug_assert_eq!(dst_offset, total_items * stride);
 }
 
 fn overlay_prior_staged_writes(
@@ -850,6 +1375,17 @@ fn overlay_prior_staged_writes(
             dst_bytes[..total_bytes].copy_from_slice(&prior.bytes[..total_bytes]);
             continue;
         }
+        if prior.entities.len() <= 8 {
+            for (dst_row, &entity) in query_entities.iter().enumerate() {
+                if let Some(src_row) = prior.entities.iter().rposition(|&e| e == entity) {
+                    let src_start = src_row * stride;
+                    let dst_start = dst_row * stride;
+                    dst_bytes[dst_start..dst_start + stride]
+                        .copy_from_slice(&prior.bytes[src_start..src_start + stride]);
+                }
+            }
+            continue;
+        }
         let mut prior_rows: BTreeMap<EntityId, usize> = BTreeMap::new();
         for (src_row, &entity) in prior.entities.iter().enumerate() {
             prior_rows.entry(entity).or_insert(src_row);
@@ -866,12 +1402,15 @@ fn overlay_prior_staged_writes(
 }
 
 #[inline]
-fn next_geometric_capacity(current: usize, required: usize) -> usize {
-    let mut cap = current.max(INITIAL_BUFFER_CAPACITY);
-    while cap < required {
-        cap = cap.saturating_mul(2);
-    }
-    cap
+fn next_buffer_capacity(current: usize, required: usize) -> usize {
+    let min_with_slack = required.saturating_add(INITIAL_BUFFER_CAPACITY);
+    let aligned = min_with_slack.saturating_add(63) & !63;
+    let geometric = if current <= INITIAL_BUFFER_CAPACITY {
+        aligned
+    } else {
+        current.saturating_add(current >> 1)
+    };
+    aligned.max(geometric)
 }
 
 fn build_component_offsets_table(

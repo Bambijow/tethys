@@ -1,14 +1,14 @@
 //! Transactional [`ScriptRuntime`], atomic `<= 5 ms` bytecode hot-reload, and
 //! [`tethys_sim::SimWorld`] / [`tethys_sim::SimSystem`] integration.
 
-use core::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use tethys_ecs::World;
 use tethys_sim::{SimClock, SimError, SimPhase, SimResult, SimSystem, SimWorld};
 
-use crate::batch::{ScopedQueryContext, StagedCommitQueue, execute_scoped_query};
+use crate::batch::{ActivePhaseState, BatchBufferCache, SharedPhaseBridge, StagedCommitQueue};
 use crate::command_buffer::{
     CommandBuffer, ComponentOverrideMap, DefaultPrefabSpawner, PrefabSpawner, PreparedSpawn,
 };
@@ -16,7 +16,7 @@ use crate::error::{ScriptError, ScriptFuelExhausted, ScriptResult};
 use crate::events::{AudioCmd, GuardBuffer, GuardEval};
 use crate::schema::{ComponentCatalog, ComponentSchemaFile};
 use crate::validator::{ValidatedScript, validate_script};
-use crate::vm::{ScriptVm, ScriptVmConfig, map_vm_error};
+use crate::vm::{HostContext, ScriptVm, ScriptVmConfig, map_vm_error};
 
 /// Simulation phase in which a Luau script system executes.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -58,6 +58,7 @@ struct ScriptSlotRef {
 
 struct LoadedScript {
     script_id: String,
+    script_id_arc: Arc<str>,
     phase: ScriptPhase,
     validated: ValidatedScript,
     module_key: mlua::RegistryKey,
@@ -81,7 +82,7 @@ impl core::fmt::Debug for LoadedScript {
 /// spawner, [`GuardBuffer`], and emitted [`AudioCmd`] queue.
 pub struct ScriptRuntime {
     vm: ScriptVm,
-    catalog: ComponentCatalog,
+    catalog: Arc<ComponentCatalog>,
     pre_physics_scripts: Vec<LoadedScript>,
     post_physics_scripts: Vec<LoadedScript>,
     slot_index: BTreeMap<String, ScriptSlotRef>,
@@ -122,7 +123,7 @@ impl ScriptRuntime {
         let vm = ScriptVm::new(config)?;
         Ok(Self {
             vm,
-            catalog,
+            catalog: Arc::new(catalog),
             pre_physics_scripts: Vec::new(),
             post_physics_scripts: Vec::new(),
             slot_index: BTreeMap::new(),
@@ -341,6 +342,7 @@ impl ScriptRuntime {
 
         let loaded = LoadedScript {
             script_id: script_id.to_owned(),
+            script_id_arc: Arc::from(script_id),
             phase,
             validated: validated.clone(),
             module_key,
@@ -464,229 +466,325 @@ impl ScriptRuntime {
 
     /// Executes all registered scripts for `phase` transactionally in registration order.
     pub fn run_phase(&mut self, phase: ScriptPhase, world: &mut World) -> ScriptResult<()> {
-        let count = match phase {
+        let scripts_len = match phase {
             ScriptPhase::PrePhysics => self.pre_physics_scripts.len(),
             ScriptPhase::PostPhysics => self.post_physics_scripts.len(),
         };
-        for index in 0..count {
-            self.run_single_slot(ScriptSlotRef { phase, index }, world)?;
-        }
-        Ok(())
-    }
-
-    fn run_single_slot(&mut self, slot_ref: ScriptSlotRef, world: &mut World) -> ScriptResult<()> {
-        let (tick, dt) = match world.resource::<SimClock>() {
-            Ok(clock) => (clock.tick(), clock.dt_secs_f32().unwrap_or(0.0)),
-            Err(_) => (0, 0.0),
-        };
-        let initial_rng_state = world.rng_state();
-        self.staged_commits.clear();
-
-        let script_id = self.slot(slot_ref).script_id.clone();
-
-        let (scope_result, active_budget, fuel_used, exhausted_after) = {
-            let entry_fn = {
-                let slot = match slot_ref.phase {
-                    ScriptPhase::PrePhysics => &self.pre_physics_scripts[slot_ref.index],
-                    ScriptPhase::PostPhysics => &self.post_physics_scripts[slot_ref.index],
-                };
-                self.vm
-                    .lua()
-                    .registry_value::<mlua::Function>(&slot.entry_fn_key)
-                    .map_err(|err| ScriptError::RuntimeError {
-                        script: script_id.clone(),
-                        message: err.to_string(),
-                    })?
-            };
-
-            let (lua, config, fuel_state, host_ctx, cmd_proxy_key, batch_cache) =
-                self.vm.split_execution_parts();
-            let active_budget = config.fuel_budget;
-            let cost_per_interrupt = config.fuel_cost_per_interrupt;
-
-            host_ctx.begin_system(&script_id, tick, dt, &initial_rng_state);
-            fuel_state.reset(&script_id, active_budget, cost_per_interrupt);
-
-            let cmd_proxy: mlua::Table = lua.registry_value(cmd_proxy_key).map_err(|err| {
-                host_ctx.abort_system();
-                fuel_state.clear_exhausted();
-                ScriptError::RuntimeError {
-                    script: script_id.clone(),
-                    message: err.to_string(),
-                }
-            })?;
-
-            let world_ref: &World = &*world;
-            let catalog_ref: &ComponentCatalog = &self.catalog;
-            let script_id_ref: &str = &script_id;
-            let fuel_ref = fuel_state.as_ref();
-            let in_query = Cell::new(false);
-            let scoped_state = RefCell::new((batch_cache, &mut self.staged_commits));
-            let query_ctx = ScopedQueryContext {
-                script_id: script_id_ref,
-                world: world_ref,
-                catalog: catalog_ref,
-                fuel_state: fuel_ref,
-                in_query: &in_query,
-                scoped_state: &scoped_state,
-            };
-
-            let res = lua.scope(|scope| {
-                let query_fn = scope.create_function(
-                    |lua,
-                     (_self_world, comps_tbl, callback): (
-                        mlua::Value,
-                        mlua::Table,
-                        mlua::Function,
-                    )| {
-                        execute_scoped_query(lua, &query_ctx, &comps_tbl, &callback)
-                    },
-                )?;
-
-                let collisions_fn = scope.create_function(|lua, _self_world: mlua::Value| {
-                    let mut guard = scoped_state.borrow_mut();
-                    guard.0.build_collisions_view(lua, world_ref)
-                })?;
-
-                let world_proxy = lua.create_table_with_capacity(0, 2)?;
-                world_proxy.set("query", query_fn)?;
-                world_proxy.set("collisions", collisions_fn)?;
-                world_proxy.set_readonly(true);
-
-                entry_fn.call::<()>((world_proxy, cmd_proxy))
-            });
-
-            (
-                res,
-                active_budget,
-                fuel_state.used(),
-                fuel_state.is_exhausted(),
-            )
-        };
-
-        // Check for any error or latched fuel exhaustion BEFORE touching `&mut World`!
-        if let Err(ref lua_err) = scope_result {
-            let err = map_vm_error(&script_id, self.vm.fuel_state(), active_budget, lua_err);
-            self.rollback_staged();
-            self.last_error = Some(err.clone());
-            return Err(err);
+        if scripts_len == 0 {
+            return Ok(());
         }
 
-        if exhausted_after {
-            let payload =
-                self.vm
-                    .fuel_state()
-                    .take_triggered()
-                    .unwrap_or_else(|| ScriptFuelExhausted {
-                        script: script_id.clone(),
-                        line: 0,
-                        budget: active_budget,
-                    });
-            self.rollback_staged();
-            let err = ScriptError::FuelExhausted(payload);
-            self.last_error = Some(err.clone());
-            return Err(err);
-        }
-
-        // System succeeded within its fuel budget — extract staged host state, pre-validate every
-        // batch write and deferred spawn first, and only then commit atomically.
-        let (rng_touched, next_rng_state) = {
-            let host_ctx = self.vm.host_context();
-            let mut staged = host_ctx
-                .staged
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            staged.active = false;
-            let touched = staged.rng_touched;
-            let rng_snap = staged.staged_rng.snapshot();
-            staged.rng_touched = false;
-
-            self.commit_cmd_scratch.clear();
-            core::mem::swap(&mut self.commit_cmd_scratch, &mut staged.staged_cmd_buf);
-
-            self.commit_guards_scratch.clear();
-            core::mem::swap(&mut self.commit_guards_scratch, &mut staged.staged_guards);
-
-            (touched, rng_snap)
+        let scripts: &[LoadedScript] = match phase {
+            ScriptPhase::PrePhysics => &self.pre_physics_scripts,
+            ScriptPhase::PostPhysics => &self.post_physics_scripts,
         };
-
         let spawner: &dyn PrefabSpawner = match self.custom_spawner.as_deref() {
             Some(custom) => custom,
             None => &self.default_spawner,
         };
+        let catalog_arc: &Arc<ComponentCatalog> = &self.catalog;
+        let catalog_ref: &ComponentCatalog = catalog_arc;
+        let staged_commits_mut: &mut StagedCommitQueue = &mut self.staged_commits;
+        let commit_cmd_scratch: &mut CommandBuffer = &mut self.commit_cmd_scratch;
+        let commit_prepared_spawns: &mut Vec<PreparedSpawn> =
+            &mut self.commit_prepared_spawns_scratch;
+        let commit_guards_scratch: &mut Vec<GuardEval> = &mut self.commit_guards_scratch;
+        let guards_out: &mut GuardBuffer = &mut self.guards;
+        let audio_cmds_out: &mut Vec<AudioCmd> = &mut self.audio_cmds;
+        let last_error_out: &mut Option<ScriptError> = &mut self.last_error;
 
-        // Pre-validation Phase (all-or-nothing): verify every staged batch write and pre-encode
-        // every deferred `cmd:spawn` BEFORE mutating World, SimRng, self.guards, or self.audio_cmds.
-        if let Err(err) = self.staged_commits.validate(world, &self.catalog) {
-            self.commit_cmd_scratch.clear();
-            self.commit_guards_scratch.clear();
-            self.commit_prepared_spawns_scratch.clear();
-            self.rollback_staged();
-            self.last_error = Some(err.clone());
-            return Err(err);
+        let (
+            lua,
+            config,
+            fuel_state,
+            host_ctx,
+            phase_bridge,
+            world_proxy_key,
+            cmd_proxy_key,
+            vm_batch_cache,
+        ) = self.vm.split_execution_parts();
+        let active_budget = config.fuel_budget;
+        let cost_per_interrupt = config.fuel_cost_per_interrupt;
+
+        let world_proxy: mlua::Table =
+            lua.registry_value(world_proxy_key)
+                .map_err(|err| ScriptError::RuntimeError {
+                    script: scripts[0].script_id.clone(),
+                    message: err.to_string(),
+                })?;
+        let cmd_proxy: mlua::Table =
+            lua.registry_value(cmd_proxy_key)
+                .map_err(|err| ScriptError::RuntimeError {
+                    script: scripts[0].script_id.clone(),
+                    message: err.to_string(),
+                })?;
+
+        let mut inline_fuels = [0u64; 16];
+        let mut spill_fuels: Vec<u64> = if scripts_len > 16 {
+            vec![0u64; scripts_len]
+        } else {
+            Vec::new()
+        };
+        let mut completed_slots = 0usize;
+        let mut latest_vm_fuel: Option<u64> = None;
+
+        let phase_result: ScriptResult<()> = {
+            let _lease = PhaseBridgeLease::acquire(
+                phase_bridge,
+                host_ctx,
+                catalog_arc,
+                scripts,
+                world,
+                vm_batch_cache,
+                staged_commits_mut,
+            );
+
+            let mut run_res: ScriptResult<()> = Ok(());
+            for (index, slot) in scripts.iter().enumerate() {
+                let script_id = slot.script_id.as_str();
+                phase_bridge.active_slot.store(index, Ordering::Relaxed);
+
+                let entry_fn = match lua.registry_value::<mlua::Function>(&slot.entry_fn_key) {
+                    Ok(func) => func,
+                    Err(err) => {
+                        let script_err = ScriptError::RuntimeError {
+                            script: script_id.to_owned(),
+                            message: err.to_string(),
+                        };
+                        *last_error_out = Some(script_err.clone());
+                        run_res = Err(script_err);
+                        break;
+                    }
+                };
+
+                host_ctx.prepare_slot(script_id);
+                fuel_state.reset_fast(active_budget, cost_per_interrupt);
+
+                let call_res = entry_fn.call::<()>((world_proxy.clone(), cmd_proxy.clone()));
+                let fuel_used = fuel_state.used();
+                let exhausted_after = fuel_state.is_exhausted();
+
+                let rollback = || {
+                    phase_bridge
+                        .has_staged_writes
+                        .store(false, Ordering::Relaxed);
+                    {
+                        let mut state = phase_bridge
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        state.staged_commits.clear();
+                        if let Some(ref mut cache) = state.batch_cache {
+                            cache.mark_rollback_dirty();
+                        }
+                    }
+                    host_ctx.abort_slot();
+                    fuel_state.clear_exhausted();
+                };
+
+                if let Err(ref lua_err) = call_res {
+                    let err = map_vm_error(script_id, fuel_state, active_budget, lua_err);
+                    rollback();
+                    *last_error_out = Some(err.clone());
+                    run_res = Err(err);
+                    break;
+                }
+
+                if exhausted_after {
+                    let mut payload =
+                        fuel_state
+                            .take_triggered()
+                            .unwrap_or_else(|| ScriptFuelExhausted {
+                                script: script_id.to_owned(),
+                                line: 0,
+                                budget: active_budget,
+                            });
+                    if payload.script.is_empty() {
+                        payload.script = script_id.to_owned();
+                    }
+                    rollback();
+                    let err = ScriptError::FuelExhausted(payload);
+                    *last_error_out = Some(err.clone());
+                    run_res = Err(err);
+                    break;
+                }
+
+                let has_writes = phase_bridge
+                    .has_staged_writes
+                    .swap(false, Ordering::Relaxed);
+                let host_was_dirty = host_ctx.host_dirty.swap(false, Ordering::Relaxed);
+
+                if has_writes || host_was_dirty {
+                    commit_cmd_scratch.clear();
+                    commit_guards_scratch.clear();
+                    commit_prepared_spawns.clear();
+
+                    let next_rng_state = if host_was_dirty {
+                        let mut staged = host_ctx
+                            .staged
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let rng_snap = if staged.rng_touched {
+                            staged.rng_touched = false;
+                            Some(staged.staged_rng.snapshot())
+                        } else {
+                            None
+                        };
+                        if !staged.staged_cmd_buf.is_empty() {
+                            core::mem::swap(commit_cmd_scratch, &mut staged.staged_cmd_buf);
+                        }
+                        if !staged.staged_guards.is_empty() {
+                            core::mem::swap(commit_guards_scratch, &mut staged.staged_guards);
+                        }
+                        rng_snap
+                    } else {
+                        None
+                    };
+
+                    // All-or-nothing Pre-validation & Commit Phase.
+                    let commit_outcome: ScriptResult<()> = {
+                        let mut state_guard = phase_bridge
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let ActivePhaseState {
+                            world: ref mut world_mut,
+                            batch_cache: ref mut cache_opt,
+                            staged_commits: ref mut staged_mut,
+                            ..
+                        } = *state_guard;
+                        let abort_commit =
+                            |cache: &mut Option<BatchBufferCache>,
+                             staged: &mut StagedCommitQueue,
+                             cmds: &mut CommandBuffer,
+                             guards: &mut Vec<GuardEval>,
+                             prepared: &mut Vec<PreparedSpawn>| {
+                                cmds.clear();
+                                guards.clear();
+                                prepared.clear();
+                                staged.clear();
+                                if let Some(c) = cache.as_mut() {
+                                    c.mark_rollback_dirty();
+                                }
+                                host_ctx.abort_slot();
+                                fuel_state.clear_exhausted();
+                            };
+
+                        let has_cmds = !commit_cmd_scratch.is_empty();
+                        if !staged_mut.is_empty()
+                            && !staged_mut.is_all_from_live_query()
+                            && let Err(err) = staged_mut.validate(world_mut, catalog_ref)
+                        {
+                            abort_commit(
+                                cache_opt,
+                                staged_mut,
+                                commit_cmd_scratch,
+                                commit_guards_scratch,
+                                commit_prepared_spawns,
+                            );
+                            Err(err)
+                        } else if has_cmds
+                            && let Err(err) = commit_cmd_scratch.prepare_into(
+                                world_mut,
+                                catalog_ref,
+                                spawner,
+                                commit_prepared_spawns,
+                            )
+                        {
+                            abort_commit(
+                                cache_opt,
+                                staged_mut,
+                                commit_cmd_scratch,
+                                commit_guards_scratch,
+                                commit_prepared_spawns,
+                            );
+                            Err(err)
+                        } else {
+                            let batch_res = if staged_mut.is_empty() {
+                                Ok(())
+                            } else {
+                                staged_mut.commit_prevalidated_into(world_mut)
+                            };
+
+                            if let Err(err) = batch_res {
+                                abort_commit(
+                                    cache_opt,
+                                    staged_mut,
+                                    commit_cmd_scratch,
+                                    commit_guards_scratch,
+                                    commit_prepared_spawns,
+                                );
+                                Err(err)
+                            } else {
+                                if let Some(ref rng_state) = next_rng_state {
+                                    world_mut.set_rng_state(rng_state);
+                                }
+                                for eval in commit_guards_scratch.drain(..) {
+                                    guards_out.record(eval);
+                                }
+                                if has_cmds {
+                                    let apply_res = commit_cmd_scratch.apply_prepared(
+                                        world_mut,
+                                        catalog_ref,
+                                        spawner,
+                                        commit_prepared_spawns,
+                                        audio_cmds_out,
+                                        guards_out,
+                                    );
+                                    commit_prepared_spawns.clear();
+                                    commit_cmd_scratch.clear();
+                                    apply_res
+                                } else {
+                                    Ok(())
+                                }
+                            }
+                        }
+                    };
+
+                    if let Err(err) = commit_outcome {
+                        *last_error_out = Some(err.clone());
+                        run_res = Err(err);
+                        break;
+                    }
+
+                    if let Some(snap) = next_rng_state {
+                        let mut staged = host_ctx
+                            .staged
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        staged.base_rng_state = snap;
+                    }
+                }
+
+                fuel_state.clear_exhausted();
+                if scripts_len <= 16 {
+                    inline_fuels[index] = fuel_used;
+                } else {
+                    spill_fuels[index] = fuel_used;
+                }
+                completed_slots = index + 1;
+                latest_vm_fuel = Some(fuel_used);
+            }
+
+            run_res
+        };
+
+        if let Some(vm_fuel) = latest_vm_fuel {
+            self.vm.set_last_fuel_used(vm_fuel);
+        }
+        let scripts_mut = match phase {
+            ScriptPhase::PrePhysics => &mut self.pre_physics_scripts,
+            ScriptPhase::PostPhysics => &mut self.post_physics_scripts,
+        };
+        for (idx, slot) in scripts_mut.iter_mut().take(completed_slots).enumerate() {
+            slot.last_fuel_used = if scripts_len <= 16 {
+                inline_fuels[idx]
+            } else {
+                spill_fuels[idx]
+            };
         }
 
-        self.commit_prepared_spawns_scratch.clear();
-        if let Err(err) = self.commit_cmd_scratch.prepare_into(
-            world,
-            &self.catalog,
-            spawner,
-            &mut self.commit_prepared_spawns_scratch,
-        ) {
-            self.commit_cmd_scratch.clear();
-            self.commit_guards_scratch.clear();
-            self.commit_prepared_spawns_scratch.clear();
-            self.rollback_staged();
-            self.last_error = Some(err.clone());
-            return Err(err);
-        }
-
-        // 1. Commit canonicalized, pre-validated batch component writes.
-        if let Err(err) = self.staged_commits.commit_into(world, &self.catalog) {
-            self.commit_cmd_scratch.clear();
-            self.commit_guards_scratch.clear();
-            self.commit_prepared_spawns_scratch.clear();
-            self.rollback_staged();
-            self.last_error = Some(err.clone());
-            return Err(err);
-        }
-
-        // 2. Commit staged deterministic RNG cursor only if touched by the script.
-        if rng_touched {
-            world.set_rng_state(&next_rng_state);
-        }
-
-        // 3. Commit direct `tethys.guard` evaluations.
-        for eval in self.commit_guards_scratch.drain(..) {
-            self.guards.record(eval);
-        }
-
-        // 4. Flush pre-validated `CommandBuffer` commands in strict FIFO order.
-        let apply_res = self.commit_cmd_scratch.apply_prepared(
-            world,
-            &self.catalog,
-            spawner,
-            &self.commit_prepared_spawns_scratch,
-            &mut self.audio_cmds,
-            &mut self.guards,
-        );
-        self.commit_prepared_spawns_scratch.clear();
-        if let Err(err) = apply_res {
-            self.last_error = Some(err.clone());
-            return Err(err);
-        }
-
-        self.vm.fuel_state().clear_exhausted();
-        self.vm.set_last_fuel_used(fuel_used);
-        self.slot_mut(slot_ref).last_fuel_used = fuel_used;
-        Ok(())
-    }
-
-    fn rollback_staged(&mut self) {
-        self.staged_commits.clear();
-        self.vm.batch_cache_mut().mark_rollback_dirty();
-        self.vm.host_context().abort_system();
-        self.vm.fuel_state().clear_exhausted();
+        phase_result
     }
 
     /// Executes one full 9-phase fixed-timestep simulation tick on `sim`, running registered
@@ -712,6 +810,88 @@ impl ScriptRuntime {
             return Err(err);
         }
         Ok(step_result?)
+    }
+}
+
+struct PhaseBridgeLease<'a> {
+    phase_bridge: &'a Arc<SharedPhaseBridge>,
+    host_ctx: &'a Arc<HostContext>,
+    caller_world: &'a mut World,
+    vm_batch_cache: &'a mut Option<BatchBufferCache>,
+    runtime_staged_commits: &'a mut StagedCommitQueue,
+}
+
+impl<'a> PhaseBridgeLease<'a> {
+    fn acquire(
+        phase_bridge: &'a Arc<SharedPhaseBridge>,
+        host_ctx: &'a Arc<HostContext>,
+        catalog: &Arc<ComponentCatalog>,
+        scripts: &[LoadedScript],
+        caller_world: &'a mut World,
+        vm_batch_cache: &'a mut Option<BatchBufferCache>,
+        runtime_staged_commits: &'a mut StagedCommitQueue,
+    ) -> Self {
+        let (tick, dt) = match caller_world.resource::<SimClock>() {
+            Ok(clock) => (clock.tick(), clock.dt_secs_f32().unwrap_or(0.0)),
+            Err(_) => (0, 0.0),
+        };
+        let initial_rng_state = caller_world.rng_state();
+        host_ctx.begin_phase(tick, dt, &initial_rng_state);
+
+        phase_bridge.in_query.store(false, Ordering::Relaxed);
+        phase_bridge
+            .has_staged_writes
+            .store(false, Ordering::Relaxed);
+        phase_bridge.active_slot.store(0, Ordering::Relaxed);
+
+        {
+            let mut state = phase_bridge
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            runtime_staged_commits.clear();
+            core::mem::swap(caller_world, &mut state.world);
+            core::mem::swap(runtime_staged_commits, &mut state.staged_commits);
+            state.batch_cache = vm_batch_cache.take();
+            state.catalog = Some(Arc::clone(catalog));
+            state.phase_scripts.clear();
+            for s in scripts {
+                state.phase_scripts.push(Arc::clone(&s.script_id_arc));
+            }
+            state.active = true;
+        }
+
+        Self {
+            phase_bridge,
+            host_ctx,
+            caller_world,
+            vm_batch_cache,
+            runtime_staged_commits,
+        }
+    }
+}
+
+impl Drop for PhaseBridgeLease<'_> {
+    fn drop(&mut self) {
+        self.phase_bridge.in_query.store(false, Ordering::Relaxed);
+        self.phase_bridge
+            .has_staged_writes
+            .store(false, Ordering::Relaxed);
+        {
+            let mut state = self
+                .phase_bridge
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.active = false;
+            state.catalog = None;
+            state.phase_scripts.clear();
+            state.staged_commits.clear();
+            core::mem::swap(self.caller_world, &mut state.world);
+            core::mem::swap(self.runtime_staged_commits, &mut state.staged_commits);
+            *self.vm_batch_cache = state.batch_cache.take();
+        }
+        self.host_ctx.end_phase();
     }
 }
 
