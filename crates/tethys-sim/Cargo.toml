@@ -17,7 +17,7 @@ glam.workspace = true
 rapier2d = { version = "0.26", default-features = false, features = ["dim2", "f32", "enhanced-determinism", "serde-serialize"] }
 rapier3d = { version = "0.26", default-features = false, features = ["dim3", "f32", "enhanced-determinism", "serde-serialize"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["unbounded_depth"] }
 taffy = { version = "0.7", default-features = false, features = ["std", "taffy_tree", "flexbox", "grid", "block_layout"] }
 thiserror.workspace = true
 

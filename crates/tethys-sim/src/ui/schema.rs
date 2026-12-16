@@ -12,6 +12,50 @@ use crate::error::{SimError, SimResult};
 /// Maximum permitted nesting depth of a [`UiDocument`] node hierarchy (root has depth `0`).
 pub const MAX_UI_DEPTH: usize = 64;
 
+/// Maximum JSON bracket/brace nesting depth permitted before invoking `serde_json` with
+/// `disable_recursion_limit()`.
+///
+/// Each `UiNodeSpec` level nests 2+ JSON levels (`node` object + `children` array, plus optional
+/// `style` / `text` / `focus_neighbors` sub-objects), so a valid depth-64 UI tree easily exceeds
+/// `serde_json`'s default 128-level cap while remaining well below this linear pre-scan ceiling.
+const MAX_JSON_BRACKET_DEPTH: usize = MAX_UI_DEPTH * 4 + 32;
+
+/// Linear, string-aware JSON `{`/`[` nesting pre-scanner so adversarial deep JSON cannot
+/// overflow the stack when `serde_json`'s default 128-level recursion limit is disabled.
+fn check_json_bracket_depth(json: &str) -> SimResult<()> {
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for byte in json.bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > MAX_JSON_BRACKET_DEPTH {
+                    return Err(SimError::UiDepthExceeded {
+                        max_depth: MAX_UI_DEPTH,
+                    });
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Supported declarative UI document schema version.
 pub const UI_SCHEMA_VERSION: u32 = 1;
 
@@ -232,7 +276,13 @@ impl UiDocument {
 
     /// Parses and validates a [`UiDocument`] from a JSON string.
     pub fn from_json_str(json: &str) -> SimResult<Self> {
-        let doc: Self = serde_json::from_str(json).map_err(|err| SimError::InvalidUiJson {
+        check_json_bracket_depth(json)?;
+        let mut de = serde_json::Deserializer::from_str(json);
+        de.disable_recursion_limit();
+        let doc = Self::deserialize(&mut de).map_err(|err| SimError::InvalidUiJson {
+            reason: err.to_string(),
+        })?;
+        de.end().map_err(|err| SimError::InvalidUiJson {
             reason: err.to_string(),
         })?;
         doc.validate()?;
@@ -2319,5 +2369,79 @@ mod tests {
 
         let parsed = UiDocument::from_json_str(&json_a).unwrap();
         assert_eq!(parsed.to_canonical_json().unwrap(), json_a);
+    }
+
+    fn build_nested_styled_json(max_depth: usize) -> String {
+        let mut node = UiNodeSpec::new(format!("n{max_depth}"));
+        node.style.width = UiDimension::Px(32.0);
+        node.style.margin = UiEdges::all(UiLengthPercentAuto::Px(2.0));
+        for depth in (0..max_depth).rev() {
+            let mut parent = UiNodeSpec::new(format!("n{depth}"));
+            parent.style.display = UiDisplay::Flex;
+            parent.style.padding = UiEdges::all(UiLengthPercent::Px(1.0));
+            parent.children.push(node);
+            node = parent;
+        }
+        serde_json::to_string(&UiDocument::new(node)).unwrap()
+    }
+
+    #[test]
+    fn from_json_str_accepts_max_ui_depth_with_styles() {
+        let json = build_nested_styled_json(MAX_UI_DEPTH);
+        let doc = UiDocument::from_json_str(&json).expect(
+            "depth-64 styled UI tree must parse without hitting serde_json's 128-level cap",
+        );
+        assert_eq!(doc.root.id, "n0");
+    }
+
+    #[test]
+    fn from_json_str_rejects_depth_65_with_ui_depth_exceeded() {
+        let json = build_nested_styled_json(MAX_UI_DEPTH + 1);
+        let err = UiDocument::from_json_str(&json).unwrap_err();
+        assert_eq!(
+            err,
+            SimError::UiDepthExceeded {
+                max_depth: MAX_UI_DEPTH
+            }
+        );
+        assert_eq!(err.code(), "SIM_UI_DEPTH_EXCEEDED");
+    }
+
+    #[test]
+    fn from_json_str_rejects_adversarial_500_level_json_without_stack_overflow() {
+        let mut adversarial = String::with_capacity(1024);
+        for _ in 0..500 {
+            adversarial.push_str(r#"{"a":"#);
+        }
+        adversarial.push_str("null");
+        for _ in 0..500 {
+            adversarial.push('}');
+        }
+
+        let err = UiDocument::from_json_str(&adversarial).unwrap_err();
+        assert_eq!(
+            err,
+            SimError::UiDepthExceeded {
+                max_depth: MAX_UI_DEPTH
+            }
+        );
+        assert_eq!(err.code(), "SIM_UI_DEPTH_EXCEEDED");
+    }
+
+    #[test]
+    fn from_json_str_ignores_braces_in_strings_and_rejects_trailing_garbage() {
+        let mut root = UiNodeSpec::new("root");
+        let many_braces = format!(
+            "{}\\\"\\\\{}",
+            "{".repeat(MAX_JSON_BRACKET_DEPTH + 50),
+            "}".repeat(MAX_JSON_BRACKET_DEPTH + 50)
+        );
+        root.text = Some(UiTextSpec::new(many_braces));
+        let json = UiDocument::new(root).to_canonical_json().unwrap();
+        assert!(UiDocument::from_json_str(&json).is_ok());
+
+        let with_trailing = format!("{json} trailing");
+        let err = UiDocument::from_json_str(&with_trailing).unwrap_err();
+        assert_eq!(err.code(), "SIM_INVALID_UI_JSON");
     }
 }

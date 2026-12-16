@@ -264,6 +264,8 @@ pub struct UiTree {
     hit_order: Vec<UiNodeIndex>,
     dirty: bool,
     layout_resolve_count: u64,
+    scratch_taffy_ids: Vec<taffy::NodeId>,
+    scratch_child_buf: Vec<taffy::NodeId>,
 }
 
 impl core::fmt::Debug for UiTree {
@@ -301,6 +303,8 @@ impl UiTree {
             hit_order: Vec::new(),
             dirty: false,
             layout_resolve_count: 0,
+            scratch_taffy_ids: Vec::new(),
+            scratch_child_buf: Vec::new(),
         }
     }
 
@@ -448,6 +452,7 @@ impl UiTree {
             (0..node_count).map(|i| UiNodeIndex(i as u32)).collect();
         sort_hit_order(&mut hit_order, &nodes);
 
+        child_buf.clear();
         Ok(Self {
             taffy,
             viewport,
@@ -458,6 +463,8 @@ impl UiTree {
             hit_order,
             dirty: true,
             layout_resolve_count: 0,
+            scratch_taffy_ids: Vec::new(),
+            scratch_child_buf: child_buf,
         })
     }
 
@@ -1000,27 +1007,32 @@ impl UiTree {
         let viewport = validate_viewport(src.viewport[0], src.viewport[1])?;
         let n = src.nodes.len();
 
-        let mut taffy = taffy::TaffyTree::with_capacity(n);
-        taffy.disable_rounding();
+        self.taffy.clear();
+        self.taffy.disable_rounding();
 
-        let mut new_taffy_ids = Vec::with_capacity(n);
+        self.scratch_taffy_ids.clear();
+        self.scratch_taffy_ids.reserve(n);
         for snap in &src.nodes {
             let taffy_style = effective_taffy_style(snap.visible, &snap.style);
-            let tid = taffy
+            let tid = self
+                .taffy
                 .new_leaf_with_context(taffy_style, Some(snap.index))
                 .map_err(|_| SimError::InvalidUiStyle {
                     reason: "failed to rebuild taffy node during snapshot restore",
                 })?;
-            new_taffy_ids.push(tid);
+            self.scratch_taffy_ids.push(tid);
         }
 
-        let mut child_buf = Vec::new();
         for (i, snap) in src.nodes.iter().enumerate() {
             if !snap.children.is_empty() {
-                child_buf.clear();
-                child_buf.extend(snap.children.iter().map(|c| new_taffy_ids[c.as_usize()]));
-                taffy
-                    .set_children(new_taffy_ids[i], &child_buf)
+                self.scratch_child_buf.clear();
+                self.scratch_child_buf.extend(
+                    snap.children
+                        .iter()
+                        .map(|c| self.scratch_taffy_ids[c.as_usize()]),
+                );
+                self.taffy
+                    .set_children(self.scratch_taffy_ids[i], &self.scratch_child_buf)
                     .map_err(|_| SimError::InvalidUiStyle {
                         reason: "failed to wire taffy children during snapshot restore",
                     })?;
@@ -1037,13 +1049,14 @@ impl UiTree {
 
         let common = self.nodes.len().min(n);
         for i in 0..common {
-            src.nodes[i].apply_to_record(&mut self.nodes[i], new_taffy_ids[i]);
+            src.nodes[i].apply_to_record(&mut self.nodes[i], self.scratch_taffy_ids[i]);
         }
         if self.nodes.len() > n {
             self.nodes.truncate(n);
         } else {
             for i in common..n {
-                self.nodes.push(src.nodes[i].to_record(new_taffy_ids[i]));
+                self.nodes
+                    .push(src.nodes[i].to_record(self.scratch_taffy_ids[i]));
             }
         }
 
@@ -1054,7 +1067,6 @@ impl UiTree {
             }
         }
 
-        self.taffy = taffy;
         self.viewport = viewport;
         self.metrics = Arc::clone(&src.metrics);
         self.root = src.root;
@@ -1507,8 +1519,9 @@ mod tests {
         tree.set_text_metrics_provider(custom);
         assert!(tree.resolve_if_dirty().unwrap());
         let r4 = tree.rect_by_id("label").unwrap();
-        assert!((r4.w - 400.0).abs() < 1e-4 || r4.h > 80.0);
-        // With advance_ratio=1.0, font_size=40.0 => char_advance=40.0, "Hello" (200) + "world!" (240) wraps in 400px -> 2 lines of 80px = 160px height.
+        // With advance_ratio=1.0, font_size=40.0 => char_advance=40.0, "Hello" (200) + "world!" (240)
+        // wraps inside the 400px flex container -> width=400.0, 2 lines of 80px = 160.0 height.
+        assert!((r4.w - 400.0).abs() < 1e-4);
         assert!((r4.h - 160.0).abs() < 1e-4);
     }
 
