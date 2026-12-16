@@ -193,6 +193,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tethys-ecs"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytemuck",
+ "tethys-core",
+]
+
+[[package]]
 name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
