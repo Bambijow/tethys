@@ -210,22 +210,44 @@ pub(crate) fn run_external_luau_analyze(
         LuauAnalyzeMode::ExternalCli(path) => path.clone(),
     };
 
-    let unique_id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp_dir = std::env::temp_dir().join(format!(
-        "tethys_luau_analyze_{}_{}",
-        std::process::id(),
-        unique_id
-    ));
-    if let Err(err) = std::fs::create_dir_all(&temp_dir) {
+    const MAX_TEMP_DIR_ATTEMPTS: usize = 64;
+    let base_temp = std::env::temp_dir();
+    let pid = std::process::id();
+    let mut created_dir: Option<PathBuf> = None;
+    let mut last_err: Option<std::io::Error> = None;
+
+    for _ in 0..MAX_TEMP_DIR_ATTEMPTS {
+        let unique_id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = base_temp.join(format!("tethys_luau_analyze_{pid}_{unique_id}"));
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => {
+                created_dir = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+
+    let Some(temp_dir) = created_dir else {
+        let err_msg = last_err.map_or_else(
+            || "exhausted temporary directory creation attempts".to_owned(),
+            |e| e.to_string(),
+        );
         return Ok(vec![ScriptDiagnostic {
             code: "LUAU_ANALYZE_ERROR".to_owned(),
             severity: DiagnosticSeverity::Error,
             file: script_name.to_owned(),
             line: None,
-            message: format!("failed to create temporary directory for luau-analyze: {err}"),
+            message: format!("failed to create temporary directory for luau-analyze: {err_msg}"),
             hint: None,
         }]);
-    }
+    };
     let _guard = TempDirGuard(temp_dir.clone());
 
     let defs_path = temp_dir.join("tethys.d.luau");

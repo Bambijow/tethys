@@ -196,12 +196,43 @@ fn check_strict_directive(
 ) {
     let trimmed_bom = source.strip_prefix('\u{FEFF}').unwrap_or(source);
     let mut found_first = false;
+    let mut block_comment_close: Option<String> = None;
+
+    let check_hot_comment = |line_no: u32,
+                             directive: &str,
+                             diagnostics: &mut Vec<ScriptDiagnostic>| {
+        let first_token = directive.split_whitespace().next().unwrap_or("");
+        if first_token != "strict" {
+            diagnostics.push(ScriptDiagnostic {
+                    code: "MISSING_STRICT_DIRECTIVE".to_owned(),
+                    severity: DiagnosticSeverity::Error,
+                    file: script_name.to_owned(),
+                    line: Some(line_no),
+                    message: format!(
+                        "hot-comment directive '--!{first_token}' is forbidden; only '--!strict' is permitted"
+                    ),
+                    hint: Some("remove all non-'--!strict' hot-comment directives".to_owned()),
+                });
+        }
+    };
 
     for (idx, raw_line) in trimmed_bom.lines().enumerate() {
         let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
-        let line = raw_line.trim();
+        let mut line = raw_line.trim();
         if line.is_empty() {
             continue;
+        }
+
+        if let Some(ref close_delim) = block_comment_close {
+            if let Some(end_pos) = line.find(close_delim.as_str()) {
+                line = line[end_pos + close_delim.len()..].trim();
+                block_comment_close = None;
+                if line.is_empty() {
+                    continue;
+                }
+            } else {
+                continue;
+            }
         }
 
         if !found_first {
@@ -209,8 +240,19 @@ fn check_strict_directive(
             if line == "--!strict" {
                 continue;
             }
-            let message = if line == "--!nonstrict" || line == "--!nocheck" {
-                format!("directive '{line}' is forbidden; scripts must begin with '--!strict'")
+            let message = if let Some(directive) = line.strip_prefix("--!") {
+                let first_token = directive.split_whitespace().next().unwrap_or("");
+                if first_token == "strict" {
+                    "first non-empty line must be exactly '--!strict' without trailing tokens"
+                        .to_owned()
+                } else if first_token.is_empty() {
+                    "empty '--!' hot-comment directive is forbidden; scripts must begin with '--!strict'"
+                        .to_owned()
+                } else {
+                    format!(
+                        "directive '--!{first_token}' is forbidden; scripts must begin with '--!strict'"
+                    )
+                }
             } else {
                 "first non-empty line must be the '--!strict' type-checking directive".to_owned()
             };
@@ -225,25 +267,33 @@ fn check_strict_directive(
             return;
         }
 
-        // After a valid `--!strict` header line, inspect any subsequent `--!...` directive lines
-        // before code begins so `--!nonstrict` / `--!nocheck` cannot override strict mode.
+        // After a valid `--!strict` header line, inspect any subsequent `--!...` hot comments
+        // before the first code statement. Reject any `--!` hot comment whose first whitespace-
+        // delimited token is not `strict`.
         if let Some(directive) = line.strip_prefix("--!") {
-            let mode = directive.trim();
-            if mode == "nonstrict" || mode == "nocheck" {
-                diagnostics.push(ScriptDiagnostic {
-                    code: "MISSING_STRICT_DIRECTIVE".to_owned(),
-                    severity: DiagnosticSeverity::Error,
-                    file: script_name.to_owned(),
-                    line: Some(line_no),
-                    message: format!(
-                        "directive '--!{mode}' overrides '--!strict' and is forbidden"
-                    ),
-                    hint: Some("remove '--!nonstrict' and '--!nocheck' directives".to_owned()),
-                });
-            }
-        } else if !line.starts_with("--") {
-            break;
+            check_hot_comment(line_no, directive, diagnostics);
+            continue;
         }
+
+        if let Some(after_dashes) = line.strip_prefix("--") {
+            if let Some(close_delim) = open_long_bracket_close_delim(after_dashes) {
+                let open_len = close_delim.len();
+                let rest = &after_dashes[open_len..];
+                if let Some(end_pos) = rest.find(close_delim.as_str()) {
+                    let trailing = rest[end_pos + close_delim.len()..].trim();
+                    if let Some(directive) = trailing.strip_prefix("--!") {
+                        check_hot_comment(line_no, directive, diagnostics);
+                    } else if !trailing.is_empty() && !trailing.starts_with("--") {
+                        break;
+                    }
+                } else {
+                    block_comment_close = Some(close_delim);
+                }
+            }
+            continue;
+        }
+
+        break;
     }
 
     if !found_first {
@@ -255,6 +305,16 @@ fn check_strict_directive(
             message: "empty script is missing mandatory '--!strict' directive".to_owned(),
             hint: Some("add '--!strict' as the first line of the script".to_owned()),
         });
+    }
+}
+
+fn open_long_bracket_close_delim(after_dashes: &str) -> Option<String> {
+    let rest = after_dashes.strip_prefix('[')?;
+    let eq_count = rest.bytes().take_while(|&b| b == b'=').count();
+    if rest.as_bytes().get(eq_count) == Some(&b'[') {
+        Some(format!("]{}]", "=".repeat(eq_count)))
+    } else {
+        None
     }
 }
 
@@ -912,6 +972,260 @@ return table.freeze({
                 assert!(diagnostics.iter().any(|d| d.code == "LUAU_ANALYZE_ERROR"));
             }
             other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_self_method_mutation_and_call_arg_module_table_aliasing() {
+        // `function M:bump() self.n += 1 end` must fail with MUTABLE_MODULE_STATE.
+        expect_error_code(
+            "--!strict\nlocal M = {}\nM.n = 0\nfunction M:bump()\n    self.n += 1\nend\nreturn M\n",
+            None,
+            "MUTABLE_MODULE_STATE",
+        );
+        expect_error_code(
+            "--!strict\nlocal M = {}\nfunction M:set(v: number)\n    self.x = v\nend\nreturn M\n",
+            None,
+            "MUTABLE_MODULE_STATE",
+        );
+        // Passing unfrozen module table `M` to a user helper must fail with MUTABLE_MODULE_STATE.
+        expect_error_code(
+            "--!strict\nlocal M = {}\nlocal function bump(t: any)\n    t.n = 1\nend\nfunction M.tick()\n    bump(M)\nend\nreturn M\n",
+            None,
+            "MUTABLE_MODULE_STATE",
+        );
+        // Passing `self` (aliasing `M`) or passing `M` into a method call must also fail.
+        expect_error_code(
+            "--!strict\nlocal M = {}\nlocal function bump(t: any)\n    t.n = 1\nend\nfunction M:tick()\n    bump(self)\nend\nreturn M\n",
+            None,
+            "MUTABLE_MODULE_STATE",
+        );
+        expect_error_code(
+            "--!strict\nlocal M = {}\nfunction M.tick(obj: any)\n    obj:mutate(M)\nend\nreturn M\n",
+            None,
+            "MUTABLE_MODULE_STATE",
+        );
+        // Read-only stdlib calls (`pairs`, `ipairs`, `next`, `table.isfrozen`) and reading pure
+        // scalar fields of `M` remain permitted.
+        let valid_src = r#"
+--!strict
+local M = {}
+M.VERSION = 1
+local function double(x: number): number
+    return x * 2
+end
+function M.check(): boolean
+    local v = M.VERSION
+    local _ = double(v)
+    local _f = table.isfrozen(M)
+    for k, _val in pairs(M) do
+        local _k = k
+    end
+    return _f
+end
+return M
+"#;
+        validate_script(
+            "valid_ro.luau",
+            valid_src,
+            None,
+            &ValidatorConfig::default(),
+        )
+        .expect("read-only inspection of M and reading M.VERSION should remain valid");
+    }
+
+    #[test]
+    fn rejects_module_scope_iife_factory_closures_and_tethys_reads() {
+        // IIFE closure hiding mutable counter state
+        expect_error_code(
+            "--!strict\nlocal counter = (function()\n    local n = 0\n    return function()\n        n += 1\n        return n\n    end\nend)()\nreturn { tick = counter }\n",
+            None,
+            "MUTABLE_MODULE_STATE",
+        );
+        // Local factory function called at module scope
+        expect_error_code(
+            "--!strict\nlocal function make()\n    local n = 0\n    return function()\n        n += 1\n        return n\n    end\nend\nlocal c = make()\nreturn { tick = c }\n",
+            None,
+            "MUTABLE_MODULE_STATE",
+        );
+        // Module-level `tethys.*` runtime reads are forbidden
+        expect_error_code(
+            "--!strict\nlocal T = tethys.tick\nreturn { t = T }\n",
+            None,
+            "FORBIDDEN_API",
+        );
+        expect_error_code(
+            "--!strict\nlocal R = tethys.rng:next_f32()\nreturn { r = R }\n",
+            None,
+            "FORBIDDEN_API",
+        );
+        // Pure stdlib calls at module scope remain allowed
+        let pure_src = r#"
+--!strict
+local HALF_PI: number = math.sin(math.pi / 2)
+local MASK: number = bit32.bor(1, 2)
+local TAG: string = string.upper("tethys")
+local CFG = table.freeze({ half_pi = HALF_PI, mask = MASK, tag = TAG })
+local function get_tag(): string
+    return CFG.tag
+end
+return { get_tag = get_tag }
+"#;
+        validate_script("pure_mod.luau", pure_src, None, &ValidatorConfig::default()).expect(
+            "pure math/bit32/string stdlib calls and table.freeze at module scope should pass",
+        );
+    }
+
+    #[test]
+    fn rejects_indirect_math_random_and_dynamic_stdlib_indexing() {
+        // Passing `math` as a first-class value to an identity helper + `.random()`
+        expect_error_code(
+            "--!strict\nlocal function id(x: any)\n    return x\nend\nlocal function f()\n    return id(math).random()\nend\nreturn { f = f }\n",
+            None,
+            "FORBIDDEN_API",
+        );
+        // Storing `math` in a table or returning `math` from a function
+        expect_error_code(
+            "--!strict\nlocal function f()\n    local t = { m = math }\n    return t\nend\nreturn { f = f }\n",
+            None,
+            "FORBIDDEN_API",
+        );
+        expect_error_code(
+            "--!strict\nlocal function get_math()\n    return math\nend\nreturn { get_math = get_math }\n",
+            None,
+            "FORBIDDEN_API",
+        );
+        // Dynamic non-string-literal indexing on table, math, buffer, string
+        for expr in [
+            "local k = \"insert\"\n    table[k](t, 1)",
+            "local k = \"random\"\n    local _ = math[k]()",
+            "local k = \"writeu8\"\n    buffer[k](b, 0, 1)",
+            "local k = \"upper\"\n    local _ = string[k](\"a\")",
+        ] {
+            let src = format!(
+                "--!strict\nlocal function f()\n    local t = {{}}\n    local b = buffer.create(4)\n    {expr}\nend\nreturn {{ f = f }}\n"
+            );
+            expect_error_code(&src, None, "FORBIDDEN_API");
+        }
+        // `.random` / `.randomseed` on unresolved dynamic value
+        expect_error_code(
+            "--!strict\nlocal function f(x: any)\n    return x.random()\nend\nreturn { f = f }\n",
+            None,
+            "FORBIDDEN_API",
+        );
+        expect_error_code(
+            "--!strict\nlocal function f(x: any)\n    x.randomseed(42)\nend\nreturn { f = f }\n",
+            None,
+            "FORBIDDEN_API",
+        );
+    }
+
+    #[test]
+    fn rejects_trailing_token_and_non_strict_hot_comments() {
+        expect_error_code(
+            "--!strict\n--!nocheck extra\nlocal x: number = 1\nreturn {}\n",
+            None,
+            "MISSING_STRICT_DIRECTIVE",
+        );
+        expect_error_code(
+            "--!nonstrict -- note\nlocal x: number = 1\nreturn {}\n",
+            None,
+            "MISSING_STRICT_DIRECTIVE",
+        );
+        expect_error_code(
+            "--!strict\n--!nonstrict -- note\nlocal x: number = 1\nreturn {}\n",
+            None,
+            "MISSING_STRICT_DIRECTIVE",
+        );
+        expect_error_code(
+            "--!strict\n--[[ block\ncomment ]]\n--!nocheck extra\nreturn {}\n",
+            None,
+            "MISSING_STRICT_DIRECTIVE",
+        );
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_types)]
+    fn lexes_and_validates_one_megabyte_string_in_linear_time() {
+        let payload = "a".repeat(1024 * 1024);
+        let src = format!("--!strict\nlocal BIG: string = \"{payload}\"\nreturn {{}}\n");
+        let cfg = ValidatorConfig {
+            luau_analyze: LuauAnalyzeMode::BuiltinOnly,
+            check_compiler_syntax: false,
+        };
+        let start = std::time::Instant::now();
+        validate_script("big_ascii.luau", &src, None, &cfg)
+            .expect("1 MB ASCII string script should validate cleanly");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed.as_millis() < 100,
+            "1 MB ASCII string validation took {:?}, expected < 100 ms",
+            elapsed
+        );
+
+        // Also verify multibyte UTF-8 decoding stays O(N) on 1 MB of 2-byte UTF-8 chars.
+        let utf8_payload = "é".repeat(512 * 1024);
+        let utf8_src = format!("--!strict\nlocal BIG: string = \"{utf8_payload}\"\nreturn {{}}\n");
+        let start_utf8 = std::time::Instant::now();
+        validate_script("big_utf8.luau", &utf8_src, None, &cfg)
+            .expect("1 MB UTF-8 string script should validate cleanly");
+        let elapsed_utf8 = start_utf8.elapsed();
+        assert!(
+            elapsed_utf8.as_millis() < 100,
+            "1 MB UTF-8 string validation took {:?}, expected < 100 ms",
+            elapsed_utf8
+        );
+    }
+
+    #[test]
+    fn handles_deep_unary_and_binary_chains_without_stack_overflow() {
+        let cfg = ValidatorConfig {
+            luau_analyze: LuauAnalyzeMode::BuiltinOnly,
+            check_compiler_syntax: false,
+        };
+
+        // 10,000 chained unary `not` tokens
+        let unary_src = format!(
+            "--!strict\nlocal x = {}true\nreturn {{}}\n",
+            "not ".repeat(10_000)
+        );
+        let err = validate_script("deep_unary.luau", &unary_src, None, &cfg)
+            .expect_err("10,000 unary operators must return StaticValidationFailed");
+        match err {
+            ScriptError::StaticValidationFailed { diagnostics } => {
+                assert!(diagnostics.iter().any(|d| d.code == "SYNTAX_ERROR"));
+            }
+            other => panic!("expected StaticValidationFailed, got: {other:?}"),
+        }
+
+        // 10,000-term left-associative `1 + 1 + ...` chain
+        let mut add_chain = String::from("--!strict\nlocal x = 1");
+        for _ in 0..10_000 {
+            add_chain.push_str(" + 1");
+        }
+        add_chain.push_str("\nreturn {}\n");
+        let err = validate_script("deep_add.luau", &add_chain, None, &cfg)
+            .expect_err("10,000-term binary chain must return StaticValidationFailed");
+        match err {
+            ScriptError::StaticValidationFailed { diagnostics } => {
+                assert!(diagnostics.iter().any(|d| d.code == "SYNTAX_ERROR"));
+            }
+            other => panic!("expected StaticValidationFailed, got: {other:?}"),
+        }
+
+        // 10,000-term right-associative `2 ^ 2 ^ ...` chain
+        let mut pow_chain = String::from("--!strict\nlocal x = 2");
+        for _ in 0..10_000 {
+            pow_chain.push_str(" ^ 2");
+        }
+        pow_chain.push_str("\nreturn {}\n");
+        let err = validate_script("deep_pow.luau", &pow_chain, None, &cfg)
+            .expect_err("10,000-term right-associative chain must return StaticValidationFailed");
+        match err {
+            ScriptError::StaticValidationFailed { diagnostics } => {
+                assert!(diagnostics.iter().any(|d| d.code == "SYNTAX_ERROR"));
+            }
+            other => panic!("expected StaticValidationFailed, got: {other:?}"),
         }
     }
 }

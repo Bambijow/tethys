@@ -39,6 +39,10 @@ use crate::validator::lexer::{Token, TokenKind};
 /// Hard recursion guard to prevent stack overflow on pathologically nested inputs.
 const MAX_PARSE_DEPTH: usize = 128;
 
+/// Hard bound on chained binary/postfix/cast operators per expression to prevent deep left-leaning
+/// ASTs from overflowing the stack during AST traversal or drop.
+const MAX_BINARY_CHAIN: usize = 256;
+
 /// Root AST node for a Luau script chunk.
 #[derive(Clone, Debug)]
 pub(crate) struct Chunk {
@@ -999,12 +1003,13 @@ impl<'a> Parser<'a> {
                 kind: ExprKind::Nil,
             };
         }
-        let expr = self.parse_binary_expr(1);
+        let mut chain_len = 0usize;
+        let expr = self.parse_binary_expr(1, &mut chain_len);
         self.exit_depth();
         expr
     }
 
-    fn parse_binary_expr(&mut self, min_prec: u8) -> Expr {
+    fn parse_binary_expr(&mut self, min_prec: u8, chain_len: &mut usize) -> Expr {
         let mut left = self.parse_unary_expr();
 
         while let Some((op, left_prec, right_prec)) = peek_binary_op(self.peek()) {
@@ -1012,8 +1017,34 @@ impl<'a> Parser<'a> {
                 break;
             }
             let op_line = self.current_line();
+            if *chain_len >= MAX_BINARY_CHAIN {
+                self.push_syntax_error(
+                    op_line,
+                    format!("maximum binary expression chain length ({MAX_BINARY_CHAIN}) exceeded"),
+                );
+                while let Some((_, lp, _)) = peek_binary_op(self.peek()) {
+                    if lp < min_prec {
+                        break;
+                    }
+                    self.advance();
+                    let _ = self.parse_unary_expr();
+                }
+                break;
+            }
+            if !self.enter_depth(op_line) {
+                while let Some((_, lp, _)) = peek_binary_op(self.peek()) {
+                    if lp < min_prec {
+                        break;
+                    }
+                    self.advance();
+                    let _ = self.parse_unary_expr();
+                }
+                break;
+            }
+            *chain_len += 1;
             self.advance();
-            let right = self.parse_binary_expr(right_prec);
+            let right = self.parse_binary_expr(right_prec, chain_len);
+            self.exit_depth();
             left = Expr {
                 line: op_line,
                 kind: ExprKind::Binary {
@@ -1036,9 +1067,23 @@ impl<'a> Parser<'a> {
             _ => None,
         };
         if let Some(op) = unary {
+            if !self.enter_depth(line) {
+                while matches!(
+                    self.peek(),
+                    TokenKind::Minus | TokenKind::Not | TokenKind::Hash
+                ) {
+                    self.advance();
+                }
+                return Expr {
+                    line,
+                    kind: ExprKind::Nil,
+                };
+            }
             self.advance();
             // Unary operators bind tighter than all binary operators except `^` (prec 11).
-            let expr = self.parse_binary_expr(10);
+            let mut chain_len = 0usize;
+            let expr = self.parse_binary_expr(10, &mut chain_len);
+            self.exit_depth();
             return Expr {
                 line,
                 kind: ExprKind::Unary {
@@ -1049,9 +1094,21 @@ impl<'a> Parser<'a> {
         }
 
         let mut expr = self.parse_simple_expr();
+        let mut cast_count = 0usize;
         while self.eat(&TokenKind::ColonColon) {
             let cast_line = expr.line;
             let ty = self.parse_type_expr();
+            cast_count += 1;
+            if cast_count > MAX_BINARY_CHAIN {
+                self.push_syntax_error(
+                    cast_line,
+                    format!("maximum type cast chain length ({MAX_BINARY_CHAIN}) exceeded"),
+                );
+                while self.eat(&TokenKind::ColonColon) {
+                    let _ = self.parse_type_expr();
+                }
+                break;
+            }
             expr = Expr {
                 line: cast_line,
                 kind: ExprKind::TypeCast {
@@ -1187,8 +1244,31 @@ impl<'a> Parser<'a> {
             }
         };
 
+        let mut suffix_count = 0usize;
         loop {
             let suffix_line = self.current_line();
+            let is_suffix = matches!(
+                self.peek(),
+                TokenKind::Dot
+                    | TokenKind::LBracket
+                    | TokenKind::Colon
+                    | TokenKind::LParen
+                    | TokenKind::LBrace
+                    | TokenKind::StringLit(_)
+            );
+            if !is_suffix {
+                break;
+            }
+            suffix_count += 1;
+            if suffix_count > MAX_BINARY_CHAIN {
+                self.push_syntax_error(
+                    suffix_line,
+                    format!(
+                        "maximum postfix expression chain length ({MAX_BINARY_CHAIN}) exceeded"
+                    ),
+                );
+                break;
+            }
             match self.peek() {
                 TokenKind::Dot => {
                     self.advance();
@@ -1453,7 +1533,17 @@ impl<'a> Parser<'a> {
 
     fn parse_postfix_type(&mut self) -> TypeExpr {
         let mut ty = self.parse_primary_type();
+        let mut opt_count = 0usize;
         while self.eat(&TokenKind::Question) {
+            opt_count += 1;
+            if opt_count > MAX_PARSE_DEPTH {
+                self.push_syntax_error(
+                    self.current_line(),
+                    format!("maximum optional type nesting ({MAX_PARSE_DEPTH}) exceeded"),
+                );
+                while self.eat(&TokenKind::Question) {}
+                break;
+            }
             ty = TypeExpr::Optional(Box::new(ty));
         }
         ty

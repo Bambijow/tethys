@@ -300,17 +300,37 @@ impl<'a> Lexer<'a> {
     }
 
     fn consume_utf8_char(&mut self) -> char {
-        let rest = &self.bytes[self.pos..];
-        if let Ok(s) = core::str::from_utf8(rest) {
-            if let Some(ch) = s.chars().next() {
-                let len = ch.len_utf8();
-                for _ in 0..len {
-                    self.advance();
-                }
-                return ch;
+        let Some(&b) = self.bytes.get(self.pos) else {
+            return '?';
+        };
+        if b < 0x80 {
+            self.pos += 1;
+            if b == b'\n' {
+                self.line = self.line.saturating_add(1);
             }
+            return char::from(b);
         }
-        let b = self.advance().unwrap_or(b'?');
+
+        // Decode at most 4 bytes so multibyte UTF-8 decoding stays strictly O(1) per character.
+        let end = (self.pos + 4).min(self.bytes.len());
+        let window = &self.bytes[self.pos..end];
+        let valid_slice = match core::str::from_utf8(window) {
+            Ok(s) => s,
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    core::str::from_utf8(&window[..valid_len]).unwrap_or("")
+                } else {
+                    ""
+                }
+            }
+        };
+        if let Some(ch) = valid_slice.chars().next() {
+            self.pos += ch.len_utf8();
+            return ch;
+        }
+
+        self.pos += 1;
         char::from(b)
     }
 

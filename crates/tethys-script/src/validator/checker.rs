@@ -10,6 +10,9 @@ use crate::validator::parser::{
     StmtKind, TableField, TypeExpr, UnaryOp,
 };
 
+/// Hard recursion guard in the semantic checker to guarantee stack safety.
+const MAX_CHECK_DEPTH: usize = 512;
+
 /// Top-level globals forbidden for both read and write access to guarantee sandboxed determinism.
 const FORBIDDEN_GLOBALS: &[&str] = &[
     "os",
@@ -62,6 +65,18 @@ const BUFFER_MUTATORS: &[&str] = &[
     "writebits",
     "fill",
     "copy",
+];
+
+/// Standard library global functions that only read their arguments and never mutate tables/buffers.
+const READ_ONLY_STDLIB_GLOBALS: &[&str] =
+    &["pairs", "ipairs", "next", "type", "typeof", "tostring"];
+
+/// Pure scalar-returning global built-ins allowed at module initialization scope.
+const PURE_MODULE_GLOBALS: &[&str] = &["tonumber", "tostring", "type", "typeof"];
+
+/// Standard library globals for which dynamic non-string-literal indexing (`lib[k]`) is forbidden.
+const DYNAMIC_INDEX_FORBIDDEN_LIBS: &[&str] = &[
+    "math", "table", "buffer", "string", "bit32", "vector", "utf8", "tethys",
 ];
 
 /// Output produced by [`check_chunk`].
@@ -129,6 +144,7 @@ enum InferredReturn {
 #[derive(Clone, Debug)]
 struct ExportFieldInfo {
     is_func: bool,
+    is_method_decl: bool,
     sig: Option<FuncSig>,
 }
 
@@ -143,6 +159,9 @@ struct Binding {
     global_alias: Option<String>,
     member_alias: Option<(String, String)>,
     module_alias: Option<usize>,
+    /// Set when this local directly aliases a module binding itself (e.g. `local a = M` or
+    /// `self` in `function M:foo()`), rather than a field/index projection off it.
+    direct_module_alias: Option<usize>,
     export_fields: BTreeMap<String, ExportFieldInfo>,
     string_list: Option<Vec<(String, u32)>>,
 }
@@ -158,6 +177,8 @@ struct Checker<'a> {
     scopes: Vec<Scope>,
     type_aliases: BTreeMap<String, TypeExpr>,
     function_depth: usize,
+    expr_depth: usize,
+    in_table_freeze_arg: bool,
     return_type_stack: Vec<Option<InferredReturn>>,
     exported_table_binding: Option<usize>,
     queried_components: BTreeSet<String>,
@@ -176,6 +197,8 @@ impl<'a> Checker<'a> {
             }],
             type_aliases: BTreeMap::new(),
             function_depth: 0,
+            expr_depth: 0,
+            in_table_freeze_arg: false,
             return_type_stack: Vec::new(),
             exported_table_binding: None,
             queried_components: BTreeSet::new(),
@@ -424,6 +447,7 @@ impl<'a> Checker<'a> {
                     global_alias: None,
                     member_alias: None,
                     module_alias: None,
+                    direct_module_alias: None,
                     export_fields: BTreeMap::new(),
                     string_list: None,
                 });
@@ -452,6 +476,7 @@ impl<'a> Checker<'a> {
                         global_alias: None,
                         member_alias: None,
                         module_alias: None,
+                        direct_module_alias: None,
                         export_fields: BTreeMap::new(),
                         string_list: None,
                     });
@@ -523,7 +548,18 @@ impl<'a> Checker<'a> {
             let global_alias = init_expr.and_then(|e| self.resolve_global_alias(e));
             let member_alias = init_expr.and_then(|e| self.resolve_member_alias(e));
             let module_alias = if !is_module {
-                init_expr.and_then(|e| self.resolve_module_root_binding(e))
+                init_expr.and_then(|e| {
+                    self.resolve_module_root_binding(e)
+                        .or_else(|| self.find_mutable_module_arg(e))
+                })
+            } else {
+                None
+            };
+            let direct_module_alias = if !is_module {
+                init_expr.and_then(|e| {
+                    self.resolve_direct_module_binding(e)
+                        .or_else(|| self.find_mutable_module_arg(e))
+                })
             } else {
                 None
             };
@@ -557,6 +593,7 @@ impl<'a> Checker<'a> {
                 global_alias,
                 member_alias,
                 module_alias,
+                direct_module_alias,
                 export_fields,
                 string_list,
             });
@@ -587,8 +624,14 @@ impl<'a> Checker<'a> {
                             let val_is_func = self.is_function_expr(value);
                             if val_is_func {
                                 let sig = self.extract_func_sig_from_expr(value);
-                                export_fields
-                                    .insert(name.clone(), ExportFieldInfo { is_func: true, sig });
+                                export_fields.insert(
+                                    name.clone(),
+                                    ExportFieldInfo {
+                                        is_func: true,
+                                        is_method_decl: false,
+                                        sig,
+                                    },
+                                );
                             } else if !self.is_deeply_immutable_module_value(value) {
                                 all_immutable_or_func = false;
                                 self.push_diag(
@@ -604,6 +647,7 @@ impl<'a> Checker<'a> {
                                     name.clone(),
                                     ExportFieldInfo {
                                         is_func: false,
+                                        is_method_decl: false,
                                         sig: None,
                                     },
                                 );
@@ -651,57 +695,18 @@ impl<'a> Checker<'a> {
                         return ModuleBindingKind::FrozenTable;
                     }
                     if lib == "buffer" && (member == "create" || member == "fromstring") {
-                        self.push_diag(
-                            "MUTABLE_MODULE_STATE",
-                            expr.line,
-                            format!(
-                                "module-level mutable buffer '{var_name}' created via buffer.{member} is forbidden"
-                            ),
-                            Some(
-                                "allocate buffers inside function scope or store state in ECS components",
-                            ),
-                        );
                         return ModuleBindingKind::MutableBuffer;
                     }
                     if lib == "table" && (member == "create" || member == "clone") {
-                        self.push_diag(
-                            "MUTABLE_MODULE_STATE",
-                            expr.line,
-                            format!(
-                                "unfrozen module-level table '{var_name}' created via table.{member} is forbidden"
-                            ),
-                            Some("wrap constant tables in table.freeze(...)"),
-                        );
                         return ModuleBindingKind::MutableTable;
                     }
-                    if matches!(
-                        lib.as_str(),
-                        "math" | "string" | "bit32" | "vector" | "utf8"
-                    ) {
+                    if self.is_pure_module_stdlib_call(&lib, &member) {
                         return ModuleBindingKind::ImmutableScalar;
                     }
                 }
                 match inferred {
-                    InferredType::Buffer => {
-                        self.push_diag(
-                            "MUTABLE_MODULE_STATE",
-                            expr.line,
-                            format!("module-level mutable buffer '{var_name}' is forbidden"),
-                            Some("allocate buffers inside function scope instead"),
-                        );
-                        ModuleBindingKind::MutableBuffer
-                    }
-                    InferredType::Table => {
-                        self.push_diag(
-                            "MUTABLE_MODULE_STATE",
-                            expr.line,
-                            format!(
-                                "unfrozen module-level table '{var_name}' returned by call is forbidden"
-                            ),
-                            Some("wrap constant tables in table.freeze(...)"),
-                        );
-                        ModuleBindingKind::MutableTable
-                    }
+                    InferredType::Buffer => ModuleBindingKind::MutableBuffer,
+                    InferredType::Table => ModuleBindingKind::MutableTable,
                     InferredType::Number
                     | InferredType::String
                     | InferredType::Boolean
@@ -872,10 +877,19 @@ impl<'a> Checker<'a> {
                     )
                 } else {
                     ALLOWED_GLOBALS.contains(&name.as_str())
+                        && !matches!(name.as_str(), "tethys" | "math")
                 }
             }
-            ExprKind::Field { base, .. } => {
-                // Reading a constant field like `math.pi` or `FROZEN.x` is immutable.
+            ExprKind::Field { base, field } => {
+                if let Some(global_name) = self.resolve_global_alias(base) {
+                    if global_name == "tethys" {
+                        return false;
+                    }
+                    if global_name == "math" {
+                        return !matches!(field.as_str(), "random" | "randomseed");
+                    }
+                }
+                // Reading a constant field like `FROZEN.x` is immutable.
                 self.is_deeply_immutable_module_value(base)
             }
             ExprKind::Table(_) => false,
@@ -891,7 +905,22 @@ impl<'a> Checker<'a> {
                                 };
                                 self.is_deeply_immutable_module_value(v)
                             }),
-                            _ => true,
+                            ExprKind::Call {
+                                callee: inner_callee,
+                                args: inner_args,
+                            } => {
+                                if let Some((inner_lib, inner_member)) =
+                                    self.resolve_stdlib_call(inner_callee)
+                                {
+                                    if inner_lib == "table" && inner_member == "create" {
+                                        return inner_args
+                                            .iter()
+                                            .all(|a| self.is_deeply_immutable_module_value(a));
+                                    }
+                                }
+                                self.is_deeply_immutable_module_value(arg0)
+                            }
+                            _ => self.is_deeply_immutable_module_value(arg0),
                         });
                     }
                     if lib == "buffer" && (member == "create" || member == "fromstring") {
@@ -900,19 +929,19 @@ impl<'a> Checker<'a> {
                     if lib == "table" && (member == "create" || member == "clone") {
                         return false;
                     }
-                    if matches!(
-                        lib.as_str(),
-                        "math" | "string" | "bit32" | "vector" | "utf8"
-                    ) {
-                        return true;
+                    if self.is_pure_module_stdlib_call(&lib, &member) {
+                        return args
+                            .iter()
+                            .all(|a| self.is_deeply_immutable_module_value(a));
                     }
                 }
                 if let ExprKind::Ident(fn_name) = &callee.kind {
-                    if matches!(
-                        fn_name.as_str(),
-                        "tonumber" | "tostring" | "type" | "typeof"
-                    ) {
-                        return true;
+                    if self.resolve_local(fn_name).is_none()
+                        && PURE_MODULE_GLOBALS.contains(&fn_name.as_str())
+                    {
+                        return args
+                            .iter()
+                            .all(|a| self.is_deeply_immutable_module_value(a));
                     }
                 }
                 false
@@ -934,10 +963,11 @@ impl<'a> Checker<'a> {
             global_alias: None,
             member_alias: None,
             module_alias: None,
+            direct_module_alias: None,
             export_fields: BTreeMap::new(),
             string_list: None,
         });
-        self.check_func_body(func, false);
+        self.check_func_body(func, false, None);
     }
 
     fn check_function_decl(
@@ -951,10 +981,18 @@ impl<'a> Checker<'a> {
     ) {
         let is_method = method.is_some();
         let sig = self.build_func_sig(func);
+        let mut self_module_alias = None;
 
         if let Some(base_id) = self.resolve_local(base) {
             let is_module_binding = self.bindings[base_id].is_module_scope;
-            let aliases_module = self.bindings[base_id].module_alias.is_some();
+            let aliases_module = self.bindings[base_id].module_alias;
+            if is_method {
+                if is_module_binding {
+                    self_module_alias = Some(base_id);
+                } else if let Some(mod_id) = aliases_module {
+                    self_module_alias = Some(mod_id);
+                }
+            }
 
             if fields.is_empty() && method.is_none() {
                 if is_module_binding {
@@ -993,6 +1031,7 @@ impl<'a> Checker<'a> {
                         btree_map::Entry::Vacant(entry) => {
                             entry.insert(ExportFieldInfo {
                                 is_func: true,
+                                is_method_decl: is_method,
                                 sig: Some(sig),
                             });
                         }
@@ -1009,7 +1048,7 @@ impl<'a> Checker<'a> {
                         ),
                     );
                 }
-            } else if aliases_module {
+            } else if aliases_module.is_some() {
                 self.push_diag(
                     "MUTABLE_MODULE_STATE",
                     line,
@@ -1035,7 +1074,7 @@ impl<'a> Checker<'a> {
             );
         }
 
-        self.check_func_body(func, is_method);
+        self.check_func_body(func, is_method, self_module_alias);
     }
 
     fn build_func_sig(&self, func: &FuncDef) -> FuncSig {
@@ -1058,7 +1097,12 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn check_func_body(&mut self, func: &FuncDef, bind_self: bool) {
+    fn check_func_body(
+        &mut self,
+        func: &FuncDef,
+        bind_self: bool,
+        self_module_alias: Option<usize>,
+    ) {
         let ret = func
             .return_type
             .as_ref()
@@ -1077,7 +1121,8 @@ impl<'a> Checker<'a> {
                 annotated_ty: None,
                 global_alias: None,
                 member_alias: None,
-                module_alias: None,
+                module_alias: self_module_alias,
+                direct_module_alias: self_module_alias,
                 export_fields: BTreeMap::new(),
                 string_list: None,
             });
@@ -1095,6 +1140,7 @@ impl<'a> Checker<'a> {
                 global_alias: None,
                 member_alias: None,
                 module_alias: None,
+                direct_module_alias: None,
                 export_fields: BTreeMap::new(),
                 string_list: None,
             });
@@ -1205,8 +1251,17 @@ impl<'a> Checker<'a> {
                     // If a function-local variable is reassigned to a module binding, update alias.
                     if !self.bindings[id].is_module_scope {
                         if let Some(rhs) = rhs_expr {
-                            if let Some(mod_id) = self.resolve_module_root_binding(rhs) {
+                            if let Some(mod_id) = self
+                                .resolve_module_root_binding(rhs)
+                                .or_else(|| self.find_mutable_module_arg(rhs))
+                            {
                                 self.bindings[id].module_alias = Some(mod_id);
+                            }
+                            if let Some(mod_id) = self
+                                .resolve_direct_module_binding(rhs)
+                                .or_else(|| self.find_mutable_module_arg(rhs))
+                            {
+                                self.bindings[id].direct_module_alias = Some(mod_id);
                             }
                             if let Some(g) = self.resolve_global_alias(rhs) {
                                 self.bindings[id].global_alias = Some(g);
@@ -1236,6 +1291,17 @@ impl<'a> Checker<'a> {
                 // Check sub-expressions inside base (e.g. `t[os.clock()].x = 1`).
                 self.check_lvalue_base_expr(base);
 
+                if let Some(rhs) = rhs_expr {
+                    if self.is_math_value(rhs) {
+                        self.push_diag(
+                            "FORBIDDEN_API",
+                            rhs.line,
+                            "storing 'math' library in a table field is forbidden",
+                            Some("call pure math.<fn>(...) directly instead of aliasing or storing 'math'"),
+                        );
+                    }
+                }
+
                 // Special case: top-level pure constant / function assignment `M.FIELD = value`
                 // on a module `ExportTableCandidate`.
                 if !is_compound && self.function_depth == 0 {
@@ -1264,7 +1330,11 @@ impl<'a> Checker<'a> {
                                         let sig = self.extract_func_sig_from_expr(rhs);
                                         self.bindings[base_id].export_fields.insert(
                                             field.clone(),
-                                            ExportFieldInfo { is_func: true, sig },
+                                            ExportFieldInfo {
+                                                is_func: true,
+                                                is_method_decl: false,
+                                                sig,
+                                            },
                                         );
                                         return;
                                     }
@@ -1273,6 +1343,7 @@ impl<'a> Checker<'a> {
                                             field.clone(),
                                             ExportFieldInfo {
                                                 is_func: false,
+                                                is_method_decl: false,
                                                 sig: None,
                                             },
                                         );
@@ -1298,6 +1369,16 @@ impl<'a> Checker<'a> {
             LValueKind::Index { base, index } => {
                 self.check_lvalue_base_expr(base);
                 let _ = self.check_expr(index);
+                if let Some(rhs) = rhs_expr {
+                    if self.is_math_value(rhs) {
+                        self.push_diag(
+                            "FORBIDDEN_API",
+                            rhs.line,
+                            "storing 'math' library in a table entry is forbidden",
+                            Some("call pure math.<fn>(...) directly instead of aliasing or storing 'math'"),
+                        );
+                    }
+                }
                 self.check_container_mutation_root(base, target.line, "index write");
             }
         }
@@ -1387,6 +1468,156 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn resolve_direct_module_binding(&self, expr: &Expr) -> Option<usize> {
+        match &expr.kind {
+            ExprKind::Ident(name) => {
+                let id = self.resolve_local(name)?;
+                if self.bindings[id].is_module_scope {
+                    Some(id)
+                } else {
+                    self.bindings[id].direct_module_alias
+                }
+            }
+            ExprKind::TypeCast { expr: inner, .. } => self.resolve_direct_module_binding(inner),
+            ExprKind::Binary {
+                op: BinaryOp::And | BinaryOp::Or,
+                left,
+                right,
+            } => self
+                .resolve_direct_module_binding(left)
+                .or_else(|| self.resolve_direct_module_binding(right)),
+            ExprKind::IfExpr {
+                then_expr,
+                elseifs,
+                else_expr,
+                ..
+            } => self
+                .resolve_direct_module_binding(then_expr)
+                .or_else(|| {
+                    elseifs
+                        .iter()
+                        .find_map(|(_, e)| self.resolve_direct_module_binding(e))
+                })
+                .or_else(|| self.resolve_direct_module_binding(else_expr)),
+            _ => None,
+        }
+    }
+
+    fn find_mutable_module_arg(&self, expr: &Expr) -> Option<usize> {
+        if let Some(mod_id) = self.resolve_direct_module_binding(expr) {
+            if matches!(
+                self.bindings[mod_id].module_kind,
+                Some(
+                    ModuleBindingKind::ExportTableCandidate
+                        | ModuleBindingKind::MutableTable
+                        | ModuleBindingKind::MutableBuffer
+                )
+            ) {
+                return Some(mod_id);
+            }
+        }
+        match &expr.kind {
+            ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => {
+                let mod_id = self.resolve_module_root_binding(base)?;
+                if matches!(
+                    self.bindings[mod_id].module_kind,
+                    Some(ModuleBindingKind::MutableTable | ModuleBindingKind::MutableBuffer)
+                ) {
+                    Some(mod_id)
+                } else {
+                    None
+                }
+            }
+            ExprKind::Table(fields) => fields.iter().find_map(|f| match f {
+                TableField::Named { value, .. } | TableField::Positional(value) => {
+                    self.find_mutable_module_arg(value)
+                }
+                TableField::Indexed { key, value } => self
+                    .find_mutable_module_arg(key)
+                    .or_else(|| self.find_mutable_module_arg(value)),
+            }),
+            ExprKind::TypeCast { expr: inner, .. } => self.find_mutable_module_arg(inner),
+            ExprKind::Binary {
+                op: BinaryOp::And | BinaryOp::Or,
+                left,
+                right,
+            } => self
+                .find_mutable_module_arg(left)
+                .or_else(|| self.find_mutable_module_arg(right)),
+            ExprKind::IfExpr {
+                then_expr,
+                elseifs,
+                else_expr,
+                ..
+            } => self
+                .find_mutable_module_arg(then_expr)
+                .or_else(|| {
+                    elseifs
+                        .iter()
+                        .find_map(|(_, e)| self.find_mutable_module_arg(e))
+                })
+                .or_else(|| self.find_mutable_module_arg(else_expr)),
+            _ => None,
+        }
+    }
+
+    fn is_math_value(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Ident(_) | ExprKind::TypeCast { .. } => {
+                self.resolve_global_alias(expr).as_deref() == Some("math")
+            }
+            ExprKind::IfExpr {
+                then_expr,
+                elseifs,
+                else_expr,
+                ..
+            } => {
+                self.is_math_value(then_expr)
+                    || elseifs.iter().any(|(_, e)| self.is_math_value(e))
+                    || self.is_math_value(else_expr)
+            }
+            ExprKind::Binary {
+                op: BinaryOp::And | BinaryOp::Or,
+                left,
+                right,
+            } => self.is_math_value(left) || self.is_math_value(right),
+            _ => false,
+        }
+    }
+
+    fn is_pure_module_stdlib_call(&self, lib: &str, member: &str) -> bool {
+        match lib {
+            "math" => !matches!(member, "random" | "randomseed"),
+            "bit32" | "string" | "vector" | "utf8" => true,
+            "table" => matches!(member, "freeze" | "isfrozen" | "concat" | "find" | "maxn"),
+            _ => false,
+        }
+    }
+
+    fn is_read_only_stdlib_call(
+        &self,
+        callee: &Expr,
+        stdlib_target: Option<&(String, String)>,
+    ) -> bool {
+        if let Some((lib, member)) = stdlib_target {
+            return match lib.as_str() {
+                "table" => {
+                    matches!(member.as_str(), "isfrozen" | "find" | "concat" | "maxn")
+                        || (member == "freeze" && self.function_depth == 0)
+                }
+                "buffer" => {
+                    matches!(member.as_str(), "len" | "tostring") || member.starts_with("read")
+                }
+                _ => false,
+            };
+        }
+        if let ExprKind::Ident(name) = &callee.kind {
+            return self.resolve_local(name).is_none()
+                && READ_ONLY_STDLIB_GLOBALS.contains(&name.as_str());
+        }
+        false
+    }
+
     fn resolve_root_global_name(&self, expr: &Expr) -> Option<String> {
         match &expr.kind {
             ExprKind::Ident(name) => {
@@ -1417,6 +1648,26 @@ impl<'a> Checker<'a> {
                 }
             }
             ExprKind::TypeCast { expr, .. } => self.resolve_global_alias(expr),
+            ExprKind::Binary {
+                op: BinaryOp::And | BinaryOp::Or,
+                left,
+                right,
+            } => self
+                .resolve_global_alias(left)
+                .or_else(|| self.resolve_global_alias(right)),
+            ExprKind::IfExpr {
+                then_expr,
+                elseifs,
+                else_expr,
+                ..
+            } => self
+                .resolve_global_alias(then_expr)
+                .or_else(|| {
+                    elseifs
+                        .iter()
+                        .find_map(|(_, e)| self.resolve_global_alias(e))
+                })
+                .or_else(|| self.resolve_global_alias(else_expr)),
             _ => None,
         }
     }
@@ -1450,6 +1701,14 @@ impl<'a> Checker<'a> {
     fn check_return(&mut self, line: u32, values: &[Expr]) {
         let mut inferred_vals = Vec::with_capacity(values.len());
         for expr in values {
+            if self.is_math_value(expr) {
+                self.push_diag(
+                    "FORBIDDEN_API",
+                    expr.line,
+                    "returning 'math' library as a first-class value is forbidden",
+                    Some("call pure math.<fn>(...) directly instead of returning 'math'"),
+                );
+            }
             inferred_vals.push(self.check_expr(expr));
         }
 
@@ -1588,6 +1847,16 @@ impl<'a> Checker<'a> {
     }
 
     fn check_expr(&mut self, expr: &Expr) -> InferredType {
+        if self.expr_depth >= MAX_CHECK_DEPTH {
+            return InferredType::Unknown;
+        }
+        self.expr_depth += 1;
+        let ty = self.check_expr_inner(expr);
+        self.expr_depth -= 1;
+        ty
+    }
+
+    fn check_expr_inner(&mut self, expr: &Expr) -> InferredType {
         match &expr.kind {
             ExprKind::Nil => InferredType::Nil,
             ExprKind::Bool => InferredType::Boolean,
@@ -1599,9 +1868,33 @@ impl<'a> Checker<'a> {
                 for field in fields {
                     match field {
                         TableField::Named { value, .. } | TableField::Positional(value) => {
+                            if self.is_math_value(value) {
+                                self.push_diag(
+                                    "FORBIDDEN_API",
+                                    value.line,
+                                    "storing 'math' library in a table is forbidden",
+                                    Some("call pure math.<fn>(...) directly instead of storing 'math'"),
+                                );
+                            }
                             let _ = self.check_expr(value);
                         }
                         TableField::Indexed { key, value } => {
+                            if self.is_math_value(key) {
+                                self.push_diag(
+                                    "FORBIDDEN_API",
+                                    key.line,
+                                    "using 'math' library as a table key is forbidden",
+                                    Some("call pure math.<fn>(...) directly"),
+                                );
+                            }
+                            if self.is_math_value(value) {
+                                self.push_diag(
+                                    "FORBIDDEN_API",
+                                    value.line,
+                                    "storing 'math' library in a table is forbidden",
+                                    Some("call pure math.<fn>(...) directly instead of storing 'math'"),
+                                );
+                            }
                             let _ = self.check_expr(key);
                             let _ = self.check_expr(value);
                         }
@@ -1611,7 +1904,7 @@ impl<'a> Checker<'a> {
             }
             ExprKind::Function(func) => {
                 let sig = self.build_func_sig(func);
-                self.check_func_body(func, false);
+                self.check_func_body(func, false, None);
                 InferredType::Function(Some(Box::new(sig)))
             }
             ExprKind::IfExpr {
@@ -1664,6 +1957,15 @@ impl<'a> Checker<'a> {
             );
             return InferredType::Unknown;
         }
+        if name == "tethys" && self.function_depth == 0 {
+            self.push_diag(
+                "FORBIDDEN_API",
+                line,
+                "accessing 'tethys' runtime API at module scope is forbidden",
+                Some("read 'tethys' inside exported functions instead of capturing runtime state at load time"),
+            );
+            return InferredType::Unknown;
+        }
         if ALLOWED_GLOBALS.contains(&name) {
             return InferredType::Unknown;
         }
@@ -1688,6 +1990,15 @@ impl<'a> Checker<'a> {
                 );
                 return InferredType::Unknown;
             }
+            if global_name == "tethys" && self.function_depth == 0 {
+                self.push_diag(
+                    "FORBIDDEN_API",
+                    line,
+                    format!("access to runtime API 'tethys.{field}' at module scope is forbidden"),
+                    Some("read 'tethys' inside exported functions instead of capturing runtime state at load time"),
+                );
+                return InferredType::Unknown;
+            }
             if global_name == "math" && matches!(field, "random" | "randomseed") {
                 self.push_diag(
                     "FORBIDDEN_API",
@@ -1702,7 +2013,19 @@ impl<'a> Checker<'a> {
         }
 
         // Check `base` expression normally if it wasn't a direct stdlib global alias.
-        let _ = self.check_expr(base);
+        let base_ty = self.check_expr(base);
+
+        if matches!(field, "random" | "randomseed") && matches!(base_ty, InferredType::Unknown) {
+            self.push_diag(
+                "FORBIDDEN_API",
+                line,
+                format!(
+                    "access to '.{field}' on unresolved dynamic value is forbidden to prevent indirect math.{field} calls"
+                ),
+                Some("use deterministic 'tethys.rng' instead of 'math.random'"),
+            );
+            return InferredType::Unknown;
+        }
 
         // If accessing a known field on an `ExportTableCandidate`, return its function signature.
         if let ExprKind::Ident(base_name) = &base.kind {
@@ -1730,23 +2053,33 @@ impl<'a> Checker<'a> {
                 );
                 return InferredType::Unknown;
             }
-            if global_name == "math" {
+            if global_name == "tethys" && self.function_depth == 0 {
+                self.push_diag(
+                    "FORBIDDEN_API",
+                    line,
+                    "indexing 'tethys' runtime API at module scope is forbidden",
+                    Some("read 'tethys' inside exported functions instead"),
+                );
+                return InferredType::Unknown;
+            }
+            if DYNAMIC_INDEX_FORBIDDEN_LIBS.contains(&global_name.as_str()) {
                 match &index.kind {
-                    ExprKind::StringLit(s) if s == "random" || s == "randomseed" => {
-                        self.push_diag(
-                            "FORBIDDEN_API",
-                            line,
-                            format!("access to non-deterministic 'math[\"{s}\"]' is forbidden"),
-                            Some("use deterministic 'tethys.rng' instead"),
-                        );
+                    ExprKind::StringLit(s) => {
+                        if global_name == "math" && matches!(s.as_str(), "random" | "randomseed") {
+                            self.push_diag(
+                                "FORBIDDEN_API",
+                                line,
+                                format!("access to non-deterministic 'math[\"{s}\"]' is forbidden"),
+                                Some("use deterministic 'tethys.rng' instead"),
+                            );
+                        }
                     }
-                    ExprKind::StringLit(_) => {}
                     _ => {
                         self.push_diag(
                             "FORBIDDEN_API",
                             line,
-                            "dynamic indexing of 'math' library is forbidden",
-                            Some("use static member access such as math.sin(...)"),
+                            format!("dynamic indexing of '{global_name}' library is forbidden"),
+                            Some("use static member access such as library.member(...)"),
                         );
                     }
                 }
@@ -1755,18 +2088,132 @@ impl<'a> Checker<'a> {
             return InferredType::Unknown;
         }
 
-        let _ = self.check_expr(base);
+        let base_ty = self.check_expr(base);
+        if let ExprKind::StringLit(s) = &index.kind {
+            if matches!(s.as_str(), "random" | "randomseed")
+                && matches!(base_ty, InferredType::Unknown)
+            {
+                self.push_diag(
+                    "FORBIDDEN_API",
+                    line,
+                    format!(
+                        "indexing '[\"{s}\"]' on unresolved dynamic value is forbidden to prevent indirect math.{s} calls"
+                    ),
+                    Some("use deterministic 'tethys.rng' instead of 'math.random'"),
+                );
+            }
+        }
         InferredType::Unknown
     }
 
     fn check_call_expr(&mut self, line: u32, callee: &Expr, args: &[Expr]) -> InferredType {
         // Resolve stdlib call target (handles direct `table.insert` AND aliased `local ins = table.insert`).
         let stdlib_target = self.resolve_stdlib_call(callee);
+        let was_in_freeze_arg = self.in_table_freeze_arg;
 
+        self.in_table_freeze_arg = false;
         let callee_ty = self.check_expr(callee);
+        let is_table_freeze = stdlib_target
+            .as_ref()
+            .is_some_and(|(lib, member)| lib == "table" && member == "freeze");
+
         let mut arg_types = Vec::with_capacity(args.len());
-        for arg in args {
+        for (idx, arg) in args.iter().enumerate() {
+            self.in_table_freeze_arg = is_table_freeze && idx == 0;
             arg_types.push(self.check_expr(arg));
+        }
+        self.in_table_freeze_arg = was_in_freeze_arg;
+
+        // Disallow passing `math` as a first-class value to any call.
+        for arg in args {
+            if self.is_math_value(arg) {
+                self.push_diag(
+                    "FORBIDDEN_API",
+                    arg.line,
+                    "passing 'math' library as a first-class value is forbidden",
+                    Some("call pure math.<fn>(...) directly instead of passing 'math'"),
+                );
+            }
+        }
+
+        // Enforce module-scope purity: only pure stdlib calls and table.freeze(...) (plus
+        // table.create directly inside table.freeze(...)) are allowed at depth 0.
+        if self.function_depth == 0 {
+            let mut allowed_at_module_scope = false;
+            let mut already_reported_forbidden = false;
+
+            if let Some((ref lib, ref member)) = stdlib_target {
+                if FORBIDDEN_GLOBALS.contains(&lib.as_str())
+                    || lib == "tethys"
+                    || (lib == "math" && matches!(member.as_str(), "random" | "randomseed"))
+                {
+                    already_reported_forbidden = true;
+                } else if self.is_pure_module_stdlib_call(lib, member)
+                    || (was_in_freeze_arg && lib == "table" && member == "create")
+                {
+                    allowed_at_module_scope = true;
+                }
+            } else if let ExprKind::Ident(name) = &callee.kind {
+                if self.resolve_local(name).is_none() {
+                    if FORBIDDEN_GLOBALS.contains(&name.as_str())
+                        || name == "tethys"
+                        || !ALLOWED_GLOBALS.contains(&name.as_str())
+                    {
+                        already_reported_forbidden = true;
+                    } else if PURE_MODULE_GLOBALS.contains(&name.as_str()) {
+                        allowed_at_module_scope = true;
+                    }
+                }
+            }
+
+            if !allowed_at_module_scope && !already_reported_forbidden {
+                self.push_diag(
+                    "MUTABLE_MODULE_STATE",
+                    line,
+                    "calling non-pure function at module scope is forbidden; module initialization must be strictly pure",
+                    Some(
+                        "move runtime calls, factory closures, and mutable allocations inside exported functions; only literals, pure stdlib calls, and table.freeze(...) are allowed at module scope",
+                    ),
+                );
+            }
+        }
+
+        // Determine if an argument is already checked as the mutated target of a table/buffer mutator.
+        let mutator_target_idx = stdlib_target.as_ref().and_then(|(lib, member)| {
+            if lib == "table" && TABLE_MUTATORS.contains(&member.as_str()) {
+                if member == "move" && args.len() >= 5 {
+                    Some(4)
+                } else {
+                    Some(0)
+                }
+            } else if lib == "buffer" && BUFFER_MUTATORS.contains(&member.as_str()) {
+                Some(0)
+            } else {
+                None
+            }
+        });
+
+        // Reject passing unfrozen/mutable module bindings (ExportTableCandidate, MutableTable,
+        // MutableBuffer) to any non-read-only function call to prevent indirect mutation aliasing.
+        if !self.is_read_only_stdlib_call(callee, stdlib_target.as_ref()) {
+            for (idx, arg) in args.iter().enumerate() {
+                if mutator_target_idx == Some(idx) {
+                    continue;
+                }
+                if let Some(mod_id) = self.find_mutable_module_arg(arg) {
+                    let mod_name = self.bindings[mod_id].name.clone();
+                    self.push_diag(
+                        "MUTABLE_MODULE_STATE",
+                        arg.line,
+                        format!(
+                            "passing unfrozen/mutable module binding '{mod_name}' as a call argument is forbidden"
+                        ),
+                        Some(
+                            "do not pass mutable module tables or buffers to functions; pass immutable constants, table.freeze(...) tables, or function-local values instead",
+                        ),
+                    );
+                }
+            }
         }
 
         // Check stdlib table/buffer mutators targeting module-level bindings!
@@ -1917,9 +2364,15 @@ impl<'a> Checker<'a> {
         method: &str,
         args: &[Expr],
     ) -> InferredType {
-        // Check forbidden global method calls such as `os:clock()` or `coroutine:create()`.
+        let was_in_freeze_arg = self.in_table_freeze_arg;
+        self.in_table_freeze_arg = false;
+
+        let mut base_already_reported_forbidden = false;
+
+        // Check forbidden global method calls such as `os:clock()`, `coroutine:create()`, `math:random()`, or module-scope `tethys:...`.
         if let Some(global_name) = self.resolve_global_alias(base) {
             if FORBIDDEN_GLOBALS.contains(&global_name.as_str()) {
+                base_already_reported_forbidden = true;
                 self.push_diag(
                     "FORBIDDEN_API",
                     line,
@@ -1928,14 +2381,98 @@ impl<'a> Checker<'a> {
                     ),
                     None,
                 );
+            } else if global_name == "tethys" && self.function_depth == 0 {
+                base_already_reported_forbidden = true;
+                self.push_diag(
+                    "FORBIDDEN_API",
+                    line,
+                    format!(
+                        "calling runtime method 'tethys:{method}' at module scope is forbidden"
+                    ),
+                    Some("call 'tethys' methods inside exported functions instead"),
+                );
+            } else if global_name == "math" {
+                base_already_reported_forbidden = true;
+                self.push_diag(
+                    "FORBIDDEN_API",
+                    line,
+                    format!("calling method 'math:{method}' is not allowed"),
+                    Some("call pure math.<fn>(...) directly or use 'tethys.rng'"),
+                );
             }
         } else {
-            let _ = self.check_expr(base);
+            if self.function_depth == 0
+                && self.resolve_root_global_name(base).as_deref() == Some("tethys")
+            {
+                base_already_reported_forbidden = true;
+            }
+            let base_ty = self.check_expr(base);
+            if matches!(method, "random" | "randomseed") && matches!(base_ty, InferredType::Unknown)
+            {
+                self.push_diag(
+                    "FORBIDDEN_API",
+                    line,
+                    format!(
+                        "calling ':{method}' on unresolved dynamic value is forbidden to prevent indirect math.{method} calls"
+                    ),
+                    Some("use deterministic 'tethys.rng' instead of 'math.random'"),
+                );
+            }
+        }
+
+        // Prevent calling a non-method function attached to a mutable module binding with `:` syntax
+        // (which implicitly passes the mutable module table as the first parameter).
+        if let Some(mod_id) = self.find_mutable_module_arg(base) {
+            if let Some(finfo) = self.bindings[mod_id].export_fields.get(method) {
+                if finfo.is_func && !finfo.is_method_decl {
+                    let mod_name = self.bindings[mod_id].name.clone();
+                    self.push_diag(
+                        "MUTABLE_MODULE_STATE",
+                        line,
+                        format!(
+                            "calling '{mod_name}:{method}(...)' passes unfrozen module table '{mod_name}' as an argument to non-method function"
+                        ),
+                        Some("define methods with 'function M:method(...)' or avoid passing the module table"),
+                    );
+                }
+            }
         }
 
         for arg in args {
             let _ = self.check_expr(arg);
+            if self.is_math_value(arg) {
+                self.push_diag(
+                    "FORBIDDEN_API",
+                    arg.line,
+                    "passing 'math' library as a first-class value is forbidden",
+                    Some("call pure math.<fn>(...) directly instead of passing 'math'"),
+                );
+            }
+            if let Some(mod_id) = self.find_mutable_module_arg(arg) {
+                let mod_name = self.bindings[mod_id].name.clone();
+                self.push_diag(
+                    "MUTABLE_MODULE_STATE",
+                    arg.line,
+                    format!(
+                        "passing unfrozen/mutable module binding '{mod_name}' as a method call argument is forbidden"
+                    ),
+                    Some(
+                        "do not pass mutable module tables or buffers to functions; pass immutable constants, table.freeze(...) tables, or function-local values instead",
+                    ),
+                );
+            }
         }
+
+        if self.function_depth == 0 && !base_already_reported_forbidden {
+            self.push_diag(
+                "MUTABLE_MODULE_STATE",
+                line,
+                format!("calling method ':{method}' at module scope is forbidden; module initialization must be strictly pure"),
+                Some("move method calls inside exported functions"),
+            );
+        }
+
+        self.in_table_freeze_arg = was_in_freeze_arg;
 
         // Detect `world:query({ "CompA", "CompB" }, ...)` and validate against ComponentCatalog.
         if method == "query" {
