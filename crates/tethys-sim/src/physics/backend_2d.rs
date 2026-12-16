@@ -42,6 +42,7 @@ use crate::physics::{
     ActiveScanOutcome, ColliderSlotMeta, MembershipCacheState, column_dense_bytes_equal,
     column_entities_fingerprint, extract_pose_from_global_matrix,
     has_effective_transform_parent_cols, patch_cached_column_bytes, snapshot_column_dense_bytes,
+    validate_rigid_body_params,
 };
 
 // =============================================================================
@@ -2182,25 +2183,6 @@ fn compute_entity_iso_2d(
     let (rot2, tilt) = decompose_quat_2d(rot3, plane)?;
     let iso = Isometry::from_parts(Translation2::new(pos2[0], pos2[1]), rot2.to_unit_complex());
     Ok((iso, tilt))
-}
-
-fn validate_rigid_body_params(rb: &RigidBody) -> SimResult<()> {
-    let _ = rb.kind()?;
-    let ld = ensure_finite_f32(rb.linear_damping, "RigidBody::linear_damping")?;
-    let ad = ensure_finite_f32(rb.angular_damping, "RigidBody::angular_damping")?;
-    let _ = ensure_finite_f32(rb.gravity_scale, "RigidBody::gravity_scale")?;
-    if ld < 0.0 || ad < 0.0 {
-        return Err(SimError::InvalidPhysicsConfig {
-            reason: "rigid body damping must be non-negative",
-        });
-    }
-    for &v in &rb.linear_velocity {
-        let _ = ensure_finite_f32(v, "RigidBody::linear_velocity")?;
-    }
-    for &w in &rb.angular_velocity {
-        let _ = ensure_finite_f32(w, "RigidBody::angular_velocity")?;
-    }
-    Ok(())
 }
 
 fn cuboid_extents_2d(col: &Collider, plane: PhysicsPlane) -> [f32; 2] {

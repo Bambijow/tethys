@@ -107,11 +107,6 @@ fn unproject_normal_2d(normal: Vec2, plane: PhysicsPlane) -> [f32; 3] {
 }
 
 #[inline]
-fn handle_in_slice(slice: &[ColliderHandle], handle: ColliderHandle) -> bool {
-    slice.contains(&handle)
-}
-
-#[inline]
 fn collider_entity_2d(backend: &PhysicsBackend2D, handle: ColliderHandle) -> EntityId {
     if let Some(entry) = backend.static_entry_of_collider(handle) {
         return entry.entity.unwrap_or(EntityId::INVALID);
@@ -252,7 +247,7 @@ fn cast_world_2d(
         // If this collider was already proven to be a coplanar floor seam (ghost vertex), ignore
         // ONLY its false opposing horizontal corner normal while still allowing its true upward
         // floor surface normal if contacted from above.
-        if handle_in_slice(suppressed_seams, handle) {
+        if suppressed_seams.contains(&handle) {
             match ctx.plane {
                 PhysicsPlane::XY => {
                     if normal.y < 1.0 && normal.x * dir.x < -1.0e-4 {
@@ -429,7 +424,7 @@ pub fn solve_character_move_2d(
 
         let mut on_dyn = |dyn_hit: CastHit2D| {
             if pass_dyn_count < MAX_DYNAMIC_PUSH_EVENTS
-                && !handle_in_slice(&pushed_dynamics[..pushed_count], dyn_hit.handle)
+                && !pushed_dynamics[..pushed_count].contains(&dyn_hit.handle)
                 && !pass_dyn_hits[..pass_dyn_count]
                     .iter()
                     .flatten()
@@ -459,7 +454,7 @@ pub fn solve_character_move_2d(
                     };
                     if dyn_toi <= blocking_toi
                         && *pushed_count < MAX_DYNAMIC_PUSH_EVENTS
-                        && !handle_in_slice(&pushed_dynamics[..*pushed_count], dyn_hit.handle)
+                        && !pushed_dynamics[..*pushed_count].contains(&dyn_hit.handle)
                     {
                         pushed_dynamics[*pushed_count] = dyn_hit.handle;
                         *pushed_count += 1;
@@ -538,7 +533,7 @@ pub fn solve_character_move_2d(
 
                 if unobstructed {
                     if suppressed_count < MAX_GHOST_RETRIES
-                        && !handle_in_slice(&suppressed_seams[..suppressed_count], hit.handle)
+                        && !suppressed_seams[..suppressed_count].contains(&hit.handle)
                     {
                         suppressed_seams[suppressed_count] = hit.handle;
                         suppressed_count += 1;
@@ -575,7 +570,7 @@ pub fn solve_character_move_2d(
                     };
                     if unobstructed {
                         if suppressed_count < MAX_GHOST_RETRIES
-                            && !handle_in_slice(&suppressed_seams[..suppressed_count], hit.handle)
+                            && !suppressed_seams[..suppressed_count].contains(&hit.handle)
                         {
                             suppressed_seams[suppressed_count] = hit.handle;
                             suppressed_count += 1;

@@ -6,8 +6,8 @@
 //! - **Tethys-owned lookup `Vec`s** (`body_slots`, `collider_slots`, `collider_meta_by_slot`,
 //!   `tracked_entities`, `active_entities`) reuse their existing heap capacities in place via
 //!   `Vec::clone_from`.
-//! - **Static terrain shapes** (`SharedShape`) clone only an 8-byte `Arc` pointer — zero static
-//!   mesh serialization or deep geometry copying.
+//! - **Static terrain shapes** (`SharedShape`) clone only a refcounted `Arc` pointer (no deep
+//!   geometry copy) — zero static mesh serialization.
 //! - **Rapier sets** (`RigidBodySet`, `ColliderSet`, `ImpulseJointSet`, `MultibodyJointSet`,
 //!   `IslandManager`, `DefaultBroadPhase`, `NarrowPhase`, `QueryPipeline`, `CCDSolver`) are cloned
 //!   verbatim via [`Clone`] (invoked through [`Clone::clone_from`]) so that every generational

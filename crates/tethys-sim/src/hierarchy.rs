@@ -8,7 +8,7 @@ use tethys_ecs::{ComponentColumn, EntityId, PAGE_SIZE, SimComponent, World};
 
 use crate::components::{GlobalTransform3D, Parent, Transform3D};
 use crate::error::{SimError, SimResult};
-use crate::physics::column_entities_fingerprint;
+use crate::physics::{column_entities_fingerprint, finalize_u64};
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const MIX_PRIME: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -590,13 +590,6 @@ fn write_global_if_changed(
 #[inline]
 fn mix_step(hash: u64, value: u64) -> u64 {
     (hash ^ value).wrapping_mul(MIX_PRIME)
-}
-
-#[inline]
-fn finalize_u64(mut z: u64) -> u64 {
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
 }
 
 #[inline]

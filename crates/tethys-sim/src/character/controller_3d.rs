@@ -90,11 +90,6 @@ fn normalize_vec3_algebraic(x: f32, y: f32, z: f32) -> Option<Vec3> {
 }
 
 #[inline]
-fn handle_in_slice(slice: &[ColliderHandle], handle: ColliderHandle) -> bool {
-    slice.contains(&handle)
-}
-
-#[inline]
 fn collider_entity_3d(backend: &PhysicsBackend3D, handle: ColliderHandle) -> EntityId {
     if let Some(entry) = backend.static_entry_of_collider(handle) {
         return entry.entity.unwrap_or(EntityId::INVALID);
@@ -223,7 +218,7 @@ fn cast_world_3d(
             }
         }
 
-        if handle_in_slice(suppressed_seams, handle)
+        if suppressed_seams.contains(&handle)
             && normal.y < ctx.max_slope_climb_cos
             && (normal.x * displacement.x + normal.z * displacement.z) < -1.0e-4
         {
@@ -378,7 +373,7 @@ pub fn solve_character_move_3d(
 
         let mut on_dyn = |dyn_hit: CastHit3D| {
             if pass_dyn_count < MAX_DYNAMIC_PUSH_EVENTS
-                && !handle_in_slice(&pushed_dynamics[..pushed_count], dyn_hit.handle)
+                && !pushed_dynamics[..pushed_count].contains(&dyn_hit.handle)
                 && !pass_dyn_hits[..pass_dyn_count]
                     .iter()
                     .flatten()
@@ -408,7 +403,7 @@ pub fn solve_character_move_3d(
                     };
                     if dyn_toi <= blocking_toi
                         && *pushed_count < MAX_DYNAMIC_PUSH_EVENTS
-                        && !handle_in_slice(&pushed_dynamics[..*pushed_count], dyn_hit.handle)
+                        && !pushed_dynamics[..*pushed_count].contains(&dyn_hit.handle)
                     {
                         pushed_dynamics[*pushed_count] = dyn_hit.handle;
                         *pushed_count += 1;
@@ -487,7 +482,7 @@ pub fn solve_character_move_3d(
                 };
                 if unobstructed {
                     if suppressed_count < MAX_GHOST_RETRIES
-                        && !handle_in_slice(&suppressed_seams[..suppressed_count], hit.handle)
+                        && !suppressed_seams[..suppressed_count].contains(&hit.handle)
                     {
                         suppressed_seams[suppressed_count] = hit.handle;
                         suppressed_count += 1;

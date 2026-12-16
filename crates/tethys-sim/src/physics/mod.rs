@@ -21,11 +21,11 @@ pub use static_set::{
     encode_entity_user_data,
 };
 
-use tethys_core::math::{Quat, canonicalize_zero_f32};
+use tethys_core::math::{Quat, canonicalize_zero_f32, ensure_finite_f32};
 use tethys_core::{StateHash, StateHasher};
 use tethys_ecs::{ComponentColumn, EntityId, World};
 
-use crate::components::{Parent, SimClock, WorldProfile, WorldProfileConfig};
+use crate::components::{Parent, RigidBody, SimClock, WorldProfile, WorldProfileConfig};
 use crate::error::{SimError, SimResult};
 use crate::hierarchy::HierarchyCache;
 use crate::physics::backend_2d::quat_normalize_algebraic;
@@ -58,10 +58,29 @@ pub(crate) struct ActiveScanOutcome {
 }
 
 #[inline]
-fn finalize_u64(mut z: u64) -> u64 {
+pub(crate) fn finalize_u64(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     z ^ (z >> 31)
+}
+
+pub(crate) fn validate_rigid_body_params(rb: &RigidBody) -> SimResult<()> {
+    let _ = rb.kind()?;
+    let ld = ensure_finite_f32(rb.linear_damping, "RigidBody::linear_damping")?;
+    let ad = ensure_finite_f32(rb.angular_damping, "RigidBody::angular_damping")?;
+    let _ = ensure_finite_f32(rb.gravity_scale, "RigidBody::gravity_scale")?;
+    if ld < 0.0 || ad < 0.0 {
+        return Err(SimError::InvalidPhysicsConfig {
+            reason: "rigid body damping must be non-negative",
+        });
+    }
+    for &v in &rb.linear_velocity {
+        let _ = ensure_finite_f32(v, "RigidBody::linear_velocity")?;
+    }
+    for &w in &rb.angular_velocity {
+        let _ = ensure_finite_f32(w, "RigidBody::angular_velocity")?;
+    }
+    Ok(())
 }
 
 pub(crate) fn column_entities_fingerprint(col: &ComponentColumn) -> u64 {

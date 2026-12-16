@@ -331,7 +331,8 @@ pub struct StaticColliderEntry2D {
 impl StaticColliderEntry2D {
     /// Returns the prebuilt Rapier 2D [`Collider`](RapierCollider2D) template.
     ///
-    /// Cloning this template clones only an 8-byte `Arc` inside [`SharedShape2D`].
+    /// Cloning this template clones only a refcounted `Arc` pointer (no deep geometry copy)
+    /// inside [`SharedShape2D`].
     #[inline]
     pub fn template(&self) -> &RapierCollider2D {
         &self.template
@@ -959,7 +960,8 @@ pub struct StaticColliderEntry3D {
 impl StaticColliderEntry3D {
     /// Returns the prebuilt Rapier 3D [`Collider`](RapierCollider3D) template.
     ///
-    /// Cloning this template clones only an 8-byte `Arc` inside [`SharedShape3D`].
+    /// Cloning this template clones only a refcounted `Arc` pointer (no deep geometry copy)
+    /// inside [`SharedShape3D`].
     #[inline]
     pub fn template(&self) -> &RapierCollider3D {
         &self.template
