@@ -12,8 +12,10 @@
 //!   [`StaticColliderSet3D`]), dual `rapier2d` / `rapier3d` deterministic physics backends
 //!   ([`PhysicsBackend2D`], [`PhysicsBackend3D`], [`PhysicsWorld`]), and exact-generation
 //!   `.clone_from(...)` rollback pools ([`PhysicsSnapshotPool`]).
-//! - The 9-phase [`SimWorld`] simulation facade with paired ECS + Physics rollback checkpoints.
-//! - Deterministic headless Flexbox/Grid/Block UI layout ([`ui::UiTree`], [`ui::UiRect`]).
+//! - The 9-phase [`SimWorld`] simulation facade with paired ECS + Physics + UI rollback checkpoints.
+//! - Deterministic headless Flexbox/Grid/Block UI layout ([`ui::UiTree`], [`ui::UiRect`]),
+//!   causal input routing ([`ui::UiInputRouter`], [`ui::InputActionMap`], [`ui::InputTrace`]),
+//!   and 32-byte POD [`UiInputTraceEvent`] emission.
 
 #![deny(missing_docs)]
 
@@ -37,8 +39,9 @@ pub use components::{
     CharacterController3D, CharacterController3DFlags, Collider, ColliderFlags, ColliderShapeKind,
     CollisionEvent, CollisionEventFlags, CollisionEventKind, DEFAULT_MAX_SLOPE_CLIMB_COS,
     DEFAULT_MIN_SLOPE_SLIDE_COS, GlobalTransform3D, Parent, PhysicsPlane, RigidBody,
-    RigidBodyFlags, RigidBodyType, SimClock, Transform3D, WorldProfile, WorldProfileConfig,
-    register_sim_defaults,
+    RigidBodyFlags, RigidBodyType, SimClock, Transform3D, UI_TRACE_NODE_NONE,
+    UI_TRACE_OUTCOME_CONSUMED, UI_TRACE_OUTCOME_PASS_THROUGH, UiInputTraceEvent, WorldProfile,
+    WorldProfileConfig, register_sim_defaults,
 };
 pub use error::{SimError, SimResult};
 pub use hierarchy::{HierarchyCache, HierarchyNode};
@@ -53,7 +56,19 @@ pub use physics::{
 pub use schedule::{FixedMainSchedule, FixedMainScheduleBuilder, FnSystem, SimPhase, SimSystem};
 pub use sim_world::{SimWorld, SimWorldBuilder};
 pub use ui::{
-    DeterministicMonospaceMetrics, FocusDirection, FocusNeighborsSpec, MAX_UI_DEPTH,
-    TextMetricsProvider, UiDocument, UiNodeIndex, UiNodeRecord, UiNodeSpec, UiRect, UiStyleSpec,
-    UiTextSpec, UiTree, UiTreeSnapshot, hash_ui_node_id,
+    ACTION_POINTER_MIDDLE, ACTION_POINTER_MOVE, ACTION_POINTER_PRIMARY, ACTION_POINTER_SECONDARY,
+    ACTION_UI_CANCEL, ACTION_UI_CONFIRM, ACTION_UI_DOWN, ACTION_UI_LEFT, ACTION_UI_NEXT,
+    ACTION_UI_PREV, ACTION_UI_RIGHT, ACTION_UI_UP, ARGUS_UI_TAFFY_STAGE, ArgusUiStageTrace,
+    DEFAULT_MONOSPACE_ADVANCE_RATIO, DEFAULT_MONOSPACE_LINE_HEIGHT_RATIO,
+    DEFAULT_UI_VIEWPORT_HEIGHT, DEFAULT_UI_VIEWPORT_WIDTH, DeterministicMonospaceMetrics,
+    FocusDirection, FocusNeighborsSpec, GamepadButton, GameplayInputEvent, GameplayInputFrame,
+    InputActionMap, InputButtonState, InputEvent, InputTrace, InputTraceOutcome, KeyCode,
+    MAX_UI_DEPTH, PointerButton, TextMetricsProvider, TickInputFrame, UI_SCHEMA_VERSION,
+    UiAlignContent, UiAlignItems, UiAlignSelf, UiDimension, UiDisplay, UiDocument, UiEdges,
+    UiFlexDirection, UiFlexWrap, UiGridAutoFlow, UiGridLine, UiGridPlacement, UiGridTrack,
+    UiGridTrackRepetition, UiGridTrackSize, UiHitInfo, UiInputKind, UiInputRouter,
+    UiInteractionEvent, UiJustifyContent, UiLengthPercent, UiLengthPercentAuto, UiMaxTrackSize,
+    UiMinTrackSize, UiNodeIndex, UiNodeRecord, UiNodeSpec, UiOverflow, UiPosition, UiRect,
+    UiRouterSnapshot, UiSize, UiStyleSpec, UiTextSpec, UiTree, UiTreeSnapshot,
+    canonical_focus_score_bits, hash_ui_node_id, is_canonical_ui_action,
 };

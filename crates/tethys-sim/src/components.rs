@@ -15,6 +15,7 @@ use tethys_ecs::{
 };
 
 use crate::error::{SimError, SimResult};
+use crate::ui::{InputTrace, InputTraceOutcome, UiInputKind};
 
 #[inline]
 fn canonical_vec2(v: Vec2) -> [f32; 2] {
@@ -1517,7 +1518,110 @@ impl CharacterCollisionEvent {
     }
 }
 
-/// Registers all 7 native `tethys-sim` components, 2 native resources, and 2 native events on an
+/// [`UiInputTraceEvent::outcome`] discriminant indicating the input passed through UI to gameplay.
+pub const UI_TRACE_OUTCOME_PASS_THROUGH: u8 = 0;
+
+/// [`UiInputTraceEvent::outcome`] discriminant indicating the input was consumed by a UI node.
+pub const UI_TRACE_OUTCOME_CONSUMED: u8 = 1;
+
+/// Sentinel [`UiInputTraceEvent::node_index`] value (`u32::MAX`) used when no UI node consumed
+/// the input (`PassThrough`).
+pub const UI_TRACE_NODE_NONE: u32 = u32::MAX;
+
+/// Strict 32-byte zero-padding POD simulation event recording UI input routing decisions.
+///
+/// Emitted into the ECS event store during Phase 1 (`InputIngest`) for each [`InputTrace`]
+/// produced by [`crate::ui::UiInputRouter`].
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct UiInputTraceEvent {
+    /// Simulation tick at which this input event was routed.
+    pub tick: u64,
+    /// Precomputed 64-bit BLAKE3-LE hash of the consuming UI node ID (`0` for `PassThrough`).
+    pub node_id_hash: u64,
+    /// Dense pre-order `UiNodeIndex` of the consuming node (`UI_TRACE_NODE_NONE` for `PassThrough`).
+    pub node_index: u32,
+    /// Effective `z_index` of the consuming node (`0` for `PassThrough`).
+    pub z_index: i32,
+    /// Discriminant matching [`crate::ui::UiInputKind`] (`0..=4`).
+    pub input_kind: u8,
+    /// Outcome discriminant (`UI_TRACE_OUTCOME_PASS_THROUGH` or `UI_TRACE_OUTCOME_CONSUMED`).
+    pub outcome: u8,
+    /// Explicit zero padding for 8-byte alignment (always `[0; 6]`).
+    pub _pad: [u8; 6],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<UiInputTraceEvent>() == 32);
+    assert!(core::mem::align_of::<UiInputTraceEvent>() == 8);
+};
+
+impl SimEvent for UiInputTraceEvent {
+    const EVENT_ID: EventId = EventId(2);
+    const NAME: &'static str = "UiInputTraceEvent";
+}
+
+impl UiInputTraceEvent {
+    /// Constructs a `Consumed` [`UiInputTraceEvent`] with explicit zeroed padding bytes.
+    pub const fn consumed(
+        tick: u64,
+        node_id_hash: u64,
+        node_index: u32,
+        z_index: i32,
+        input_kind: UiInputKind,
+    ) -> Self {
+        Self {
+            tick,
+            node_id_hash,
+            node_index,
+            z_index,
+            input_kind: input_kind.as_u8(),
+            outcome: UI_TRACE_OUTCOME_CONSUMED,
+            _pad: [0; 6],
+        }
+    }
+
+    /// Constructs a `PassThrough` [`UiInputTraceEvent`] with sentinel node index and zeroed padding.
+    pub const fn pass_through(tick: u64, input_kind: UiInputKind) -> Self {
+        Self {
+            tick,
+            node_id_hash: 0,
+            node_index: UI_TRACE_NODE_NONE,
+            z_index: 0,
+            input_kind: input_kind.as_u8(),
+            outcome: UI_TRACE_OUTCOME_PASS_THROUGH,
+            _pad: [0; 6],
+        }
+    }
+
+    /// Projects a rich causal [`InputTrace`] into its compact 32-byte POD [`UiInputTraceEvent`].
+    pub fn from_trace(trace: &InputTrace) -> Self {
+        match trace.outcome {
+            InputTraceOutcome::ConsumedBy { z_index, .. } => Self::consumed(
+                trace.tick,
+                trace.node_id_hash,
+                trace.node_index.map_or(UI_TRACE_NODE_NONE, |idx| idx.0),
+                z_index,
+                trace.kind,
+            ),
+            InputTraceOutcome::PassThrough => Self::pass_through(trace.tick, trace.kind),
+        }
+    }
+
+    /// Decodes [`Self::input_kind`] back into a typed [`UiInputKind`], if in range.
+    #[inline]
+    pub const fn kind(&self) -> Option<UiInputKind> {
+        UiInputKind::from_u8(self.input_kind)
+    }
+
+    /// Returns `true` if [`Self::outcome`] equals [`UI_TRACE_OUTCOME_CONSUMED`].
+    #[inline]
+    pub const fn is_consumed(&self) -> bool {
+        self.outcome == UI_TRACE_OUTCOME_CONSUMED
+    }
+}
+
+/// Registers all 7 native `tethys-sim` components, 2 native resources, and 3 native events on an
 /// unsealed [`World`] in deterministic order.
 pub fn register_sim_defaults(
     world: &mut World,
@@ -1541,6 +1645,7 @@ pub fn register_sim_defaults(
 
     world.register_event::<CollisionEvent>()?;
     world.register_event::<CharacterCollisionEvent>()?;
+    world.register_event::<UiInputTraceEvent>()?;
 
     Ok(())
 }
@@ -1599,6 +1704,13 @@ mod tests {
                 align_of::<CharacterCollisionEvent>()
             ),
             (36, 4)
+        );
+        assert_eq!(
+            (
+                size_of::<UiInputTraceEvent>(),
+                align_of::<UiInputTraceEvent>()
+            ),
+            (32, 8)
         );
     }
 
@@ -1746,6 +1858,73 @@ mod tests {
     }
 
     #[test]
+    fn ui_input_trace_event_pod_layout_zero_padding_and_from_trace() {
+        use crate::ui::{UiNodeIndex, hash_ui_node_id};
+
+        assert_eq!(UiInputTraceEvent::EVENT_ID, EventId(2));
+        assert_eq!(UiInputTraceEvent::NAME, "UiInputTraceEvent");
+
+        let hash = hash_ui_node_id("PauseModal");
+        let consumed = UiInputTraceEvent::consumed(42, hash, 3, 100, UiInputKind::PointerButton);
+        assert!(consumed.is_consumed());
+        assert_eq!(consumed.tick, 42);
+        assert_eq!(consumed.node_id_hash, hash);
+        assert_eq!(consumed.node_index, 3);
+        assert_eq!(consumed.z_index, 100);
+        assert_eq!(consumed.input_kind, UiInputKind::PointerButton.as_u8());
+        assert_eq!(consumed.kind(), Some(UiInputKind::PointerButton));
+        assert_eq!(consumed.outcome, UI_TRACE_OUTCOME_CONSUMED);
+        assert_eq!(consumed._pad, [0; 6]);
+
+        let bytes = bytemuck::bytes_of(&consumed);
+        assert_eq!(bytes.len(), 32);
+        assert_eq!(&bytes[26..32], &[0u8; 6], "padding bytes must be zeroed");
+
+        let pass = UiInputTraceEvent::pass_through(77, UiInputKind::Key);
+        assert!(!pass.is_consumed());
+        assert_eq!(pass.tick, 77);
+        assert_eq!(pass.node_id_hash, 0);
+        assert_eq!(pass.node_index, UI_TRACE_NODE_NONE);
+        assert_eq!(pass.z_index, 0);
+        assert_eq!(pass.input_kind, UiInputKind::Key.as_u8());
+        assert_eq!(pass.kind(), Some(UiInputKind::Key));
+        assert_eq!(pass.outcome, UI_TRACE_OUTCOME_PASS_THROUGH);
+        assert_eq!(pass._pad, [0; 6]);
+        assert_eq!(&bytemuck::bytes_of(&pass)[26..32], &[0u8; 6]);
+
+        let trace_consumed = InputTrace {
+            tick: 42,
+            input_index: 0,
+            kind: UiInputKind::PointerButton,
+            action: "pointer_primary".to_owned(),
+            pointer_pos: Some([10.0, 20.0]),
+            focused_node: Some("PauseModal".to_owned()),
+            node_index: Some(UiNodeIndex(3)),
+            node_id_hash: hash,
+            outcome: InputTraceOutcome::ConsumedBy {
+                node_id: "PauseModal".to_owned(),
+                z_index: 100,
+            },
+            top_hit: None,
+        };
+        assert_eq!(UiInputTraceEvent::from_trace(&trace_consumed), consumed);
+
+        let trace_pass = InputTrace {
+            tick: 77,
+            input_index: 1,
+            kind: UiInputKind::Key,
+            action: "jump".to_owned(),
+            pointer_pos: None,
+            focused_node: None,
+            node_index: None,
+            node_id_hash: 0,
+            outcome: InputTraceOutcome::PassThrough,
+            top_hit: None,
+        };
+        assert_eq!(UiInputTraceEvent::from_trace(&trace_pass), pass);
+    }
+
+    #[test]
     fn register_sim_defaults_registers_all_native_types_and_seals_cleanly() {
         let mut world = World::new();
         register_sim_defaults(&mut world, SimClock::HZ_60, WorldProfileConfig::side_25d()).unwrap();
@@ -1753,7 +1932,7 @@ mod tests {
 
         assert_eq!(world.component_registry().len(), 7);
         assert_eq!(world.resources().len(), 2);
-        assert_eq!(world.event_store().len(), 2);
+        assert_eq!(world.event_store().len(), 3);
 
         let clock = world.resource::<SimClock>().unwrap();
         assert_eq!(clock.tick(), 0);
