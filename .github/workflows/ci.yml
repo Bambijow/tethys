@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# IMPORTANT: Do NOT define any workflow-level or job-level RUSTFLAGS
+# environment variable. Setting raw RUSTFLAGS silently overrides the
+# target-specific `-fma` / `+sse2,-fma` settings in `.cargo/config.toml` and
+# breaks cross-architecture floating-point determinism.
+
+jobs:
+  ci-x86_64:
+    name: CI (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check workspace targets
+        run: cargo check --workspace --all-targets
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Run Clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: Check crate licenses
+        run: cargo deny check licenses
+
+      - name: Check Simulation Plane dependency boundary
+        run: python3 scripts/check_sim_boundary.py
+
+      - name: Self-test Simulation Plane boundary checker
+        run: python3 scripts/check_sim_boundary.py --self-test
+
+      - name: Verify Clippy disallowed_types negative guard
+        run: python3 scripts/check_clippy_disallowed.py
+
+  determinism-arm64:
+    name: Determinism (ARM64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify ARM64 determinism and FMA sentinel
+        run: cargo test -p tethys-core
