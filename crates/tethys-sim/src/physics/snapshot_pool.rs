@@ -1,11 +1,18 @@
-//! Pre-allocated, exact-generation `.clone_from(...)` physics snapshot pools for zero-divergence
-//! 2D and 3D rollback netcode and flight-recorder keyframes.
+//! Pre-allocated, exact-generation physics snapshot pools for zero-divergence 2D and 3D rollback
+//! netcode and flight-recorder keyframes.
 //!
-//! Each snapshot slot reuses its internal Rapier `Arena`, `Vec`, `BroadPhase`, and `NarrowPhase`
-//! capacities in-place via [`Clone::clone_from`]. Static terrain shapes (`SharedShape`) clone only
-//! an 8-byte `Arc` pointer (never `bincode`-serialized), and every generational `ColliderHandle`,
-//! `RigidBodyHandle`, `ImpulseJointHandle`, broad-phase proxy, and narrow-phase warm-start impulse
-//! is preserved bit-for-bit across interleaved dynamic entity spawns and despawns.
+//! # Cloning & Capacity Semantics
+//!
+//! - **Tethys-owned lookup `Vec`s** (`body_slots`, `collider_slots`, `collider_meta_by_slot`,
+//!   `tracked_entities`, `active_entities`) reuse their existing heap capacities in place via
+//!   `Vec::clone_from`.
+//! - **Static terrain shapes** (`SharedShape`) clone only an 8-byte `Arc` pointer — zero static
+//!   mesh serialization or deep geometry copying.
+//! - **Rapier sets** (`RigidBodySet`, `ColliderSet`, `ImpulseJointSet`, `MultibodyJointSet`,
+//!   `IslandManager`, `DefaultBroadPhase`, `NarrowPhase`, `QueryPipeline`, `CCDSolver`) are cloned
+//!   verbatim via [`Clone`] (invoked through [`Clone::clone_from`]) so that every generational
+//!   `(index, generation)` arena handle, broad-phase proxy, and narrow-phase warm-start impulse is
+//!   guaranteed 100% bit-for-bit preservation across interleaved dynamic spawns and despawns.
 
 use tethys_core::StateHash;
 use tethys_ecs::EntityId;
@@ -186,7 +193,7 @@ impl PhysicsSnapshotPool2D {
         self.slots.get(slot)
     }
 
-    /// Marks `slot` empty while retaining all allocated heap capacities for reuse.
+    /// Marks `slot` empty while retaining Tethys-owned lookup `Vec` capacities for reuse.
     pub fn clear_slot(&mut self, slot: usize) -> SimResult<()> {
         let capacity = self.slots.len();
         let entry = self
@@ -198,7 +205,7 @@ impl PhysicsSnapshotPool2D {
         Ok(())
     }
 
-    /// Marks all slots empty while retaining all allocated heap capacities.
+    /// Marks all slots empty while retaining Tethys-owned lookup `Vec` capacities for reuse.
     pub fn clear_all(&mut self) {
         for entry in &mut self.slots {
             entry.occupied = false;
@@ -206,7 +213,9 @@ impl PhysicsSnapshotPool2D {
         }
     }
 
-    /// Captures `backend` into `slot` at `tick` in-place via `.clone_from(...)`.
+    /// Captures `backend` into `slot` at `tick` (reusing Tethys lookup `Vec` capacities via
+    /// `.clone_from(...)`, cloning static `SharedShape`s by `Arc`, and cloning Rapier sets
+    /// verbatim to preserve exact `(index, generation)` handles and warm-start impulses).
     pub fn capture_slot(
         &mut self,
         slot: usize,
@@ -243,8 +252,9 @@ impl PhysicsSnapshotPool2D {
         Ok(entry.tick)
     }
 
-    /// Validates `slot` and restores `backend` in-place via `.clone_from(...)`, returning the
-    /// restored tick.
+    /// Validates `slot` and restores `backend` (reusing Tethys lookup `Vec` capacities via
+    /// `.clone_from(...)` and restoring Rapier sets verbatim with exact handles and warm-starts),
+    /// returning the restored tick.
     pub fn restore_slot(&self, slot: usize, backend: &mut PhysicsBackend2D) -> SimResult<u64> {
         let tick = self.validate_restore_slot(slot, backend.static_topology_hash())?;
         self.slots[slot].restore_into(backend);
@@ -427,7 +437,7 @@ impl PhysicsSnapshotPool3D {
         self.slots.get(slot)
     }
 
-    /// Marks `slot` empty while retaining all allocated heap capacities for reuse.
+    /// Marks `slot` empty while retaining Tethys-owned lookup `Vec` capacities for reuse.
     pub fn clear_slot(&mut self, slot: usize) -> SimResult<()> {
         let capacity = self.slots.len();
         let entry = self
@@ -439,7 +449,7 @@ impl PhysicsSnapshotPool3D {
         Ok(())
     }
 
-    /// Marks all slots empty while retaining all allocated heap capacities.
+    /// Marks all slots empty while retaining Tethys-owned lookup `Vec` capacities for reuse.
     pub fn clear_all(&mut self) {
         for entry in &mut self.slots {
             entry.occupied = false;
@@ -447,7 +457,9 @@ impl PhysicsSnapshotPool3D {
         }
     }
 
-    /// Captures `backend` into `slot` at `tick` in-place via `.clone_from(...)`.
+    /// Captures `backend` into `slot` at `tick` (reusing Tethys lookup `Vec` capacities via
+    /// `.clone_from(...)`, cloning static `SharedShape`s by `Arc`, and cloning Rapier sets
+    /// verbatim to preserve exact `(index, generation)` handles and warm-start impulses).
     pub fn capture_slot(
         &mut self,
         slot: usize,
@@ -484,8 +496,9 @@ impl PhysicsSnapshotPool3D {
         Ok(entry.tick)
     }
 
-    /// Validates `slot` and restores `backend` in-place via `.clone_from(...)`, returning the
-    /// restored tick.
+    /// Validates `slot` and restores `backend` (reusing Tethys lookup `Vec` capacities via
+    /// `.clone_from(...)` and restoring Rapier sets verbatim with exact handles and warm-starts),
+    /// returning the restored tick.
     pub fn restore_slot(&self, slot: usize, backend: &mut PhysicsBackend3D) -> SimResult<u64> {
         let tick = self.validate_restore_slot(slot, backend.static_topology_hash())?;
         self.slots[slot].restore_into(backend);
@@ -540,7 +553,7 @@ impl PhysicsSnapshotPool {
         }
     }
 
-    /// Marks `slot` empty while retaining allocated capacities.
+    /// Marks `slot` empty while retaining Tethys-owned lookup `Vec` capacities.
     pub fn clear_slot(&mut self, slot: usize) -> SimResult<()> {
         match self {
             Self::Dim2(pool) => pool.clear_slot(slot),
@@ -548,7 +561,7 @@ impl PhysicsSnapshotPool {
         }
     }
 
-    /// Marks all slots empty while retaining allocated capacities.
+    /// Marks all slots empty while retaining Tethys-owned lookup `Vec` capacities.
     pub fn clear_all(&mut self) {
         match self {
             Self::Dim2(pool) => pool.clear_all(),
@@ -556,7 +569,9 @@ impl PhysicsSnapshotPool {
         }
     }
 
-    /// Captures `physics` into `slot` at `tick` in-place via `.clone_from(...)`.
+    /// Captures `physics` into `slot` at `tick` (reusing Tethys lookup `Vec` capacities via
+    /// `.clone_from(...)`, cloning static `SharedShape`s by `Arc`, and cloning Rapier sets
+    /// verbatim).
     pub fn capture_slot(
         &mut self,
         slot: usize,
@@ -591,7 +606,8 @@ impl PhysicsSnapshotPool {
         }
     }
 
-    /// Restores `physics` from `slot` in-place via `.clone_from(...)`, returning the restored tick.
+    /// Restores `physics` from `slot` (reusing Tethys lookup `Vec` capacities via
+    /// `.clone_from(...)` and restoring Rapier sets verbatim), returning the restored tick.
     pub fn restore_slot(&self, slot: usize, physics: &mut PhysicsWorld) -> SimResult<u64> {
         match (self, physics) {
             (Self::Dim2(pool), PhysicsWorld::Physics2D(backend)) => {

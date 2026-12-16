@@ -202,6 +202,9 @@ pub(crate) struct ColliderSlot2D {
     pub(crate) last_standalone_global: GlobalTransform3D,
 }
 
+type RawColliderParts = (u32, u32);
+type CanonicalCollisionEntry = (CollisionEvent, RawColliderParts, RawColliderParts);
+
 #[derive(Copy, Clone, Debug)]
 struct RawCollisionRecord2D {
     collider1: ColliderHandle,
@@ -287,6 +290,17 @@ impl EventHandler for DeterministicEventCollector2D {
 // =============================================================================
 
 /// Deterministic 2D Rapier physics backend supporting [`PhysicsPlane::XY`] and [`PhysicsPlane::XZ`].
+///
+/// # 3D-Authored Collider Projection Conventions
+///
+/// ECS [`Collider`] components are authored in 3D Y-up space and projected onto the active 2D plane:
+/// - [`ColliderShapeKind::Cuboid`]: `(hx, hy)` on [`PhysicsPlane::XY`], or `(hx, hz)` on
+///   [`PhysicsPlane::XZ`] (falling back to `hy` when `hz <= 0.0` for `Collider::cuboid_2d`).
+/// - [`ColliderShapeKind::Ball`]: `SharedShape::ball(radius)` on both planes.
+/// - [`ColliderShapeKind::CapsuleY`]: `SharedShape::capsule_y(half_height, radius)` on
+///   [`PhysicsPlane::XY`]; on [`PhysicsPlane::XZ`], an upright Y-axis capsule's horizontal
+///   cross-section projects onto `SharedShape::ball(radius)`.
+/// - [`ColliderShapeKind::CapsuleX`]: `SharedShape::capsule_x(half_height, radius)` on both planes.
 pub struct PhysicsBackend2D {
     plane: PhysicsPlane,
     gravity: [f32; 2],
@@ -314,9 +328,11 @@ pub struct PhysicsBackend2D {
 
     // Pre-allocated transient per-tick scratch buffers (zero steady-state heap allocations).
     removed_this_tick: Vec<(ColliderHandle, EntityId, u8)>,
+    touched_colliders_scratch: Vec<ColliderHandle>,
+    removed_colliders_scratch: Vec<ColliderHandle>,
     candidates_scratch: Vec<EntityId>,
     next_tracked_scratch: Vec<EntityId>,
-    emitted_events_scratch: Vec<CollisionEvent>,
+    emitted_events_scratch: Vec<CanonicalCollisionEntry>,
     event_collector: DeterministicEventCollector2D,
 }
 
@@ -383,6 +399,8 @@ impl PhysicsBackend2D {
             max_collider_arena_index: max_idx,
             membership_cache: MembershipCacheState::default(),
             removed_this_tick: Vec::new(),
+            touched_colliders_scratch: Vec::new(),
+            removed_colliders_scratch: Vec::new(),
             candidates_scratch: Vec::new(),
             next_tracked_scratch: Vec::new(),
             emitted_events_scratch: Vec::new(),
@@ -567,14 +585,16 @@ impl PhysicsBackend2D {
     /// Clears transient per-tick event and removal scratch buffers (used on checkpoint restore).
     pub(crate) fn clear_transient_scratch(&mut self) {
         self.removed_this_tick.clear();
+        self.touched_colliders_scratch.clear();
+        self.removed_colliders_scratch.clear();
         self.candidates_scratch.clear();
         self.next_tracked_scratch.clear();
         self.emitted_events_scratch.clear();
         self.clear_event_collector();
     }
 
-    /// Stage 4 character-controller hook seam executed right after Stage 3 `QueryPipeline::update`
-    /// and right before Stage 5 `PhysicsPipeline::step`.
+    /// Stage 4 character-controller hook seam executed right after Stage 3 incremental
+    /// `QueryPipeline` update and right before Stage 5 `PhysicsPipeline::step`.
     pub fn step_characters(&mut self, _world: &mut World, _dt: f32) -> SimResult<()> {
         Ok(())
     }
@@ -602,8 +622,9 @@ impl PhysicsBackend2D {
         // Stage 2: Dirty-only ECS -> Rapier synchronization in ascending EntityId order.
         self.sync_ecs_to_rapier(world)?;
 
-        // Stage 3: Update QueryPipeline over current static + dynamic colliders.
-        self.query_pipeline.update(&self.colliders);
+        // Stage 3: Incrementally update QueryPipeline for touched/removed colliders without
+        // rebuilding the frozen static prefix.
+        self.update_query_pipeline_incremental();
 
         // Stage 4: Character controller hook seam (for T3).
         self.step_characters(world, dt)?;
@@ -645,6 +666,20 @@ impl PhysicsBackend2D {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.clear();
+    }
+
+    fn update_query_pipeline_incremental(&mut self) {
+        if !self.touched_colliders_scratch.is_empty() || !self.removed_colliders_scratch.is_empty()
+        {
+            self.query_pipeline.update_incremental(
+                &self.colliders,
+                &self.touched_colliders_scratch,
+                &self.removed_colliders_scratch,
+                true,
+            );
+            self.touched_colliders_scratch.clear();
+            self.removed_colliders_scratch.clear();
+        }
     }
 
     fn refresh_and_validate_active_entities(&mut self, world: &World) -> SimResult<()> {
@@ -703,51 +738,42 @@ impl PhysicsBackend2D {
             };
         }
 
-        // Validate physics invariants in deterministic ascending EntityId order BEFORE mutating Rapier.
-        // Also check any live RigidBody lacking Transform3D for ParentedDynamicRigidBody so errors
-        // are never silently skipped.
-        if let Some(parent_col) = world.column(Parent::COMPONENT_ID) {
-            if !parent_col.is_empty() {
-                if let Some(rb_c) = rb_col {
-                    if !rb_c.is_empty() {
-                        self.candidates_scratch.clear();
-                        for &e in rb_c.dense_entities().iter() {
-                            if world.is_alive(e) {
-                                self.candidates_scratch.push(e);
-                            }
+        // Validate parented-dynamic-body invariant in O(|Parent|) without sorting: find the
+        // smallest live EntityId owning both Parent and a Dynamic RigidBody (including entities
+        // lacking Transform3D so errors are never silently skipped).
+        if let (Some(parent_col), Some(rb_c)) = (world.column(Parent::COMPONENT_ID), rb_col) {
+            if !parent_col.is_empty() && !rb_c.is_empty() {
+                let mut offending: Option<(EntityId, EntityId)> = None;
+                for &entity in parent_col.dense_entities().iter() {
+                    if !world.is_alive(entity) || !rb_c.contains(entity) {
+                        continue;
+                    }
+                    if let Some((best, _)) = offending {
+                        if entity >= best {
+                            continue;
                         }
-                        self.candidates_scratch.sort_unstable();
-                        for &entity in &self.candidates_scratch {
-                            if let Some(rb) = world.get::<RigidBody>(entity)? {
-                                if rb.kind()? == RigidBodyType::Dynamic {
-                                    if let Some(parent) = world.get::<Parent>(entity)? {
-                                        return Err(SimError::ParentedDynamicRigidBody {
-                                            entity,
-                                            parent: parent.entity,
-                                        });
-                                    }
-                                }
+                    }
+                    if let Some(rb) = world.get::<RigidBody>(entity)? {
+                        if matches!(rb.kind(), Ok(RigidBodyType::Dynamic)) {
+                            if let Some(parent) = world.get::<Parent>(entity)? {
+                                offending = Some((entity, parent.entity));
                             }
                         }
                     }
                 }
+                if let Some((entity, parent)) = offending {
+                    return Err(SimError::ParentedDynamicRigidBody { entity, parent });
+                }
             }
         }
 
+        // Validate remaining physics invariants in deterministic ascending EntityId order BEFORE
+        // mutating Rapier.
         for &entity in &self.active_entities {
             if let Some(tf) = world.get::<Transform3D>(entity)? {
                 tf.validate()?;
             }
             if let Some(rb) = world.get::<RigidBody>(entity)? {
-                let kind = rb.kind()?;
-                if kind == RigidBodyType::Dynamic {
-                    if let Some(parent) = world.get::<Parent>(entity)? {
-                        return Err(SimError::ParentedDynamicRigidBody {
-                            entity,
-                            parent: parent.entity,
-                        });
-                    }
-                }
                 validate_rigid_body_params(rb)?;
             }
             if let Some(col) = world.get::<Collider>(entity)? {
@@ -762,6 +788,8 @@ impl PhysicsBackend2D {
 
     fn reconcile_removals(&mut self, world: &World) -> SimResult<()> {
         self.removed_this_tick.clear();
+        self.removed_colliders_scratch.clear();
+        self.touched_colliders_scratch.clear();
 
         for i in 0..self.tracked_entities.len() {
             let entity = self.tracked_entities[i];
@@ -867,6 +895,7 @@ impl PhysicsBackend2D {
             }
         }
         self.removed_this_tick.push((handle, entity, flags));
+        self.removed_colliders_scratch.push(handle);
     }
 
     fn sync_ecs_to_rapier(&mut self, world: &World) -> SimResult<()> {
@@ -935,6 +964,17 @@ impl PhysicsBackend2D {
                                 rapier_rb.set_next_kinematic_position(iso);
                             } else {
                                 rapier_rb.set_position(iso, true);
+                                let new_rb_pos = *rapier_rb.position();
+                                for &ch in rapier_rb.colliders() {
+                                    if let Some(co) = self.colliders.get_mut(ch) {
+                                        let rel = co
+                                            .position_wrt_parent()
+                                            .copied()
+                                            .unwrap_or_else(Isometry::identity);
+                                        co.set_position(new_rb_pos * rel);
+                                        self.touched_colliders_scratch.push(ch);
+                                    }
+                                }
                             }
                         }
                         bslot.tilt_quat = tilt.to_array();
@@ -1003,6 +1043,7 @@ impl PhysicsBackend2D {
                     if col_changed || standalone_pose_changed {
                         if let Some(rapier_co) = self.colliders.get_mut(cslot.handle) {
                             if col_changed {
+                                let offset_changed = cslot.last_collider.offset != col_comp.offset;
                                 apply_collider_diff_2d(
                                     rapier_co,
                                     &cslot.last_collider,
@@ -1010,6 +1051,17 @@ impl PhysicsBackend2D {
                                     self.plane,
                                     active_body_handle.is_some(),
                                 )?;
+                                if offset_changed {
+                                    if let Some(body_h) = active_body_handle {
+                                        if let Some(parent_rb) = self.rigid_bodies.get(body_h) {
+                                            let rel = rapier_co
+                                                .position_wrt_parent()
+                                                .copied()
+                                                .unwrap_or_else(Isometry::identity);
+                                            rapier_co.set_position(*parent_rb.position() * rel);
+                                        }
+                                    }
+                                }
                                 set_collider_meta(
                                     &mut self.collider_meta_by_slot,
                                     cslot.handle,
@@ -1026,6 +1078,7 @@ impl PhysicsBackend2D {
                                 let offset_iso = collider_offset_iso_2d(&col_comp, self.plane);
                                 rapier_co.set_position(base_iso * offset_iso);
                             }
+                            self.touched_colliders_scratch.push(cslot.handle);
                         }
                         cslot.last_collider = col_comp;
                         cslot.last_standalone_transform = tf;
@@ -1052,6 +1105,7 @@ impl PhysicsBackend2D {
                     self.max_collider_arena_index =
                         self.max_collider_arena_index.max(handle.into_raw_parts().0);
                     set_collider_meta(&mut self.collider_meta_by_slot, handle, col_comp.flags);
+                    self.touched_colliders_scratch.push(handle);
                     self.collider_slots[slot_idx] = Some(ColliderSlot2D {
                         generation: entity.generation,
                         handle,
@@ -1163,7 +1217,8 @@ impl PhysicsBackend2D {
         }
 
         // 3. Drain collected collision events, canonicalize (entity_a <= entity_b with normal flip),
-        //    sort deterministically by CollisionEvent::sort_key, and emit into World.
+        //    sort deterministically with full collider-handle + canonical contact tie-breaking,
+        //    and emit into World.
         self.emitted_events_scratch.clear();
         {
             let mut guard = self
@@ -1174,6 +1229,13 @@ impl PhysicsBackend2D {
             for rec in guard.drain(..) {
                 let (e1, f1) = self.resolve_event_collider(rec.collider1);
                 let (e2, f2) = self.resolve_event_collider(rec.collider2);
+                let c1_raw = rec.collider1.into_raw_parts();
+                let c2_raw = rec.collider2.into_raw_parts();
+                let (ca_raw, cb_raw) = if e1 > e2 {
+                    (c2_raw, c1_raw)
+                } else {
+                    (c1_raw, c2_raw)
+                };
                 let mut ev_flags = CollisionEventFlags::NONE;
                 if rec.is_sensor || ((f1 | f2) & ColliderFlags::SENSOR) != 0 {
                     ev_flags |= CollisionEventFlags::SENSOR;
@@ -1185,20 +1247,31 @@ impl PhysicsBackend2D {
                     ev_flags |= CollisionEventFlags::ONE_WAY;
                 }
                 let normal_3d = unproject_normal_2d_to_3d(rec.normal_2d, self.plane);
-                self.emitted_events_scratch.push(CollisionEvent::canonical(
+                let ev = CollisionEvent::canonical(
                     e1,
                     e2,
                     rec.kind,
                     ev_flags,
                     normal_3d,
                     rec.penetration,
-                ));
+                );
+                self.emitted_events_scratch.push((ev, ca_raw, cb_raw));
             }
         }
 
         self.emitted_events_scratch
-            .sort_unstable_by_key(CollisionEvent::sort_key);
-        for &ev in &self.emitted_events_scratch {
+            .sort_unstable_by_key(|&(ev, ca_raw, cb_raw)| {
+                (
+                    ev.sort_key(),
+                    ca_raw,
+                    cb_raw,
+                    canonical_f32_bits(ev.normal[0]),
+                    canonical_f32_bits(ev.normal[1]),
+                    canonical_f32_bits(ev.normal[2]),
+                    canonical_f32_bits(ev.penetration),
+                )
+            });
+        for &(ev, _, _) in &self.emitted_events_scratch {
             world.send_event(ev)?;
         }
         self.removed_this_tick.clear();
@@ -1587,6 +1660,17 @@ fn validate_collider_2d(col: &Collider, plane: PhysicsPlane) -> SimResult<()> {
     Ok(())
 }
 
+/// Projects a 3D-authored [`Collider`] onto a Rapier 2D [`SharedShape`] for `plane`.
+///
+/// - [`ColliderShapeKind::Cuboid`]: `(hx, hy)` on [`PhysicsPlane::XY`], or `(hx, hz)` (falling
+///   back to `hy` when `hz <= 0.0`) on [`PhysicsPlane::XZ`].
+/// - [`ColliderShapeKind::Ball`]: `SharedShape::ball(radius)` on both planes.
+/// - [`ColliderShapeKind::CapsuleY`]: `SharedShape::capsule_y(half_height, radius)` on
+///   [`PhysicsPlane::XY`]; on [`PhysicsPlane::XZ`], an upright Y-axis capsule (`[radius, half_height, radius]`)
+///   projects onto `SharedShape::ball(radius)` (its top-down horizontal cross-section in XZ, matching
+///   `Cuboid`'s `(hx, hz)` projection).
+/// - [`ColliderShapeKind::CapsuleX`]: X-aligned `SharedShape::capsule_x(half_height, radius)` on
+///   both planes.
 fn build_shared_shape_2d(col: &Collider, plane: PhysicsPlane) -> SimResult<SharedShape> {
     match col.kind()? {
         ColliderShapeKind::Cuboid => {
@@ -1594,10 +1678,15 @@ fn build_shared_shape_2d(col: &Collider, plane: PhysicsPlane) -> SimResult<Share
             Ok(SharedShape::cuboid(hx, hy))
         }
         ColliderShapeKind::Ball => Ok(SharedShape::ball(canonicalize_zero_f32(col.ball_radius()))),
-        ColliderShapeKind::CapsuleY => Ok(SharedShape::capsule_y(
-            canonicalize_zero_f32(col.capsule_half_height()),
-            canonicalize_zero_f32(col.capsule_radius()),
-        )),
+        ColliderShapeKind::CapsuleY => match plane {
+            PhysicsPlane::XY => Ok(SharedShape::capsule_y(
+                canonicalize_zero_f32(col.capsule_half_height()),
+                canonicalize_zero_f32(col.capsule_radius()),
+            )),
+            PhysicsPlane::XZ => Ok(SharedShape::ball(canonicalize_zero_f32(
+                col.capsule_radius(),
+            ))),
+        },
         ColliderShapeKind::CapsuleX => Ok(SharedShape::capsule_x(
             canonicalize_zero_f32(col.capsule_half_height()),
             canonicalize_zero_f32(col.capsule_radius()),
@@ -1927,5 +2016,300 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn make_test_world_2d(plane: PhysicsPlane) -> World {
+        use crate::components::{SimClock, WorldProfileConfig, register_sim_defaults};
+        let mut world = World::new();
+        register_sim_defaults(
+            &mut world,
+            SimClock::default(),
+            WorldProfileConfig::hd_2d(plane),
+        )
+        .unwrap();
+        world.seal().unwrap();
+        world
+    }
+
+    #[test]
+    fn stage3_incremental_query_pipeline_sees_teleported_body_and_offset_before_step_2d() {
+        use rapier2d::geometry::Ray;
+        use rapier2d::na::Point2;
+        use rapier2d::pipeline::QueryFilter;
+
+        let mut static_builder = StaticColliderSet2D::builder();
+        static_builder.add_cuboid(Vec2::new(-10.0, 0.0), Vec2::new(0.5, 2.0));
+        let static_set = static_builder.build_arc().unwrap();
+        let mut backend = PhysicsBackend2D::new(PhysicsPlane::XY, [0.0, 0.0, 0.0], static_set);
+        let static_handle = backend.static_handles()[0];
+
+        let mut world = make_test_world_2d(PhysicsPlane::XY);
+        let mut hierarchy = HierarchyCache::new();
+
+        let e = world.spawn();
+        world
+            .insert(e, Transform3D::from_translation(Vec3::new(0.0, 0.0, 0.0)))
+            .unwrap();
+        world.insert(e, RigidBody::dynamic()).unwrap();
+        world.insert(e, Collider::cuboid_2d(0.5, 0.5)).unwrap();
+
+        // Tick 1: initial full step populates Rapier + QueryPipeline at x = 0.0.
+        backend
+            .step(&mut world, &mut hierarchy, 1.0 / 60.0, [0.0, 0.0, 0.0])
+            .unwrap();
+        let dyn_handle = backend.collider_handle_of(e).unwrap();
+
+        let cast = |b: &PhysicsBackend2D, x: f32, y: f32| {
+            let ray = Ray::new(Point2::new(x, y + 3.0), Vector2::new(0.0, -1.0));
+            b.query_pipeline().cast_ray(
+                b.rigid_bodies(),
+                b.colliders(),
+                &ray,
+                10.0,
+                true,
+                QueryFilter::default(),
+            )
+        };
+        assert_eq!(cast(&backend, 0.0, 0.0).map(|(h, _)| h), Some(dyn_handle));
+        assert_eq!(cast(&backend, 12.0, 0.0), None);
+        assert_eq!(
+            cast(&backend, -10.0, 0.0).map(|(h, _)| h),
+            Some(static_handle)
+        );
+
+        // Phases 2-4 simulation: teleport dynamic body via ECS Transform3D to x = 12.0.
+        world.get_mut::<Transform3D>(e).unwrap().unwrap().pos = [12.0, 0.0, 0.0];
+
+        // Run Stages 1-3 ONLY (before Stage 4 character sweeps and before Stage 5 PhysicsPipeline::step).
+        hierarchy.propagate_dirty_transforms(&mut world).unwrap();
+        backend
+            .refresh_and_validate_active_entities(&world)
+            .unwrap();
+        backend.reconcile_removals(&world).unwrap();
+        backend.sync_ecs_to_rapier(&world).unwrap();
+        backend.update_query_pipeline_incremental();
+
+        // Stage 4 queries MUST immediately see the new pose, NOT the old pose, and preserve statics!
+        assert_eq!(
+            cast(&backend, 12.0, 0.0).map(|(h, _)| h),
+            Some(dyn_handle),
+            "Stage 4 query_pipeline must immediately hit teleported body at new position"
+        );
+        assert_eq!(
+            cast(&backend, 0.0, 0.0),
+            None,
+            "Stage 4 query_pipeline must not hit stale previous-tick position"
+        );
+        assert_eq!(
+            cast(&backend, -10.0, 0.0).map(|(h, _)| h),
+            Some(static_handle),
+            "Incremental update must preserve frozen static prefix"
+        );
+
+        // Also verify attached-collider offset update propagates immediately before Stage 5.
+        world.get_mut::<Collider>(e).unwrap().unwrap().offset = [0.0, 5.0, 0.0];
+        hierarchy.propagate_dirty_transforms(&mut world).unwrap();
+        backend
+            .refresh_and_validate_active_entities(&world)
+            .unwrap();
+        backend.reconcile_removals(&world).unwrap();
+        backend.sync_ecs_to_rapier(&world).unwrap();
+        backend.update_query_pipeline_incremental();
+        assert_eq!(cast(&backend, 12.0, 5.0).map(|(h, _)| h), Some(dyn_handle));
+        let ray_old_y = Ray::new(Point2::new(12.0, 0.0), Vector2::new(1.0, 0.0));
+        assert_eq!(
+            backend.query_pipeline().cast_ray(
+                backend.rigid_bodies(),
+                backend.colliders(),
+                &ray_old_y,
+                1.0,
+                true,
+                QueryFilter::default(),
+            ),
+            None
+        );
+
+        // Also verify despawn removes the collider in Stage 3 while preserving the frozen static prefix.
+        world.despawn(e).unwrap();
+        hierarchy.propagate_dirty_transforms(&mut world).unwrap();
+        backend
+            .refresh_and_validate_active_entities(&world)
+            .unwrap();
+        backend.reconcile_removals(&world).unwrap();
+        backend.sync_ecs_to_rapier(&world).unwrap();
+        backend.update_query_pipeline_incremental();
+        assert_eq!(cast(&backend, 12.0, 5.0), None);
+        assert_eq!(
+            cast(&backend, -10.0, 0.0).map(|(h, _)| h),
+            Some(static_handle)
+        );
+    }
+
+    #[test]
+    fn collision_events_against_two_entityless_static_tiles_have_canonical_order_2d() {
+        let mut static_builder = StaticColliderSet2D::builder();
+        // Two distinct entity-less static tiles (both map to EntityId::INVALID).
+        static_builder.add_cuboid(Vec2::new(-0.8, 0.0), Vec2::new(0.5, 2.0));
+        static_builder.add_cuboid(Vec2::new(0.8, 0.0), Vec2::new(0.5, 2.0));
+        let static_set = static_builder.build_arc().unwrap();
+        let mut backend = PhysicsBackend2D::new(PhysicsPlane::XY, [0.0, 0.0, 0.0], static_set);
+        let tile0 = backend.static_handles()[0];
+        let tile1 = backend.static_handles()[1];
+
+        let mut world = make_test_world_2d(PhysicsPlane::XY);
+        let mut hierarchy = HierarchyCache::new();
+
+        let dyn_e = world.spawn();
+        world
+            .insert(dyn_e, Transform3D::from_translation(Vec3::ZERO))
+            .unwrap();
+        world.insert(dyn_e, RigidBody::dynamic()).unwrap();
+        world.insert(dyn_e, Collider::cuboid_2d(0.5, 0.5)).unwrap();
+
+        // Real simultaneous overlap against both entity-less static tiles.
+        backend
+            .step(&mut world, &mut hierarchy, 1.0 / 60.0, [0.0, 0.0, 0.0])
+            .unwrap();
+        let dyn_handle = backend.collider_handle_of(dyn_e).unwrap();
+
+        let stepped_events: Vec<CollisionEvent> = world
+            .events::<CollisionEvent>()
+            .unwrap()
+            .iter_current()
+            .copied()
+            .collect();
+        assert_eq!(stepped_events.len(), 2);
+        assert_eq!(stepped_events[0].sort_key(), stepped_events[1].sort_key());
+        assert_eq!(stepped_events[0].entity_a, dyn_e);
+        assert_eq!(stepped_events[0].entity_b, EntityId::INVALID);
+
+        // Verify emission order is strictly independent of narrow-phase arrival order when both
+        // events have identical CollisionEvent::sort_key() (both against EntityId::INVALID).
+        let rec_tile0 = RawCollisionRecord2D {
+            collider1: dyn_handle,
+            collider2: tile0,
+            kind: CollisionEventKind::Started,
+            is_sensor: false,
+            is_removed: false,
+            normal_2d: [1.0, 0.0],
+            penetration: 0.2,
+        };
+        let rec_tile1 = RawCollisionRecord2D {
+            collider1: tile1,
+            collider2: dyn_handle,
+            kind: CollisionEventKind::Started,
+            is_sensor: false,
+            is_removed: false,
+            normal_2d: [1.0, 0.0], // swapped -> becomes [-1.0, 0.0] after canonical swap!
+            penetration: 0.2,
+        };
+
+        // Order A: tile0 then tile1.
+        let mut world_a = make_test_world_2d(PhysicsPlane::XY);
+        {
+            let mut guard = backend.event_collector.records.lock().unwrap();
+            guard.clear();
+            guard.push(rec_tile0);
+            guard.push(rec_tile1);
+        }
+        backend.writeback_and_emit_events(&mut world_a).unwrap();
+        let events_a: Vec<CollisionEvent> = world_a
+            .events::<CollisionEvent>()
+            .unwrap()
+            .iter_current()
+            .copied()
+            .collect();
+
+        // Order B: tile1 then tile0 (reversed narrow-phase arrival order).
+        let mut world_b = make_test_world_2d(PhysicsPlane::XY);
+        {
+            let mut guard = backend.event_collector.records.lock().unwrap();
+            guard.clear();
+            guard.push(rec_tile1);
+            guard.push(rec_tile0);
+        }
+        backend.writeback_and_emit_events(&mut world_b).unwrap();
+        let events_b: Vec<CollisionEvent> = world_b
+            .events::<CollisionEvent>()
+            .unwrap()
+            .iter_current()
+            .copied()
+            .collect();
+
+        assert_eq!(events_a.len(), 2);
+        assert_eq!(events_a, events_b);
+        // Tile 0 (raw index 0) must sort strictly before Tile 1 (raw index 1).
+        assert_eq!(events_a[0].normal, [1.0, 0.0, 0.0]);
+        assert_eq!(events_a[1].normal, [-1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn xz_plane_projects_upright_capsule_y_to_ball_and_preserves_capsule_x() {
+        let cap_y = Collider::capsule_y(1.2, 0.4);
+        let cap_x = Collider::capsule_x(1.2, 0.4);
+
+        // PhysicsPlane::XZ: upright CapsuleY projects onto a horizontal circle (Ball(radius)).
+        let xz_y = build_shared_shape_2d(&cap_y, PhysicsPlane::XZ).unwrap();
+        let ball = xz_y
+            .as_ball()
+            .expect("CapsuleY on PhysicsPlane::XZ must project to SharedShape::ball(radius)");
+        assert_eq!(ball.radius, 0.4);
+        assert!(xz_y.as_capsule().is_none());
+
+        // PhysicsPlane::XY: CapsuleY remains a vertical 2D Y-aligned capsule.
+        let xy_y = build_shared_shape_2d(&cap_y, PhysicsPlane::XY).unwrap();
+        let cap_xy_y = xy_y
+            .as_capsule()
+            .expect("CapsuleY on PhysicsPlane::XY must remain a 2D capsule");
+        assert_eq!(cap_xy_y.radius, 0.4);
+        assert!((cap_xy_y.half_height() - 1.2).abs() < 1e-6);
+        assert!((cap_xy_y.segment.a.x).abs() < 1e-6);
+        assert!((cap_xy_y.segment.b.y - 1.2).abs() < 1e-6);
+
+        // CapsuleX remains X-aligned on BOTH planes.
+        for plane in [PhysicsPlane::XY, PhysicsPlane::XZ] {
+            let s_x = build_shared_shape_2d(&cap_x, plane).unwrap();
+            let c_x = s_x
+                .as_capsule()
+                .expect("CapsuleX must remain an X-aligned 2D capsule");
+            assert_eq!(c_x.radius, 0.4);
+            assert!((c_x.half_height() - 1.2).abs() < 1e-6);
+            assert!((c_x.segment.a.x + 1.2).abs() < 1e-6);
+            assert!((c_x.segment.b.x - 1.2).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn parented_dynamic_body_check_returns_smallest_entity_id_in_o_parent_2d() {
+        let static_set = StaticColliderSet2D::builder().build_arc().unwrap();
+        let mut backend = PhysicsBackend2D::new(PhysicsPlane::XY, [0.0, -9.81, 0.0], static_set);
+        let mut world = make_test_world_2d(PhysicsPlane::XY);
+        let mut hierarchy = HierarchyCache::new();
+
+        let root = world.spawn();
+        let e_low = world.spawn();
+        let e_high = world.spawn();
+        assert!(e_low < e_high);
+
+        world.insert(root, Transform3D::IDENTITY).unwrap();
+        // Insert Parent on e_high FIRST so dense_entities order is [e_high, e_low].
+        world.insert(e_high, Transform3D::IDENTITY).unwrap();
+        world.insert(e_high, RigidBody::dynamic()).unwrap();
+        world.insert(e_high, Parent::new(root)).unwrap();
+
+        // Deliberately omit Transform3D on e_low to verify it is still caught deterministically.
+        world.insert(e_low, RigidBody::dynamic()).unwrap();
+        world.insert(e_low, Parent::new(root)).unwrap();
+
+        let err = backend
+            .step(&mut world, &mut hierarchy, 1.0 / 60.0, [0.0, -9.81, 0.0])
+            .unwrap_err();
+        assert_eq!(
+            err,
+            SimError::ParentedDynamicRigidBody {
+                entity: e_low,
+                parent: root,
+            }
+        );
     }
 }
