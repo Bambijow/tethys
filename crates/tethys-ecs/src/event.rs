@@ -240,6 +240,52 @@ impl<T: Copy + bytemuck::Pod + bytemuck::Zeroable + 'static> EventQueue<T> {
         Ok(buf)
     }
 
+    /// Validates a flat event queue snapshot slice without mutating `self`.
+    pub fn validate_snapshot(&self, bytes: &[u8]) -> EcsResult<()> {
+        if bytes.len() < EVENT_SNAPSHOT_HEADER_SIZE {
+            return Err(EcsError::SnapshotCorrupt {
+                reason: "event queue snapshot shorter than 8-byte header",
+            });
+        }
+
+        let front_count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        let back_count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+
+        let elem_size = core::mem::size_of::<T>();
+        if elem_size == 0 {
+            if bytes.len() != EVENT_SNAPSHOT_HEADER_SIZE {
+                return Err(EcsError::SnapshotCorrupt {
+                    reason: "unexpected trailing payload bytes for ZST event snapshot",
+                });
+            }
+            return Ok(());
+        }
+
+        let front_bytes = front_count
+            .checked_mul(elem_size)
+            .ok_or(EcsError::SnapshotCorrupt {
+                reason: "event queue front byte length overflow",
+            })?;
+        let back_bytes = back_count
+            .checked_mul(elem_size)
+            .ok_or(EcsError::SnapshotCorrupt {
+                reason: "event queue back byte length overflow",
+            })?;
+        let expected_len = EVENT_SNAPSHOT_HEADER_SIZE
+            .checked_add(front_bytes)
+            .and_then(|n| n.checked_add(back_bytes))
+            .ok_or(EcsError::SnapshotCorrupt {
+                reason: "event queue snapshot total length overflow",
+            })?;
+
+        if bytes.len() != expected_len {
+            return Err(EcsError::SnapshotCorrupt {
+                reason: "event queue snapshot byte length mismatch",
+            });
+        }
+        Ok(())
+    }
+
     /// Restores both `front` and `back` buffers from an arbitrarily aligned flat snapshot slice
     /// and marks the queue dirty.
     pub fn restore_snapshot(&mut self, bytes: &[u8]) -> EcsResult<()> {
@@ -312,6 +358,10 @@ impl<T: Copy + bytemuck::Pod + bytemuck::Zeroable + 'static> Snapshotable for Ev
 
     fn write_snapshot_to(&self, sink: &mut dyn ByteSink) -> EcsResult<usize> {
         EventQueue::write_snapshot_to(self, sink)
+    }
+
+    fn validate_snapshot(&self, bytes: &[u8]) -> EcsResult<()> {
+        EventQueue::validate_snapshot(self, bytes)
     }
 
     fn restore_snapshot(&mut self, bytes: &[u8]) -> EcsResult<()> {
@@ -461,6 +511,47 @@ impl Snapshotable for RawEventQueue {
             sink.write_bytes(&self.back_bytes)?;
         }
         Ok(needed)
+    }
+
+    fn validate_snapshot(&self, bytes: &[u8]) -> EcsResult<()> {
+        if bytes.len() < EVENT_SNAPSHOT_HEADER_SIZE {
+            return Err(EcsError::SnapshotCorrupt {
+                reason: "raw event queue snapshot shorter than 8-byte header",
+            });
+        }
+        let front_count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+        let back_count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        if self.elem_size == 0 {
+            if bytes.len() != EVENT_SNAPSHOT_HEADER_SIZE {
+                return Err(EcsError::SnapshotCorrupt {
+                    reason: "unexpected trailing payload bytes for ZST raw event snapshot",
+                });
+            }
+            return Ok(());
+        }
+        let front_len =
+            front_count
+                .checked_mul(self.elem_size)
+                .ok_or(EcsError::SnapshotCorrupt {
+                    reason: "raw event queue front byte length overflow",
+                })?;
+        let back_len = back_count
+            .checked_mul(self.elem_size)
+            .ok_or(EcsError::SnapshotCorrupt {
+                reason: "raw event queue back byte length overflow",
+            })?;
+        let expected_len = EVENT_SNAPSHOT_HEADER_SIZE
+            .checked_add(front_len)
+            .and_then(|n| n.checked_add(back_len))
+            .ok_or(EcsError::SnapshotCorrupt {
+                reason: "raw event queue snapshot total length overflow",
+            })?;
+        if bytes.len() != expected_len {
+            return Err(EcsError::SnapshotCorrupt {
+                reason: "raw event queue snapshot byte length mismatch",
+            });
+        }
+        Ok(())
     }
 
     fn restore_snapshot(&mut self, bytes: &[u8]) -> EcsResult<()> {
@@ -1075,6 +1166,18 @@ impl EventStore {
             }
         }
         Ok(())
+    }
+
+    /// Validates snapshot `bytes` for event queue `id` without mutating stored state.
+    pub(crate) fn validate_event_queue_snapshot(&self, id: EventId, bytes: &[u8]) -> EcsResult<()> {
+        let entry = self
+            .entries
+            .get(&id)
+            .ok_or(EcsError::UnregisteredEvent { id: id.0 })?;
+        match &entry.storage {
+            EventStorage::Native(queue) => queue.validate_snapshot(bytes),
+            EventStorage::GameplayRaw(queue) => queue.validate_snapshot(bytes),
+        }
     }
 
     /// Streams all registered event queues in ascending [`EventId`] order into `hasher` using

@@ -27,9 +27,6 @@ const HEADER_SIZE: usize = 48;
 /// Fixed byte length of an encoded `SimRngState` (`32 seed + 8 stream + 16 word_pos`).
 const RNG_STATE_SIZE: usize = 56;
 
-/// Fixed byte length of a flat event queue snapshot header (`front_count: u32 + back_count: u32`).
-const EVENT_SNAPSHOT_HEADER_SIZE: usize = 8;
-
 /// Number of `EntityId` elements stored in one 4 KiB dense entity page (`4096 / 8 = 512`).
 const ENTITIES_PER_PAGE: usize = PAGE_SIZE / core::mem::size_of::<EntityId>();
 
@@ -51,24 +48,8 @@ const STACK_BITSET_WORDS: usize = 256;
 /// Maximum entity slot count validated entirely on the stack without heap scratch.
 const STACK_BITSET_BITS: usize = STACK_BITSET_WORDS * 64;
 
-/// Small-tier stack buffer size for `EntityAllocator` in-place restore (minimizes stack touch in small tests).
-const SMALL_ALLOC_STACK_SLOTS: usize = 256;
-
-/// Large-tier stack buffer size for zero-allocation `EntityAllocator` in-place restore up to 16,384 slots.
-const LARGE_ALLOC_STACK_SLOTS: usize = STACK_BITSET_BITS;
-
 /// Canonical empty sparse page used as a safe fallback if an unallocated page is ever queried.
 const EMPTY_SPARSE_PAGE: [u32; SPARSE_PAGE_LEN] = [SPARSE_EMPTY; SPARSE_PAGE_LEN];
-
-/// Retained heap scratch buffers used ONLY when restoring an [`EntityAllocator`] with more
-/// than 16,384 slots (below 16,384 slots, stack buffers provide 0-allocation restore even on
-/// the first call).
-#[derive(Debug, Default)]
-pub(crate) struct AllocRestoreScratch {
-    generations: Vec<u32>,
-    alive: Vec<bool>,
-    free_list: Vec<u32>,
-}
 
 // =============================================================================
 // Reusable snapshot containers
@@ -736,14 +717,17 @@ struct DeltaColumnCounts {
     dirty_sparse_count: usize,
 }
 
-fn measure_delta_column(col: &ComponentColumn) -> EcsResult<DeltaColumnCounts> {
+fn measure_delta_column(
+    col: &ComponentColumn,
+    max_sparse_pages: usize,
+) -> EcsResult<DeltaColumnCounts> {
     let new_len = col.len() as usize;
     let exp_data_pages = expected_live_data_pages(new_len, col.stride());
     let exp_entity_pages = expected_live_entity_pages(new_len);
     let sparse_page_count = if new_len == 0 {
         0
     } else {
-        col.sparse_page_count()
+        col.sparse_page_count().min(max_sparse_pages)
     };
 
     let dirty_data_count = col
@@ -797,6 +781,7 @@ fn measure_delta_size(world: &World) -> EcsResult<(usize, u16)> {
     }
 
     // Dirty columns.
+    let max_sparse_pages = world.allocator.slot_count().div_ceil(SPARSE_PAGE_LEN);
     let mut dirty_col_count = 0usize;
     total = checked_add(total, 2)?;
     for col in world.columns.values() {
@@ -804,7 +789,7 @@ fn measure_delta_size(world: &World) -> EcsResult<(usize, u16)> {
             continue;
         }
         dirty_col_count += 1;
-        let counts = measure_delta_column(col)?;
+        let counts = measure_delta_column(col, max_sparse_pages)?;
         total = checked_add(total, 22)?; // comp_id + 5 * u32
         let page_entries = checked_add(
             checked_add(counts.dirty_data_count, counts.dirty_entity_count)?,
@@ -856,13 +841,14 @@ fn encode_delta_into_slice(world: &World, tick: u64, flags: u16, dst: &mut [u8])
     }
 
     // Dirty columns in strictly ascending ComponentId order.
+    let max_sparse_pages = world.allocator.slot_count().div_ceil(SPARSE_PAGE_LEN);
     let dirty_col_count = world.columns.values().filter(|c| c.is_dirty()).count();
     write_u16(&mut sink, to_u16(dirty_col_count)?)?;
     for (&comp_id, col) in &world.columns {
         if !col.is_dirty() {
             continue;
         }
-        let counts = measure_delta_column(col)?;
+        let counts = measure_delta_column(col, max_sparse_pages)?;
         write_u16(&mut sink, comp_id.0)?;
         write_u32(&mut sink, to_u32(counts.new_len)?)?;
         write_u32(&mut sink, to_u32(counts.sparse_page_count)?)?;
@@ -956,6 +942,7 @@ fn measure_keyframe_size(world: &World) -> EcsResult<usize> {
     total = checked_add(total, RNG_STATE_SIZE)?;
 
     // Non-empty columns.
+    let max_sparse_pages = world.allocator.slot_count().div_ceil(SPARSE_PAGE_LEN);
     let mut col_count = 0usize;
     total = checked_add(total, 2)?;
     for col in world.columns.values() {
@@ -966,7 +953,7 @@ fn measure_keyframe_size(world: &World) -> EcsResult<usize> {
         let len = col.len() as usize;
         let live_data = col.dense_data().live_pages();
         let live_ent = col.dense_entities().live_pages();
-        let sparse_count = col.sparse_page_count();
+        let sparse_count = col.sparse_page_count().min(max_sparse_pages);
         let alloc_sparse = (0..sparse_count)
             .filter(|&p| col.sparse_page(p).is_some())
             .count();
@@ -1015,6 +1002,7 @@ fn encode_keyframe_into_slice(world: &World, tick: u64, dst: &mut [u8]) -> EcsRe
     write_rng(world, &mut sink)?;
 
     // Non-empty columns in strictly ascending ComponentId order.
+    let max_sparse_pages = world.allocator.slot_count().div_ceil(SPARSE_PAGE_LEN);
     let col_count = world.columns.values().filter(|c| !c.is_empty()).count();
     write_u16(&mut sink, to_u16(col_count)?)?;
     for (&comp_id, col) in &world.columns {
@@ -1024,7 +1012,7 @@ fn encode_keyframe_into_slice(world: &World, tick: u64, dst: &mut [u8]) -> EcsRe
         let len = col.len() as usize;
         let live_data = col.dense_data().live_pages();
         let live_ent = col.dense_entities().live_pages();
-        let sparse_count = col.sparse_page_count();
+        let sparse_count = col.sparse_page_count().min(max_sparse_pages);
         let alloc_sparse = (0..sparse_count)
             .filter(|&p| col.sparse_page(p).is_some())
             .count();
@@ -1107,7 +1095,6 @@ struct WireAllocator<'a> {
     slot_count: usize,
     gen_bytes: &'a [u8],
     alive_bytes: &'a [u8],
-    free_list_len: usize,
     free_list_bytes: &'a [u8],
 }
 
@@ -1511,7 +1498,6 @@ fn validate_wire_allocator<'a>(
         slot_count,
         gen_bytes,
         alive_bytes,
-        free_list_len,
         free_list_bytes,
     })
 }
@@ -1588,36 +1574,6 @@ fn read_wire_rng(reader: &mut ByteReader<'_>) -> EcsResult<SimRngState> {
         stream,
         word_pos,
     })
-}
-
-fn validate_event_payload(elem_size: usize, payload: &[u8]) -> EcsResult<()> {
-    if payload.len() < EVENT_SNAPSHOT_HEADER_SIZE {
-        return Err(EcsError::SnapshotCorrupt {
-            reason: "event queue snapshot shorter than 8-byte header",
-        });
-    }
-    let front_count = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-    let back_count = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
-    if elem_size == 0 {
-        if payload.len() != EVENT_SNAPSHOT_HEADER_SIZE {
-            return Err(EcsError::SnapshotCorrupt {
-                reason: "unexpected trailing payload bytes for ZST event snapshot",
-            });
-        }
-        return Ok(());
-    }
-    let front_bytes = checked_mul(front_count, elem_size)?;
-    let back_bytes = checked_mul(back_count, elem_size)?;
-    let expected = checked_add(
-        EVENT_SNAPSHOT_HEADER_SIZE,
-        checked_add(front_bytes, back_bytes)?,
-    )?;
-    if payload.len() != expected {
-        return Err(EcsError::SnapshotCorrupt {
-            reason: "event queue snapshot byte length mismatch",
-        });
-    }
-    Ok(())
 }
 
 /// Validates a packed list of `count` `(page_idx: u32 LE, page_bytes: [u8; PAGE_SIZE])` entries
@@ -1779,6 +1735,7 @@ fn validate_keyframe_bytes<'a>(
 
     let alloc = validate_wire_allocator(&mut reader, &mut world.validator_scratch)?;
     let post_alloc = PostAllocView::Wire(alloc);
+    let max_sparse_pages = post_alloc.slot_count().div_ceil(SPARSE_PAGE_LEN);
     let names = validate_wire_names(&mut reader, &post_alloc, &mut world.validator_scratch)?;
     let rng = read_wire_rng(&mut reader)?;
 
@@ -1824,6 +1781,11 @@ fn validate_keyframe_bytes<'a>(
         if live_entity_pages != expected_live_entity_pages(len) {
             return Err(EcsError::SnapshotCorrupt {
                 reason: "keyframe live_entity_pages does not match expected page count",
+            });
+        }
+        if sparse_page_count > max_sparse_pages {
+            return Err(EcsError::SnapshotCorrupt {
+                reason: "sparse page count exceeds post-frame entity slot capacity",
             });
         }
         if allocated_sparse_count > sparse_page_count {
@@ -1895,19 +1857,7 @@ fn validate_keyframe_bytes<'a>(
         }
         let payload_len = reader.read_u32()? as usize;
         let payload = reader.read_bytes(payload_len)?;
-        if world.resources.get_raw(id).is_ok() {
-            let desc = world
-                .resources
-                .descriptor(id)
-                .ok_or(EcsError::SnapshotCorrupt {
-                    reason: "keyframe references unregistered resource",
-                })?;
-            if payload.len() != desc.size {
-                return Err(EcsError::SnapshotCorrupt {
-                    reason: "keyframe gameplay POD resource payload length mismatch",
-                });
-            }
-        }
+        world.resources.validate_resource_snapshot(id, payload)?;
     }
     let resources = WireSection {
         count: res_count,
@@ -1930,15 +1880,9 @@ fn validate_keyframe_bytes<'a>(
                 reason: "keyframe event ids do not match registered ascending order",
             });
         }
-        let desc = world
-            .events
-            .descriptor(id)
-            .ok_or(EcsError::SnapshotCorrupt {
-                reason: "keyframe references unregistered event",
-            })?;
         let payload_len = reader.read_u32()? as usize;
         let payload = reader.read_bytes(payload_len)?;
-        validate_event_payload(desc.size, payload)?;
+        world.events.validate_event_queue_snapshot(id, payload)?;
     }
     let events = WireSection {
         count: evt_count,
@@ -1992,6 +1936,7 @@ fn validate_delta_bytes<'a>(world: &mut World, bytes: &'a [u8]) -> EcsResult<Val
         Some(wire) => PostAllocView::Wire(wire),
         None => PostAllocView::Existing(&world.allocator),
     };
+    let max_sparse_pages = post_alloc.slot_count().div_ceil(SPARSE_PAGE_LEN);
 
     let names = if names_dirty {
         Some(validate_wire_names(
@@ -2066,6 +2011,11 @@ fn validate_delta_bytes<'a>(world: &mut World, bytes: &'a [u8]) -> EcsResult<Val
             });
         }
         let new_sparse_page_count = reader.read_u32()? as usize;
+        if new_sparse_page_count > max_sparse_pages {
+            return Err(EcsError::SnapshotCorrupt {
+                reason: "sparse page count exceeds post-frame entity slot capacity",
+            });
+        }
         let dirty_data_count = reader.read_u32()? as usize;
         let dirty_entity_count = reader.read_u32()? as usize;
         let dirty_sparse_count = reader.read_u32()? as usize;
@@ -2252,7 +2202,7 @@ fn validate_delta_bytes<'a>(world: &mut World, bytes: &'a [u8]) -> EcsResult<Val
         }
         prev_res_id = Some(id.0);
 
-        let desc = world
+        let _desc = world
             .resources
             .descriptor(id)
             .ok_or(EcsError::SnapshotCorrupt {
@@ -2260,11 +2210,7 @@ fn validate_delta_bytes<'a>(world: &mut World, bytes: &'a [u8]) -> EcsResult<Val
             })?;
         let payload_len = reader.read_u32()? as usize;
         let payload = reader.read_bytes(payload_len)?;
-        if world.resources.get_raw(id).is_ok() && payload.len() != desc.size {
-            return Err(EcsError::SnapshotCorrupt {
-                reason: "delta gameplay POD resource payload length mismatch",
-            });
-        }
+        world.resources.validate_resource_snapshot(id, payload)?;
     }
     let resources = WireSection {
         count: dirty_res_count,
@@ -2286,7 +2232,7 @@ fn validate_delta_bytes<'a>(world: &mut World, bytes: &'a [u8]) -> EcsResult<Val
         }
         prev_evt_id = Some(id.0);
 
-        let desc = world
+        let _desc = world
             .events
             .descriptor(id)
             .ok_or(EcsError::SnapshotCorrupt {
@@ -2294,7 +2240,7 @@ fn validate_delta_bytes<'a>(world: &mut World, bytes: &'a [u8]) -> EcsResult<Val
             })?;
         let payload_len = reader.read_u32()? as usize;
         let payload = reader.read_bytes(payload_len)?;
-        validate_event_payload(desc.size, payload)?;
+        world.events.validate_event_queue_snapshot(id, payload)?;
     }
     let events = WireSection {
         count: dirty_evt_count,
@@ -2318,84 +2264,20 @@ fn validate_delta_bytes<'a>(world: &mut World, bytes: &'a [u8]) -> EcsResult<Val
 // Atomic in-place commit routines
 // =============================================================================
 
-fn apply_wire_allocator(
-    allocator: &mut EntityAllocator,
-    wire: WireAllocator<'_>,
-    scratch: &mut AllocRestoreScratch,
-) -> EcsResult<()> {
-    let n = wire.slot_count;
-    let f = wire.free_list_len;
-
-    if n <= SMALL_ALLOC_STACK_SLOTS && f <= SMALL_ALLOC_STACK_SLOTS {
-        let mut gens = [0u32; SMALL_ALLOC_STACK_SLOTS];
-        let mut alive = [false; SMALL_ALLOC_STACK_SLOTS];
-        let mut free = [0u32; SMALL_ALLOC_STACK_SLOTS];
-        for i in 0..n {
-            gens[i] = read_u32_le_at(wire.gen_bytes, i);
-            alive[i] = wire.alive_bytes[i] != 0;
-        }
-        for (k, dst) in free.iter_mut().enumerate().take(f) {
-            *dst = read_u32_le_at(wire.free_list_bytes, k);
-        }
-        allocator.restore_from_parts(&gens[..n], &alive[..n], &free[..f])
-    } else if n <= LARGE_ALLOC_STACK_SLOTS && f <= LARGE_ALLOC_STACK_SLOTS {
-        let mut gens = [0u32; LARGE_ALLOC_STACK_SLOTS];
-        let mut alive = [false; LARGE_ALLOC_STACK_SLOTS];
-        let mut free = [0u32; LARGE_ALLOC_STACK_SLOTS];
-        for i in 0..n {
-            gens[i] = read_u32_le_at(wire.gen_bytes, i);
-            alive[i] = wire.alive_bytes[i] != 0;
-        }
-        for (k, dst) in free.iter_mut().enumerate().take(f) {
-            *dst = read_u32_le_at(wire.free_list_bytes, k);
-        }
-        allocator.restore_from_parts(&gens[..n], &alive[..n], &free[..f])
-    } else {
-        scratch.generations.clear();
-        scratch
-            .generations
-            .reserve(n.saturating_sub(scratch.generations.capacity()));
-        for i in 0..n {
-            scratch.generations.push(read_u32_le_at(wire.gen_bytes, i));
-        }
-        scratch.alive.clear();
-        scratch
-            .alive
-            .reserve(n.saturating_sub(scratch.alive.capacity()));
-        for &b in wire.alive_bytes {
-            scratch.alive.push(b != 0);
-        }
-        scratch.free_list.clear();
-        scratch
-            .free_list
-            .reserve(f.saturating_sub(scratch.free_list.capacity()));
-        for k in 0..f {
-            scratch
-                .free_list
-                .push(read_u32_le_at(wire.free_list_bytes, k));
-        }
-        allocator.restore_from_parts(&scratch.generations, &scratch.alive, &scratch.free_list)
-    }
+fn apply_wire_allocator(allocator: &mut EntityAllocator, wire: WireAllocator<'_>) {
+    allocator.restore_from_validated_wire(
+        wire.slot_count,
+        wire.gen_bytes,
+        wire.alive_bytes,
+        wire.free_list_bytes,
+    );
 }
 
 fn apply_resources_clean(world: &mut World, section: WireSection<'_>) -> EcsResult<()> {
-    // Restore native resources first so any custom Snapshotable validation error aborts
-    // before mutating gameplay POD resources or other world stores.
     for (raw_id, payload) in BlobIter::new(section) {
-        let id = ResourceId(raw_id);
-        if world.resources.get_raw(id).is_err() {
-            world
-                .resources_mut_raw()
-                .restore_resource_clean(id, payload)?;
-        }
-    }
-    for (raw_id, payload) in BlobIter::new(section) {
-        let id = ResourceId(raw_id);
-        if world.resources.get_raw(id).is_ok() {
-            world
-                .resources_mut_raw()
-                .restore_resource_clean(id, payload)?;
-        }
+        world
+            .resources_mut_raw()
+            .restore_resource_clean(ResourceId(raw_id), payload)?;
     }
     Ok(())
 }
@@ -2441,7 +2323,10 @@ pub(crate) fn capture_delta_into(
     let (needed, flags) = measure_delta_size(world)?;
     out.bytes.clear();
     out.bytes.resize(needed, 0);
-    encode_delta_into_slice(world, tick, flags, &mut out.bytes)?;
+    if let Err(err) = encode_delta_into_slice(world, tick, flags, &mut out.bytes) {
+        out.clear();
+        return Err(err);
+    }
     out.tick = tick;
     world.clear_all_dirty_bits();
     Ok(needed)
@@ -2468,7 +2353,10 @@ pub(crate) fn capture_keyframe_into(
     let needed = measure_keyframe_size(world)?;
     out.bytes.clear();
     out.bytes.resize(needed, 0);
-    encode_keyframe_into_slice(world, tick, &mut out.bytes)?;
+    if let Err(err) = encode_keyframe_into_slice(world, tick, &mut out.bytes) {
+        out.clear();
+        return Err(err);
+    }
     out.tick = tick;
     Ok(needed)
 }
@@ -2477,11 +2365,7 @@ pub(crate) fn restore_keyframe_bytes(world: &mut World, bytes: &[u8]) -> EcsResu
     let validated = validate_keyframe_bytes(world, bytes)?;
 
     apply_resources_clean(world, validated.resources)?;
-    apply_wire_allocator(
-        &mut world.allocator,
-        validated.alloc,
-        &mut world.alloc_scratch,
-    )?;
+    apply_wire_allocator(&mut world.allocator, validated.alloc);
     world
         .names_mut()
         .restore_from_entries(validated.names.iter())?;
@@ -2577,7 +2461,7 @@ pub(crate) fn apply_delta_bytes(world: &mut World, bytes: &[u8]) -> EcsResult<()
 
     apply_resources_clean(world, validated.resources)?;
     if let Some(alloc) = validated.alloc {
-        apply_wire_allocator(&mut world.allocator, alloc, &mut world.alloc_scratch)?;
+        apply_wire_allocator(&mut world.allocator, alloc);
     }
     if let Some(names) = validated.names {
         world.names_mut().restore_from_entries(names.iter())?;
@@ -2750,6 +2634,10 @@ mod tests {
 
         fn write_snapshot_to(&self, sink: &mut dyn ByteSink) -> EcsResult<usize> {
             self.0.write_snapshot_to(sink)
+        }
+
+        fn validate_snapshot(&self, bytes: &[u8]) -> EcsResult<()> {
+            self.0.validate_snapshot(bytes)
         }
 
         fn restore_snapshot(&mut self, bytes: &[u8]) -> EcsResult<()> {
@@ -3303,5 +3191,376 @@ mod tests {
         assert_eq!(target.state_hash(), named_hash);
         assert_eq!(target.last_applied_tick(), named_tick);
         assert_eq!(target.entity_by_name("alive_unit"), Some(n0));
+    }
+
+    #[test]
+    fn hostile_high_sparse_page_index_rejected_before_mutation_for_keyframe_and_delta() {
+        let mut world = make_sealed_world(41);
+        let e0 = world.spawn_named("small").unwrap();
+        world.insert(e0, Vel8 { dx: 10, dy: 20 }).unwrap();
+        let valid_kf = world.capture_keyframe(1).unwrap();
+
+        let mut target = make_sealed_world(41);
+        target.restore_keyframe(&valid_kf).unwrap();
+        let before_hash = target.state_hash();
+        let before_tick = target.last_applied_tick();
+
+        // Build a hostile THKF keyframe on this 1-entity world with:
+        //   sparse_page_count = 1_000_001, allocated_sparse_count = 2
+        //   page 0: valid sparse entry for entity 0 -> dense 0
+        //   page 1_000_000: all-SPARSE_EMPTY (0xFF) bytes
+        let mut hostile_kf = Vec::new();
+        hostile_kf.extend_from_slice(&KEYFRAME_MAGIC);
+        hostile_kf.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        hostile_kf.extend_from_slice(&0u16.to_le_bytes());
+        hostile_kf.extend_from_slice(&2u64.to_le_bytes());
+        hostile_kf.extend_from_slice(&target.schema_hash());
+        // Allocator: slot_count = 1, gen = [1], alive = [1], free_list = []
+        hostile_kf.extend_from_slice(&1u32.to_le_bytes());
+        hostile_kf.extend_from_slice(&1u32.to_le_bytes());
+        hostile_kf.push(1u8);
+        hostile_kf.extend_from_slice(&0u32.to_le_bytes());
+        // Names: 0 entries
+        hostile_kf.extend_from_slice(&0u32.to_le_bytes());
+        // RNG: 56 zero bytes
+        hostile_kf.extend_from_slice(&[0u8; RNG_STATE_SIZE]);
+        // Columns: 1 column (Vel8)
+        hostile_kf.extend_from_slice(&1u16.to_le_bytes());
+        hostile_kf.extend_from_slice(&Vel8::COMPONENT_ID.0.to_le_bytes());
+        hostile_kf.extend_from_slice(&1u32.to_le_bytes()); // len = 1
+        hostile_kf.extend_from_slice(&1u32.to_le_bytes()); // live_data_pages = 1
+        hostile_kf.extend_from_slice(&1u32.to_le_bytes()); // live_entity_pages = 1
+        hostile_kf.extend_from_slice(&1_000_001u32.to_le_bytes()); // hostile sparse_page_count
+        hostile_kf.extend_from_slice(&2u32.to_le_bytes()); // allocated_sparse_count = 2
+        // 1 data page
+        hostile_kf.extend_from_slice(&[0u8; PAGE_SIZE]);
+        // 1 entity page with e0 at slot 0
+        let mut ent_page = [0u8; PAGE_SIZE];
+        ent_page[0..4].copy_from_slice(&e0.index.to_le_bytes());
+        ent_page[4..8].copy_from_slice(&e0.generation.to_le_bytes());
+        hostile_kf.extend_from_slice(&ent_page);
+        // Sparse page 0: slot 0 -> dense 0, rest SPARSE_EMPTY
+        hostile_kf.extend_from_slice(&0u32.to_le_bytes());
+        let mut sp0 = [0xFFu8; PAGE_SIZE];
+        sp0[0..4].copy_from_slice(&0u32.to_le_bytes());
+        hostile_kf.extend_from_slice(&sp0);
+        // Hostile sparse page 1_000_000: all SPARSE_EMPTY
+        hostile_kf.extend_from_slice(&1_000_000u32.to_le_bytes());
+        hostile_kf.extend_from_slice(&[0xFFu8; PAGE_SIZE]);
+        // Resources & events (won't even be reached because column validation rejects first)
+        hostile_kf.extend_from_slice(&0u16.to_le_bytes());
+        hostile_kf.extend_from_slice(&0u16.to_le_bytes());
+
+        let err = target.restore_keyframe_bytes(&hostile_kf).unwrap_err();
+        assert_eq!(
+            err,
+            EcsError::SnapshotCorrupt {
+                reason: "sparse page count exceeds post-frame entity slot capacity",
+            }
+        );
+        assert_eq!(target.state_hash(), before_hash);
+        assert_eq!(target.last_applied_tick(), before_tick);
+
+        // Build a hostile THDL delta at contiguous tick 2 with:
+        //   new_len = 1, new_sparse_page_count = 1_000_001, dirty_sparse_count = 1
+        //   sparse page_idx = 1_000_000 with all-SPARSE_EMPTY bytes.
+        let mut hostile_delta = Vec::new();
+        hostile_delta.extend_from_slice(&DELTA_MAGIC);
+        hostile_delta.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        hostile_delta.extend_from_slice(&0u16.to_le_bytes()); // flags = 0
+        hostile_delta.extend_from_slice(&2u64.to_le_bytes()); // contiguous tick 2
+        hostile_delta.extend_from_slice(&target.schema_hash());
+        // 1 dirty column (Vel8)
+        hostile_delta.extend_from_slice(&1u16.to_le_bytes());
+        hostile_delta.extend_from_slice(&Vel8::COMPONENT_ID.0.to_le_bytes());
+        hostile_delta.extend_from_slice(&1u32.to_le_bytes()); // new_len = 1
+        hostile_delta.extend_from_slice(&1_000_001u32.to_le_bytes()); // hostile sparse_page_count
+        hostile_delta.extend_from_slice(&0u32.to_le_bytes()); // dirty_data_count = 0
+        hostile_delta.extend_from_slice(&0u32.to_le_bytes()); // dirty_entity_count = 0
+        hostile_delta.extend_from_slice(&1u32.to_le_bytes()); // dirty_sparse_count = 1
+        hostile_delta.extend_from_slice(&1_000_000u32.to_le_bytes()); // hostile page_idx
+        hostile_delta.extend_from_slice(&[0xFFu8; PAGE_SIZE]); // all SPARSE_EMPTY
+        // 0 dirty resources, 0 dirty events
+        hostile_delta.extend_from_slice(&0u16.to_le_bytes());
+        hostile_delta.extend_from_slice(&0u16.to_le_bytes());
+
+        let err = target.apply_delta_bytes(&hostile_delta).unwrap_err();
+        assert_eq!(
+            err,
+            EcsError::SnapshotCorrupt {
+                reason: "sparse page count exceeds post-frame entity slot capacity",
+            }
+        );
+        assert_eq!(target.state_hash(), before_hash);
+        assert_eq!(target.last_applied_tick(), before_tick);
+        assert_eq!(
+            target.get::<Vel8>(e0).unwrap(),
+            Some(&Vel8 { dx: 10, dy: 20 })
+        );
+    }
+
+    #[test]
+    fn rollback_from_high_sparse_pages_to_small_world_then_recapture_stays_bounded() {
+        let mut world = make_sealed_world(19);
+        let e0 = world.spawn();
+        world.insert(e0, Vel8 { dx: 1, dy: 2 }).unwrap();
+        let small_kf = world.capture_keyframe(1).unwrap();
+
+        // Grow world to 2050 entities (3 sparse pages allocated in Vel8 column).
+        let mut high = EntityId::INVALID;
+        for i in 1..2050 {
+            let e = world.spawn();
+            if i == 2049 {
+                high = e;
+            }
+        }
+        world.insert(high, Vel8 { dx: 9, dy: 9 }).unwrap();
+        assert_eq!(
+            world
+                .column(Vel8::COMPONENT_ID)
+                .unwrap()
+                .sparse_page_count(),
+            3
+        );
+
+        // Roll back to small_kf (slot_count = 1 -> max_sparse_pages = 1; retained capacity stays 3).
+        world.restore_keyframe(&small_kf).unwrap();
+        assert_eq!(world.allocator().slot_count(), 1);
+        assert_eq!(
+            world
+                .column(Vel8::COMPONENT_ID)
+                .unwrap()
+                .sparse_page_count(),
+            3
+        );
+
+        // Mutate e0 and capture both a delta and a keyframe: wire sparse_page_count must stay bounded.
+        world.get_mut::<Vel8>(e0).unwrap().unwrap().dx = 42;
+        let mut delta = WorldDelta::new();
+        world.capture_delta_into(2, &mut delta).unwrap();
+        let kf2 = world.capture_keyframe(2).unwrap();
+
+        let mut peer = make_sealed_world(0);
+        peer.restore_keyframe(&small_kf).unwrap();
+        peer.apply_delta(&delta).unwrap();
+        assert_eq!(peer.state_hash(), world.state_hash());
+
+        let mut peer2 = make_sealed_world(0);
+        peer2.restore_keyframe(&kf2).unwrap();
+        assert_eq!(peer2.state_hash(), world.state_hash());
+    }
+
+    #[test]
+    fn native_resource_validate_snapshot_rejects_atomically_before_mutating_earlier_resources() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct FirstRes(u64);
+
+        impl crate::resource::Snapshotable for FirstRes {
+            fn snapshot_size(&self) -> usize {
+                8
+            }
+
+            fn write_snapshot_to(&self, sink: &mut dyn ByteSink) -> EcsResult<usize> {
+                sink.write_bytes(&self.0.to_le_bytes())?;
+                Ok(8)
+            }
+
+            fn validate_snapshot(&self, bytes: &[u8]) -> EcsResult<()> {
+                if bytes.len() != 8 {
+                    return Err(EcsError::SnapshotCorrupt {
+                        reason: "FirstRes length mismatch",
+                    });
+                }
+                Ok(())
+            }
+
+            fn restore_snapshot(&mut self, bytes: &[u8]) -> EcsResult<()> {
+                self.validate_snapshot(bytes)?;
+                self.0 = u64::from_le_bytes(bytes.try_into().unwrap());
+                Ok(())
+            }
+        }
+
+        impl SimResource for FirstRes {
+            const RESOURCE_ID: ResourceId = ResourceId(10);
+            const NAME: &'static str = "FirstRes";
+        }
+
+        /// Second native resource whose payload invariant requires a magic tag `0x5A` in byte 0.
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct ValidatedSecondRes(u64);
+
+        impl crate::resource::Snapshotable for ValidatedSecondRes {
+            fn snapshot_size(&self) -> usize {
+                9
+            }
+
+            fn write_snapshot_to(&self, sink: &mut dyn ByteSink) -> EcsResult<usize> {
+                sink.write_bytes(&[0x5Au8])?;
+                sink.write_bytes(&self.0.to_le_bytes())?;
+                Ok(9)
+            }
+
+            fn validate_snapshot(&self, bytes: &[u8]) -> EcsResult<()> {
+                if bytes.len() != 9 || bytes[0] != 0x5A {
+                    return Err(EcsError::SnapshotCorrupt {
+                        reason: "ValidatedSecondRes magic invariant violated",
+                    });
+                }
+                Ok(())
+            }
+
+            fn restore_snapshot(&mut self, bytes: &[u8]) -> EcsResult<()> {
+                self.validate_snapshot(bytes)?;
+                self.0 = u64::from_le_bytes(bytes[1..9].try_into().unwrap());
+                Ok(())
+            }
+        }
+
+        impl SimResource for ValidatedSecondRes {
+            const RESOURCE_ID: ResourceId = ResourceId(11);
+            const NAME: &'static str = "ValidatedSecondRes";
+        }
+
+        let make_two_res_world = |seed: u64, r1: u64, r2: u64| {
+            let mut w = World::with_seed(seed);
+            w.register_component::<Vel8>().unwrap();
+            w.register_resource(FirstRes(r1)).unwrap();
+            w.register_resource(ValidatedSecondRes(r2)).unwrap();
+            w.seal().unwrap();
+            w
+        };
+
+        let mut src = make_two_res_world(1, 111, 222);
+        let se = src.spawn();
+        src.insert(se, Vel8 { dx: 5, dy: 6 }).unwrap();
+        let base_kf = src.capture_keyframe(1).unwrap();
+
+        let mut target = make_two_res_world(1, 0, 0);
+        target.restore_keyframe(&base_kf).unwrap();
+        let before_hash = target.state_hash();
+        let before_tick = target.last_applied_tick();
+
+        // Advance src at tick 2 modifying allocator, column, FirstRes, and ValidatedSecondRes.
+        src.clear_all_dirty_bits();
+        let se2 = src.spawn();
+        src.insert(se2, Vel8 { dx: 7, dy: 8 }).unwrap();
+        src.resource_mut::<FirstRes>().unwrap().0 = 999;
+        src.resource_mut::<ValidatedSecondRes>().unwrap().0 = 888;
+
+        let mut good_delta = WorldDelta::new();
+        let good_kf = src.capture_keyframe(2).unwrap();
+        src.capture_delta_into(2, &mut good_delta).unwrap();
+
+        // Corrupt the magic tag byte (0x5A) of ValidatedSecondRes in both keyframe and delta.
+        // In both frames, ValidatedSecondRes is the last resource (followed by 2-byte event count = 0).
+        let corrupt_second_res_magic = |bytes: &[u8]| -> Vec<u8> {
+            let mut corrupted = bytes.to_vec();
+            let magic_offset = corrupted.len() - 2 - 9;
+            assert_eq!(corrupted[magic_offset], 0x5A);
+            corrupted[magic_offset] = 0x00;
+            corrupted
+        };
+
+        let bad_kf = corrupt_second_res_magic(good_kf.as_bytes());
+        let err = target.restore_keyframe_bytes(&bad_kf).unwrap_err();
+        assert_eq!(
+            err,
+            EcsError::SnapshotCorrupt {
+                reason: "ValidatedSecondRes magic invariant violated",
+            }
+        );
+        assert_eq!(target.resource::<FirstRes>().unwrap().0, 111);
+        assert_eq!(target.resource::<ValidatedSecondRes>().unwrap().0, 222);
+        assert_eq!(target.entity_count(), 1);
+        assert_eq!(target.column(Vel8::COMPONENT_ID).unwrap().len(), 1);
+        assert_eq!(target.last_applied_tick(), before_tick);
+        assert_eq!(target.state_hash(), before_hash);
+
+        let bad_delta = corrupt_second_res_magic(good_delta.as_bytes());
+        let err = target.apply_delta_bytes(&bad_delta).unwrap_err();
+        assert_eq!(
+            err,
+            EcsError::SnapshotCorrupt {
+                reason: "ValidatedSecondRes magic invariant violated",
+            }
+        );
+        assert_eq!(target.resource::<FirstRes>().unwrap().0, 111);
+        assert_eq!(target.resource::<ValidatedSecondRes>().unwrap().0, 222);
+        assert_eq!(target.entity_count(), 1);
+        assert_eq!(target.column(Vel8::COMPONENT_ID).unwrap().len(), 1);
+        assert_eq!(target.last_applied_tick(), before_tick);
+        assert_eq!(target.state_hash(), before_hash);
+    }
+
+    #[test]
+    fn capture_delta_into_clears_output_on_encoding_error() {
+        #[derive(Default)]
+        struct FailingEncodeRes {
+            fail_encode: bool,
+        }
+
+        impl crate::resource::Snapshotable for FailingEncodeRes {
+            fn snapshot_size(&self) -> usize {
+                8
+            }
+
+            fn write_snapshot_to(&self, sink: &mut dyn ByteSink) -> EcsResult<usize> {
+                if self.fail_encode {
+                    return Err(EcsError::SnapshotCorrupt {
+                        reason: "injected resource encode failure",
+                    });
+                }
+                sink.write_bytes(&[0u8; 8])?;
+                Ok(8)
+            }
+
+            fn restore_snapshot(&mut self, bytes: &[u8]) -> EcsResult<()> {
+                if bytes.len() != 8 {
+                    return Err(EcsError::SnapshotCorrupt {
+                        reason: "FailingEncodeRes length mismatch",
+                    });
+                }
+                Ok(())
+            }
+        }
+
+        impl SimResource for FailingEncodeRes {
+            const RESOURCE_ID: ResourceId = ResourceId(20);
+            const NAME: &'static str = "FailingEncodeRes";
+        }
+
+        let mut world = World::new();
+        world
+            .register_resource(FailingEncodeRes { fail_encode: false })
+            .unwrap();
+        world.seal().unwrap();
+
+        // Populate `out` with a valid delta at tick 5 first.
+        let mut out = WorldDelta::new();
+        world
+            .resource_mut::<FailingEncodeRes>()
+            .unwrap()
+            .fail_encode = false;
+        world.capture_delta_into(5, &mut out).unwrap();
+        assert_eq!(out.tick(), 5);
+        assert!(!out.as_bytes().is_empty());
+
+        // Now inject an encode failure at tick 6: `out` must be cleared (empty, tick 0) and
+        // world dirty bits must remain set.
+        world
+            .resource_mut::<FailingEncodeRes>()
+            .unwrap()
+            .fail_encode = true;
+        let err = world.capture_delta_into(6, &mut out).unwrap_err();
+        assert_eq!(
+            err,
+            EcsError::SnapshotCorrupt {
+                reason: "injected resource encode failure",
+            }
+        );
+        assert!(out.as_bytes().is_empty());
+        assert_eq!(out.tick(), 0);
+        assert!(world.resources().is_dirty(FailingEncodeRes::RESOURCE_ID));
     }
 }

@@ -16,7 +16,7 @@ use crate::query::{QueryIter, WorldQuery};
 use crate::resource::{
     CanonicalHasher, ResourceDescriptor, ResourceId, ResourceStore, SimResource,
 };
-use crate::snapshot::{AllocRestoreScratch, DeltaRingBuffer, WorldDelta, WorldKeyframe};
+use crate::snapshot::{DeltaRingBuffer, WorldDelta, WorldKeyframe};
 
 /// Single-threaded, sealed deterministic simulation world.
 ///
@@ -39,7 +39,6 @@ pub struct World {
     pub(crate) last_applied_tick: Option<u64>,
     pub(crate) schema_hash: [u8; 32],
     pub(crate) validator_scratch: Vec<u64>,
-    pub(crate) alloc_scratch: AllocRestoreScratch,
     sealed: bool,
     _not_sync: PhantomData<Cell<()>>,
 }
@@ -93,7 +92,6 @@ impl World {
             last_applied_tick: None,
             schema_hash: [0u8; 32],
             validator_scratch: Vec::new(),
-            alloc_scratch: AllocRestoreScratch::default(),
             sealed: false,
             _not_sync: PhantomData,
         }

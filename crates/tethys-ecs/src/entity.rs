@@ -226,6 +226,53 @@ impl EntityAllocator {
         Ok(())
     }
 
+    /// Restores allocator tables in-place directly from already-validated wire byte slices.
+    ///
+    /// Decodes `gen_bytes` (`slot_count * 4` LE `u32`), `alive_bytes` (`slot_count` `0/1` bytes),
+    /// and `free_bytes` (`free_list_len * 4` LE `u32`) into retained `Vec`/`VecDeque` buffers for
+    /// zero steady-state heap allocations at any slot count, recomputes `alive_count`, and clears
+    /// `dirty`.
+    pub(crate) fn restore_from_validated_wire(
+        &mut self,
+        slot_count: usize,
+        gen_bytes: &[u8],
+        alive_bytes: &[u8],
+        free_bytes: &[u8],
+    ) {
+        debug_assert_eq!(gen_bytes.len(), slot_count * 4);
+        debug_assert_eq!(alive_bytes.len(), slot_count);
+        debug_assert_eq!(free_bytes.len() % 4, 0);
+
+        self.generations.clear();
+        self.generations.reserve(slot_count);
+        for chunk in gen_bytes.chunks_exact(4) {
+            self.generations
+                .push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+
+        self.alive.clear();
+        self.alive.reserve(slot_count);
+        let mut alive_count: u32 = 0;
+        for &b in alive_bytes {
+            let is_alive = b != 0;
+            if is_alive {
+                alive_count += 1;
+            }
+            self.alive.push(is_alive);
+        }
+
+        let free_len = free_bytes.len() / 4;
+        self.free_list.clear();
+        self.free_list.reserve(free_len);
+        for chunk in free_bytes.chunks_exact(4) {
+            self.free_list
+                .push_back(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+
+        self.alive_count = alive_count;
+        self.dirty = false;
+    }
+
     fn validate_free_list_with_bitset(
         generations: &[u32],
         alive: &[bool],
@@ -956,6 +1003,47 @@ mod tests {
         assert_eq!(alloc.slot_count(), 3);
         assert_eq!(alloc.alive_count(), 2);
         assert!(alloc.is_alive(e0));
+        assert!(alloc.is_alive(e2));
+    }
+
+    #[test]
+    fn allocator_restore_from_validated_wire_reuses_capacity_and_recomputes_alive_count() {
+        let mut alloc = EntityAllocator::new();
+        let e0 = alloc.spawn();
+        let e1 = alloc.spawn();
+        let e2 = alloc.spawn();
+        alloc.despawn(e1).unwrap();
+        assert!(alloc.is_dirty());
+
+        let gen_cap = alloc.generations.capacity();
+        let alive_cap = alloc.alive.capacity();
+        let free_cap = alloc.free_list.capacity();
+
+        let mut gen_bytes = Vec::new();
+        for g in [3u32, 4u32, 1u32] {
+            gen_bytes.extend_from_slice(&g.to_le_bytes());
+        }
+        let alive_bytes = [0u8, 1u8, 1u8];
+        let free_bytes = 0u32.to_le_bytes();
+
+        alloc.restore_from_validated_wire(3, &gen_bytes, &alive_bytes, &free_bytes);
+        assert!(!alloc.is_dirty());
+        assert_eq!(alloc.slot_count(), 3);
+        assert_eq!(alloc.alive_count(), 2);
+        assert_eq!(alloc.generations(), &[3, 4, 1]);
+        assert_eq!(alloc.alive_flags(), &[false, true, true]);
+        assert_eq!(
+            alloc.free_list().iter().copied().collect::<Vec<_>>(),
+            vec![0]
+        );
+        assert_eq!(alloc.generations.capacity(), gen_cap);
+        assert_eq!(alloc.alive.capacity(), alive_cap);
+        assert_eq!(alloc.free_list.capacity(), free_cap);
+        assert!(!alloc.is_alive(e0));
+        assert!(alloc.is_alive(EntityId {
+            index: 1,
+            generation: 4,
+        }));
         assert!(alloc.is_alive(e2));
     }
 }

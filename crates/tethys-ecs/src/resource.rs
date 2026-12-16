@@ -160,6 +160,16 @@ pub trait Snapshotable {
         self.write_snapshot_to(&mut sink)
     }
 
+    /// Validates `bytes` without mutating `self` before atomic snapshot commit.
+    ///
+    /// Returns [`EcsError::SnapshotCorrupt`] if `bytes` is malformed or violates resource
+    /// invariants. Implementations with custom payload invariants should override this so
+    /// failed [`crate::World::restore_keyframe`] / [`crate::World::apply_delta`] calls remain
+    /// atomic.
+    fn validate_snapshot(&self, _bytes: &[u8]) -> EcsResult<()> {
+        Ok(())
+    }
+
     /// Restores `self` from `bytes`, validating exact byte length and structural invariants.
     ///
     /// Fails with [`EcsError::SnapshotCorrupt`] if `bytes` has an unexpected length or
@@ -276,6 +286,24 @@ impl<T: Copy + bytemuck::Pod + bytemuck::Zeroable + 'static> Snapshotable for Po
         }
         sink.write_bytes(bytemuck::bytes_of(&self.value))?;
         Ok(size)
+    }
+
+    fn validate_snapshot(&self, bytes: &[u8]) -> EcsResult<()> {
+        let size = core::mem::size_of::<T>();
+        if size == 0 {
+            if !bytes.is_empty() {
+                return Err(EcsError::SnapshotCorrupt {
+                    reason: "unexpected non-empty snapshot bytes for zero-sized POD value",
+                });
+            }
+            return Ok(());
+        }
+        if bytes.len() != size {
+            return Err(EcsError::SnapshotCorrupt {
+                reason: "POD snapshot byte length mismatch",
+            });
+        }
+        Ok(())
     }
 
     fn restore_snapshot(&mut self, bytes: &[u8]) -> EcsResult<()> {
@@ -771,6 +799,25 @@ impl ResourceStore {
     #[allow(dead_code)]
     pub(crate) fn restore_resource_clean(&mut self, id: ResourceId, bytes: &[u8]) -> EcsResult<()> {
         self.restore_resource_inner(id, bytes, false)
+    }
+
+    /// Validates snapshot `bytes` for resource `id` without mutating stored state.
+    pub(crate) fn validate_resource_snapshot(&self, id: ResourceId, bytes: &[u8]) -> EcsResult<()> {
+        let entry = self
+            .entries
+            .get(&id)
+            .ok_or(EcsError::UnregisteredResource { id: id.0 })?;
+        match &entry.storage {
+            ResourceStorage::Native(boxed) => boxed.validate_snapshot(bytes),
+            ResourceStorage::GameplayPod(buf) => {
+                if bytes.len() != buf.len() {
+                    return Err(EcsError::SnapshotCorrupt {
+                        reason: "gameplay POD resource snapshot byte length mismatch",
+                    });
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Streams all registered resources in ascending [`ResourceId`] order into `hasher` with
