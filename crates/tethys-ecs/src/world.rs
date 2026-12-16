@@ -16,6 +16,7 @@ use crate::query::{QueryIter, WorldQuery};
 use crate::resource::{
     CanonicalHasher, ResourceDescriptor, ResourceId, ResourceStore, SimResource,
 };
+use crate::snapshot::{AllocRestoreScratch, DeltaRingBuffer, WorldDelta, WorldKeyframe};
 
 /// Single-threaded, sealed deterministic simulation world.
 ///
@@ -27,18 +28,18 @@ use crate::resource::{
 /// `World` is [`Send`] (so ownership may move across thread boundaries) and intentionally
 /// `!Sync` to enforce single-threaded simulation execution.
 pub struct World {
-    allocator: EntityAllocator,
-    names: StableNameTable,
-    registry: ComponentRegistry,
-    columns: BTreeMap<ComponentId, ComponentColumn>,
-    resources: ResourceStore,
-    events: EventStore,
-    rng: SimRng,
-    rng_dirty: bool,
-    last_applied_tick: Option<u64>,
-    schema_hash: [u8; 32],
-    #[allow(dead_code)]
+    pub(crate) allocator: EntityAllocator,
+    pub(crate) names: StableNameTable,
+    pub(crate) registry: ComponentRegistry,
+    pub(crate) columns: BTreeMap<ComponentId, ComponentColumn>,
+    pub(crate) resources: ResourceStore,
+    pub(crate) events: EventStore,
+    pub(crate) rng: SimRng,
+    pub(crate) rng_dirty: bool,
+    pub(crate) last_applied_tick: Option<u64>,
+    pub(crate) schema_hash: [u8; 32],
     pub(crate) validator_scratch: Vec<u64>,
+    pub(crate) alloc_scratch: AllocRestoreScratch,
     sealed: bool,
     _not_sync: PhantomData<Cell<()>>,
 }
@@ -92,6 +93,7 @@ impl World {
             last_applied_tick: None,
             schema_hash: [0u8; 32],
             validator_scratch: Vec::new(),
+            alloc_scratch: AllocRestoreScratch::default(),
             sealed: false,
             _not_sync: PhantomData,
         }
@@ -777,46 +779,122 @@ impl World {
     }
 
     // -------------------------------------------------------------------------
+    // Snapshots, restore & delta replay
+    // -------------------------------------------------------------------------
+
+    /// Captures an incremental `THDL` delta directly into a pre-allocated [`DeltaRingBuffer`]
+    /// without heap allocation, clearing all dirty bits strictly after encoding succeeds.
+    ///
+    /// Fails with [`EcsError::RegistryNotSealed`] if the world is not sealed, or
+    /// [`EcsError::SnapshotCorrupt`] (without mutating `ring` or clearing dirty bits) if the
+    /// encoded delta exceeds `ring.byte_capacity()`. Does not alter [`Self::last_applied_tick`]
+    /// or [`Self::state_hash`].
+    pub fn capture_delta(&mut self, tick: u64, ring: &mut DeltaRingBuffer) -> EcsResult<usize> {
+        crate::snapshot::capture_delta(self, tick, ring)
+    }
+
+    /// Captures an incremental `THDL` delta into a reusable [`WorldDelta`] container, clearing
+    /// all dirty bits strictly after encoding succeeds.
+    ///
+    /// Performs zero heap allocations when `out.capacity()` is already sufficient. Fails with
+    /// [`EcsError::RegistryNotSealed`] if the world is not sealed.
+    pub fn capture_delta_into(&mut self, tick: u64, out: &mut WorldDelta) -> EcsResult<usize> {
+        crate::snapshot::capture_delta_into(self, tick, out)
+    }
+
+    /// Captures a complete `THKF` keyframe snapshot of all simulation state at `tick` without
+    /// modifying dirty bits or [`Self::last_applied_tick`].
+    ///
+    /// Fails with [`EcsError::RegistryNotSealed`] if the world is not sealed.
+    pub fn capture_keyframe(&self, tick: u64) -> EcsResult<WorldKeyframe> {
+        crate::snapshot::capture_keyframe(self, tick)
+    }
+
+    /// Captures a complete `THKF` keyframe snapshot into a reusable [`WorldKeyframe`] container
+    /// without modifying dirty bits or [`Self::last_applied_tick`].
+    ///
+    /// Performs zero heap allocations when `out.capacity()` is already sufficient. Fails with
+    /// [`EcsError::RegistryNotSealed`] if the world is not sealed.
+    pub fn capture_keyframe_into(&self, tick: u64, out: &mut WorldKeyframe) -> EcsResult<usize> {
+        crate::snapshot::capture_keyframe_into(self, tick, out)
+    }
+
+    /// Validates and restores this world in-place from a [`WorldKeyframe`], updating
+    /// [`Self::last_applied_tick`] to `Some(keyframe.tick())` and clearing all dirty bits.
+    ///
+    /// All structural, allocator, stable-name, and Pigeonhole bijection checks run prior to
+    /// mutation so any error leaves `self` untouched.
+    pub fn restore_keyframe(&mut self, keyframe: &WorldKeyframe) -> EcsResult<()> {
+        self.restore_keyframe_bytes(keyframe.as_bytes())
+    }
+
+    /// Validates and restores this world in-place from raw `THKF` keyframe bytes, updating
+    /// [`Self::last_applied_tick`] and clearing all dirty bits upon success.
+    ///
+    /// Fails with [`EcsError::RegistryNotSealed`] if the world is not sealed, or
+    /// [`EcsError::SnapshotCorrupt`] with zero mutation if validation fails.
+    pub fn restore_keyframe_bytes(&mut self, bytes: &[u8]) -> EcsResult<()> {
+        crate::snapshot::restore_keyframe_bytes(self, bytes)
+    }
+
+    /// Validates and applies a [`WorldDelta`] in-place, enforcing tick continuity against
+    /// [`Self::last_applied_tick`] and clearing all dirty bits upon success.
+    pub fn apply_delta(&mut self, delta: &WorldDelta) -> EcsResult<()> {
+        self.apply_delta_bytes(delta.as_bytes())
+    }
+
+    /// Validates and applies raw `THDL` delta bytes in-place, enforcing tick continuity
+    /// (`delta.tick == cur + 1` when `last_applied_tick == Some(cur)`) and clearing all dirty
+    /// bits upon success.
+    ///
+    /// Fails with [`EcsError::RegistryNotSealed`] if the world is not sealed, or
+    /// [`EcsError::SnapshotCorrupt`] with zero mutation if validation fails.
+    pub fn apply_delta_bytes(&mut self, bytes: &[u8]) -> EcsResult<()> {
+        crate::snapshot::apply_delta_bytes(self, bytes)
+    }
+
+    /// Replays contiguous `THDL` deltas from `ring` up through `target_tick`, returning the
+    /// number of deltas applied.
+    ///
+    /// Validates upfront that `ring` contains every contiguous tick from the expected next tick
+    /// through `target_tick` with zero gaps before applying any delta.
+    pub fn replay_deltas_from(
+        &mut self,
+        ring: &DeltaRingBuffer,
+        target_tick: u64,
+    ) -> EcsResult<usize> {
+        crate::snapshot::replay_deltas_from(self, ring, target_tick)
+    }
+
+    // -------------------------------------------------------------------------
     // Crate-internal snapshot / restore hooks
     // -------------------------------------------------------------------------
 
-    #[allow(dead_code)]
-    pub(crate) fn allocator_mut(&mut self) -> &mut EntityAllocator {
-        &mut self.allocator
-    }
-
-    #[allow(dead_code)]
     pub(crate) fn names_mut(&mut self) -> &mut StableNameTable {
         &mut self.names
     }
 
-    #[allow(dead_code)]
     pub(crate) fn columns_mut(&mut self) -> &mut BTreeMap<ComponentId, ComponentColumn> {
         &mut self.columns
     }
 
-    #[allow(dead_code)]
     pub(crate) fn resources_mut_raw(&mut self) -> &mut ResourceStore {
         &mut self.resources
     }
 
-    #[allow(dead_code)]
     pub(crate) fn events_mut_raw(&mut self) -> &mut EventStore {
         &mut self.events
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_rng_state_clean(&mut self, state: &SimRngState) {
         self.rng.restore(state);
         self.rng_dirty = false;
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_last_applied_tick(&mut self, tick: Option<u64>) {
         self.last_applied_tick = tick;
     }
 
-    #[allow(dead_code)]
     pub(crate) fn ensure_column_for_restore(
         &mut self,
         id: ComponentId,
@@ -836,11 +914,6 @@ impl World {
                 Ok(entry.insert(col))
             }
         }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn validator_scratch_mut(&mut self) -> &mut Vec<u64> {
-        &mut self.validator_scratch
     }
 }
 
