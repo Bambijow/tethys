@@ -514,6 +514,26 @@ impl CausalRing {
             .take_while(move |rec| rec.tick <= end_tick)
     }
 
+    fn take_script_errors_at(&mut self, tick: u64) -> Vec<ScriptErrorRecord> {
+        let mut carried = Vec::new();
+        while let Some(back) = self.records.back() {
+            if back.tick > tick {
+                if let Some(removed) = self.records.pop_back() {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.cached_bytes);
+                }
+            } else if back.tick == tick {
+                if let Some(removed) = self.records.pop_back() {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.cached_bytes);
+                    carried = removed.script_errors;
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+        carried
+    }
+
     fn truncate_from(&mut self, cutoff_tick: u64) {
         while let Some(back) = self.records.back() {
             if back.tick >= cutoff_tick {
@@ -1354,7 +1374,10 @@ impl FlightRecorder {
         guards: &[GuardEval],
         script_errors: &[ScriptErrorRecord],
     ) -> ArgusResult<()> {
-        self.causal_ring.truncate_from(tick);
+        let mut merged_script_errors = self.causal_ring.take_script_errors_at(tick);
+        if !script_errors.is_empty() {
+            merged_script_errors.extend_from_slice(script_errors);
+        }
 
         let collisions: Vec<CollisionEvent> = match world.events::<CollisionEvent>() {
             Ok(reader) => reader.iter_current().copied().collect(),
@@ -1370,7 +1393,7 @@ impl FlightRecorder {
             && guards.is_empty()
             && collisions.is_empty()
             && character_collisions.is_empty()
-            && script_errors.is_empty()
+            && merged_script_errors.is_empty()
         {
             return Ok(());
         }
@@ -1381,7 +1404,7 @@ impl FlightRecorder {
             guards: guards.to_vec(),
             collisions,
             character_collisions,
-            script_errors: script_errors.to_vec(),
+            script_errors: merged_script_errors,
             cached_bytes: 0,
         };
         self.causal_ring.push(record);
@@ -1945,6 +1968,19 @@ return M
         assert_eq!(booted.sim.tick().unwrap(), 2);
         assert_eq!(recorder.latest_tick(), Some(2));
         assert!(booted.scripts.guards().entries().is_empty());
+        let recovered_causal = recorder
+            .causal_ring()
+            .get(2)
+            .expect("recovered tick 2 causal record must remain present");
+        assert_eq!(
+            recovered_causal.script_errors.len(),
+            1,
+            "aborted-step script error at tick 2 must survive recovery"
+        );
+        assert_eq!(
+            recovered_causal.script_errors[0].code,
+            "SCRIPT_RUNTIME_ERROR"
+        );
 
         recorder.reconstruct_ecs_at(2, &mut scratch).unwrap();
         assert_eq!(
@@ -1958,6 +1994,110 @@ return M
             .unwrap();
         assert_eq!(t3, 3);
         assert_eq!(recorder.latest_tick(), Some(3));
+    }
+
+    #[test]
+    fn aborted_step_retries_accumulate_script_errors_and_preserve_byte_accounting() {
+        let noop_pre = r#"
+--!strict
+local M = {}
+function M.on_pre_physics(_world: World, _cmd: CommandBuffer): ()
+end
+return M
+"#;
+        let fail_first = r#"
+--!strict
+local M = {}
+function M.on_post_physics(_world: World, _cmd: CommandBuffer): ()
+    error("first_attempt_failure")
+end
+return M
+"#;
+        let fail_second = r#"
+--!strict
+local M = {}
+function M.on_post_physics(_world: World, _cmd: CommandBuffer): ()
+    error("second_attempt_failure")
+end
+return M
+"#;
+        let (_ws, mut booted) = boot_minimal(noop_pre);
+        let mut recorder = FlightRecorder::with_defaults().unwrap();
+        recorder.record_initial(booted.sim.world_mut()).unwrap();
+
+        booted
+            .scripts
+            .hot_reload("scripts/post.luau", fail_first)
+            .unwrap();
+        assert_eq!(
+            recorder
+                .step_and_record(&mut booted.sim, &mut booted.scripts, None)
+                .unwrap_err()
+                .code(),
+            "ARGUS_SCRIPT_ERROR"
+        );
+
+        booted
+            .scripts
+            .hot_reload("scripts/post.luau", fail_second)
+            .unwrap();
+        assert_eq!(
+            recorder
+                .step_and_record(&mut booted.sim, &mut booted.scripts, None)
+                .unwrap_err()
+                .code(),
+            "ARGUS_SCRIPT_ERROR"
+        );
+
+        let after_two_fails = recorder
+            .causal_ring()
+            .get(1)
+            .expect("aborted retries must keep causal record at tick 1");
+        assert_eq!(after_two_fails.script_errors.len(), 2);
+        assert!(
+            after_two_fails.script_errors[0]
+                .message
+                .contains("first_attempt_failure")
+        );
+        assert!(
+            after_two_fails.script_errors[1]
+                .message
+                .contains("second_attempt_failure")
+        );
+
+        // Recover with a completely silent tick (no guards, no traces, no collisions) and prove
+        // both aborted-step script errors survive and byte accounting stays exact.
+        booted
+            .scripts
+            .hot_reload("scripts/post.luau", NOOP_POST_SCRIPT)
+            .unwrap();
+        let t1 = recorder
+            .step_and_record(&mut booted.sim, &mut booted.scripts, None)
+            .unwrap();
+        assert_eq!(t1, 1);
+
+        let recovered = recorder
+            .causal_ring()
+            .get(1)
+            .expect("recovered silent tick must retain prior aborted script_errors");
+        assert_eq!(recovered.script_errors.len(), 2);
+        assert!(
+            recovered.script_errors[0]
+                .message
+                .contains("first_attempt_failure")
+        );
+        assert!(
+            recovered.script_errors[1]
+                .message
+                .contains("second_attempt_failure")
+        );
+        let expected_bytes: usize = recorder
+            .causal_ring()
+            .records()
+            .iter()
+            .map(TickCausalRecord::compute_bytes)
+            .sum();
+        assert_eq!(recorder.causal_ring().byte_footprint(), expected_bytes);
     }
 
     #[test]
