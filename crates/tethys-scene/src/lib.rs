@@ -1,6 +1,7 @@
 //! Declarative scene, layer, prefab, and `project.toml` workspace models, single-source POD
-//! component type registry, and embedded Draft 2020-12 JSON Schema validation for the Tethys
-//! Simulation Plane.
+//! component type registry, embedded Draft 2020-12 JSON Schema validation, deterministic canonical
+//! JSON formatting, prefab inheritance & parent-baseline minimization, and Frame-0 ECS hydration
+//! for the Tethys Simulation Plane.
 //!
 //! `tethys-scene` provides:
 //! - Structured, machine-parseable diagnostics ([`SceneError`], [`SceneErrorCode`],
@@ -16,6 +17,15 @@
 //!   custom gameplay components from `schemas/components.json`.
 //! - Duplicate-key-rejecting JSON parsing ([`parse_json_no_duplicate_keys`]) and embedded Draft
 //!   2020-12 JSON Schema validation ([`SchemaRegistry`], [`SchemaKind`]).
+//! - Deterministic canonical JSON formatting ([`format_canonical_json`],
+//!   [`canonicalize_json_value`], [`format_canonical_serializable`]).
+//! - Prefab single-inheritance resolution, parent-baseline differential override minimization,
+//!   and hot-path pre-baked [`ScenePrefabSpawner`] ([`ResolvedPrefab`], [`ResolvedEntity`],
+//!   [`resolve_prefab`], [`resolve_all_prefabs`], [`resolve_entity`], [`minimize_prefab`],
+//!   [`minimize_entity`]).
+//! - Full-workspace loading, BLAKE3 revision hashing, atomic directory persistence, and
+//!   deterministic Frame-0 ECS hydration ([`ProjectWorkspace`], [`LoadedScene`],
+//!   [`HydratedScene`]).
 
 #![deny(missing_docs)]
 // `SceneError` carries 6 public structured diagnostic fields (128 bytes total) and is only
@@ -24,12 +34,18 @@
 
 use {blake3 as _, thiserror as _};
 
+pub mod canonical;
 pub mod error;
 pub mod model;
+pub mod prefab;
 pub mod project;
 pub mod registry;
 pub mod schema;
+pub mod workspace;
 
+pub use canonical::{
+    canonicalize_json_value, format_canonical_json, format_canonical_serializable,
+};
 pub use error::{
     SceneError, SceneErrorCode, SceneResult, escape_json_pointer_segment, join_json_pointer,
     join_json_pointer_index,
@@ -41,6 +57,11 @@ pub use model::{
     SceneDocument, is_valid_semantic_id, validate_prefab_ref, validate_relative_path,
     validate_semantic_id,
 };
+pub use prefab::{
+    ResolvedEntity, ResolvedPrefab, ScenePrefabSpawner, lookup_resolved_prefab, minimize_entity,
+    minimize_entity_at_path, minimize_prefab, resolve_all_prefabs, resolve_entity,
+    resolve_entity_at_path, resolve_prefab,
+};
 pub use project::{
     ActionBindingSpec, FixedDtConfig, PROJECT_SCHEMA_VERSION, PhysicsPlaneConfig, ProjectConfig,
     ProjectInputConfig, ProjectProfile, ProjectScriptsConfig,
@@ -50,3 +71,4 @@ pub use schema::{
     DRAFT_2020_12_SCHEMA_URI, MAX_JSON_BRACKET_DEPTH, SchemaKind, SchemaRegistry,
     parse_json_no_duplicate_keys,
 };
+pub use workspace::{HydratedScene, LoadedScene, ProjectWorkspace};
