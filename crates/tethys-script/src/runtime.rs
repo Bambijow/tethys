@@ -1,12 +1,18 @@
-//! Transactional [`ScriptRuntime`], atomic `<= 5 ms` bytecode hot-reload, and
-//! [`tethys_sim::SimWorld`] / [`tethys_sim::SimSystem`] integration.
+//! Transactional [`ScriptRuntime`], deterministic post-UI [`ScriptInputState`] routing, atomic
+//! `<= 5 ms` bytecode hot-reload, and [`tethys_sim::SimWorld`] / [`tethys_sim::SimSystem`]
+//! integration.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+use tethys_core::math::canonicalize_zero_f32;
+use tethys_core::{StateHash, StateHasher};
 use tethys_ecs::World;
-use tethys_sim::{SimClock, SimError, SimPhase, SimResult, SimSystem, SimWorld};
+use tethys_sim::{
+    GameplayInputFrame, InputButtonState, InputEvent, SimClock, SimError, SimPhase, SimResult,
+    SimSystem, SimWorld, UiInputRouter,
+};
 
 use crate::batch::{ActivePhaseState, BatchBufferCache, SharedPhaseBridge, StagedCommitQueue};
 use crate::command_buffer::{
@@ -47,6 +53,266 @@ impl ScriptPhase {
     /// Returns the fallback Luau module entry function name (`"tick"`).
     pub const fn fallback_entry_name(self) -> &'static str {
         "tick"
+    }
+}
+
+/// Deterministic post-UI per-tick gameplay input state backing `tethys.input` inside [`ScriptVm`].
+///
+/// Tracks the previous tick's post-UI pressed action set, the current tick's post-UI pressed
+/// action set, canonicalized (`-0.0 -> +0.0`) analog values, and UI-capture disarmed actions so:
+/// 1. When a modal (such as `PauseModal`) captures focus while an action is held,
+///    `just_released(action)` is `true` and `is_pressed(action)` becomes `false` on that tick.
+/// 2. When the modal closes while the physical button remains held, `is_pressed(action)` stays
+///    `false` and `just_pressed(action)` never spuriously fires (even if key/button `Repeated`
+///    events arrive) until an explicit `Released` and subsequent `Pressed` transition occurs.
+/// 3. Idle ticks and steady-hold ticks with empty [`GameplayInputFrame`]s perform zero heap
+///    allocations.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScriptInputState {
+    prev_post_ui_pressed: BTreeSet<String>,
+    curr_post_ui_pressed: BTreeSet<String>,
+    curr_values: BTreeMap<String, f32>,
+    disarmed_actions: BTreeSet<String>,
+    last_gameplay_frame: GameplayInputFrame,
+}
+
+impl ScriptInputState {
+    /// Creates an empty [`ScriptInputState`] with no pressed or disarmed actions.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Deterministically constructs an edge-synthesized [`ScriptInputState`] directly from
+    /// `(prev_post_ui_pressed, curr_post_ui_pressed, curr_values)`.
+    pub fn from_post_ui_sets(
+        prev_post_ui_pressed: BTreeSet<String>,
+        curr_post_ui_pressed: BTreeSet<String>,
+        curr_values: BTreeMap<String, f32>,
+    ) -> Self {
+        let mut clean_values = BTreeMap::new();
+        for act in &curr_post_ui_pressed {
+            let v = curr_values
+                .get(act)
+                .copied()
+                .map_or(1.0, canonicalize_zero_f32);
+            clean_values.insert(act.clone(), v);
+        }
+        Self {
+            prev_post_ui_pressed,
+            curr_post_ui_pressed,
+            curr_values: clean_values,
+            disarmed_actions: BTreeSet::new(),
+            last_gameplay_frame: GameplayInputFrame::default(),
+        }
+    }
+
+    /// Clears all pressed, previous-tick, analog-value, and disarmed action sets.
+    pub fn reset(&mut self) {
+        self.prev_post_ui_pressed.clear();
+        self.curr_post_ui_pressed.clear();
+        self.curr_values.clear();
+        self.disarmed_actions.clear();
+        self.last_gameplay_frame.clear_for_tick(0);
+    }
+
+    /// Copies all fields from `src` in-place while reusing existing container capacities.
+    pub fn copy_from(&mut self, src: &Self) {
+        self.prev_post_ui_pressed
+            .clone_from(&src.prev_post_ui_pressed);
+        self.curr_post_ui_pressed
+            .clone_from(&src.curr_post_ui_pressed);
+        self.curr_values.clone_from(&src.curr_values);
+        self.disarmed_actions.clone_from(&src.disarmed_actions);
+        self.last_gameplay_frame.copy_from(&src.last_gameplay_frame);
+    }
+
+    /// Advances input edge state by one simulation tick from the post-Phase-1 [`UiInputRouter`].
+    ///
+    /// Performs zero heap allocations when no actions are active or when held actions continue
+    /// unchanged without new pass-through events or UI capture interruptions.
+    pub fn sync_from_router(&mut self, router: &UiInputRouter) {
+        let held = router.held_actions();
+        let frame = router.last_gameplay_inputs();
+
+        // Fast path 1: completely idle tick -> zero allocations.
+        if self.prev_post_ui_pressed.is_empty()
+            && self.curr_post_ui_pressed.is_empty()
+            && self.curr_values.is_empty()
+            && self.disarmed_actions.is_empty()
+            && held.is_empty()
+            && frame.is_empty()
+        {
+            self.last_gameplay_frame.tick = frame.tick;
+            return;
+        }
+
+        // Fast path 2: steady hold with no pass-through events or disarm transitions -> zero allocations.
+        if frame.is_empty() && self.prev_post_ui_pressed == self.curr_post_ui_pressed {
+            let effective_held_matches = held
+                .iter()
+                .filter(|a| !self.disarmed_actions.contains(*a))
+                .eq(self.curr_post_ui_pressed.iter());
+            if effective_held_matches {
+                self.last_gameplay_frame.clear_for_tick(frame.tick);
+                return;
+            }
+        }
+
+        core::mem::swap(
+            &mut self.prev_post_ui_pressed,
+            &mut self.curr_post_ui_pressed,
+        );
+        self.curr_post_ui_pressed.clear();
+        self.last_gameplay_frame.copy_from(frame);
+
+        for gev in &frame.events {
+            let action = &gev.action;
+            match &gev.event {
+                InputEvent::Action { value, state, .. } => {
+                    let v = canonicalize_zero_f32(*value);
+                    match state {
+                        InputButtonState::Pressed => {
+                            self.disarmed_actions.remove(action);
+                            self.curr_values.insert(action.clone(), v);
+                        }
+                        InputButtonState::Repeated => {
+                            if !self.disarmed_actions.contains(action) {
+                                self.curr_values.insert(action.clone(), v);
+                            }
+                        }
+                        InputButtonState::Released => {
+                            self.disarmed_actions.remove(action);
+                            self.curr_values.remove(action);
+                        }
+                    }
+                }
+                InputEvent::Key { state, .. }
+                | InputEvent::GamepadButton { state, .. }
+                | InputEvent::PointerButton { state, .. } => match state {
+                    InputButtonState::Pressed => {
+                        self.disarmed_actions.remove(action);
+                        self.curr_values.insert(action.clone(), 1.0);
+                    }
+                    InputButtonState::Repeated => {
+                        if !self.disarmed_actions.contains(action) {
+                            self.curr_values.entry(action.clone()).or_insert(1.0);
+                        }
+                    }
+                    InputButtonState::Released => {
+                        self.disarmed_actions.remove(action);
+                        self.curr_values.remove(action);
+                    }
+                },
+                InputEvent::PointerMove { .. } => {}
+            }
+        }
+
+        // Per `GameplayInputFrame` contract, UI disarm `released_actions` apply strictly after `events`.
+        for disarmed in &frame.released_actions {
+            self.disarmed_actions.insert(disarmed.clone());
+            self.curr_values.remove(disarmed);
+        }
+
+        for act in held {
+            if !self.disarmed_actions.contains(act) {
+                self.curr_post_ui_pressed.insert(act.clone());
+                self.curr_values.entry(act.clone()).or_insert(1.0);
+            }
+        }
+
+        self.curr_values
+            .retain(|act, _| self.curr_post_ui_pressed.contains(act));
+    }
+
+    /// Returns `true` if `action` is currently pressed after UI focus/modal filtering.
+    #[inline]
+    pub fn is_pressed(&self, action: &str) -> bool {
+        self.curr_post_ui_pressed.contains(action)
+    }
+
+    /// Returns `true` if `action` transitioned from unpressed to pressed on the current tick
+    /// after UI focus/modal filtering.
+    #[inline]
+    pub fn just_pressed(&self, action: &str) -> bool {
+        !self.prev_post_ui_pressed.contains(action) && self.curr_post_ui_pressed.contains(action)
+    }
+
+    /// Returns `true` if `action` transitioned from pressed to unpressed on the current tick
+    /// (either via physical release or UI modal/capture disarm).
+    #[inline]
+    pub fn just_released(&self, action: &str) -> bool {
+        self.prev_post_ui_pressed.contains(action) && !self.curr_post_ui_pressed.contains(action)
+    }
+
+    /// Returns the canonicalized (`-0.0 -> +0.0`) analog scalar value for `action` (`0.0` when
+    /// unpressed or disarmed; `1.0` for digital presses).
+    #[inline]
+    pub fn value(&self, action: &str) -> f32 {
+        if self.curr_post_ui_pressed.contains(action) {
+            canonicalize_zero_f32(self.curr_values.get(action).copied().unwrap_or(1.0))
+        } else {
+            0.0
+        }
+    }
+
+    /// Returns the previous tick's post-UI pressed action set.
+    #[inline]
+    pub fn prev_post_ui_pressed(&self) -> &BTreeSet<String> {
+        &self.prev_post_ui_pressed
+    }
+
+    /// Returns the current tick's post-UI pressed action set.
+    #[inline]
+    pub fn curr_post_ui_pressed(&self) -> &BTreeSet<String> {
+        &self.curr_post_ui_pressed
+    }
+
+    /// Returns the current tick's canonicalized action value map.
+    #[inline]
+    pub fn curr_values(&self) -> &BTreeMap<String, f32> {
+        &self.curr_values
+    }
+
+    /// Returns the set of actions currently disarmed by UI modal/capture interruption.
+    #[inline]
+    pub fn disarmed_actions(&self) -> &BTreeSet<String> {
+        &self.disarmed_actions
+    }
+
+    /// Returns the most recently synchronized post-UI [`GameplayInputFrame`].
+    #[inline]
+    pub fn last_gameplay_frame(&self) -> &GameplayInputFrame {
+        &self.last_gameplay_frame
+    }
+
+    /// Feeds canonical deterministic input-bridge state into a [`StateHasher`].
+    pub fn hash_state(&self, hasher: &mut StateHasher) {
+        hasher.update_u64(self.prev_post_ui_pressed.len() as u64);
+        for a in &self.prev_post_ui_pressed {
+            hasher.update_str(a);
+        }
+        hasher.update_u64(self.curr_post_ui_pressed.len() as u64);
+        for a in &self.curr_post_ui_pressed {
+            hasher.update_str(a);
+        }
+        hasher.update_u64(self.curr_values.len() as u64);
+        for (k, &v) in &self.curr_values {
+            hasher.update_str(k);
+            hasher.update_f32_canonical(v);
+        }
+        hasher.update_u64(self.disarmed_actions.len() as u64);
+        for a in &self.disarmed_actions {
+            hasher.update_str(a);
+        }
+        self.last_gameplay_frame.hash_state(hasher);
+    }
+
+    /// Computes a standalone 32-byte BLAKE3 [`StateHash`] over this [`ScriptInputState`].
+    pub fn state_hash(&self) -> StateHash {
+        let mut hasher = StateHasher::new();
+        hasher.update_bytes(b"tethys.script.input_state.v1");
+        self.hash_state(&mut hasher);
+        hasher.finish()
     }
 }
 
@@ -238,6 +504,74 @@ impl ScriptRuntime {
     /// Replaces the active prefab spawner with a custom [`PrefabSpawner`] implementation.
     pub fn set_prefab_spawner(&mut self, spawner: Box<dyn PrefabSpawner>) {
         self.custom_spawner = Some(spawner);
+    }
+
+    /// Synchronizes `tethys.input` post-UI edge state from `router` right after Phase 1
+    /// (`SimPhase::InputIngest`).
+    pub fn sync_inputs_from_router(&mut self, router: &UiInputRouter) {
+        let mut state = self
+            .vm
+            .host_ctx()
+            .input_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.sync_from_router(router);
+    }
+
+    /// Clears all pressed, previous-tick, analog-value, and disarmed action state in `tethys.input`.
+    pub fn reset_input_state(&mut self) {
+        let mut state = self
+            .vm
+            .host_ctx()
+            .input_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.reset();
+    }
+
+    /// Captures a clone of the current [`ScriptInputState`] for rollback checkpointing.
+    pub fn snapshot_input_state(&self) -> ScriptInputState {
+        self.vm
+            .host_ctx()
+            .input_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Copies the current [`ScriptInputState`] into `dst` without reallocating when capacities suffice.
+    pub fn snapshot_input_state_into(&self, dst: &mut ScriptInputState) {
+        let state = self
+            .vm
+            .host_ctx()
+            .input_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        dst.copy_from(&state);
+    }
+
+    /// Restores [`ScriptInputState`] from a rollback `snapshot` so post-UI edge synthesis resumes
+    /// bit-identically after [`SimWorld::restore_checkpoint`].
+    pub fn restore_input_state(&mut self, snapshot: &ScriptInputState) {
+        let mut state = self
+            .vm
+            .host_ctx()
+            .input_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.copy_from(snapshot);
+    }
+
+    /// Replaces the active [`ScriptInputState`] directly (for example from
+    /// [`ScriptInputState::from_post_ui_sets`]).
+    pub fn set_input_state(&mut self, new_state: ScriptInputState) {
+        let mut state = self
+            .vm
+            .host_ctx()
+            .input_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *state = new_state;
     }
 
     /// Returns the most recent [`ScriptError`] encountered during system execution, if any.
@@ -787,13 +1121,18 @@ impl ScriptRuntime {
         phase_result
     }
 
-    /// Executes one full 9-phase fixed-timestep simulation tick on `sim`, running registered
-    /// [`ScriptPhase::PrePhysics`] scripts during [`SimPhase::ScriptPrePhysics`] and
+    /// Executes one full 9-phase fixed-timestep simulation tick on `sim`, synchronizing
+    /// post-UI `tethys.input` edge state right after [`SimPhase::InputIngest`], then running
+    /// registered [`ScriptPhase::PrePhysics`] scripts during [`SimPhase::ScriptPrePhysics`] and
     /// [`ScriptPhase::PostPhysics`] scripts during [`SimPhase::ScriptPostPhysics`].
     pub fn step_sim_world(&mut self, sim: &mut SimWorld) -> ScriptResult<u64> {
         let mut captured_script_err: Option<ScriptError> = None;
-        let step_result = sim.step_with_phase_hook(|phase, world, _ui_tree, _ui_router| {
+        let step_result = sim.step_with_phase_hook(|phase, world, _ui_tree, ui_router| {
             let phase_res = match phase {
+                SimPhase::InputIngest => {
+                    self.sync_inputs_from_router(ui_router);
+                    Ok(())
+                }
                 SimPhase::ScriptPrePhysics => self.run_pre_physics(world),
                 SimPhase::ScriptPostPhysics => self.run_post_physics(world),
                 _ => Ok(()),
@@ -1640,5 +1979,363 @@ return M
         assert!(world.is_alive(victim));
         assert!(runtime.guards().entries().is_empty());
         assert!(runtime.audio_cmds().is_empty());
+    }
+
+    #[test]
+    fn tethys_input_strict_validation_definitions_and_pause_modal_disarm_rollback_parity() {
+        use crate::validator::{ValidatorConfig, generate_tethys_definitions, validate_script};
+        use tethys_sim::{InputActionMap, KeyCode, TickInputFrame};
+
+        let ui_json = r#"{
+            "schema_version": 1,
+            "root": {
+                "id": "Root",
+                "style": {
+                    "width": { "px": 1280.0 },
+                    "height": { "px": 720.0 }
+                },
+                "children": [
+                    {
+                        "id": "PauseModal",
+                        "z_index": 100,
+                        "visible": false,
+                        "interactive": true,
+                        "modal": true,
+                        "style": {
+                            "position": "absolute",
+                            "inset": {
+                                "left": { "px": 200.0 },
+                                "top": { "px": 100.0 },
+                                "right": "auto",
+                                "bottom": "auto"
+                            },
+                            "width": { "px": 400.0 },
+                            "height": { "px": 300.0 }
+                        }
+                    }
+                ]
+            }
+        }"#;
+
+        let mut action_map = InputActionMap::default();
+        action_map.bind_key(KeyCode::Space, "jump");
+
+        let mut sim = SimWorldBuilder::new()
+            .seed(0x0801)
+            .clock(SimClock::HZ_60)
+            .profile(WorldProfileConfig::full_3d())
+            .ui_viewport(1280.0, 720.0)
+            .ui_json(ui_json)
+            .input_action_map(action_map)
+            .checkpoint_slots(4)
+            .build_unsealed()
+            .unwrap();
+        register_script_events(sim.world_mut()).unwrap();
+
+        let schema_json = r#"{
+            "schema_version": 1,
+            "components": {
+                "InputProbe": {
+                    "fields": [
+                        { "name": "pressed", "type": "bool", "default": false },
+                        { "name": "just_pressed", "type": "bool", "default": false },
+                        { "name": "just_released", "type": "bool", "default": false },
+                        { "name": "val", "type": "f32", "default": 0.0 }
+                    ]
+                }
+            }
+        }"#;
+        let schema = ComponentSchemaFile::from_json_str(schema_json).unwrap();
+        schema.stage_into_world(sim.world_mut()).unwrap();
+        sim.seal().unwrap();
+
+        let mut runtime =
+            ScriptRuntime::from_sealed_world(sim.world(), Some(&schema), ScriptVmConfig::default())
+                .unwrap();
+
+        // 1. Verify `generate_tethys_definitions` emits `InputReader` + `input: InputReader`.
+        let defs = generate_tethys_definitions(Some(runtime.catalog()));
+        assert!(defs.contains("export type InputReader = {"));
+        assert!(defs.contains("is_pressed: (action: string) -> boolean,"));
+        assert!(defs.contains("just_pressed: (action: string) -> boolean,"));
+        assert!(defs.contains("just_released: (action: string) -> boolean,"));
+        assert!(defs.contains("value: (action: string) -> number,"));
+        assert!(defs.contains("input: InputReader,"));
+
+        // 2. Verify `--!strict` script using all 4 `tethys.input` methods validates cleanly, while
+        //    type/arity/unknown-member errors on `tethys.input` are caught statically.
+        let bad_arity = "--!strict\nlocal M = {}\nfunction M.on_pre_physics(): boolean return tethys.input.is_pressed() end\nreturn M\n";
+        assert!(
+            validate_script(
+                "bad_arity.luau",
+                bad_arity,
+                Some(runtime.catalog()),
+                &ValidatorConfig::default()
+            )
+            .is_err()
+        );
+        let bad_member = "--!strict\nlocal M = {}\nfunction M.on_pre_physics(): boolean return tethys.input.unknown_fn(\"jump\") end\nreturn M\n";
+        assert!(
+            validate_script(
+                "bad_member.luau",
+                bad_member,
+                Some(runtime.catalog()),
+                &ValidatorConfig::default()
+            )
+            .is_err()
+        );
+
+        let script_src = r#"
+--!strict
+local M = {}
+
+function M.on_pre_physics(world: World, _cmd: CommandBuffer): ()
+    local p: boolean = tethys.input.is_pressed("jump")
+    local jp: boolean = tethys.input.just_pressed("jump")
+    local jr: boolean = tethys.input.just_released("jump")
+    local v: number = tethys.input.value("jump")
+    local mv: number = tethys.input.value("throttle")
+    tethys.guard("jump_trace", true, {
+        p = if p then 1 else 0,
+        jp = if jp then 1 else 0,
+        jr = if jr then 1 else 0,
+        v = v + mv,
+    })
+    world:query({ "InputProbe" }, function(batch)
+        local buf = batch.InputProbe.buffer
+        local offs = batch.InputProbe.offsets
+        buffer.writeu8(buf, offs.pressed, if p then 1 else 0)
+        buffer.writeu8(buf, offs.just_pressed, if jp then 1 else 0)
+        buffer.writeu8(buf, offs.just_released, if jr then 1 else 0)
+        buffer.writef32(buf, offs.val, v + mv)
+    end)
+end
+
+return M
+"#;
+        validate_script(
+            "input_probe.luau",
+            script_src,
+            Some(runtime.catalog()),
+            &ValidatorConfig::default(),
+        )
+        .unwrap();
+        runtime
+            .load_script("input_probe.luau", ScriptPhase::PrePhysics, script_src)
+            .unwrap();
+
+        let probe_layout = runtime.catalog().by_name("InputProbe").unwrap().clone();
+        let probe_ent = sim.world_mut().spawn();
+        sim.world_mut()
+            .insert_raw(probe_ent, probe_layout.id, &probe_layout.default_bytes)
+            .unwrap();
+
+        let read_probe = |sim_ref: &SimWorld| -> (bool, bool, bool, f32) {
+            let raw = sim_ref
+                .world()
+                .get_raw(probe_ent, probe_layout.id)
+                .unwrap()
+                .unwrap();
+            let offs: BTreeMap<&str, usize> = probe_layout
+                .fields
+                .iter()
+                .map(|f| (f.name.as_str(), f.offset))
+                .collect();
+            let p = raw[offs["pressed"]] != 0;
+            let jp = raw[offs["just_pressed"]] != 0;
+            let jr = raw[offs["just_released"]] != 0;
+            let vo = offs["val"];
+            let v = f32::from_le_bytes([raw[vo], raw[vo + 1], raw[vo + 2], raw[vo + 3]]);
+            (p, jp, jr, v)
+        };
+
+        // Tick 0 -> 1: Press `Space` ("jump") and analog `throttle = -0.0` (canonicalized to +0.0).
+        sim.stage_input_frame(TickInputFrame::new(0).key_down(KeyCode::Space).action(
+            "throttle",
+            -0.0,
+            InputButtonState::Pressed,
+        ));
+        assert_eq!(runtime.step_sim_world(&mut sim).unwrap(), 1);
+        let (p, jp, jr, v) = read_probe(&sim);
+        assert_eq!((p, jp, jr), (true, true, false));
+        assert_eq!(v, 1.0);
+
+        // Tick 1 -> 2: Hold `Space` + update analog `throttle = 0.5`; capture rollback checkpoint at tick 2.
+        sim.stage_input_frame(TickInputFrame::new(1).action(
+            "throttle",
+            0.5,
+            InputButtonState::Repeated,
+        ));
+        assert_eq!(runtime.step_sim_world(&mut sim).unwrap(), 2);
+        assert_eq!(read_probe(&sim), (true, false, false, 1.5));
+
+        sim.capture_checkpoint(0).unwrap();
+        let input_snap_t2 = runtime.snapshot_input_state();
+
+        // Tick 2 -> 3: Open `PauseModal` while `jump` is held -> `just_released("jump") == true`
+        // and `is_pressed("jump") == false`!
+        sim.ui_tree_mut().set_visible("PauseModal", true).unwrap();
+        assert_eq!(runtime.step_sim_world(&mut sim).unwrap(), 3);
+        assert_eq!(read_probe(&sim), (false, false, true, 0.0));
+
+        let hash_after_modal_open = sim.state_hash();
+
+        // Roll back to tick 2, restore `ScriptInputState`, re-open `PauseModal`, and verify bit-for-bit
+        // rollback parity!
+        assert_eq!(sim.restore_checkpoint(0).unwrap(), 2);
+        runtime.restore_input_state(&input_snap_t2);
+        sim.ui_tree_mut().set_visible("PauseModal", true).unwrap();
+        assert_eq!(runtime.step_sim_world(&mut sim).unwrap(), 3);
+        assert_eq!(read_probe(&sim), (false, false, true, 0.0));
+        assert_eq!(sim.state_hash(), hash_after_modal_open);
+
+        // Tick 3 -> 4: Close `PauseModal` while `Space` is STILL physically held (even with a
+        // key-repeat pulse arriving!) -> `just_pressed("jump")` MUST NOT fire and `is_pressed` stays `false`!
+        sim.ui_tree_mut().set_visible("PauseModal", false).unwrap();
+        let mut repeat_frame = TickInputFrame::new(3);
+        repeat_frame.push(InputEvent::Key {
+            code: KeyCode::Space,
+            state: InputButtonState::Repeated,
+        });
+        sim.stage_input_frame(repeat_frame);
+        assert_eq!(runtime.step_sim_world(&mut sim).unwrap(), 4);
+        assert_eq!(read_probe(&sim), (false, false, false, 0.0));
+
+        // Tick 4 -> 5: Physically release `Space`, then Tick 5 -> 6 re-press `Space` -> fires cleanly!
+        sim.stage_input_frame(TickInputFrame::new(4).key_up(KeyCode::Space).action(
+            "throttle",
+            0.0,
+            InputButtonState::Released,
+        ));
+        assert_eq!(runtime.step_sim_world(&mut sim).unwrap(), 5);
+        assert_eq!(read_probe(&sim), (false, false, false, 0.0));
+
+        sim.stage_input_frame(TickInputFrame::new(5).key_down(KeyCode::Space));
+        assert_eq!(runtime.step_sim_world(&mut sim).unwrap(), 6);
+        assert_eq!(read_probe(&sim), (true, true, false, 1.0));
+    }
+
+    #[test]
+    fn parallel_rayon_script_runtimes_produce_bit_identical_state_hashes() {
+        use rayon::prelude::*;
+        use tethys_sim::{InputActionMap, KeyCode, PhysicsPlane, TickInputFrame};
+
+        let script_src = r#"
+--!strict
+local CONSTANTS = table.freeze({
+    accel = 4.0,
+    jump_vy = 7.5,
+    drag = 0.95,
+})
+
+local M = {}
+
+function M.on_pre_physics(world: World, cmd: CommandBuffer): ()
+    local tags = { a = 1.0, b = 2.0, c = 3.0 }
+    local tag_sum: number = 0.0
+    for _k, val in pairs(tags) do
+        tag_sum += val
+    end
+
+    local jumping: boolean = tethys.input.just_pressed("jump")
+    local move_val: number = tethys.input.value("move_x")
+    local jitter: number = tethys.rng:range_f32(-0.25, 0.25)
+
+    world:query({ "RigidBody" }, function(batch)
+        local buf = batch.RigidBody.buffer
+        local s: number = batch.RigidBody.stride
+        local vx_off: number = batch.RigidBody.offsets.linear_velocity_x
+        local vy_off: number = batch.RigidBody.offsets.linear_velocity_y
+        for i = 0, batch.count - 1 do
+            local base: number = i * s
+            local vx: number = buffer.readf32(buf, base + vx_off)
+            local vy: number = buffer.readf32(buf, base + vy_off)
+            local next_vx: number = (vx + move_val * CONSTANTS.accel + jitter) * CONSTANTS.drag
+            local next_vy: number = if jumping then CONSTANTS.jump_vy else vy
+            buffer.writef32(buf, base + vx_off, next_vx)
+            buffer.writef32(buf, base + vy_off, next_vy)
+        end
+    end)
+
+    if tethys.tick() == 10 then
+        cmd:spawn("Orb", {
+            Transform3D = { pos = { tag_sum, 3.0, 0.0 } },
+        })
+    end
+end
+
+return M
+"#;
+
+        let hashes: Vec<_> = (0..16usize)
+            .into_par_iter()
+            .map(|_| {
+                let mut action_map = InputActionMap::default();
+                action_map.bind_key(KeyCode::Space, "jump");
+
+                let mut sim = SimWorldBuilder::new()
+                    .seed(0xD37E_2026)
+                    .clock(SimClock::HZ_60)
+                    .profile(WorldProfileConfig::pure_2d(PhysicsPlane::XY))
+                    .input_action_map(action_map)
+                    .build_unsealed()
+                    .unwrap();
+                register_script_events(sim.world_mut()).unwrap();
+                sim.seal().unwrap();
+
+                let mut rt =
+                    ScriptRuntime::from_sealed_world(sim.world(), None, ScriptVmConfig::default())
+                        .unwrap();
+                let mut orb_prefab = ComponentOverrideMap::new();
+                orb_prefab.insert(
+                    "Transform3D".to_owned(),
+                    BTreeMap::from([("pos".to_owned(), serde_json::json!([0.0, 1.0, 0.0]))]),
+                );
+                orb_prefab.insert("RigidBody".to_owned(), BTreeMap::new());
+                rt.register_prefab("Orb", orb_prefab);
+                rt.load_script("parallel_det.luau", ScriptPhase::PrePhysics, script_src)
+                    .unwrap();
+
+                for idx in 0..4 {
+                    let e = sim.world_mut().spawn();
+                    sim.world_mut()
+                        .insert(
+                            e,
+                            Transform3D::from_translation(tethys_core::math::Vec3::new(
+                                idx as f32, 2.0, 0.0,
+                            )),
+                        )
+                        .unwrap();
+                    sim.world_mut().insert(e, RigidBody::dynamic()).unwrap();
+                    sim.world_mut().insert(e, Collider::ball(0.25)).unwrap();
+                }
+
+                for tick in 0..30u64 {
+                    let mut frame = TickInputFrame::new(tick);
+                    if tick == 2 || tick == 14 {
+                        frame = frame.key_down(KeyCode::Space);
+                    } else if tick == 5 || tick == 18 {
+                        frame = frame.key_up(KeyCode::Space);
+                    }
+                    if tick % 3 == 0 {
+                        frame = frame.action("move_x", 0.75, InputButtonState::Pressed);
+                    }
+                    if !frame.is_empty() {
+                        sim.stage_input_frame(frame);
+                    }
+                    rt.step_sim_world(&mut sim).unwrap();
+                }
+
+                (sim.state_hash(), sim.world().state_hash())
+            })
+            .collect();
+
+        let first = hashes[0];
+        for (idx, h) in hashes.iter().enumerate().skip(1) {
+            assert_eq!(
+                *h, first,
+                "parallel rayon worker {idx} diverged from worker 0"
+            );
+        }
     }
 }
