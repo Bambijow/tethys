@@ -14,8 +14,8 @@ use crate::error::{
     SceneError, SceneErrorCode, SceneResult, derived_parent_component_error, join_json_pointer,
 };
 use crate::model::{
-    ComponentMap, EntitySpec, MAX_PREFAB_DEPTH, PREFAB_SCHEMA_VERSION, PrefabDocument,
-    validate_prefab_ref, validate_semantic_id,
+    ComponentMap, EntityAssetBindings, EntitySpec, MAX_PREFAB_DEPTH, PREFAB_SCHEMA_VERSION,
+    PrefabDocument, validate_prefab_ref, validate_semantic_id,
 };
 use crate::registry::ComponentTypeRegistry;
 
@@ -32,6 +32,9 @@ pub struct ResolvedPrefab {
     pub inheritance_chain: Vec<String>,
     /// Fully materialized component -> field -> canonical JSON value map.
     pub components: ComponentMap,
+    /// Inherited and path-normalized entity asset bindings.
+    #[serde(default, skip_serializing_if = "EntityAssetBindings::is_empty")]
+    pub assets: EntityAssetBindings,
 }
 
 /// Flat, fully materialized scene entity with prefab inheritance, component removals, field
@@ -48,6 +51,9 @@ pub struct ResolvedEntity {
     pub prefab: Option<String>,
     /// Fully materialized component -> field -> canonical JSON value map.
     pub components: ComponentMap,
+    /// Inherited, overridden, and path-normalized entity asset bindings.
+    #[serde(default, skip_serializing_if = "EntityAssetBindings::is_empty")]
+    pub assets: EntityAssetBindings,
 }
 
 /// Deterministic lookup index mapping uniquely occurring semantic prefab IDs to their canonical
@@ -296,6 +302,7 @@ fn resolve_prefab_with_index(
     // Materialize from root ancestor down to `start_path`.
     let mut inheritance_chain: Vec<String> = Vec::with_capacity(chain_derived_to_root.len());
     let mut materialized = ComponentMap::new();
+    let mut materialized_assets = EntityAssetBindings::default();
 
     for (step_idx, &step_path) in chain_derived_to_root.iter().rev().enumerate() {
         let doc = &prefabs[step_path];
@@ -320,6 +327,15 @@ fn resolve_prefab_with_index(
 
         layer_components_onto_materialized(&mut materialized, canonical_overrides, registry)
             .map_err(|e| e.with_file(step_path))?;
+
+        if !doc.assets.is_empty() {
+            let clean_assets = doc
+                .assets
+                .validate_and_canonicalize("/assets")
+                .map_err(|e| e.with_file(step_path))?;
+            materialized_assets =
+                EntityAssetBindings::inherit_from(&materialized_assets, &clean_assets);
+        }
     }
 
     Ok(ResolvedPrefab {
@@ -327,6 +343,7 @@ fn resolve_prefab_with_index(
         id: start_doc.id.clone(),
         inheritance_chain,
         components: materialized,
+        assets: materialized_assets,
     })
 }
 
@@ -444,8 +461,17 @@ pub fn resolve_entity_at_path(
         .validate_invariants(base_json_path)
         .map_err(|e| e.with_entity_if_absent(&entity.id))?;
 
+    let clean_entity_assets = if entity.assets.is_empty() {
+        EntityAssetBindings::default()
+    } else {
+        entity
+            .assets
+            .validate_and_canonicalize(&join_json_pointer(base_json_path, "assets"))
+            .map_err(|e| e.with_entity_if_absent(&entity.id))?
+    };
+
     let mut materialized = ComponentMap::new();
-    let resolved_prefab_path = if let Some(prefab_ref) = &entity.prefab {
+    let (resolved_prefab_path, resolved_assets) = if let Some(prefab_ref) = &entity.prefab {
         let id_index = PrefabIdIndex::from_resolved(resolved_prefabs);
         let parent_prefab = match id_index.resolve_resolved(prefab_ref, resolved_prefabs) {
             Ok(p) => p,
@@ -495,7 +521,9 @@ pub fn resolve_entity_at_path(
             .with_entity_if_absent(&entity.id));
         }
 
-        Some(parent_prefab.path.clone())
+        let merged_assets =
+            EntityAssetBindings::inherit_from(&parent_prefab.assets, &clean_entity_assets);
+        (Some(parent_prefab.path.clone()), merged_assets)
     } else {
         let comps_path = join_json_pointer(base_json_path, "components");
         reject_derived_parent_in_map(&entity.components, &comps_path)
@@ -507,7 +535,11 @@ pub fn resolve_entity_at_path(
         layer_components_onto_materialized(&mut materialized, canonical_comps, registry)
             .map_err(|e| e.with_entity_if_absent(&entity.id))?;
 
-        None
+        let resolved_standalone_assets = EntityAssetBindings::inherit_from(
+            &EntityAssetBindings::default(),
+            &clean_entity_assets,
+        );
+        (None, resolved_standalone_assets)
     };
 
     Ok(ResolvedEntity {
@@ -516,6 +548,7 @@ pub fn resolve_entity_at_path(
         parent: entity.parent.clone(),
         prefab: resolved_prefab_path,
         components: materialized,
+        assets: resolved_assets,
     })
 }
 
@@ -638,6 +671,18 @@ pub fn minimize_prefab(
             registry.validate_and_canonicalize_component_map(&prefab.components, "/components")?;
         layer_components_onto_materialized(&mut materialized, canonical_comps, registry)?;
 
+        let clean_assets = if prefab.assets.is_empty() {
+            EntityAssetBindings::default()
+        } else {
+            prefab
+                .assets
+                .validate_and_canonicalize("/assets")?
+                .minimize_against_parent(None)
+        };
+        let merged_assets =
+            EntityAssetBindings::inherit_from(&parent_resolved.assets, &clean_assets);
+        let min_assets = merged_assets.minimize_against_parent(Some(&parent_resolved.assets));
+
         let (min_components, min_removed) =
             diff_against_baseline(&materialized, Some(&parent_resolved.components), registry)?;
 
@@ -647,6 +692,7 @@ pub fn minimize_prefab(
             extends: prefab.extends.clone(),
             components: min_components,
             removed_components: min_removed,
+            assets: min_assets,
         })
     } else {
         let mut materialized = ComponentMap::new();
@@ -654,6 +700,15 @@ pub fn minimize_prefab(
         let canonical_comps =
             registry.validate_and_canonicalize_component_map(&prefab.components, "/components")?;
         layer_components_onto_materialized(&mut materialized, canonical_comps, registry)?;
+
+        let clean_assets = if prefab.assets.is_empty() {
+            EntityAssetBindings::default()
+        } else {
+            prefab
+                .assets
+                .validate_and_canonicalize("/assets")?
+                .minimize_against_parent(None)
+        };
 
         let (min_components, _) = diff_against_baseline(&materialized, None, registry)?;
 
@@ -663,6 +718,7 @@ pub fn minimize_prefab(
             extends: None,
             components: min_components,
             removed_components: BTreeSet::new(),
+            assets: clean_assets,
         })
     }
 }
@@ -705,6 +761,9 @@ pub fn minimize_entity_at_path(
             Some(&parent_resolved.components),
             registry,
         )?;
+        let min_assets = resolved
+            .assets
+            .minimize_against_parent(Some(&parent_resolved.assets));
         Ok(EntitySpec {
             id: entity.id.clone(),
             parent: entity.parent.clone(),
@@ -712,6 +771,7 @@ pub fn minimize_entity_at_path(
             components: ComponentMap::new(),
             overrides: min_overrides,
             removed_components: min_removed,
+            assets: min_assets,
         })
     } else {
         let (min_components, _) = diff_against_baseline(&resolved.components, None, registry)?;
@@ -722,6 +782,7 @@ pub fn minimize_entity_at_path(
             components: min_components,
             overrides: ComponentMap::new(),
             removed_components: BTreeSet::new(),
+            assets: resolved.assets.minimize_against_parent(None),
         })
     }
 }
@@ -927,6 +988,7 @@ mod tests {
                 ),
             ]),
             removed_components: BTreeSet::new(),
+            assets: EntityAssetBindings::default(),
         };
 
         let ghost = PrefabDocument {
@@ -938,6 +1000,7 @@ mod tests {
                 BTreeMap::from([("hp".to_owned(), json!(25.5))]),
             )]),
             removed_components: BTreeSet::from(["Collider".to_owned()]),
+            assets: EntityAssetBindings::default(),
         };
 
         let prefabs = BTreeMap::from([
@@ -978,6 +1041,7 @@ mod tests {
             extends: Some("prefabs/enemy_ghost.prefab.json".to_owned()),
             components: BTreeMap::new(),
             removed_components: BTreeSet::from(["Collider".to_owned()]),
+            assets: EntityAssetBindings::default(),
         };
         let mut bad_prefabs = prefabs;
         bad_prefabs.insert("prefabs/ghost_boss.prefab.json".to_owned(), stale_child);
@@ -1001,6 +1065,7 @@ mod tests {
                 extends: Some("prefabs/self.prefab.json".to_owned()),
                 components: ComponentMap::new(),
                 removed_components: BTreeSet::new(),
+                assets: EntityAssetBindings::default(),
             },
         )]);
         let err = resolve_prefab("prefabs/self.prefab.json", &self_path_cycle, &reg).unwrap_err();
@@ -1022,6 +1087,7 @@ mod tests {
                     extends: Some("b".to_owned()),
                     components: ComponentMap::new(),
                     removed_components: BTreeSet::new(),
+                    assets: EntityAssetBindings::default(),
                 },
             ),
             (
@@ -1032,6 +1098,7 @@ mod tests {
                     extends: Some("a".to_owned()),
                     components: ComponentMap::new(),
                     removed_components: BTreeSet::new(),
+                    assets: EntityAssetBindings::default(),
                 },
             ),
         ]);
@@ -1057,6 +1124,7 @@ mod tests {
                     extends: Some("b".to_owned()),
                     components: ComponentMap::new(),
                     removed_components: BTreeSet::new(),
+                    assets: EntityAssetBindings::default(),
                 },
             ),
             (
@@ -1067,6 +1135,7 @@ mod tests {
                     extends: Some("c".to_owned()),
                     components: ComponentMap::new(),
                     removed_components: BTreeSet::new(),
+                    assets: EntityAssetBindings::default(),
                 },
             ),
             (
@@ -1077,6 +1146,7 @@ mod tests {
                     extends: Some("a".to_owned()),
                     components: ComponentMap::new(),
                     removed_components: BTreeSet::new(),
+                    assets: EntityAssetBindings::default(),
                 },
             ),
         ]);
@@ -1105,6 +1175,7 @@ mod tests {
                     extends,
                     components: ComponentMap::new(),
                     removed_components: BTreeSet::new(),
+                    assets: EntityAssetBindings::default(),
                 },
             );
         }
@@ -1150,6 +1221,7 @@ mod tests {
                 ),
             ]),
             removed_components: BTreeSet::new(),
+            assets: EntityAssetBindings::default(),
         };
 
         let base_min = minimize_prefab(&base_raw, &BTreeMap::new(), &reg).unwrap();
@@ -1183,6 +1255,7 @@ mod tests {
                 ),
             ]),
             removed_components: BTreeSet::new(),
+            assets: EntityAssetBindings::default(),
         };
         let derived_min = minimize_prefab(&derived_raw, &resolved_prefabs, &reg).unwrap();
         // Transform3D matches parent -> omitted completely from derived prefab's components!
@@ -1212,6 +1285,7 @@ mod tests {
                 ("Collider".to_owned(), BTreeMap::new()),
             ]),
             removed_components: BTreeSet::new(),
+            assets: EntityAssetBindings::default(),
         };
         let entity_float = EntitySpec {
             overrides: BTreeMap::from([
@@ -1269,6 +1343,7 @@ mod tests {
             )]),
             overrides: ComponentMap::new(),
             removed_components: BTreeSet::new(),
+            assets: EntityAssetBindings::default(),
         };
         let err = minimize_entity(&bad_int_entity, &resolved_prefabs, &reg).unwrap_err();
         assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
@@ -1308,6 +1383,7 @@ mod tests {
                         ),
                     ]),
                     removed_components: BTreeSet::new(),
+                    assets: EntityAssetBindings::default(),
                 },
             ),
             (
@@ -1321,6 +1397,7 @@ mod tests {
                         BTreeMap::from([("gravity_scale".to_owned(), json!(0.0))]),
                     )]),
                     removed_components: BTreeSet::from(["Collider".to_owned()]),
+                    assets: EntityAssetBindings::default(),
                 },
             ),
         ]);
@@ -1383,6 +1460,7 @@ mod tests {
             extends: None,
             components: BTreeMap::from([("Transform3D".to_owned(), BTreeMap::new())]),
             removed_components: BTreeSet::new(),
+            assets: EntityAssetBindings::default(),
         };
         let valid_prefabs = BTreeMap::from([("prefabs/base.prefab.json".to_owned(), valid_base)]);
         let resolved_valid = resolve_all_prefabs(&valid_prefabs, &reg).unwrap();
@@ -1400,6 +1478,7 @@ mod tests {
                 BTreeMap::from([("entity".to_owned(), json!([0, 0]))]),
             )]),
             removed_components: BTreeSet::new(),
+            assets: EntityAssetBindings::default(),
         };
         let bad_root_map = BTreeMap::from([(
             "prefabs/bad_root.prefab.json".to_owned(),
@@ -1425,6 +1504,7 @@ mod tests {
             extends: Some("base".to_owned()),
             components: ComponentMap::new(),
             removed_components: BTreeSet::from(["Parent".to_owned()]),
+            assets: EntityAssetBindings::default(),
         };
         let mut derived_map = valid_prefabs.clone();
         derived_map.insert(
@@ -1454,6 +1534,7 @@ mod tests {
             )]),
             overrides: ComponentMap::new(),
             removed_components: BTreeSet::new(),
+            assets: EntityAssetBindings::default(),
         };
         let err = resolve_entity_at_path(
             &bad_entity_comps,
@@ -1485,6 +1566,7 @@ mod tests {
                 BTreeMap::from([("entity".to_owned(), json!([0, 0]))]),
             )]),
             removed_components: BTreeSet::new(),
+            assets: EntityAssetBindings::default(),
         };
         let err = resolve_entity_at_path(
             &bad_entity_overrides,
@@ -1512,6 +1594,7 @@ mod tests {
             components: ComponentMap::new(),
             overrides: ComponentMap::new(),
             removed_components: BTreeSet::from(["Parent".to_owned()]),
+            assets: EntityAssetBindings::default(),
         };
         let err = resolve_entity_at_path(
             &bad_entity_removed,
@@ -1552,6 +1635,7 @@ mod tests {
                     "Parent".to_owned(),
                     BTreeMap::from([("entity".to_owned(), json!([0, 0]))]),
                 )]),
+                assets: EntityAssetBindings::default(),
             },
         )]));
         let err = handcrafted_parent_spawner
@@ -1577,6 +1661,7 @@ mod tests {
                     ),
                 ]),
                 removed_components: BTreeSet::new(),
+                assets: EntityAssetBindings::default(),
             },
         )]);
         let resolved = resolve_all_prefabs(&prefabs, &reg).unwrap();

@@ -21,12 +21,13 @@ pub mod replay;
 
 pub use bootstrap::{
     BootstrappedSim, ColliderShapeSummary, SceneColliderSummary, SceneGeometrySummary,
-    StaticCollidersCache, build_scene_sim, build_static_colliders,
-    build_static_colliders_and_geometry, extract_scene_geometry,
+    StaticCollidersCache, build_scene_sim, build_scene_sim_with_assets, build_static_colliders,
+    build_static_colliders_and_geometry, build_static_colliders_and_geometry_with_assets,
+    build_static_colliders_with_assets, extract_scene_geometry, extract_scene_geometry_with_assets,
 };
 pub use check::{
     CheckDiagnostic, CheckOptions, CheckReport, CheckSeverity, DEFAULT_RESTING_CONTACT_SLOP_M,
-    DEFAULT_THIN_WALL_THRESHOLD_M, critic_check,
+    DEFAULT_THIN_WALL_THRESHOLD_M, critic_check, critic_check_with_assets,
 };
 pub use decode::{
     decode_component_field, decode_component_row, decode_entity_components, decode_pod_field,
@@ -45,6 +46,7 @@ pub use play::{
     DEFAULT_MAX_TICKS_LIMIT, DEFAULT_ROLLBACK_EVERY_N_TICKS, PlayBudgets, PlayInvariant,
     PlayLimits, PlayOutcome, PlayReport, PlayRequest, PlayScenario, PredicateMode,
     REACH_CONTACT_TOLERANCE_M, RecordedRun, SeedRunReport, TimelineEntry, critic_play,
+    critic_play_with_assets,
 };
 pub use recorder::{
     CausalRing, DEFAULT_KEYFRAME_INTERVAL, DEFAULT_MAX_BYTES, DEFAULT_MAX_TICKS,

@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 use tethys_argus::ArgusError;
+use tethys_assets::AssetError;
 use tethys_scene::{SceneError, SceneErrorCode};
 use tethys_script::{DiagnosticSeverity, ScriptError};
 
@@ -40,6 +41,8 @@ pub const JSONRPC_ARGUS_ERROR: i32 = -32012;
 pub const JSONRPC_CANCELLED: i32 = -32013;
 /// Server-defined JSON-RPC code for startup or transport I/O errors (`-32014`).
 pub const JSONRPC_IO_ERROR: i32 = -32014;
+/// Server-defined JSON-RPC code for upstream `tethys-assets` quarantine/ingest/catalog errors (`-32015`).
+pub const JSONRPC_ASSET_ERROR: i32 = -32015;
 
 /// Structured error returned by `tethys-mcp` session management, tool execution, JSON-RPC
 /// protocol dispatch, and stdio/HTTP transports.
@@ -121,6 +124,10 @@ pub enum McpError {
     #[error("argus error: {0}")]
     Argus(Box<ArgusError>),
 
+    /// Upstream `tethys-assets` quarantine, ingestion, cache, schema, or catalog error.
+    #[error("asset error: {0}")]
+    Asset(Box<AssetError>),
+
     /// Cooperative cancellation triggered (e.g. session closed or transport lease reclaimed).
     #[error("operation cancelled: {reason}")]
     Cancelled {
@@ -179,6 +186,7 @@ impl McpError {
             Self::Scene(_) => "ERR_SCENE_ERROR",
             Self::Script(_) => "ERR_SCRIPT_ERROR",
             Self::Argus(_) => "ERR_ARGUS_ERROR",
+            Self::Asset(err) => err.code(),
             Self::Cancelled { .. } => "ERR_CANCELLED",
             Self::Io { .. } => "ERR_IO",
             Self::ParseError { .. } => "ERR_PARSE_ERROR",
@@ -206,6 +214,7 @@ impl McpError {
             Self::Scene(_) => JSONRPC_SCENE_ERROR,
             Self::Script(_) => JSONRPC_SCRIPT_ERROR,
             Self::Argus(_) => JSONRPC_ARGUS_ERROR,
+            Self::Asset(_) => JSONRPC_ASSET_ERROR,
             Self::Cancelled { .. } => JSONRPC_CANCELLED,
             Self::Io { .. } => JSONRPC_IO_ERROR,
         }
@@ -263,6 +272,12 @@ impl McpError {
                 "json_rpc_code": self.json_rpc_code(),
                 "message": argus_err.to_string(),
             }),
+            Self::Asset(asset_err) => json!({
+                "code": asset_err.code(),
+                "upstream_code": asset_err.code(),
+                "json_rpc_code": self.json_rpc_code(),
+                "message": asset_err.to_string(),
+            }),
             Self::BaseRevMismatch { expected, actual } => json!({
                 "code": self.code(),
                 "json_rpc_code": self.json_rpc_code(),
@@ -310,6 +325,12 @@ impl From<ArgusError> for McpError {
             ArgusError::Cancelled { reason } => Self::Cancelled { reason },
             other => Self::Argus(Box::new(other)),
         }
+    }
+}
+
+impl From<AssetError> for McpError {
+    fn from(err: AssetError) -> Self {
+        Self::Asset(Box::new(err))
     }
 }
 
@@ -421,6 +442,11 @@ mod tests {
                 })),
                 "ERR_ARGUS_ERROR",
                 -32012,
+            ),
+            (
+                McpError::from(AssetError::invalid_path("../secret.glb", "traversal")),
+                "ERR_ASSET_INVALID_PATH",
+                -32015,
             ),
             (
                 McpError::Cancelled {

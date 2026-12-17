@@ -13,6 +13,7 @@ tethys-ecs = { path = "../tethys-ecs" }
 tethys-sim = { path = "../tethys-sim" }
 tethys-script = { path = "../tethys-script" }
 tethys-scene = { path = "../tethys-scene" }
+tethys-assets = { path = "../tethys-assets" }
 tethys-argus = { path = "../tethys-argus" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["unbounded_depth"] }

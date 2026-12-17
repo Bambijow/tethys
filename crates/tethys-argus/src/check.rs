@@ -14,28 +14,35 @@ use rapier2d::geometry::SharedShape as SharedShape2D;
 use rapier3d::geometry::SharedShape as SharedShape3D;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use tethys_assets::{
+    AssetCatalog, AssetKind, AssetWarningCode, CatalogEntry, ColliderManifest, ColliderMode,
+    MAX_CATALOG_AXIS_SCALE, MIN_COLLIDER_AXIS_SCALE, UNIFORM_COLLIDER_SCALE_TOLERANCE,
+};
 use tethys_core::math::{Mat3, Quat, Vec3, canonicalize_zero_f32};
-use tethys_ecs::{SimComponent, World};
+use tethys_ecs::{EntityId, SimComponent, World};
 use tethys_scene::{
-    ComponentTypeRegistry, LAYER_SCHEMA_VERSION, LayerDocument, LoadedScene, MAX_HIERARCHY_DEPTH,
-    PREFAB_SCHEMA_VERSION, ProjectWorkspace, ResolvedPrefab, SceneError, is_valid_semantic_id,
-    join_json_pointer_index, resolve_all_prefabs, resolve_entity_at_path, validate_relative_path,
+    ComponentTypeRegistry, EntityAssetBindings, LAYER_SCHEMA_VERSION, LayerDocument, LoadedScene,
+    MAX_HIERARCHY_DEPTH, PREFAB_SCHEMA_VERSION, ProjectWorkspace, ResolvedPrefab, SceneError,
+    is_valid_semantic_id, join_json_pointer_index, looks_like_material_path, resolve_all_prefabs,
+    resolve_entity_at_path, validate_relative_path,
 };
 use tethys_script::{
     ComponentCatalog, DiagnosticSeverity, ScriptDiagnostic, ScriptError, ValidatorConfig,
     register_script_events, validate_script,
 };
 use tethys_sim::{
-    DEFAULT_UI_VIEWPORT_HEIGHT, DEFAULT_UI_VIEWPORT_WIDTH, DeterministicMonospaceMetrics,
-    GlobalTransform3D, Parent, PhysicsPlane, Rotation2D, SimClock, TextMetricsProvider, UiTree,
-    WorldProfile, WorldProfileConfig, decompose_quat_2d, register_sim_defaults,
+    ColliderFlags, DEFAULT_UI_VIEWPORT_HEIGHT, DEFAULT_UI_VIEWPORT_WIDTH,
+    DeterministicMonospaceMetrics, GlobalTransform3D, Parent, PhysicsPlane, RigidBodyType,
+    Rotation2D, SimClock, TextMetricsProvider, UiTree, WorldProfile, WorldProfileConfig,
+    decompose_quat_2d, register_sim_defaults,
 };
 
 use crate::bootstrap::{
     ColliderShapeSummary, ExtractedEntityGeometry, FastPrefabIndex, SceneColliderSummary,
-    ValidatedEntitySlot, is_entity_invariants_fast_valid, is_valid_pod_value,
-    is_valid_relative_path_str, resolve_slot_world_pose_3d, validate_and_extract_entity_fast,
-    validate_static_collider_2d, validate_static_collider_3d,
+    ValidatedEntitySlot, build_cooked_asset_collider_3d, effective_collider_asset,
+    is_entity_invariants_fast_valid, is_valid_pod_value, is_valid_relative_path_str,
+    resolve_slot_world_pose_3d, resolve_slot_world_pose_and_scale_3d,
+    validate_and_extract_entity_fast, validate_static_collider_2d, validate_static_collider_3d,
 };
 use crate::error::ArgusError;
 
@@ -147,6 +154,19 @@ pub fn critic_check(
     scripts: &BTreeMap<String, String>,
     options: &CheckOptions,
 ) -> CheckReport {
+    critic_check_with_assets(workspace, scripts, options, None)
+}
+
+/// Executes all pre-flight static, Luau `--!strict`/purity, `< 1 ms` cross-field [`AssetCatalog`]
+/// reference/collider/bone/clip/material/sprite/sound validation (when `assets` is `Some`),
+/// `T = 0` narrowphase non-penetration, and 3D thin-wall / non-manifold wall checks purely in
+/// memory.
+pub fn critic_check_with_assets(
+    workspace: &ProjectWorkspace,
+    scripts: &BTreeMap<String, String>,
+    options: &CheckOptions,
+    assets: Option<&AssetCatalog>,
+) -> CheckReport {
     let mut diagnostics = Vec::new();
 
     let slop_valid =
@@ -250,7 +270,8 @@ pub fn critic_check(
         if (prefab_doc.schema_version != PREFAB_SCHEMA_VERSION
             || !is_valid_semantic_id(&prefab_doc.id)
             || prefab_doc.extends.is_some()
-            || !prefab_doc.removed_components.is_empty())
+            || !prefab_doc.removed_components.is_empty()
+            || !prefab_doc.assets.is_empty())
             && let Err(err) = prefab_doc.validate_invariants()
         {
             diagnostics.push(scene_error_to_diagnostic(err, prefab_path));
@@ -424,6 +445,7 @@ pub fn critic_check(
                 fast_prefab_index.as_ref(),
                 geometry_prereqs_ok.then_some(profile_opt).flatten(),
                 options,
+                assets,
                 &mut scene_diags,
             );
             ent_total = ent_total.saturating_add(entity_count);
@@ -615,7 +637,10 @@ fn can_borrow_resolved_prefabs(workspace: &ProjectWorkspace, reg: &ComponentType
         let Some(resolved) = workspace.resolved_prefabs.get(path) else {
             return false;
         };
-        if resolved.id != doc.id || resolved.components.len() != doc.components.len() {
+        if resolved.id != doc.id
+            || resolved.components.len() != doc.components.len()
+            || resolved.assets != doc.assets
+        {
             return false;
         }
         for (comp_name, fields) in &doc.components {
@@ -649,7 +674,7 @@ fn extract_layer_name_and_file<'a>(scene_dir: &str, layer_entry: &'a str) -> (&'
     )
 }
 
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 struct BorrowedCollider<'a> {
     entity_name: &'a str,
     layer_idx: usize,
@@ -662,11 +687,12 @@ struct BorrowedCollider<'a> {
     is_sensor: bool,
     collision_groups: u32,
     collision_mask: u32,
+    custom_3d: Option<([f32; 3], SharedShape3D)>,
 }
 
 impl BorrowedCollider<'_> {
     #[inline]
-    fn to_summary(self) -> SceneColliderSummary {
+    fn to_summary(&self) -> SceneColliderSummary {
         SceneColliderSummary {
             entity_name: String::new(),
             entity_index: self.entity_index,
@@ -696,6 +722,7 @@ fn validate_and_check_loaded_scene(
     fast_prefab_index: Option<&FastPrefabIndex<'_>>,
     geometry_profile: Option<WorldProfileConfig>,
     options: &CheckOptions,
+    assets: Option<&AssetCatalog>,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) -> usize {
     let scene_file = format!("{scene_dir}/scene.json");
@@ -895,6 +922,7 @@ fn validate_and_check_loaded_scene(
                     parent_slot: None,
                     depth: 0,
                     geom: ExtractedEntityGeometry::default(),
+                    assets: None,
                 });
                 Some(slot_idx)
             };
@@ -903,18 +931,32 @@ fn validate_and_check_loaded_scene(
                 (registry, resolved_prefabs, fast_prefab_index)
             {
                 match validate_and_extract_entity_fast(entity_spec, reg, prefab_idx) {
-                    Ok(geom) => {
+                    Ok((geom, resolved_assets)) => {
                         if let Some(slot_idx) = assigned_slot {
                             slots[slot_idx].geom = geom;
+                            slots[slot_idx].assets = resolved_assets;
                         }
                     }
                     Err(()) => {
                         let ent_ptr = join_json_pointer_index("/entities", ent_idx);
-                        if let Err(err) =
-                            resolve_entity_at_path(entity_spec, layer_name, &ent_ptr, prefabs, reg)
-                        {
-                            valid = false;
-                            diagnostics.push(scene_error_to_diagnostic(err, layer_file));
+                        match resolve_entity_at_path(
+                            entity_spec,
+                            layer_name,
+                            &ent_ptr,
+                            prefabs,
+                            reg,
+                        ) {
+                            Ok(resolved) => {
+                                if let Some(slot_idx) = assigned_slot
+                                    && !resolved.assets.is_empty()
+                                {
+                                    slots[slot_idx].assets = Some(Cow::Owned(resolved.assets));
+                                }
+                            }
+                            Err(err) => {
+                                valid = false;
+                                diagnostics.push(scene_error_to_diagnostic(err, layer_file));
+                            }
                         }
                     }
                 }
@@ -1050,6 +1092,19 @@ fn validate_and_check_loaded_scene(
         }
     }
 
+    let hierarchy_acyclic = !has_any_parent || valid;
+    let slot_asset_errors = if let Some(catalog) = assets {
+        validate_slots_asset_bindings(
+            &slots,
+            has_any_parent && hierarchy_acyclic,
+            catalog,
+            &ordered_layers,
+            diagnostics,
+        )
+    } else {
+        Vec::new()
+    };
+
     if valid && let Some(profile) = geometry_profile {
         if let Err(err) = check_slots_geometry_zero_alloc(
             workspace,
@@ -1057,6 +1112,8 @@ fn validate_and_check_loaded_scene(
             has_any_parent,
             profile,
             options,
+            assets,
+            &slot_asset_errors,
             &ordered_layers,
             diagnostics,
         ) {
@@ -1075,12 +1132,841 @@ fn validate_and_check_loaded_scene(
     entity_count
 }
 
+fn propagate_slot_globals(
+    slots: &[ValidatedEntitySlot<'_>],
+    sorted_order: &[usize],
+    has_any_parent: bool,
+) -> Vec<Option<GlobalTransform3D>> {
+    if !has_any_parent {
+        return Vec::new();
+    }
+    let mut globals = vec![None; slots.len()];
+    for rank in 0..slots.len() {
+        let slot_idx = sorted_order.get(rank).copied().unwrap_or(rank);
+        let slot = &slots[slot_idx];
+        if let Some(local_tf) = slot.geom.local_transform {
+            let local_mat = local_tf.to_mat4();
+            let world_mat = match slot.parent_slot {
+                Some(p_idx) if slots[p_idx].geom.local_transform.is_some() => {
+                    let p_gt = globals[p_idx].unwrap_or(GlobalTransform3D::IDENTITY);
+                    p_gt.to_mat4() * local_mat
+                }
+                _ => local_mat,
+            };
+            globals[slot_idx] = Some(GlobalTransform3D::from_mat4(world_mat));
+        } else {
+            globals[slot_idx] = slot.geom.explicit_global;
+        }
+    }
+    globals
+}
+
+#[inline]
+fn is_slot_static_for_mesh_warnings(
+    slot: &ValidatedEntitySlot<'_>,
+    bindings: &EntityAssetBindings,
+) -> bool {
+    if let Some(col) = slot.geom.collider
+        && col.is_static()
+    {
+        return true;
+    }
+    if bindings
+        .collider_flags
+        .is_some_and(|f| (f & ColliderFlags::STATIC) != 0)
+    {
+        return true;
+    }
+    !slot
+        .geom
+        .rigid_body_type
+        .is_some_and(|bt| bt != RigidBodyType::Fixed as u8)
+}
+
+#[inline]
+fn entry_has_cooked_collider(catalog: &AssetCatalog, entry: &CatalogEntry) -> bool {
+    if let Some(ref col) = entry.manifest.collider {
+        if col.mode == ColliderMode::None || col.shape.as_deref() == Some("none") {
+            return false;
+        }
+        if entry.manifest.cooked_artifacts.contains_key("collider") {
+            return true;
+        }
+        return catalog
+            .get_or_hydrate_collider(&entry.manifest.asset_id, Vec3::ONE)
+            .is_ok();
+    }
+    if !entry.manifest.cooked_artifacts.contains_key("collider") {
+        return catalog
+            .get_or_hydrate_collider(&entry.manifest.asset_id, Vec3::ONE)
+            .is_ok();
+    }
+    false
+}
+
+#[inline]
+fn is_valid_material_asset(catalog: &AssetCatalog, candidate: &str) -> bool {
+    catalog
+        .get_entry(candidate)
+        .is_some_and(|e| matches!(e.manifest.kind, AssetKind::Texture | AssetKind::SpriteAtlas))
+}
+
+fn bounded_edit_distance(a: &str, b: &str) -> usize {
+    let a_bytes = a.as_bytes();
+    let b_bytes = b.as_bytes();
+    if a_bytes.len() > 128 || b_bytes.len() > 128 {
+        return a_bytes.len().abs_diff(b_bytes.len()) + 32;
+    }
+    let mut prev: Vec<usize> = (0..=b_bytes.len()).collect();
+    let mut curr = vec![0usize; b_bytes.len() + 1];
+    for (i, &ca) in a_bytes.iter().enumerate() {
+        curr[0] = i + 1;
+        let ca_low = ca.to_ascii_lowercase();
+        for (j, &cb) in b_bytes.iter().enumerate() {
+            let cost = usize::from(ca_low != cb.to_ascii_lowercase());
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        core::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_bytes.len()]
+}
+
+fn closest_asset_hint(
+    catalog: &AssetCatalog,
+    target: &str,
+    allowed_kinds: &[AssetKind],
+) -> Option<String> {
+    let mut candidates: Vec<&str> = Vec::new();
+    let mut best: Option<(&str, usize)> = None;
+    for (asset_id, entry) in catalog.entries() {
+        if !allowed_kinds.is_empty() && !allowed_kinds.contains(&entry.manifest.kind) {
+            continue;
+        }
+        let id_str = asset_id.as_str();
+        candidates.push(id_str);
+        let dist = bounded_edit_distance(target, id_str);
+        if best.is_none_or(|(_, best_d)| dist < best_d) {
+            best = Some((id_str, dist));
+        }
+    }
+    if candidates.is_empty() {
+        let kinds_label: Vec<&str> = allowed_kinds.iter().map(|k| k.as_str()).collect();
+        if kinds_label.is_empty() {
+            return Some("AssetCatalog is empty; run asset.ingest first".to_owned());
+        }
+        return Some(format!(
+            "no ingested assets of kind [{}] in AssetCatalog; run asset.ingest first",
+            kinds_label.join(", ")
+        ));
+    }
+    let preview: Vec<&str> = candidates.iter().copied().take(8).collect();
+    let suffix = if candidates.len() > 8 { ", ..." } else { "" };
+    if let Some((closest, _)) = best {
+        Some(format!(
+            "did you mean '{closest}'? available: [{}{suffix}]",
+            preview.join(", ")
+        ))
+    } else {
+        Some(format!("available: [{}{suffix}]", preview.join(", ")))
+    }
+}
+
+fn validate_collider_world_scale(
+    entity_id: &str,
+    asset_id: &str,
+    collider_manifest: Option<&ColliderManifest>,
+    catalog: &AssetCatalog,
+    world_scale: Vec3,
+    layer_file: &str,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) -> bool {
+    if !world_scale.x.is_finite() || !world_scale.y.is_finite() || !world_scale.z.is_finite() {
+        diagnostics.push(CheckDiagnostic {
+            code: "ERR_INVALID_COLLIDER_SCALE".to_owned(),
+            severity: CheckSeverity::Error,
+            file: layer_file.to_owned(),
+            entity: Some(entity_id.to_owned()),
+            line: None,
+            message: format!(
+                "entity '{entity_id}' binds cooked collider '{asset_id}' with non-finite world scale [{}, {}, {}]",
+                world_scale.x, world_scale.y, world_scale.z
+            ),
+            hint: Some("ensure Transform3D.scale and ancestor scales are finite non-zero numbers".to_owned()),
+        });
+        return false;
+    }
+
+    let ax = world_scale.x.abs();
+    let ay = world_scale.y.abs();
+    let az = world_scale.z.abs();
+    if ax < MIN_COLLIDER_AXIS_SCALE
+        || ay < MIN_COLLIDER_AXIS_SCALE
+        || az < MIN_COLLIDER_AXIS_SCALE
+        || ax > MAX_CATALOG_AXIS_SCALE
+        || ay > MAX_CATALOG_AXIS_SCALE
+        || az > MAX_CATALOG_AXIS_SCALE
+    {
+        diagnostics.push(CheckDiagnostic {
+            code: "ERR_INVALID_COLLIDER_SCALE".to_owned(),
+            severity: CheckSeverity::Error,
+            file: layer_file.to_owned(),
+            entity: Some(entity_id.to_owned()),
+            line: None,
+            message: format!(
+                "entity '{entity_id}' binds cooked collider '{asset_id}' with degenerate or out-of-bounds world scale [{}, {}, {}]",
+                world_scale.x, world_scale.y, world_scale.z
+            ),
+            hint: Some(format!(
+                "each |world_scale| axis must lie within [{MIN_COLLIDER_AXIS_SCALE}, {MAX_CATALOG_AXIS_SCALE}]"
+            )),
+        });
+        return false;
+    }
+
+    let is_non_uniform = (ax - ay).abs() > UNIFORM_COLLIDER_SCALE_TOLERANCE
+        || (ax - az).abs() > UNIFORM_COLLIDER_SCALE_TOLERANCE
+        || (ay - az).abs() > UNIFORM_COLLIDER_SCALE_TOLERANCE;
+
+    if is_non_uniform {
+        let shape_requires_uniform = match collider_manifest {
+            Some(col) => {
+                col.mode == ColliderMode::PrimitiveFit
+                    && matches!(
+                        col.shape.as_deref(),
+                        Some("sphere" | "capsule" | "capsule_y")
+                    )
+            }
+            None => catalog
+                .get_or_hydrate_collider(asset_id, world_scale)
+                .is_err(),
+        };
+        if shape_requires_uniform {
+            let shape_label = collider_manifest
+                .and_then(|c| c.shape.as_deref())
+                .unwrap_or("sphere/capsule");
+            diagnostics.push(CheckDiagnostic {
+                code: "ERR_INVALID_COLLIDER_SCALE".to_owned(),
+                severity: CheckSeverity::Error,
+                file: layer_file.to_owned(),
+                entity: Some(entity_id.to_owned()),
+                line: None,
+                message: format!(
+                    "entity '{entity_id}' binds primitive_fit '{shape_label}' collider '{asset_id}' with non-uniform world scale [{}, {}, {}] (tolerance {UNIFORM_COLLIDER_SCALE_TOLERANCE})",
+                    world_scale.x, world_scale.y, world_scale.z
+                ),
+                hint: Some(
+                    "use uniform world scale on sphere/capsule colliders, or re-ingest with 'convex_hull' / 'trimesh_static'"
+                        .to_owned(),
+                ),
+            });
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Validates every entity's resolved [`EntityAssetBindings`] in `< 1 ms` purely from in-memory
+/// [`AssetCatalog`] `BTreeMap`/`BTreeSet` indexes with zero disk I/O.
+///
+/// Returns a per-slot boolean mask (`true` when the slot emitted one or more blocking asset/scale
+/// errors) so downstream narrowphase hydration skips slots with broken asset bindings.
+fn validate_slots_asset_bindings(
+    slots: &[ValidatedEntitySlot<'_>],
+    can_propagate_parents: bool,
+    catalog: &AssetCatalog,
+    ordered_layers: &[(&str, String, &LayerDocument)],
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) -> Vec<bool> {
+    let any_has_assets = slots.iter().any(|s| s.assets.is_some());
+    if !any_has_assets {
+        return Vec::new();
+    }
+
+    let sorted_order: Vec<usize> = if can_propagate_parents {
+        let mut order: Vec<usize> = (0..slots.len()).collect();
+        order.sort_unstable_by(|&a, &b| {
+            (slots[a].depth, slots[a].layer_idx, slots[a].id).cmp(&(
+                slots[b].depth,
+                slots[b].layer_idx,
+                slots[b].id,
+            ))
+        });
+        order
+    } else {
+        Vec::new()
+    };
+    let globals = propagate_slot_globals(slots, &sorted_order, can_propagate_parents);
+
+    let mut slot_had_error = vec![false; slots.len()];
+
+    for (slot_idx, slot) in slots.iter().enumerate() {
+        let Some(bindings) = slot.assets.as_deref() else {
+            continue;
+        };
+        let layer_file = ordered_layers[slot.layer_idx].1.as_str();
+        let before_err_count = diagnostics
+            .iter()
+            .filter(|d| d.severity == CheckSeverity::Error)
+            .count();
+
+        let is_static_entity = is_slot_static_for_mesh_warnings(slot, bindings);
+
+        // 1. `mesh` existence, kind (`MeshStatic` | `MeshRigged`), and `OPEN_NON_MANIFOLD_WALL`.
+        let mut valid_mesh_entry: Option<&CatalogEntry> = None;
+        if let Some(ref mesh_id) = bindings.mesh {
+            match catalog.get_entry(mesh_id) {
+                None => {
+                    diagnostics.push(CheckDiagnostic {
+                        code: "ERR_ASSET_NOT_FOUND".to_owned(),
+                        severity: CheckSeverity::Error,
+                        file: layer_file.to_owned(),
+                        entity: Some(slot.id.to_owned()),
+                        line: None,
+                        message: format!(
+                            "mesh asset '{mesh_id}' bound on entity '{}' was not found in AssetCatalog",
+                            slot.id
+                        ),
+                        hint: closest_asset_hint(
+                            catalog,
+                            mesh_id,
+                            &[AssetKind::MeshStatic, AssetKind::MeshRigged],
+                        ),
+                    });
+                }
+                Some(entry) => {
+                    if !matches!(
+                        entry.manifest.kind,
+                        AssetKind::MeshStatic | AssetKind::MeshRigged
+                    ) {
+                        diagnostics.push(CheckDiagnostic {
+                            code: "ERR_ASSET_KIND_MISMATCH".to_owned(),
+                            severity: CheckSeverity::Error,
+                            file: layer_file.to_owned(),
+                            entity: Some(slot.id.to_owned()),
+                            line: None,
+                            message: format!(
+                                "asset '{mesh_id}' bound as 'mesh' on entity '{}' has kind '{}', expected 'mesh_static' or 'mesh_rigged'",
+                                slot.id,
+                                entry.manifest.kind.as_str()
+                            ),
+                            hint: closest_asset_hint(
+                                catalog,
+                                mesh_id,
+                                &[AssetKind::MeshStatic, AssetKind::MeshRigged],
+                            ),
+                        });
+                    } else {
+                        valid_mesh_entry = Some(entry);
+                        if is_static_entity {
+                            for warning in &entry.manifest.warnings {
+                                if warning.code == AssetWarningCode::OpenNonManifoldWall {
+                                    diagnostics.push(CheckDiagnostic {
+                                        code: AssetWarningCode::OpenNonManifoldWall
+                                            .as_str()
+                                            .to_owned(),
+                                        severity: CheckSeverity::Warning,
+                                        file: layer_file.to_owned(),
+                                        entity: Some(slot.id.to_owned()),
+                                        line: None,
+                                        message: warning.message.clone(),
+                                        hint: Some(
+                                            "solidify open/single-sided wall geometry in source asset to prevent GI/SDF light leaks"
+                                                .to_owned(),
+                                        ),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Collider precedence (`collider_mesh` overrides `mesh`), `ERR_COLLIDER_NOT_FOUND`,
+        //    and scale compatibility (`ERR_INVALID_COLLIDER_SCALE`).
+        let resolve_world_scale = || -> Vec3 {
+            if can_propagate_parents {
+                resolve_slot_world_pose_and_scale_3d(slot_idx, slots, &globals).2
+            } else {
+                slot.geom
+                    .local_transform
+                    .map_or(Vec3::ONE, |tf| tf.scale_vec())
+            }
+        };
+
+        if let Some(ref cid) = bindings.collider_mesh {
+            match catalog.get_entry(cid) {
+                None => {
+                    diagnostics.push(CheckDiagnostic {
+                        code: "ERR_ASSET_NOT_FOUND".to_owned(),
+                        severity: CheckSeverity::Error,
+                        file: layer_file.to_owned(),
+                        entity: Some(slot.id.to_owned()),
+                        line: None,
+                        message: format!(
+                            "collider_mesh asset '{cid}' bound on entity '{}' was not found in AssetCatalog",
+                            slot.id
+                        ),
+                        hint: closest_asset_hint(
+                            catalog,
+                            cid,
+                            &[AssetKind::MeshStatic, AssetKind::MeshRigged],
+                        ),
+                    });
+                }
+                Some(col_entry) => {
+                    if !entry_has_cooked_collider(catalog, col_entry) {
+                        diagnostics.push(CheckDiagnostic {
+                            code: "ERR_COLLIDER_NOT_FOUND".to_owned(),
+                            severity: CheckSeverity::Error,
+                            file: layer_file.to_owned(),
+                            entity: Some(slot.id.to_owned()),
+                            line: None,
+                            message: format!(
+                                "asset '{cid}' bound as 'collider_mesh' on entity '{}' has no cooked collider (collider: none)",
+                                slot.id
+                            ),
+                            hint: Some(format!(
+                                "re-ingest '{cid}' with collider_mode 'trimesh_static', 'convex_hull', 'compound_vhacd', or 'primitive_fit'"
+                            )),
+                        });
+                    } else {
+                        let world_scale = resolve_world_scale();
+                        let _ = validate_collider_world_scale(
+                            slot.id,
+                            cid,
+                            col_entry.manifest.collider.as_ref(),
+                            catalog,
+                            world_scale,
+                            layer_file,
+                            diagnostics,
+                        );
+                    }
+                    if is_static_entity && bindings.mesh.as_deref() != Some(cid.as_str()) {
+                        for warning in &col_entry.manifest.warnings {
+                            if warning.code == AssetWarningCode::OpenNonManifoldWall {
+                                diagnostics.push(CheckDiagnostic {
+                                    code: AssetWarningCode::OpenNonManifoldWall
+                                        .as_str()
+                                        .to_owned(),
+                                    severity: CheckSeverity::Warning,
+                                    file: layer_file.to_owned(),
+                                    entity: Some(slot.id.to_owned()),
+                                    line: None,
+                                    message: warning.message.clone(),
+                                    hint: Some(
+                                        "solidify open/single-sided wall geometry in source asset to prevent GI/SDF light leaks"
+                                            .to_owned(),
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        } else if bindings.uses_mesh_collider() {
+            match bindings.mesh.as_deref() {
+                None => {
+                    diagnostics.push(CheckDiagnostic {
+                        code: "ERR_COLLIDER_NOT_FOUND".to_owned(),
+                        severity: CheckSeverity::Error,
+                        file: layer_file.to_owned(),
+                        entity: Some(slot.id.to_owned()),
+                        line: None,
+                        message: format!(
+                            "entity '{}' enables 'use_mesh_collider: true' without a bound 'mesh' or 'collider_mesh'",
+                            slot.id
+                        ),
+                        hint: Some(
+                            "bind 'assets.mesh' or 'assets.collider_mesh', or set 'use_mesh_collider' to false"
+                                .to_owned(),
+                        ),
+                    });
+                }
+                Some(mid) => {
+                    if let Some(mesh_entry) = valid_mesh_entry.or_else(|| catalog.get_entry(mid)) {
+                        if !entry_has_cooked_collider(catalog, mesh_entry) {
+                            diagnostics.push(CheckDiagnostic {
+                                code: "ERR_COLLIDER_NOT_FOUND".to_owned(),
+                                severity: CheckSeverity::Error,
+                                file: layer_file.to_owned(),
+                                entity: Some(slot.id.to_owned()),
+                                line: None,
+                                message: format!(
+                                    "mesh '{mid}' bound with 'use_mesh_collider: true' on entity '{}' has no cooked collider (collider: none)",
+                                    slot.id
+                                ),
+                                hint: Some(format!(
+                                    "re-ingest '{mid}' with a non-'none' collider_mode or set 'use_mesh_collider' to false"
+                                )),
+                            });
+                        } else {
+                            let world_scale = resolve_world_scale();
+                            let _ = validate_collider_world_scale(
+                                slot.id,
+                                mid,
+                                mesh_entry.manifest.collider.as_ref(),
+                                catalog,
+                                world_scale,
+                                layer_file,
+                                diagnostics,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. `bone_socket` validation strictly against the entity's own bound `assets.mesh`
+        //    manifest's `skeleton` (allows `:` and `|` rig names like `mixamorig:RightHand`).
+        if let Some(ref bone) = bindings.bone_socket {
+            if let Some(entry) = valid_mesh_entry {
+                let mesh_id = entry.manifest.asset_id.as_str();
+                if entry.manifest.skeleton.is_some() {
+                    if !catalog.has_bone_or_socket(mesh_id, bone) {
+                        diagnostics.push(CheckDiagnostic {
+                            code: "ERR_BONE_NOT_FOUND".to_owned(),
+                            severity: CheckSeverity::Error,
+                            file: layer_file.to_owned(),
+                            entity: Some(slot.id.to_owned()),
+                            line: None,
+                            message: format!(
+                                "bone or socket '{bone}' bound on entity '{}' does not exist on skeleton of mesh '{mesh_id}'",
+                                slot.id
+                            ),
+                            hint: catalog.valid_bones_hint(mesh_id),
+                        });
+                    }
+                } else {
+                    diagnostics.push(CheckDiagnostic {
+                        code: "ERR_BONE_NOT_FOUND".to_owned(),
+                        severity: CheckSeverity::Error,
+                        file: layer_file.to_owned(),
+                        entity: Some(slot.id.to_owned()),
+                        line: None,
+                        message: format!(
+                            "cannot bind bone_socket '{bone}' on entity '{}': mesh '{mesh_id}' has no skeleton",
+                            slot.id
+                        ),
+                        hint: Some(
+                            "bind a rigged mesh ('mesh_rigged') with a skeleton or remove 'bone_socket'"
+                                .to_owned(),
+                        ),
+                    });
+                }
+            } else if bindings.mesh.is_none() {
+                diagnostics.push(CheckDiagnostic {
+                    code: "ERR_BONE_NOT_FOUND".to_owned(),
+                    severity: CheckSeverity::Error,
+                    file: layer_file.to_owned(),
+                    entity: Some(slot.id.to_owned()),
+                    line: None,
+                    message: format!(
+                        "cannot bind bone_socket '{bone}' on entity '{}': no rigged mesh with a skeleton is bound",
+                        slot.id
+                    ),
+                    hint: Some(
+                        "bind 'assets.mesh' to a 'mesh_rigged' asset or remove 'bone_socket'"
+                            .to_owned(),
+                    ),
+                });
+            }
+        }
+
+        // 4. `anim_clip` validation against bound `mesh.animations` or `flipbook`/`sprite` tags.
+        if let Some(ref clip) = bindings.anim_clip {
+            if let Some(ref mesh_id) = bindings.mesh {
+                if valid_mesh_entry.is_some() && !catalog.has_anim_clip(mesh_id, clip) {
+                    diagnostics.push(CheckDiagnostic {
+                        code: "ERR_ANIM_CLIP_NOT_FOUND".to_owned(),
+                        severity: CheckSeverity::Error,
+                        file: layer_file.to_owned(),
+                        entity: Some(slot.id.to_owned()),
+                        line: None,
+                        message: format!(
+                            "animation clip '{clip}' bound on entity '{}' does not exist on mesh '{mesh_id}'",
+                            slot.id
+                        ),
+                        hint: catalog.valid_anims_hint(mesh_id),
+                    });
+                }
+            } else if let Some(sprite_id) =
+                bindings.flipbook.as_deref().or(bindings.sprite.as_deref())
+            {
+                if let Some(sp_entry) = catalog.get_entry(sprite_id)
+                    && sp_entry.manifest.kind == AssetKind::SpriteAtlas
+                    && !catalog.has_flipbook_tag(sprite_id, clip)
+                {
+                    diagnostics.push(CheckDiagnostic {
+                        code: "ERR_ANIM_CLIP_NOT_FOUND".to_owned(),
+                        severity: CheckSeverity::Error,
+                        file: layer_file.to_owned(),
+                        entity: Some(slot.id.to_owned()),
+                        line: None,
+                        message: format!(
+                            "flipbook animation tag '{clip}' bound on entity '{}' does not exist on sprite '{sprite_id}'",
+                            slot.id
+                        ),
+                        hint: catalog.valid_flipbook_tags_hint(sprite_id),
+                    });
+                } else if let Some(sp_entry) = catalog.get_entry(sprite_id)
+                    && sp_entry.manifest.kind != AssetKind::SpriteAtlas
+                {
+                    diagnostics.push(CheckDiagnostic {
+                        code: "ERR_ANIM_CLIP_NOT_FOUND".to_owned(),
+                        severity: CheckSeverity::Error,
+                        file: layer_file.to_owned(),
+                        entity: Some(slot.id.to_owned()),
+                        line: None,
+                        message: format!(
+                            "cannot play anim_clip '{clip}' on entity '{}': asset '{sprite_id}' has kind '{}' with no flipbook tags",
+                            slot.id,
+                            sp_entry.manifest.kind.as_str()
+                        ),
+                        hint: Some(
+                            "bind an Aseprite 'sprite_atlas' asset to 'flipbook' or a rigged 3D 'mesh'"
+                                .to_owned(),
+                        ),
+                    });
+                }
+            } else {
+                diagnostics.push(CheckDiagnostic {
+                    code: "ERR_ANIM_CLIP_NOT_FOUND".to_owned(),
+                    severity: CheckSeverity::Error,
+                    file: layer_file.to_owned(),
+                    entity: Some(slot.id.to_owned()),
+                    line: None,
+                    message: format!(
+                        "entity '{}' binds anim_clip '{clip}' without a bound 'mesh' or 'flipbook'/'sprite'",
+                        slot.id
+                    ),
+                    hint: Some(
+                        "bind 'assets.mesh' or 'assets.flipbook' alongside 'assets.anim_clip'"
+                            .to_owned(),
+                    ),
+                });
+            }
+        }
+
+        // 5. `materials` (`BTreeMap<String, String>`) validation.
+        for (slot_name, mat_val) in &bindings.materials {
+            if let Some(ref mesh_id) = bindings.mesh {
+                if valid_mesh_entry.is_some() {
+                    if slot_name == "*" {
+                        if !catalog.has_material(mesh_id, mat_val)
+                            && !is_valid_material_asset(catalog, mat_val)
+                        {
+                            diagnostics.push(CheckDiagnostic {
+                                code: "ERR_MATERIAL_NOT_FOUND".to_owned(),
+                                severity: CheckSeverity::Error,
+                                file: layer_file.to_owned(),
+                                entity: Some(slot.id.to_owned()),
+                                line: None,
+                                message: format!(
+                                    "material '{mat_val}' bound on entity '{}' matches neither a material slot on '{mesh_id}' nor a texture asset in AssetCatalog",
+                                    slot.id
+                                ),
+                                hint: catalog.valid_materials_hint(mesh_id),
+                            });
+                        }
+                    } else if looks_like_material_path(mat_val)
+                        && !is_valid_material_asset(catalog, mat_val)
+                    {
+                        diagnostics.push(CheckDiagnostic {
+                            code: "ERR_MATERIAL_NOT_FOUND".to_owned(),
+                            severity: CheckSeverity::Error,
+                            file: layer_file.to_owned(),
+                            entity: Some(slot.id.to_owned()),
+                            line: None,
+                            message: format!(
+                                "material asset '{mat_val}' bound to slot '{slot_name}' on entity '{}' was not found as a texture/sprite in AssetCatalog",
+                                slot.id
+                            ),
+                            hint: closest_asset_hint(
+                                catalog,
+                                mat_val,
+                                &[AssetKind::Texture, AssetKind::SpriteAtlas],
+                            ),
+                        });
+                    } else if !catalog.has_material(mesh_id, slot_name)
+                        && !is_valid_material_asset(catalog, mat_val)
+                    {
+                        diagnostics.push(CheckDiagnostic {
+                            code: "ERR_MATERIAL_NOT_FOUND".to_owned(),
+                            severity: CheckSeverity::Error,
+                            file: layer_file.to_owned(),
+                            entity: Some(slot.id.to_owned()),
+                            line: None,
+                            message: format!(
+                                "material slot '{slot_name}' bound on entity '{}' does not exist on mesh '{mesh_id}'",
+                                slot.id
+                            ),
+                            hint: catalog.valid_materials_hint(mesh_id),
+                        });
+                    }
+                }
+            } else if !is_valid_material_asset(catalog, mat_val) {
+                diagnostics.push(CheckDiagnostic {
+                    code: "ERR_MATERIAL_NOT_FOUND".to_owned(),
+                    severity: CheckSeverity::Error,
+                    file: layer_file.to_owned(),
+                    entity: Some(slot.id.to_owned()),
+                    line: None,
+                    message: format!(
+                        "material '{mat_val}' bound on entity '{}' (without a mesh) was not found as a texture/sprite asset in AssetCatalog",
+                        slot.id
+                    ),
+                    hint: closest_asset_hint(
+                        catalog,
+                        mat_val,
+                        &[AssetKind::Texture, AssetKind::SpriteAtlas],
+                    ),
+                });
+            }
+        }
+
+        // 6. `sprite` and `flipbook` validation.
+        if let Some(ref sprite_id) = bindings.sprite {
+            match catalog.get_entry(sprite_id) {
+                None => {
+                    diagnostics.push(CheckDiagnostic {
+                        code: "ERR_SPRITE_NOT_FOUND".to_owned(),
+                        severity: CheckSeverity::Error,
+                        file: layer_file.to_owned(),
+                        entity: Some(slot.id.to_owned()),
+                        line: None,
+                        message: format!(
+                            "sprite asset '{sprite_id}' bound on entity '{}' was not found in AssetCatalog",
+                            slot.id
+                        ),
+                        hint: closest_asset_hint(
+                            catalog,
+                            sprite_id,
+                            &[AssetKind::SpriteAtlas, AssetKind::Texture],
+                        ),
+                    });
+                }
+                Some(entry)
+                    if !matches!(
+                        entry.manifest.kind,
+                        AssetKind::SpriteAtlas | AssetKind::Texture
+                    ) =>
+                {
+                    diagnostics.push(CheckDiagnostic {
+                        code: "ERR_ASSET_KIND_MISMATCH".to_owned(),
+                        severity: CheckSeverity::Error,
+                        file: layer_file.to_owned(),
+                        entity: Some(slot.id.to_owned()),
+                        line: None,
+                        message: format!(
+                            "asset '{sprite_id}' bound as 'sprite' on entity '{}' has kind '{}', expected 'sprite_atlas' or 'texture'",
+                            slot.id,
+                            entry.manifest.kind.as_str()
+                        ),
+                        hint: closest_asset_hint(
+                            catalog,
+                            sprite_id,
+                            &[AssetKind::SpriteAtlas, AssetKind::Texture],
+                        ),
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+
+        if let Some(ref fb_id) = bindings.flipbook {
+            match catalog.get_entry(fb_id) {
+                None => {
+                    diagnostics.push(CheckDiagnostic {
+                        code: "ERR_SPRITE_NOT_FOUND".to_owned(),
+                        severity: CheckSeverity::Error,
+                        file: layer_file.to_owned(),
+                        entity: Some(slot.id.to_owned()),
+                        line: None,
+                        message: format!(
+                            "flipbook asset '{fb_id}' bound on entity '{}' was not found in AssetCatalog",
+                            slot.id
+                        ),
+                        hint: closest_asset_hint(catalog, fb_id, &[AssetKind::SpriteAtlas]),
+                    });
+                }
+                Some(entry) if entry.manifest.kind != AssetKind::SpriteAtlas => {
+                    diagnostics.push(CheckDiagnostic {
+                        code: "ERR_ASSET_KIND_MISMATCH".to_owned(),
+                        severity: CheckSeverity::Error,
+                        file: layer_file.to_owned(),
+                        entity: Some(slot.id.to_owned()),
+                        line: None,
+                        message: format!(
+                            "asset '{fb_id}' bound as 'flipbook' on entity '{}' has kind '{}', expected 'sprite_atlas'",
+                            slot.id,
+                            entry.manifest.kind.as_str()
+                        ),
+                        hint: closest_asset_hint(catalog, fb_id, &[AssetKind::SpriteAtlas]),
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+
+        // 7. `sound` validation (`AssetKind::Audio`).
+        if let Some(ref sound_id) = bindings.sound {
+            match catalog.get_entry(sound_id) {
+                None => {
+                    diagnostics.push(CheckDiagnostic {
+                        code: "ERR_SOUND_NOT_FOUND".to_owned(),
+                        severity: CheckSeverity::Error,
+                        file: layer_file.to_owned(),
+                        entity: Some(slot.id.to_owned()),
+                        line: None,
+                        message: format!(
+                            "sound asset '{sound_id}' bound on entity '{}' was not found in AssetCatalog",
+                            slot.id
+                        ),
+                        hint: closest_asset_hint(catalog, sound_id, &[AssetKind::Audio]),
+                    });
+                }
+                Some(entry) if entry.manifest.kind != AssetKind::Audio => {
+                    diagnostics.push(CheckDiagnostic {
+                        code: "ERR_ASSET_KIND_MISMATCH".to_owned(),
+                        severity: CheckSeverity::Error,
+                        file: layer_file.to_owned(),
+                        entity: Some(slot.id.to_owned()),
+                        line: None,
+                        message: format!(
+                            "asset '{sound_id}' bound as 'sound' on entity '{}' has kind '{}', expected 'audio'",
+                            slot.id,
+                            entry.manifest.kind.as_str()
+                        ),
+                        hint: closest_asset_hint(catalog, sound_id, &[AssetKind::Audio]),
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+
+        let after_err_count = diagnostics
+            .iter()
+            .filter(|d| d.severity == CheckSeverity::Error)
+            .count();
+        if after_err_count > before_err_count {
+            slot_had_error[slot_idx] = true;
+        }
+    }
+
+    slot_had_error
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_slots_geometry_zero_alloc(
     workspace: &ProjectWorkspace,
     slots: &[ValidatedEntitySlot<'_>],
     has_any_parent: bool,
     profile: WorldProfileConfig,
     options: &CheckOptions,
+    assets: Option<&AssetCatalog>,
+    slot_asset_errors: &[bool],
     ordered_layers: &[(&str, String, &LayerDocument)],
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) -> Result<(), ArgusError> {
@@ -1107,30 +1993,7 @@ fn check_slots_geometry_zero_alloc(
         order
     };
 
-    let mut globals: Vec<Option<GlobalTransform3D>> = if has_any_parent {
-        vec![None; slots.len()]
-    } else {
-        Vec::new()
-    };
-    if has_any_parent {
-        for rank in 0..slots.len() {
-            let slot_idx = sorted_order.get(rank).copied().unwrap_or(rank);
-            let slot = &slots[slot_idx];
-            if let Some(local_tf) = slot.geom.local_transform {
-                let local_mat = local_tf.to_mat4();
-                let world_mat = match slot.parent_slot {
-                    Some(p_idx) if slots[p_idx].geom.local_transform.is_some() => {
-                        let p_gt = globals[p_idx].unwrap_or(GlobalTransform3D::IDENTITY);
-                        p_gt.to_mat4() * local_mat
-                    }
-                    _ => local_mat,
-                };
-                globals[slot_idx] = Some(GlobalTransform3D::from_mat4(world_mat));
-            } else {
-                globals[slot_idx] = slot.geom.explicit_global;
-            }
-        }
-    }
+    let globals = propagate_slot_globals(slots, &sorted_order, has_any_parent);
 
     let mut statics: Vec<BorrowedCollider<'_>> = Vec::new();
     let mut spawnables: Vec<BorrowedCollider<'_>> = Vec::new();
@@ -1170,6 +2033,7 @@ fn check_slots_geometry_zero_alloc(
                     is_sensor: collider.is_sensor(),
                     collision_groups: collider.collision_groups,
                     collision_mask: collider.collision_mask,
+                    custom_3d: None,
                 };
                 if collider.is_static() {
                     validate_static_collider_2d(
@@ -1203,6 +2067,63 @@ fn check_slots_geometry_zero_alloc(
             for rank in 0..slots.len() {
                 let slot_idx = sorted_order.get(rank).copied().unwrap_or(rank);
                 let slot = &slots[slot_idx];
+
+                let had_asset_err = slot_asset_errors.get(slot_idx).copied().unwrap_or(false);
+                if !had_asset_err
+                    && let (Some(catalog), Some(bindings)) = (assets, slot.assets.as_deref())
+                    && let Some(target_asset) = effective_collider_asset(bindings)
+                {
+                    let entity_id = EntityId {
+                        index: u32::try_from(rank).unwrap_or(u32::MAX),
+                        generation: 1,
+                    };
+                    let (entity_pos3, entity_rot3, entity_scale3) =
+                        resolve_slot_world_pose_and_scale_3d(slot_idx, slots, &globals);
+                    if let Ok((summary, shared_shape, _)) = build_cooked_asset_collider_3d(
+                        slot.id,
+                        entity_id,
+                        entity_pos3,
+                        entity_rot3,
+                        entity_scale3,
+                        slot.geom.rigid_body_type,
+                        slot.geom.collider.as_ref(),
+                        bindings,
+                        target_asset,
+                        catalog,
+                        false,
+                    ) {
+                        if !summary.is_sensor {
+                            let bc = BorrowedCollider {
+                                entity_name: slot.id,
+                                layer_idx: slot.layer_idx,
+                                entity_index: summary.entity_index,
+                                shape: summary.shape,
+                                half_extents: summary.half_extents,
+                                local_offset: summary.local_offset,
+                                world_position: summary.world_position,
+                                world_rotation: summary.world_rotation,
+                                is_sensor: summary.is_sensor,
+                                collision_groups: summary.collision_groups,
+                                collision_mask: summary.collision_mask,
+                                custom_3d: Some((
+                                    [
+                                        canonicalize_zero_f32(entity_pos3[0]),
+                                        canonicalize_zero_f32(entity_pos3[1]),
+                                        canonicalize_zero_f32(entity_pos3[2]),
+                                    ],
+                                    shared_shape,
+                                )),
+                            };
+                            if summary.is_static {
+                                statics.push(bc);
+                            } else {
+                                spawnables.push(bc);
+                            }
+                        }
+                        continue;
+                    }
+                }
+
                 let Some(collider) = slot.geom.collider else {
                     continue;
                 };
@@ -1232,6 +2153,7 @@ fn check_slots_geometry_zero_alloc(
                     is_sensor: collider.is_sensor(),
                     collision_groups: collider.collision_groups,
                     collision_mask: collider.collision_mask,
+                    custom_3d: None,
                 };
                 if collider.is_static() {
                     validate_static_collider_3d(&collider, shape_kind, world_center3, entity_rot3)?;
@@ -1472,8 +2394,8 @@ fn check_non_penetration_2d(
     let mut env_max = [f32::NEG_INFINITY; 2];
     let mut prepared_statics: Vec<FastBroadphaseCollider2D<'_>> = Vec::with_capacity(statics.len());
 
-    for &s in statics {
-        let Some((aabb_min, aabb_max)) = compute_fast_aabb_2d(&s, plane) else {
+    for s in statics {
+        let Some((aabb_min, aabb_max)) = compute_fast_aabb_2d(s, plane) else {
             continue;
         };
         env_min[0] = env_min[0].min(aabb_min[0]);
@@ -1481,7 +2403,7 @@ fn check_non_penetration_2d(
         env_max[0] = env_max[0].max(aabb_max[0]);
         env_max[1] = env_max[1].max(aabb_max[1]);
         prepared_statics.push(FastBroadphaseCollider2D {
-            summary: s,
+            summary: s.clone(),
             aabb_min,
             aabb_max,
             prepared: None,
@@ -1574,6 +2496,22 @@ struct FastBroadphaseCollider3D<'a> {
 
 #[inline]
 fn compute_fast_aabb_3d(summary: &BorrowedCollider<'_>) -> Option<([f32; 3], [f32; 3])> {
+    if summary.custom_3d.is_some() {
+        let [hx, hy, hz] = summary.half_extents;
+        if !hx.is_finite()
+            || !hy.is_finite()
+            || !hz.is_finite()
+            || hx <= 0.0
+            || hy <= 0.0
+            || hz <= 0.0
+        {
+            return None;
+        }
+        let ext = Vec3::new(hx, hy, hz) + Vec3::splat(BROADPHASE_AABB_PAD_M);
+        let center = Vec3::from_array(summary.world_position);
+        return Some(((center - ext).to_array(), (center + ext).to_array()));
+    }
+
     let [qx, qy, qz, qw] = summary.world_rotation;
     let len_sq = qx * qx + qy * qy + qz * qz + qw * qw;
     let unit_q = if len_sq > 1e-24 {
@@ -1697,6 +2635,36 @@ pub(crate) fn build_rapier_shape_and_iso_3d(
     Some((iso, shape))
 }
 
+fn build_borrowed_rapier_shape_and_iso_3d(
+    bc: &BorrowedCollider<'_>,
+) -> Option<(rapier3d::math::Isometry<f32>, SharedShape3D)> {
+    if let Some((entity_pos, ref custom_shape)) = bc.custom_3d {
+        let [qx, qy, qz, qw] = bc.world_rotation;
+        let len_sq = qx * qx + qy * qy + qz * qz + qw * qw;
+        let unit_quat = if len_sq > 1e-24 {
+            let inv = 1.0 / len_sq.sqrt();
+            rapier3d::na::UnitQuaternion::new_unchecked(rapier3d::na::Quaternion::new(
+                qw * inv,
+                qx * inv,
+                qy * inv,
+                qz * inv,
+            ))
+        } else {
+            rapier3d::na::UnitQuaternion::identity()
+        };
+        let iso = rapier3d::math::Isometry::from_parts(
+            rapier3d::na::Translation3::new(
+                canonicalize_zero_f32(entity_pos[0]),
+                canonicalize_zero_f32(entity_pos[1]),
+                canonicalize_zero_f32(entity_pos[2]),
+            ),
+            unit_quat,
+        );
+        return Some((iso, custom_shape.clone()));
+    }
+    build_rapier_shape_and_iso_3d(&bc.to_summary())
+}
+
 fn check_non_penetration_3d(
     statics: &[BorrowedCollider<'_>],
     spawnables: &[BorrowedCollider<'_>],
@@ -1708,8 +2676,8 @@ fn check_non_penetration_3d(
     let mut env_max = [f32::NEG_INFINITY; 3];
     let mut prepared_statics: Vec<FastBroadphaseCollider3D<'_>> = Vec::with_capacity(statics.len());
 
-    for &s in statics {
-        let Some((aabb_min, aabb_max)) = compute_fast_aabb_3d(&s) else {
+    for s in statics {
+        let Some((aabb_min, aabb_max)) = compute_fast_aabb_3d(s) else {
             continue;
         };
         for axis in 0..3 {
@@ -1717,7 +2685,7 @@ fn check_non_penetration_3d(
             env_max[axis] = env_max[axis].max(aabb_max[axis]);
         }
         prepared_statics.push(FastBroadphaseCollider3D {
-            summary: s,
+            summary: s.clone(),
             aabb_min,
             aabb_max,
             prepared: None,
@@ -1766,13 +2734,13 @@ fn check_non_penetration_3d(
             }
 
             if dyn_prepared.is_none() {
-                dyn_prepared = build_rapier_shape_and_iso_3d(&dyn_summary.to_summary());
+                dyn_prepared = build_borrowed_rapier_shape_and_iso_3d(dyn_summary);
             }
             let Some((ref dyn_iso, ref dyn_shape)) = dyn_prepared else {
                 break;
             };
             if st.prepared.is_none() {
-                st.prepared = build_rapier_shape_and_iso_3d(&st.summary.to_summary());
+                st.prepared = build_borrowed_rapier_shape_and_iso_3d(&st.summary);
             }
             let Some((ref st_iso, ref st_shape)) = st.prepared else {
                 continue;
@@ -2151,6 +3119,7 @@ return M
                 components: BTreeMap::new(),
                 overrides: BTreeMap::new(),
                 removed_components: BTreeSet::new(),
+                assets: Default::default(),
             });
             layer.entities.push(tethys_scene::EntitySpec {
                 id: "bad_comp_ent".to_owned(),
@@ -2162,6 +3131,7 @@ return M
                 )]),
                 overrides: BTreeMap::new(),
                 removed_components: BTreeSet::new(),
+                assets: Default::default(),
             });
             layer.entities.push(tethys_scene::EntitySpec {
                 id: "bad_prefab_ent".to_owned(),
@@ -2170,6 +3140,7 @@ return M
                 components: BTreeMap::new(),
                 overrides: BTreeMap::new(),
                 removed_components: BTreeSet::new(),
+                assets: Default::default(),
             });
         }
 
@@ -2280,5 +3251,581 @@ den = 60
             rep_hier.diagnostics[0].entity.as_deref(),
             Some("child_hero")
         );
+    }
+
+    #[test]
+    fn critic_check_with_assets_validates_all_cross_field_rev1_contracts() {
+        use tethys_assets::{
+            AnimationManifest, AssetManifest, AssetWarning, AudioEncoding, AudioManifest, Bounds3M,
+            ColliderManifest, ColliderMode, CookQuality, LodSummary, SkeletonManifest,
+            SpriteManifest, SpriteTagManifest, TextureColorSpace, TextureFilter, TextureManifest,
+        };
+
+        let mut catalog = AssetCatalog::new(None);
+        let h = |suffix: &str| format!("b3_0123456789abcdef0123456789abcdef{suffix}");
+
+        // 1. Rigged mesh (`characters/knight.glb`) with `:`/`|` bone & clip names + capsule collider
+        catalog
+            .upsert(AssetManifest {
+                asset_id: "characters/knight.glb".to_owned(),
+                content_hash: h("0001"),
+                kind: AssetKind::MeshRigged,
+                cook_quality: CookQuality::Final,
+                bounds_m: Some(Bounds3M::from_min_max([-0.4, 0.0, -0.4], [0.4, 1.8, 0.4])),
+                pivot: Some("bottom_center".to_owned()),
+                lods: vec![LodSummary {
+                    level: 0,
+                    triangles: 200,
+                }],
+                collider: Some(ColliderManifest {
+                    mode: ColliderMode::PrimitiveFit,
+                    shape: Some("capsule".to_owned()),
+                    triangles: None,
+                    vertices: None,
+                    hull_count: None,
+                    volumetric_error_ratio: None,
+                    half_extents_m: None,
+                    radius_m: Some(0.35),
+                    half_height_m: Some(0.55),
+                    center_m: None,
+                }),
+                materials: vec!["armor_steel".to_owned(), "Body:Skin.001".to_owned()],
+                skeleton: Some(SkeletonManifest {
+                    bone_count: 3,
+                    bones: vec![
+                        "root".to_owned(),
+                        "mixamorig:RightHand".to_owned(),
+                        "arm|wrist".to_owned(),
+                    ],
+                    sockets: vec!["weapon_socket".to_owned()],
+                    hierarchy_compact: "root>mixamorig:RightHand>arm|wrist".to_owned(),
+                }),
+                animations: vec![
+                    AnimationManifest {
+                        name: "Armature|Idle".to_owned(),
+                        duration_s: 1.0,
+                        ticks_60hz: 60,
+                        looping: true,
+                        markers: Vec::new(),
+                    },
+                    AnimationManifest {
+                        name: "slash:heavy".to_owned(),
+                        duration_s: 0.5,
+                        ticks_60hz: 30,
+                        looping: false,
+                        markers: Vec::new(),
+                    },
+                ],
+                sprite: None,
+                texture: None,
+                audio: None,
+                cooked_artifacts: BTreeMap::from([
+                    ("mesh".to_owned(), ".tethys/cooked/k/m.tmesh".to_owned()),
+                    ("collider".to_owned(), ".tethys/cooked/k/c.tcol".to_owned()),
+                    ("skeleton".to_owned(), ".tethys/cooked/k/s.tskel".to_owned()),
+                    (
+                        "animations".to_owned(),
+                        ".tethys/cooked/k/a.tanim".to_owned(),
+                    ),
+                ]),
+                warnings: Vec::new(),
+            })
+            .unwrap();
+
+        // 2. Visual-only mesh (`props/banner.glb`) with `ColliderMode::None` (no `.tcol`)
+        catalog
+            .upsert(AssetManifest {
+                asset_id: "props/banner.glb".to_owned(),
+                content_hash: h("0002"),
+                kind: AssetKind::MeshStatic,
+                cook_quality: CookQuality::Final,
+                bounds_m: Some(Bounds3M::from_min_max([0.0, 0.0, 0.0], [1.0, 2.0, 0.1])),
+                pivot: Some("bottom_center".to_owned()),
+                lods: vec![LodSummary {
+                    level: 0,
+                    triangles: 8,
+                }],
+                collider: Some(ColliderManifest {
+                    mode: ColliderMode::None,
+                    shape: Some("none".to_owned()),
+                    triangles: None,
+                    vertices: None,
+                    hull_count: None,
+                    volumetric_error_ratio: None,
+                    half_extents_m: None,
+                    radius_m: None,
+                    half_height_m: None,
+                    center_m: None,
+                }),
+                materials: vec!["cloth_red".to_owned()],
+                skeleton: None,
+                animations: Vec::new(),
+                sprite: None,
+                texture: None,
+                audio: None,
+                cooked_artifacts: BTreeMap::from([(
+                    "mesh".to_owned(),
+                    ".tethys/cooked/b/m.tmesh".to_owned(),
+                )]),
+                warnings: Vec::new(),
+            })
+            .unwrap();
+
+        // 3. Static wall mesh (`env/wall.glb`) with `trimesh_static` AND `OPEN_NON_MANIFOLD_WALL`
+        catalog
+            .upsert(AssetManifest {
+                asset_id: "env/wall.glb".to_owned(),
+                content_hash: h("0003"),
+                kind: AssetKind::MeshStatic,
+                cook_quality: CookQuality::Final,
+                bounds_m: Some(Bounds3M::from_min_max([-2.0, 0.0, -0.2], [2.0, 3.0, 0.2])),
+                pivot: Some("bottom_center".to_owned()),
+                lods: vec![LodSummary {
+                    level: 0,
+                    triangles: 12,
+                }],
+                collider: Some(ColliderManifest {
+                    mode: ColliderMode::TrimeshStatic,
+                    shape: Some("trimesh".to_owned()),
+                    triangles: Some(12),
+                    vertices: Some(8),
+                    hull_count: None,
+                    volumetric_error_ratio: None,
+                    half_extents_m: None,
+                    radius_m: None,
+                    half_height_m: None,
+                    center_m: None,
+                }),
+                materials: vec!["stone_brick".to_owned()],
+                skeleton: None,
+                animations: Vec::new(),
+                sprite: None,
+                texture: None,
+                audio: None,
+                cooked_artifacts: BTreeMap::from([
+                    ("mesh".to_owned(), ".tethys/cooked/w/m.tmesh".to_owned()),
+                    ("collider".to_owned(), ".tethys/cooked/w/c.tcol".to_owned()),
+                ]),
+                warnings: vec![AssetWarning {
+                    code: AssetWarningCode::OpenNonManifoldWall,
+                    message: "single-sided wall detected on env/wall.glb".to_owned(),
+                }],
+            })
+            .unwrap();
+
+        // 4. `primitive_fit` Sphere (`props/orb.glb`)
+        catalog
+            .upsert(AssetManifest {
+                asset_id: "props/orb.glb".to_owned(),
+                content_hash: h("0004"),
+                kind: AssetKind::MeshStatic,
+                cook_quality: CookQuality::Final,
+                bounds_m: Some(Bounds3M::from_min_max([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5])),
+                pivot: Some("center".to_owned()),
+                lods: vec![LodSummary {
+                    level: 0,
+                    triangles: 32,
+                }],
+                collider: Some(ColliderManifest {
+                    mode: ColliderMode::PrimitiveFit,
+                    shape: Some("sphere".to_owned()),
+                    triangles: None,
+                    vertices: None,
+                    hull_count: None,
+                    volumetric_error_ratio: None,
+                    half_extents_m: None,
+                    radius_m: Some(0.5),
+                    half_height_m: None,
+                    center_m: None,
+                }),
+                materials: vec!["glass".to_owned()],
+                skeleton: None,
+                animations: Vec::new(),
+                sprite: None,
+                texture: None,
+                audio: None,
+                cooked_artifacts: BTreeMap::from([
+                    ("mesh".to_owned(), ".tethys/cooked/o/m.tmesh".to_owned()),
+                    ("collider".to_owned(), ".tethys/cooked/o/c.tcol".to_owned()),
+                ]),
+                warnings: Vec::new(),
+            })
+            .unwrap();
+
+        // 5. Texture (`textures/gold.png`), SpriteAtlas (`sprites/torch.aseprite`), Audio (`audio/fire.ogg`)
+        catalog
+            .upsert(AssetManifest {
+                asset_id: "textures/gold.png".to_owned(),
+                content_hash: h("0005"),
+                kind: AssetKind::Texture,
+                cook_quality: CookQuality::Final,
+                bounds_m: None,
+                pivot: None,
+                lods: Vec::new(),
+                collider: None,
+                materials: Vec::new(),
+                skeleton: None,
+                animations: Vec::new(),
+                sprite: None,
+                texture: Some(TextureManifest {
+                    width: 64,
+                    height: 64,
+                    color_space: TextureColorSpace::Srgb,
+                    filter: TextureFilter::Linear,
+                    mip_levels: 7,
+                    supercompression: "zstd".to_owned(),
+                }),
+                audio: None,
+                cooked_artifacts: BTreeMap::from([(
+                    "texture".to_owned(),
+                    ".tethys/cooked/g/t.ktx2".to_owned(),
+                )]),
+                warnings: Vec::new(),
+            })
+            .unwrap();
+
+        catalog
+            .upsert(AssetManifest {
+                asset_id: "sprites/torch.aseprite".to_owned(),
+                content_hash: h("0006"),
+                kind: AssetKind::SpriteAtlas,
+                cook_quality: CookQuality::Final,
+                bounds_m: None,
+                pivot: None,
+                lods: Vec::new(),
+                collider: None,
+                materials: Vec::new(),
+                skeleton: None,
+                animations: Vec::new(),
+                sprite: Some(SpriteManifest {
+                    atlas_width: 64,
+                    atlas_height: 32,
+                    frames: 2,
+                    layers: vec!["albedo".to_owned()],
+                    tags: vec![SpriteTagManifest {
+                        name: "burn_loop".to_owned(),
+                        frames: 2,
+                        duration_ms: 200,
+                        looping: true,
+                    }],
+                }),
+                texture: None,
+                audio: None,
+                cooked_artifacts: BTreeMap::from([
+                    ("atlas".to_owned(), ".tethys/cooked/s/a.tatlas".to_owned()),
+                    (
+                        "flipbook".to_owned(),
+                        ".tethys/cooked/s/f.tflipbook".to_owned(),
+                    ),
+                ]),
+                warnings: Vec::new(),
+            })
+            .unwrap();
+
+        catalog
+            .upsert(AssetManifest {
+                asset_id: "audio/fire.ogg".to_owned(),
+                content_hash: h("0007"),
+                kind: AssetKind::Audio,
+                cook_quality: CookQuality::Final,
+                bounds_m: None,
+                pivot: None,
+                lods: Vec::new(),
+                collider: None,
+                materials: Vec::new(),
+                skeleton: None,
+                animations: Vec::new(),
+                sprite: None,
+                texture: None,
+                audio: Some(AudioManifest {
+                    sample_rate: 48_000,
+                    channels: 1,
+                    duration_s: 1.5,
+                    encoding: AudioEncoding::Pcm16,
+                    loop_points: None,
+                }),
+                cooked_artifacts: BTreeMap::from([(
+                    "audio".to_owned(),
+                    ".tethys/cooked/a/f.taudio".to_owned(),
+                )]),
+                warnings: Vec::new(),
+            })
+            .unwrap();
+
+        let run_scene = |entities_json: &str| -> CheckReport {
+            let project_toml = r#"
+schema_version = 1
+name = "asset_check_test"
+profile = "Full3D"
+physics_plane = "XY"
+gravity = [0.0, -9.81, 0.0]
+entry_scene = "scenes/arena/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+"#;
+            let scene_json = r#"{
+                "schema_version": 1,
+                "id": "arena",
+                "camera": {
+                    "projection": "perspective",
+                    "pos": [0.0, 4.0, 10.0],
+                    "target": [0.0, 0.0, 0.0],
+                    "fov_deg": 60.0
+                },
+                "layers": ["world"],
+                "ui": []
+            }"#;
+            let world_layer = format!(
+                r#"{{
+                    "schema_version": 1,
+                    "name": "world",
+                    "entities": [{entities_json}]
+                }}"#
+            );
+            let files = BTreeMap::from([
+                ("project.toml".to_owned(), project_toml.to_owned()),
+                ("scenes/arena/scene.json".to_owned(), scene_json.to_owned()),
+                (
+                    "scenes/arena/layers/world.layer.json".to_owned(),
+                    world_layer,
+                ),
+            ]);
+            let ws = ProjectWorkspace::load_from_files(&files).unwrap();
+            critic_check_with_assets(
+                &ws,
+                &BTreeMap::new(),
+                &CheckOptions::default(),
+                Some(&catalog),
+            )
+        };
+
+        // A. Valid bindings (including `:`/`|` bone & clip names, `collider_mesh` precedence over
+        //    `collider: none` visual mesh, uniform negative mirrored sphere scale, flipbook tag,
+        //    material slot + texture override, sound, and non-blocking `OPEN_NON_MANIFOLD_WALL`).
+        let valid_rep = run_scene(
+            r#"
+            {
+                "id": "knight",
+                "components": { "Transform3D": { "pos": [0.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0] } },
+                "assets": {
+                    "mesh": "characters/knight.glb",
+                    "bone_socket": "mixamorig:RightHand",
+                    "anim_clip": "Armature|Idle",
+                    "materials": {
+                        "armor_steel": "textures/gold.png",
+                        "Body:Skin.001": "Body:Skin.001"
+                    },
+                    "sound": "audio/fire.ogg",
+                    "use_mesh_collider": true
+                }
+            },
+            {
+                "id": "knight_pipe_socket",
+                "assets": {
+                    "mesh": "characters/knight.glb",
+                    "bone_socket": "arm|wrist"
+                }
+            },
+            {
+                "id": "banner_with_proxy_collider",
+                "assets": {
+                    "mesh": "props/banner.glb",
+                    "collider_mesh": "env/wall.glb",
+                    "use_mesh_collider": true
+                }
+            },
+            {
+                "id": "mirrored_uniform_sphere",
+                "components": { "Transform3D": { "scale": [-2.0, 2.0, 2.0] } },
+                "assets": {
+                    "mesh": "props/orb.glb",
+                    "use_mesh_collider": true
+                }
+            },
+            {
+                "id": "torch_sprite",
+                "assets": {
+                    "flipbook": "sprites/torch.aseprite",
+                    "anim_clip": "burn_loop",
+                    "sprite": "textures/gold.png"
+                }
+            }
+            "#,
+        );
+        assert!(
+            valid_rep.ok,
+            "expected valid asset bindings to pass, got: {:?}",
+            valid_rep.diagnostics
+        );
+        assert!(
+            valid_rep.diagnostics.iter().any(|d| {
+                d.code == "OPEN_NON_MANIFOLD_WALL" && d.severity == CheckSeverity::Warning
+            }),
+            "expected non-blocking OPEN_NON_MANIFOLD_WALL warning, got: {:?}",
+            valid_rep.diagnostics
+        );
+
+        // B. Invalid bindings across every required Rev 1 diagnostic code:
+        let bad_rep = run_scene(
+            r#"
+            {
+                "id": "bad_missing_mesh",
+                "assets": { "mesh": "characters/knigh_typo.glb" }
+            },
+            {
+                "id": "bad_bone",
+                "assets": {
+                    "mesh": "characters/knight.glb",
+                    "bone_socket": "mixamorig:LeftFootTypo"
+                }
+            },
+            {
+                "id": "rigged_parent",
+                "assets": {
+                    "mesh": "characters/knight.glb"
+                }
+            },
+            {
+                "id": "bad_unskinned_bone",
+                "assets": {
+                    "mesh": "props/banner.glb",
+                    "bone_socket": "root"
+                }
+            },
+            {
+                "id": "bad_unskinned_bone_under_rigged_parent",
+                "parent": "rigged_parent",
+                "assets": {
+                    "mesh": "props/banner.glb",
+                    "bone_socket": "arm|wrist"
+                }
+            },
+            {
+                "id": "bad_absent_mesh_bone",
+                "assets": {
+                    "bone_socket": "mixamorig:RightHand"
+                }
+            },
+            {
+                "id": "bad_absent_mesh_bone_under_rigged_parent",
+                "parent": "rigged_parent",
+                "assets": {
+                    "bone_socket": "mixamorig:RightHand"
+                }
+            },
+            {
+                "id": "bad_clip_3d",
+                "assets": {
+                    "mesh": "characters/knight.glb",
+                    "anim_clip": "Armature|DanceTypo"
+                }
+            },
+            {
+                "id": "bad_clip_2d",
+                "assets": {
+                    "flipbook": "sprites/torch.aseprite",
+                    "anim_clip": "extinguish_typo"
+                }
+            },
+            {
+                "id": "bad_material_star",
+                "assets": {
+                    "mesh": "characters/knight.glb",
+                    "material": "mithril_typo"
+                }
+            },
+            {
+                "id": "bad_material_slot",
+                "assets": {
+                    "mesh": "characters/knight.glb",
+                    "materials": { "helmet_typo": "armor_steel" }
+                }
+            },
+            {
+                "id": "bad_sound",
+                "assets": { "sound": "audio/missing.ogg" }
+            },
+            {
+                "id": "bad_sprite",
+                "assets": { "sprite": "sprites/missing.aseprite" }
+            },
+            {
+                "id": "bad_none_mesh_collider",
+                "assets": {
+                    "mesh": "props/banner.glb",
+                    "use_mesh_collider": true
+                }
+            },
+            {
+                "id": "bad_collider_mesh_precedence_none",
+                "assets": {
+                    "mesh": "env/wall.glb",
+                    "collider_mesh": "props/banner.glb",
+                    "use_mesh_collider": true
+                }
+            },
+            {
+                "id": "bad_nonuniform_sphere",
+                "components": { "Transform3D": { "scale": [2.0, 1.0, 1.0] } },
+                "assets": {
+                    "mesh": "props/orb.glb",
+                    "use_mesh_collider": true
+                }
+            },
+            {
+                "id": "bad_nonuniform_capsule",
+                "components": { "Transform3D": { "scale": [1.0, 1.5, 1.0] } },
+                "assets": {
+                    "mesh": "characters/knight.glb",
+                    "use_mesh_collider": true
+                }
+            }
+            "#,
+        );
+        assert!(!bad_rep.ok);
+
+        let has_err = |entity: &str, code: &str| -> bool {
+            bad_rep.diagnostics.iter().any(|d| {
+                d.severity == CheckSeverity::Error
+                    && d.entity.as_deref() == Some(entity)
+                    && d.code == code
+            })
+        };
+        assert!(has_err("bad_missing_mesh", "ERR_ASSET_NOT_FOUND"));
+        assert!(has_err("bad_bone", "ERR_BONE_NOT_FOUND"));
+        assert!(has_err("bad_unskinned_bone", "ERR_BONE_NOT_FOUND"));
+        assert!(has_err(
+            "bad_unskinned_bone_under_rigged_parent",
+            "ERR_BONE_NOT_FOUND"
+        ));
+        assert!(has_err("bad_absent_mesh_bone", "ERR_BONE_NOT_FOUND"));
+        assert!(has_err(
+            "bad_absent_mesh_bone_under_rigged_parent",
+            "ERR_BONE_NOT_FOUND"
+        ));
+        assert!(has_err("bad_clip_3d", "ERR_ANIM_CLIP_NOT_FOUND"));
+        assert!(has_err("bad_clip_2d", "ERR_ANIM_CLIP_NOT_FOUND"));
+        assert!(has_err("bad_material_star", "ERR_MATERIAL_NOT_FOUND"));
+        assert!(has_err("bad_material_slot", "ERR_MATERIAL_NOT_FOUND"));
+        assert!(has_err("bad_sound", "ERR_SOUND_NOT_FOUND"));
+        assert!(has_err("bad_sprite", "ERR_SPRITE_NOT_FOUND"));
+        assert!(has_err("bad_none_mesh_collider", "ERR_COLLIDER_NOT_FOUND"));
+        assert!(
+            has_err(
+                "bad_collider_mesh_precedence_none",
+                "ERR_COLLIDER_NOT_FOUND"
+            ),
+            "collider_mesh must override mesh even when mesh has a valid collider"
+        );
+        assert!(has_err(
+            "bad_nonuniform_sphere",
+            "ERR_INVALID_COLLIDER_SCALE"
+        ));
+        assert!(has_err(
+            "bad_nonuniform_capsule",
+            "ERR_INVALID_COLLIDER_SCALE"
+        ));
     }
 }

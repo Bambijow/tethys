@@ -53,13 +53,14 @@ pub use error::{
     join_json_pointer_index,
 };
 pub use model::{
-    CameraProjection, CameraSpec, ComponentMap, EntitySpec, EnvironmentSpec, LAYER_SCHEMA_VERSION,
-    LayerDocument, MAX_HIERARCHY_DEPTH, MAX_PREFAB_DEPTH, MAX_SEMANTIC_ID_LEN,
-    PATCH_SCHEMA_VERSION, PREFAB_SCHEMA_VERSION, PrefabDocument, SCENE_SCHEMA_VERSION,
-    SceneDocument, is_valid_semantic_id, validate_prefab_ref, validate_relative_path,
-    validate_semantic_id,
+    CameraProjection, CameraSpec, ComponentMap, EntityAssetBindings, EntitySpec, EnvironmentSpec,
+    LAYER_SCHEMA_VERSION, LayerDocument, MAX_ASSET_PATH_LEN, MAX_HIERARCHY_DEPTH, MAX_PREFAB_DEPTH,
+    MAX_SEMANTIC_ID_LEN, PATCH_SCHEMA_VERSION, PREFAB_SCHEMA_VERSION, PrefabDocument,
+    SCENE_SCHEMA_VERSION, SceneDocument, is_valid_semantic_id, looks_like_material_path,
+    validate_and_normalize_material_value, validate_asset_path, validate_asset_symbol_id,
+    validate_prefab_ref, validate_relative_path, validate_semantic_id,
 };
-pub use patch::{PatchOp, PatchReceipt, ScenePatch};
+pub use patch::{AssetBindingsPatch, PatchOp, PatchReceipt, ScenePatch};
 pub use prefab::{
     ResolvedEntity, ResolvedPrefab, ScenePrefabSpawner, lookup_resolved_prefab, minimize_entity,
     minimize_entity_at_path, minimize_prefab, resolve_all_prefabs, resolve_entity,

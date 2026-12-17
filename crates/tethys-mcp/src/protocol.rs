@@ -468,7 +468,7 @@ mod tests {
             panic!("expected tools/list response");
         };
         let tools_arr = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools_arr.len(), 12);
+        assert_eq!(tools_arr.len(), 15);
 
         let expected_names = [
             "project.info",
@@ -483,6 +483,9 @@ mod tests {
             "argus.diff_entity",
             "argus.trace_input",
             "argus.diagnose_failure",
+            "asset.ingest",
+            "asset.manifest",
+            "asset.search",
         ];
         for (idx, expected) in expected_names.iter().enumerate() {
             let tool = &tools_arr[idx];
