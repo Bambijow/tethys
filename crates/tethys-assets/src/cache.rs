@@ -167,6 +167,20 @@ impl StatIndex {
             && !self.is_mtime_racy(disk_mtime_sec, disk_mtime_nanos)
             && is_valid_blake3_hash_tag(&entry.source_bytes_hash)
     }
+
+    /// Drops all entries whose modification timestamp is racily close to or newer than
+    /// `(self.written_at_sec, self.written_at_nanos)`. Returns `true` if any entry was removed.
+    fn prune_racy_entries(&mut self) -> bool {
+        let before = self.entries.len();
+        let probe = StatIndex {
+            written_at_sec: self.written_at_sec,
+            written_at_nanos: self.written_at_nanos,
+            entries: BTreeMap::new(),
+        };
+        self.entries
+            .retain(|_, entry| !probe.is_mtime_racy(entry.mtime_sec, entry.mtime_nanos));
+        self.entries.len() != before
+    }
 }
 
 /// Persisted cache record under `.tethys/cache/<composite_key>.{preview,final}.json`.
@@ -286,26 +300,34 @@ impl AssetCache {
             .clone()
     }
 
-    /// Persists the current [`StatIndex`] to `.tethys/cache/stat-index.json` and anchors
+    /// Persists the current [`StatIndex`] to `.tethys/cache/stat-index.json`, anchors
     /// `written_at` to the filesystem's **own** modification timestamp of `stat-index.json`
-    /// (`std::fs::symlink_metadata(&self.stat_index_path)?.modified()`), staying strictly in the
-    /// filesystem's clock domain without relying on wall-clock `SystemTime::now()`.
+    /// (`std::fs::symlink_metadata(&self.stat_index_path)?.modified()`), and smudges/drops any
+    /// entries that are racy relative to that timestamp (re-writing the pruned index atomically if
+    /// any entries were dropped) so a future flush in a later second can never promote a racy
+    /// entry to clean.
     pub fn flush_stat_index(&self) -> AssetResult<()> {
         let mut guard = self
             .stat_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.written_at_sec = 0;
-        guard.written_at_nanos = 0;
-        let serialized = serde_json::to_vec_pretty(&*guard)
-            .map_err(|err| AssetError::cache_corrupt(None, err.to_string()))?;
-        atomic_write_bytes(&self.stat_index_path, &serialized)?;
+        loop {
+            guard.written_at_sec = 0;
+            guard.written_at_nanos = 0;
+            let serialized = serde_json::to_vec_pretty(&*guard)
+                .map_err(|err| AssetError::cache_corrupt(None, err.to_string()))?;
+            atomic_write_bytes(&self.stat_index_path, &serialized)?;
 
-        let meta = std::fs::symlink_metadata(&self.stat_index_path)
-            .map_err(|err| AssetError::io(self.stat_index_path.display().to_string(), err))?;
-        let (fs_sec, fs_nanos) = file_mtime_unix(&meta).unwrap_or((0, 0));
-        guard.written_at_sec = fs_sec;
-        guard.written_at_nanos = fs_nanos;
+            let meta = std::fs::symlink_metadata(&self.stat_index_path)
+                .map_err(|err| AssetError::io(self.stat_index_path.display().to_string(), err))?;
+            let (fs_sec, fs_nanos) = file_mtime_unix(&meta).unwrap_or((0, 0));
+            guard.written_at_sec = fs_sec;
+            guard.written_at_nanos = fs_nanos;
+
+            if !guard.prune_racy_entries() {
+                break;
+            }
+        }
         Ok(())
     }
 

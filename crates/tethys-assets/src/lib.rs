@@ -912,6 +912,109 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::disallowed_types)]
+    fn fix1_flush_smudging_prevents_racy_entry_promotion_on_later_store() {
+        use std::io::Write;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let dir = TempTestDir::new("fix1_flush_smudging");
+        let root = dir.path();
+
+        let asset_a = "props/asset_a.glb";
+        let asset_b = "props/asset_b.glb";
+        let asset_a_abs = root.join(asset_a);
+        let asset_b_abs = root.join(asset_b);
+        let tmesh_rel = ".tethys/cooked/shared/smudge.tmesh";
+        atomic_write_bytes(&root.join(tmesh_rel), b"dummy_tmesh").unwrap();
+
+        let opts = IngestOptions::default();
+        let cache = AssetCache::open(root).unwrap();
+
+        let v1_bytes = b"ASSET_A_V1_BYTES";
+        let v2_bytes = b"ASSET_A_V2_BYTES";
+        assert_eq!(v1_bytes.len(), v2_bytes.len());
+
+        // 1. Store A with V1 bytes so `stat-index.json` flushes in the same second `T` as A's mtime.
+        let mut orig_a_mtime = SystemTime::UNIX_EPOCH;
+        let mut orig_a_sec = 0_u64;
+        for _ in 0..4 {
+            atomic_write_bytes(&asset_a_abs, v1_bytes).unwrap();
+            let (_, _, key_a) = cache.compute_lookup_key_for_asset(asset_a, &opts).unwrap();
+            let manifest_a = dummy_static_manifest(asset_a, &key_a, tmesh_rel);
+            cache.store(asset_a, &opts, &manifest_a).unwrap();
+
+            orig_a_mtime = std::fs::symlink_metadata(&asset_a_abs)
+                .unwrap()
+                .modified()
+                .unwrap();
+            let idx_mtime = std::fs::symlink_metadata(cache.stat_index_path())
+                .unwrap()
+                .modified()
+                .unwrap();
+            orig_a_sec = orig_a_mtime.duration_since(UNIX_EPOCH).unwrap().as_secs();
+            let idx_sec = idx_mtime.duration_since(UNIX_EPOCH).unwrap().as_secs();
+            if orig_a_sec == idx_sec {
+                break;
+            }
+        }
+        assert!(
+            !cache.stat_index_snapshot().entries.contains_key(asset_a),
+            "racy entry A must be smudged/dropped at flush time"
+        );
+
+        // 2. Rewrite A in-place with same-length V2 bytes and force identical mtime `T`.
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&asset_a_abs)
+                .unwrap();
+            f.write_all(v2_bytes).unwrap();
+            f.flush().unwrap();
+            f.set_modified(orig_a_mtime).unwrap();
+        }
+
+        // 3. Wait across a 1-second boundary WITHOUT looking up A in between, then `store(B)` so
+        //    `flush_stat_index()` runs at `t >= T + 1`.
+        std::thread::sleep(Duration::from_millis(1100));
+        atomic_write_bytes(&asset_b_abs, b"ASSET_B_V1_BYTES").unwrap();
+        let (_, _, key_b) = cache.compute_lookup_key_for_asset(asset_b, &opts).unwrap();
+        let manifest_b = dummy_static_manifest(asset_b, &key_b, tmesh_rel);
+        cache.store(asset_b, &opts, &manifest_b).unwrap();
+
+        let idx_b_sec = std::fs::symlink_metadata(cache.stat_index_path())
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(
+            idx_b_sec > orig_a_sec,
+            "store(B) must flush stat-index.json in a strictly later second than A's mtime"
+        );
+
+        // 4. Both the SAME in-memory `AssetCache` AND a freshly reopened `AssetCache::open(root)`
+        //    MUST re-hash A from disk and return the V2 digest (never promoted to clean!).
+        let expected_v2_hash = blake3_bytes_tag(v2_bytes);
+
+        let in_mem_res = cache.resolve_source_hash_detailed(asset_a).unwrap();
+        assert!(
+            !in_mem_res.used_stat_fast_path,
+            "in-memory AssetCache must re-hash smudged A instead of promoting it to clean"
+        );
+        assert_eq!(in_mem_res.source_bytes_hash, expected_v2_hash);
+
+        let reopened = AssetCache::open(root).unwrap();
+        let reopened_res = reopened.resolve_source_hash_detailed(asset_a).unwrap();
+        assert!(
+            !reopened_res.used_stat_fast_path,
+            "reopened AssetCache must re-hash smudged A instead of promoting it to clean"
+        );
+        assert_eq!(reopened_res.source_bytes_hash, expected_v2_hash);
+    }
+
+    #[test]
     fn fix2_duplicate_content_assets_isolate_asset_id_and_coexist_in_catalog() {
         let dir = TempTestDir::new("fix2_duplicate_content");
         let root = dir.path();
