@@ -1,16 +1,20 @@
 //! Open-Argus (`tethys-argus`) Asset Integration & Acceptance Suite (Issue #9 / T-09: AC-3 & AC-4).
 //!
 //! Covers:
-//! 1. AC-3: Real `.glb` open-doorway wall cooked as `ColliderMode::TrimeshStatic` traversed in
-//!    `Full3D` (`rapier3d`) via `critic_play_with_assets` across:
-//!    - Unit scale `[1.0, 1.0, 1.0]` (doorway center passes, solid jamb blocks),
-//!    - Non-unit scale `[2.0, 1.0, 1.0]` (widened doorway lets `X = 1.5` pass, scaled jamb at `X = 4.5` blocks),
-//!    - Negative mirrored scale `[-1.0, 1.0, 1.0]` (winding inverted cleanly; doorway passes, mirrored jamb blocks),
-//!    - Negative control (`ColliderMode::ConvexHull`): seals the doorway so `X = 0.0` is blocked!
+//! 1. AC-3: Real `.glb` asymmetric open-doorway wall (`X in [-4.0, +4.0]`, doorway at
+//!    `X in [+0.5, +2.5]` centered at `X = +1.5`, solid wall at `X = -1.5`) cooked as
+//!    `ColliderMode::TrimeshStatic` traversed in `Full3D` (`rapier3d`) via `critic_play_with_assets`:
+//!    - Unit scale `[1.0, 1.0, 1.0]` (`X = +1.5` passes through doorway, `X = -1.5` blocked),
+//!    - Non-unit scale `[2.0, 1.0, 1.0]` (doorway shifts/widens to `X in [+1.0, +5.0]`: `X = +3.5` passes, `X = -3.0` blocked),
+//!    - Negative mirrored scale `[-1.0, 1.0, 1.0]` (doorway genuinely mirrors to `X in [-2.5, -0.5]`:
+//!      `X = -1.5` now passes through while `X = +1.5` is now blocked — proving both vertex mirroring
+//!      and triangle winding inversion!),
+//!    - Negative control (`ColliderMode::ConvexHull`): seals the doorway so `X = +1.5` is blocked!
 //! 2. AC-4: `critic_check_with_assets` validates valid rigged knight bindings (including
-//!    `mixamorig:RightHand`) and rejects nonexistent `bone_socket`, `anim_clip`, `material`, and
-//!    `use_mesh_collider: true` on `collider: none` (`ERR_COLLIDER_NOT_FOUND`) with structured
-//!    error codes + hints in `< 1 ms` over warm in-memory lookup.
+//!    `mixamorig:RightHand` and `|`-delimited `arm|wrist`) and rejects nonexistent `mesh`
+//!    (`ERR_ASSET_NOT_FOUND`), `sound` (`ERR_SOUND_NOT_FOUND`), `bone_socket` (including `arm|missing`),
+//!    `anim_clip`, `material`, and `use_mesh_collider: true` on `collider: none`
+//!    (`ERR_COLLIDER_NOT_FOUND`) with structured error codes + explicit valid-name hints in `< 1 ms`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -282,11 +286,12 @@ impl GlbBinBuilder {
     }
 }
 
-/// Builds a watertight 2-manifold wall along Z = 0:
+/// Builds a watertight 2-manifold wall along Z = 0 with an ASYMMETRIC X-offset doorway:
 /// - Outer wall: `X in [-4.0, +4.0]`, `Y in [0.0, 3.0]`, `Z in [-0.2, +0.2]` (0.4 m thick)
-/// - Open central doorway cutout: `X in [-1.0, +1.0]`, `Y in [0.0, 2.2]`
+/// - Open doorway cutout: `X in [+0.5, +2.5]` (centered at `X = +1.5`), `Y in [0.0, 2.2]`
+/// - Solid wall at `X = -1.5` (`X in [-4.0, +0.5]`)
 fn build_doorway_wall_glb() -> Vec<u8> {
-    let xs = [-4.0_f32, -1.0, 1.0, 4.0];
+    let xs = [-4.0_f32, 0.5, 2.5, 4.0];
     let ys = [0.0_f32, 2.2, 3.0];
     let zs = [-0.2_f32, 0.2];
 
@@ -367,8 +372,8 @@ fn build_doorway_wall_glb() -> Vec<u8> {
     }))
 }
 
-/// Builds a rigged knight `.glb` with `mixamorig:RightHand` socket, `idle` & `slash_01` clips,
-/// and `armor_steel` & `cape_cloth` materials.
+/// Builds a rigged knight `.glb` with `mixamorig:RightHand` and `arm|wrist` sockets,
+/// `idle` & `slash_01` clips, and `armor_steel` & `cape_cloth` materials.
 fn build_rigged_knight_glb() -> Vec<u8> {
     let mut b = GlbBinBuilder::new();
     let id_mat = Mat4::IDENTITY.to_cols_array();
@@ -404,12 +409,13 @@ fn build_rigged_knight_glb() -> Vec<u8> {
 
     b.finish_glb(json!({
         "scene": 0,
-        "scenes": [{ "nodes": [0, 4] }],
+        "scenes": [{ "nodes": [0, 5] }],
         "nodes": [
             { "name": "root", "children": [1] },
             { "name": "hips", "children": [2] },
-            { "name": "hand_r", "children": [3] },
+            { "name": "hand_r", "children": [3, 4] },
             { "name": "mixamorig:RightHand", "extras": { "sim_socket": true } },
+            { "name": "arm|wrist", "extras": { "sim_socket": true } },
             { "name": "KnightMesh", "mesh": 0, "skin": 0 }
         ],
         "skins": [{
@@ -463,6 +469,30 @@ fn build_rigged_knight_glb() -> Vec<u8> {
             }
         ]
     }))
+}
+
+fn build_tiny_wav_48k_mono(frames: usize) -> Vec<u8> {
+    let data_bytes = (frames * 2) as u32;
+    let riff_size = 36 + data_bytes;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&riff_size.to_le_bytes());
+    wav.extend_from_slice(b"WAVE");
+    wav.extend_from_slice(b"fmt ");
+    wav.extend_from_slice(&16_u32.to_le_bytes()); // PCM fmt chunk size
+    wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM format
+    wav.extend_from_slice(&1_u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&48_000_u32.to_le_bytes()); // sample rate
+    wav.extend_from_slice(&(48_000_u32 * 2).to_le_bytes()); // byte rate
+    wav.extend_from_slice(&2_u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16_u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..frames {
+        let s = (((i as f32) * 0.05).sin() * 8_000.0) as i16;
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    wav
 }
 
 fn build_visual_banner_glb() -> Vec<u8> {
@@ -725,72 +755,75 @@ fn open_doorway_glb_trimesh_static_traversable_unit_scaled_and_mirrored_in_criti
     catalog.upsert(hull_manifest).unwrap();
 
     // 1. Unit scale [1.0, 1.0, 1.0]:
-    //    - X = 0.0 walks cleanly through doorway to Z > +1.5
-    //    - X = 2.5 is blocked by solid wall jamb before Z = 0.0
+    //    - Asymmetric doorway is at X in [+0.5, +2.5] (centered at X = +1.5); solid wall at X = -1.5.
+    //    - X = +1.5 walks cleanly through doorway to Z > +1.5
+    //    - X = -1.5 is blocked by solid wall before Z = 0.0
     run_doorway_walk_test(
         &catalog,
         "env/doorway_trimesh.glb",
         [1.0, 1.0, 1.0],
-        0.0,
+        1.5,
         true,
-        "unit_center_pass",
+        "unit_asymmetric_doorway_pass",
     );
     run_doorway_walk_test(
         &catalog,
         "env/doorway_trimesh.glb",
         [1.0, 1.0, 1.0],
-        2.5,
+        -1.5,
         false,
-        "unit_jamb_block",
+        "unit_solid_wall_block",
     );
 
     // 2. Non-unit scale [2.0, 1.0, 1.0]:
-    //    - Doorway widens to X in [-2.0, +2.0], so X = 1.5 passes cleanly to Z > +1.5
-    //    - X = 4.5 hits the scaled jamb and is blocked before Z = 0.0
+    //    - Doorway shifts & widens to X in [+1.0, +5.0], so X = +3.5 passes cleanly to Z > +1.5
+    //    - X = -3.0 hits the scaled solid wall (X in [-8.0, +1.0]) and is blocked before Z = 0.0
     run_doorway_walk_test(
         &catalog,
         "env/doorway_trimesh.glb",
         [2.0, 1.0, 1.0],
-        1.5,
+        3.5,
         true,
-        "scaled_wide_doorway_pass",
+        "scaled_asymmetric_doorway_pass",
     );
     run_doorway_walk_test(
         &catalog,
         "env/doorway_trimesh.glb",
         [2.0, 1.0, 1.0],
-        4.5,
+        -3.0,
         false,
-        "scaled_jamb_block",
+        "scaled_solid_wall_block",
     );
 
     // 3. Negative mirrored scale [-1.0, 1.0, 1.0]:
-    //    - Winding inverted cleanly in `to_rapier_shared_shape`
-    //    - X = 0.0 traverses cleanly to Z > +1.5, while X = -2.5 is blocked by mirrored jamb
+    //    - Doorway genuinely mirrors from X in [+0.5, +2.5] to X in [-2.5, -0.5], and triangle
+    //      winding is inverted cleanly in `to_rapier_shared_shape`.
+    //    - X = -1.5 NOW PASSES THROUGH the mirrored doorway to Z > +1.5!
+    //    - X = +1.5 IS NOW BLOCKED BY SOLID WALL before Z = 0.0!
     run_doorway_walk_test(
         &catalog,
         "env/doorway_trimesh.glb",
         [-1.0, 1.0, 1.0],
-        0.0,
+        -1.5,
         true,
-        "mirrored_center_pass",
+        "mirrored_doorway_pass",
     );
     run_doorway_walk_test(
         &catalog,
         "env/doorway_trimesh.glb",
         [-1.0, 1.0, 1.0],
-        -2.5,
+        1.5,
         false,
-        "mirrored_jamb_block",
+        "mirrored_solid_wall_block",
     );
 
     // 4. Negative control (`ColliderMode::ConvexHull`):
-    //    - Exact same doorway `.glb` sealed by convex hull -> X = 0.0 is blocked before Z = 0.0!
+    //    - Exact same asymmetric doorway `.glb` sealed by convex hull -> X = +1.5 is blocked!
     run_doorway_walk_test(
         &catalog,
         "env/doorway_hull.glb",
         [1.0, 1.0, 1.0],
-        0.0,
+        1.5,
         false,
         "convex_hull_seals_doorway",
     );
@@ -851,6 +884,7 @@ fn critic_check_rejects_missing_bone_clip_material_and_collider_none_under_1ms()
     let dir = TempDir::new("ac4_bindings");
     dir.write_file("characters/knight.glb", &build_rigged_knight_glb());
     dir.write_file("props/banner.glb", &build_visual_banner_glb());
+    dir.write_file("audio/sword_hit.wav", &build_tiny_wav_48k_mono(4_800));
 
     let pipeline = AssetPipeline::open(dir.path()).expect("open pipeline");
     let knight_manifest = pipeline
@@ -869,12 +903,17 @@ fn critic_check_rejects_missing_bone_clip_material_and_collider_none_under_1ms()
         banner_manifest.collider.as_ref().unwrap().mode,
         ColliderMode::None
     );
+    let sound_manifest = pipeline
+        .ingest_asset("audio/sword_hit.wav", &IngestOptions::default())
+        .expect("ingest sound");
 
     let mut catalog = AssetCatalog::new(Some(dir.path().to_path_buf()));
     catalog.upsert(knight_manifest).unwrap();
     catalog.upsert(banner_manifest).unwrap();
+    catalog.upsert(sound_manifest).unwrap();
 
-    // 1. Valid bindings pass cleanly (including `mixamorig:RightHand`, `slash_01`, `armor_steel`).
+    // 1. Valid bindings pass cleanly (including `mixamorig:RightHand`, `|`-delimited `arm|wrist`,
+    //    `slash_01`, `armor_steel`, and `audio/sword_hit.wav`).
     let valid_ws = build_asset_binding_workspace(
         r#"
         {
@@ -887,7 +926,16 @@ fn critic_check_rejects_missing_bone_clip_material_and_collider_none_under_1ms()
                 "materials": {
                     "armor_steel": "armor_steel"
                 },
+                "sound": "audio/sword_hit.wav",
                 "use_mesh_collider": true
+            }
+        },
+        {
+            "id": "knight_pipe_socket_ok",
+            "components": { "Transform3D": { "pos": [1.0, 0.0, 0.0] } },
+            "assets": {
+                "mesh": "characters/knight.glb",
+                "bone_socket": "arm|wrist"
             }
         }
         "#,
@@ -901,8 +949,9 @@ fn critic_check_rejects_missing_bone_clip_material_and_collider_none_under_1ms()
         valid_rep.diagnostics
     );
 
-    // 2. Invalid bindings (bad bone, bad clip, bad material, use_mesh_collider on collider: none)
-    //    must ALL fail with structured error codes + hints in < 1 ms over warm in-memory lookup!
+    // 2. Invalid bindings (bad bone, bad `|`-delimited rig socket, bad clip, bad material,
+    //    use_mesh_collider on collider: none, nonexistent mesh, nonexistent sound) must ALL fail
+    //    with structured error codes + explicit valid-name hints in < 1 ms over warm lookup!
     let invalid_ws = build_asset_binding_workspace(
         r#"
         {
@@ -910,6 +959,13 @@ fn critic_check_rejects_missing_bone_clip_material_and_collider_none_under_1ms()
             "assets": {
                 "mesh": "characters/knight.glb",
                 "bone_socket": "mixamorig:DoesNotExist"
+            }
+        },
+        {
+            "id": "bad_pipe_socket",
+            "assets": {
+                "mesh": "characters/knight.glb",
+                "bone_socket": "arm|missing"
             }
         },
         {
@@ -933,6 +989,18 @@ fn critic_check_rejects_missing_bone_clip_material_and_collider_none_under_1ms()
             "assets": {
                 "mesh": "props/banner.glb",
                 "use_mesh_collider": true
+            }
+        },
+        {
+            "id": "bad_missing_mesh",
+            "assets": {
+                "mesh": "characters/knigt_typo.glb"
+            }
+        },
+        {
+            "id": "bad_missing_sound",
+            "assets": {
+                "sound": "audio/sword_miss.wav"
             }
         }
         "#,
@@ -970,26 +1038,72 @@ fn critic_check_rejects_missing_bone_clip_material_and_collider_none_under_1ms()
     };
 
     let d_bone = find_diag("bad_bone", "ERR_BONE_NOT_FOUND");
+    let bone_hint = d_bone
+        .hint
+        .as_deref()
+        .expect("ERR_BONE_NOT_FOUND must include valid bone hint");
     assert!(
-        d_bone.hint.is_some(),
-        "ERR_BONE_NOT_FOUND must include valid bone hint"
+        bone_hint.contains("mixamorig:RightHand"),
+        "expected ERR_BONE_NOT_FOUND hint to contain 'mixamorig:RightHand', got: {bone_hint}"
+    );
+
+    let d_pipe = find_diag("bad_pipe_socket", "ERR_BONE_NOT_FOUND");
+    let pipe_hint = d_pipe
+        .hint
+        .as_deref()
+        .expect("ERR_BONE_NOT_FOUND for '|' socket must include valid bone hint");
+    assert!(
+        pipe_hint.contains("arm|wrist") || pipe_hint.contains("mixamorig:RightHand"),
+        "expected ERR_BONE_NOT_FOUND hint to list valid sockets, got: {pipe_hint}"
     );
 
     let d_clip = find_diag("bad_clip", "ERR_ANIM_CLIP_NOT_FOUND");
+    let clip_hint = d_clip
+        .hint
+        .as_deref()
+        .expect("ERR_ANIM_CLIP_NOT_FOUND must include valid clip hint");
     assert!(
-        d_clip.hint.is_some(),
-        "ERR_ANIM_CLIP_NOT_FOUND must include valid clip hint"
+        clip_hint.contains("slash_01"),
+        "expected ERR_ANIM_CLIP_NOT_FOUND hint to contain 'slash_01', got: {clip_hint}"
     );
 
     let d_mat = find_diag("bad_material", "ERR_MATERIAL_NOT_FOUND");
+    let mat_hint = d_mat
+        .hint
+        .as_deref()
+        .expect("ERR_MATERIAL_NOT_FOUND must include valid material hint");
     assert!(
-        d_mat.hint.is_some(),
-        "ERR_MATERIAL_NOT_FOUND must include valid material hint"
+        mat_hint.contains("armor_steel"),
+        "expected ERR_MATERIAL_NOT_FOUND hint to contain 'armor_steel', got: {mat_hint}"
     );
 
     let d_col = find_diag("bad_collider_none", "ERR_COLLIDER_NOT_FOUND");
+    let col_hint = d_col
+        .hint
+        .as_deref()
+        .expect("ERR_COLLIDER_NOT_FOUND must include actionable hint");
     assert!(
-        d_col.hint.is_some(),
-        "ERR_COLLIDER_NOT_FOUND must include actionable hint"
+        col_hint.contains("collider_mode") || col_hint.contains("use_mesh_collider"),
+        "expected ERR_COLLIDER_NOT_FOUND hint to be actionable, got: {col_hint}"
+    );
+
+    let d_mesh = find_diag("bad_missing_mesh", "ERR_ASSET_NOT_FOUND");
+    let mesh_hint = d_mesh
+        .hint
+        .as_deref()
+        .expect("ERR_ASSET_NOT_FOUND must include valid mesh hint");
+    assert!(
+        mesh_hint.contains("characters/knight.glb"),
+        "expected ERR_ASSET_NOT_FOUND hint to contain 'characters/knight.glb', got: {mesh_hint}"
+    );
+
+    let d_sound = find_diag("bad_missing_sound", "ERR_SOUND_NOT_FOUND");
+    let sound_hint = d_sound
+        .hint
+        .as_deref()
+        .expect("ERR_SOUND_NOT_FOUND must include valid audio hint");
+    assert!(
+        sound_hint.contains("audio/sword_hit.wav"),
+        "expected ERR_SOUND_NOT_FOUND hint to contain 'audio/sword_hit.wav', got: {sound_hint}"
     );
 }

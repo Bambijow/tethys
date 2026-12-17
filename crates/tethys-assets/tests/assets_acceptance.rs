@@ -24,10 +24,10 @@ use tethys_assets::ingest::texture::{MAX_DECOMPRESSED_BYTES, encode_rgba_to_ktx2
 use tethys_assets::{
     AssetCache, AssetKind, AssetManifest, AssetPipeline, AssetWarningCode, AudioEncoding,
     CANONICAL_AUDIO_SAMPLE_RATE, ColliderMode, CookQuality, CookedAnimSet, CookedAtlas,
-    CookedAudio, CookedCollider, CookedFlipbook, CookedMesh, CookedMeshLod, CookedSkeleton,
-    IngestOptions, Ktx2HeaderSummary, MANIFEST_TARGET_MAX_TOKENS, TextureColorSpace, TextureFilter,
-    atomic_write_bytes, blake3_bytes_tag, estimate_manifest_tokens, sidecar_import_path,
-    validate_manifest_json,
+    CookedAudio, CookedCollider, CookedColliderShape, CookedFlipbook, CookedMesh, CookedMeshLod,
+    CookedSkeleton, IngestOptions, Ktx2HeaderSummary, MANIFEST_TARGET_MAX_TOKENS,
+    TextureColorSpace, TextureFilter, atomic_write_bytes, blake3_bytes_tag,
+    estimate_manifest_tokens, sidecar_import_path, validate_manifest_json,
 };
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -590,6 +590,98 @@ fn build_concave_l_bracket_glb() -> Vec<u8> {
         "materials": [{ "name": "iron_dark" }],
         "meshes": [{
             "name": "LBracketMesh",
+            "primitives": [{
+                "attributes": { "POSITION": pos_acc, "TEXCOORD_0": uv_acc },
+                "indices": idx_acc,
+                "material": 0
+            }]
+        }]
+    }))
+}
+
+/// Builds a heavier subdivided concave L-mesh (~768 tris) so `Final` QEM `LOD0..=LOD3` + V-HACD
+/// takes > 15 ms, ensuring V1's background upgrade is genuinely in-flight when V2 commits.
+fn build_heavy_concave_v1_glb(material: &str) -> Vec<u8> {
+    let mut positions = Vec::new();
+    let mut uvs = Vec::new();
+    let mut indices = Vec::new();
+
+    let append_subdivided_box = |positions: &mut Vec<[f32; 3]>,
+                                 uvs: &mut Vec<[f32; 2]>,
+                                 indices: &mut Vec<u32>,
+                                 min: [f32; 3],
+                                 max: [f32; 3],
+                                 divs: usize| {
+        let cx = 0.5 * (min[0] + max[0]);
+        let cy = 0.5 * (min[1] + max[1]);
+        let cz = 0.5 * (min[2] + max[2]);
+        let hx = 0.5 * (max[0] - min[0]);
+        let hy = 0.5 * (max[1] - min[1]);
+        let hz = 0.5 * (max[2] - min[2]);
+        let faces: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
+            ([cx, cy, cz + hz], [hx, 0.0, 0.0], [0.0, hy, 0.0]),
+            ([cx, cy, cz - hz], [-hx, 0.0, 0.0], [0.0, hy, 0.0]),
+            ([cx + hx, cy, cz], [0.0, 0.0, -hz], [0.0, hy, 0.0]),
+            ([cx - hx, cy, cz], [0.0, 0.0, hz], [0.0, hy, 0.0]),
+            ([cx, cy + hy, cz], [hx, 0.0, 0.0], [0.0, 0.0, -hz]),
+            ([cx, cy - hy, cz], [hx, 0.0, 0.0], [0.0, 0.0, hz]),
+        ];
+        for (center, u_axis, v_axis) in faces {
+            let base = positions.len() as u32;
+            for iy in 0..=divs {
+                for ix in 0..=divs {
+                    let su = -1.0 + 2.0 * (ix as f32) / (divs as f32);
+                    let sv = -1.0 + 2.0 * (iy as f32) / (divs as f32);
+                    positions.push([
+                        center[0] + su * u_axis[0] + sv * v_axis[0],
+                        center[1] + su * u_axis[1] + sv * v_axis[1],
+                        center[2] + su * u_axis[2] + sv * v_axis[2],
+                    ]);
+                    uvs.push([(ix as f32) / (divs as f32), (iy as f32) / (divs as f32)]);
+                }
+            }
+            let stride = (divs + 1) as u32;
+            for iy in 0..divs as u32 {
+                for ix in 0..divs as u32 {
+                    let a = base + iy * stride + ix;
+                    let b = a + 1;
+                    let c = a + stride + 1;
+                    let d = a + stride;
+                    indices.extend_from_slice(&[a, b, c, a, c, d]);
+                }
+            }
+        }
+    };
+
+    // Two disjoint subdivided legs (6 * 6 * 6 * 2 = 432 tris each -> 864 tris total)
+    append_subdivided_box(
+        &mut positions,
+        &mut uvs,
+        &mut indices,
+        [0.0, 0.0, 0.0],
+        [0.5, 2.0, 0.5],
+        6,
+    );
+    append_subdivided_box(
+        &mut positions,
+        &mut uvs,
+        &mut indices,
+        [0.5, 0.0, 0.0],
+        [2.0, 0.5, 0.5],
+        6,
+    );
+
+    let mut b = GlbBinBuilder::new();
+    let pos_acc = b.push_positions(&positions);
+    let uv_acc = b.push_uvs(&uvs);
+    let idx_acc = b.push_indices_u32(&indices);
+    b.finish_glb(json!({
+        "scene": 0,
+        "scenes": [{ "nodes": [0] }],
+        "nodes": [{ "name": "HeavyConcaveV1", "mesh": 0 }],
+        "materials": [{ "name": material }],
+        "meshes": [{
+            "name": "HeavyConcaveV1Mesh",
             "primitives": [{
                 "attributes": { "POSITION": pos_acc, "TEXCOORD_0": uv_acc },
                 "indices": idx_acc,
@@ -1162,13 +1254,61 @@ fn populate_twenty_varied_assets(ws: &TempWorkspace) -> Vec<String> {
     paths
 }
 
-/// Verifies 100% parity between a persisted `AssetManifest` and the cooked binary artifacts on disk.
-fn assert_manifest_cooked_parity(root: &Path, manifest: &AssetManifest) {
-    // 1. Draft 2020-12 JSON Schema validation on persisted manifest
-    let canonical = manifest
+/// Asserts that `mesh` contains all 4 LOD levels (`LOD0..=LOD3`) with strictly decreasing
+/// triangle counts.
+fn assert_strictly_decreasing_four_lods(mesh: &CookedMesh, label: &str) {
+    assert_eq!(
+        mesh.lods.len(),
+        4,
+        "expected 4 LOD levels (LOD0..=LOD3) for {label}, got {}",
+        mesh.lods.len()
+    );
+    let tri_counts: Vec<usize> = mesh
+        .lods
+        .iter()
+        .enumerate()
+        .map(|(i, lod)| {
+            assert_eq!(
+                lod.level, i as u8,
+                "expected LOD{i} for {label}, got LOD{}",
+                lod.level
+            );
+            lod.indices.len() / 3
+        })
+        .collect();
+    assert!(
+        tri_counts[0] > tri_counts[1]
+            && tri_counts[1] > tri_counts[2]
+            && tri_counts[2] > tri_counts[3]
+            && tri_counts[3] > 0,
+        "expected strictly decreasing non-zero triangle counts across LOD0..=LOD3 for {label}, got {tri_counts:?}"
+    );
+}
+
+/// Verifies 100% parity between a persisted `AssetManifest` on disk and its cooked binary artifacts.
+fn assert_manifest_cooked_parity(root: &Path, pipeline: &AssetPipeline, manifest: &AssetManifest) {
+    // 1. Reload persisted `.tethys/manifests/<asset>.manifest.json` from disk and validate against
+    //    Draft 2020-12 JSON Schema.
+    let disk_manifest_path = pipeline
+        .manifest_path(&manifest.asset_id)
+        .expect("resolve persisted manifest path");
+    let disk_raw = fs::read_to_string(&disk_manifest_path).unwrap_or_else(|err| {
+        panic!(
+            "failed to read persisted manifest at {}: {err}",
+            disk_manifest_path.display()
+        )
+    });
+    let disk_val: Value =
+        serde_json::from_str(&disk_raw).expect("parse persisted disk manifest JSON");
+    validate_manifest_json(&disk_val).expect("persisted disk manifest passes Draft 2020-12 schema");
+    let expected_canonical = manifest
         .to_canonical_json_value()
         .expect("canonical manifest JSON");
-    validate_manifest_json(&canonical).expect("persisted manifest passes Draft 2020-12 schema");
+    assert_eq!(
+        disk_val, expected_canonical,
+        "persisted disk manifest diverged from canonical manifest for {}",
+        manifest.asset_id
+    );
 
     // 2. LLM-facing pruned manifest stays < 250 tokens and passes Draft 2020-12 schema
     let pruned = manifest.pruned_for_token_budget(MANIFEST_TARGET_MAX_TOKENS - 1);
@@ -1198,9 +1338,65 @@ fn assert_manifest_cooked_parity(root: &Path, manifest: &AssetManifest) {
                 manifest.asset_id
             );
 
-            if let Some(col_rel) = manifest.cooked_artifacts.get("collider") {
-                let _cooked_col = CookedCollider::read_from_file(&root.join(col_rel))
-                    .expect("decode .tcol from disk");
+            if let Some(col_m) = &manifest.collider {
+                if let Some(col_rel) = manifest.cooked_artifacts.get("collider") {
+                    let cooked_col = CookedCollider::read_from_file(&root.join(col_rel))
+                        .expect("decode .tcol from disk");
+                    match (col_m.mode, &cooked_col.shape) {
+                        (ColliderMode::None, CookedColliderShape::None) => {}
+                        (
+                            ColliderMode::TrimeshStatic,
+                            CookedColliderShape::TriMeshStatic { vertices, indices },
+                        ) => {
+                            assert!(!vertices.is_empty());
+                            assert_eq!(col_m.triangles, Some(indices.len() as u32));
+                        }
+                        (ColliderMode::ConvexHull, CookedColliderShape::ConvexHull { points }) => {
+                            assert!(!points.is_empty());
+                            assert_eq!(col_m.vertices, Some(points.len() as u32));
+                        }
+                        (
+                            ColliderMode::CompoundVhacd,
+                            CookedColliderShape::CompoundVhacd {
+                                hulls,
+                                volumetric_error_ratio,
+                            },
+                        ) => {
+                            assert!(
+                                !hulls.is_empty(),
+                                "V-HACD .tcol for {} must contain >= 1 hull",
+                                manifest.asset_id
+                            );
+                            assert_eq!(
+                                col_m.hull_count,
+                                Some(hulls.len() as u32),
+                                "V-HACD hull count mismatch for {}",
+                                manifest.asset_id
+                            );
+                            let m_err = col_m
+                                .volumetric_error_ratio
+                                .expect("V-HACD manifest must record volumetric_error_ratio");
+                            assert!(
+                                (m_err - volumetric_error_ratio).abs() <= 1e-5,
+                                "V-HACD volumetric_error_ratio mismatch for {}: manifest={m_err}, .tcol={volumetric_error_ratio}",
+                                manifest.asset_id
+                            );
+                        }
+                        (ColliderMode::PrimitiveFit, CookedColliderShape::PrimitiveFit(_)) => {}
+                        (mode, shape) => {
+                            panic!(
+                                "decoded .tcol mode mismatch for {}: manifest={mode:?}, .tcol={shape:?}",
+                                manifest.asset_id
+                            );
+                        }
+                    }
+                } else {
+                    assert_eq!(
+                        col_m.mode,
+                        ColliderMode::None,
+                        "non-None collider manifest must reference a .tcol artifact"
+                    );
+                }
             }
 
             if let Some(skel_m) = &manifest.skeleton {
@@ -1212,6 +1408,11 @@ fn assert_manifest_cooked_parity(root: &Path, manifest: &AssetManifest) {
                     .expect("decode .tskel from disk");
                 assert_eq!(skel_m.bone_count as usize, cooked_skel.joints.len());
                 assert_eq!(skel_m.sockets, cooked_skel.sockets);
+                assert_eq!(
+                    skel_m.hierarchy_compact, cooked_skel.hierarchy_compact,
+                    "skeleton hierarchy_compact parity mismatch for {}",
+                    manifest.asset_id
+                );
                 let manifest_bones = skel_m.all_bones_and_sockets();
                 for joint in &cooked_skel.joints {
                     assert!(
@@ -1229,14 +1430,35 @@ fn assert_manifest_cooked_parity(root: &Path, manifest: &AssetManifest) {
                     .expect("animations cooked artifact");
                 let cooked_anim = CookedAnimSet::read_from_file(&root.join(anim_rel))
                     .expect("decode .tanim from disk");
-                let m_names: Vec<&str> = manifest
-                    .animations
-                    .iter()
-                    .map(|a| a.name.as_str())
-                    .collect();
-                let c_names: Vec<&str> =
-                    cooked_anim.clips.iter().map(|c| c.name.as_str()).collect();
-                assert_eq!(m_names, c_names, "animation clip name parity mismatch");
+                assert_eq!(
+                    manifest.animations.len(),
+                    cooked_anim.clips.len(),
+                    "animation clip count mismatch for {}",
+                    manifest.asset_id
+                );
+                for (m_clip, c_clip) in manifest.animations.iter().zip(cooked_anim.clips.iter()) {
+                    assert_eq!(m_clip.name, c_clip.name, "animation clip name mismatch");
+                    assert_eq!(
+                        m_clip.ticks_60hz, c_clip.ticks_60hz,
+                        "animation ticks_60hz mismatch for '{}'",
+                        m_clip.name
+                    );
+                    assert_eq!(
+                        m_clip.looping, c_clip.looping,
+                        "animation looping mismatch for '{}'",
+                        m_clip.name
+                    );
+                    assert_eq!(
+                        m_clip.markers.len(),
+                        c_clip.markers.len(),
+                        "animation marker count mismatch for '{}'",
+                        m_clip.name
+                    );
+                    for (mm, cm) in m_clip.markers.iter().zip(c_clip.markers.iter()) {
+                        assert_eq!(mm.name, cm.name, "animation marker name mismatch");
+                        assert_eq!(mm.tick, cm.tick, "animation marker tick mismatch");
+                    }
+                }
             }
         }
         AssetKind::SpriteAtlas => {
@@ -1318,11 +1540,11 @@ fn twenty_varied_assets_schema_cooked_parity_skin_lods_and_warnings() {
 
     let mut by_id: BTreeMap<String, AssetManifest> = BTreeMap::new();
     for outcome in &batch.outcomes {
-        assert_manifest_cooked_parity(ws.path(), &outcome.manifest);
+        assert_manifest_cooked_parity(ws.path(), &pipeline, &outcome.manifest);
         by_id.insert(outcome.manifest.asset_id.clone(), outcome.manifest.clone());
     }
 
-    // --- 1. Rigged knight checks: skeleton, socket, materials, clips+markers, primitive_fit, LOD1..3 normalized skin weights ---
+    // --- 1. Rigged knight checks: skeleton, socket, materials, clips+markers, primitive_fit, LOD0..=LOD3 strictly decreasing & normalized skin weights ---
     let knight = &by_id["characters/knight.glb"];
     assert_eq!(knight.kind, AssetKind::MeshRigged);
     assert_eq!(
@@ -1340,13 +1562,14 @@ fn twenty_varied_assets_schema_cooked_parity_skin_lods_and_warnings() {
     assert_eq!(knight.animations[0].name, "idle");
     assert_eq!(knight.animations[1].name, "slash_01");
     assert_eq!(knight.animations[1].markers.len(), 2);
+    assert_eq!(knight.animations[1].markers[0].name, "hitbox_open");
+    assert_eq!(knight.animations[1].markers[0].tick, 9);
+    assert_eq!(knight.animations[1].markers[1].name, "hitbox_close");
+    assert_eq!(knight.animations[1].markers[1].tick, 16);
 
     let knight_mesh =
         CookedMesh::read_from_file(&ws.path().join(&knight.cooked_artifacts["mesh"])).unwrap();
-    assert!(
-        knight_mesh.lods.len() >= 2,
-        "expected LOD0..LOD3 on rigged knight"
-    );
+    assert_strictly_decreasing_four_lods(&knight_mesh, "characters/knight.glb");
     for lod in &knight_mesh.lods {
         for (vi, v) in lod.vertices.iter().enumerate() {
             let w = v.weights.expect("skinned vertex must keep weights in LOD");
@@ -1457,6 +1680,53 @@ fn twenty_varied_assets_schema_cooked_parity_skin_lods_and_warnings() {
         "HD-2D hero with normal map should emit 0 warnings: {:?}",
         hd2d_hero.warnings
     );
+    // Explicit HD-2D `.tatlas` & `.tflipbook` cooked parity checks:
+    let hero_atlas =
+        CookedAtlas::read_from_file(&ws.path().join(&hd2d_hero.cooked_artifacts["atlas"]))
+            .expect("decode hero_hd2d .tatlas");
+    assert!(
+        hero_atlas.padding >= 1,
+        "expected anti-bleeding padding >= 1 on hero_hd2d .tatlas, got {}",
+        hero_atlas.padding
+    );
+    for expected_ch in ["albedo", "normal", "emissive"] {
+        assert!(
+            hero_atlas.channels.iter().any(|ch| ch == expected_ch),
+            "expected channel '{expected_ch}' in hero_hd2d .tatlas channels: {:?}",
+            hero_atlas.channels
+        );
+    }
+    assert_eq!(hero_atlas.sprites.len(), 4);
+    for sp in &hero_atlas.sprites {
+        assert_eq!(
+            sp.pivot_px,
+            [8.0, 15.0],
+            "expected preserved Aseprite slice pivot [8, 15] on sprite '{}'",
+            sp.name
+        );
+    }
+    let hero_fb =
+        CookedFlipbook::read_from_file(&ws.path().join(&hd2d_hero.cooked_artifacts["flipbook"]))
+            .expect("decode hero_hd2d .tflipbook");
+    assert_eq!(hero_fb.tags.len(), 3);
+    let expected_tags: [(&str, &[(u32, u32)]); 3] = [
+        ("idle", &[(100, 6), (100, 6)]),
+        ("walk", &[(80, 5)]),
+        ("attack", &[(60, 4)]),
+    ];
+    for (tag, &(exp_name, exp_frames)) in hero_fb.tags.iter().zip(expected_tags.iter()) {
+        assert_eq!(tag.name, exp_name);
+        let actual_frames: Vec<(u32, u32)> = tag
+            .frames
+            .iter()
+            .map(|f| (f.duration_ms, f.duration_ticks_60hz))
+            .collect();
+        assert_eq!(
+            actual_frames, exp_frames,
+            "flipbook frame timing mismatch for tag '{exp_name}'"
+        );
+    }
+
     let slime_warnings: BTreeSet<AssetWarningCode> = by_id["sprites/slime_no_normal.aseprite"]
         .warnings
         .iter()
@@ -1473,7 +1743,7 @@ fn twenty_varied_assets_schema_cooked_parity_skin_lods_and_warnings() {
     let gem_manifest = pipeline
         .ingest_asset("props/dense_gem.glb", &IngestOptions::default())
         .expect("ingest high density small prop");
-    assert_manifest_cooked_parity(ws.path(), &gem_manifest);
+    assert_manifest_cooked_parity(ws.path(), &pipeline, &gem_manifest);
     assert!(
         gem_manifest
             .warnings
@@ -1565,15 +1835,19 @@ fn blake3_cache_under_5ms_two_tier_import_invalidation_racy_clean_and_generation
     );
     #[cfg(debug_assertions)]
     assert!(
-        best_ms < 100.0,
-        "expected 20-asset BLAKE3 cache-hit batch < 100 ms in debug (vs ~5000 ms cook), best was {best_ms:.3} ms"
+        best_ms < 20.0,
+        "expected 20-asset BLAKE3 cache-hit batch < 20 ms in debug, best was {best_ms:.3} ms"
     );
 
     // (b) `fast_preview: true` emits manifest + LOD0 + collider synchronously in < 100 ms with
-    //     `CookQuality::Preview`, and a subsequent `fast_preview: false` upgrades to `Final`
-    //     (never hitting a poisoned Preview cache record).
+    //     `CookQuality::Preview` (LOD0-only `.tmesh` + `supercompressionScheme = 0` `.ktx2`).
+    //     Removing `.final.json` + `.tethys/cooked/.../final/` and reopening `AssetPipeline` leaves
+    //     ONLY the Preview cache record; a subsequent `fast_preview: false` MUST miss the Preview
+    //     cache (`!cache_hit`) and upgrade to `CookQuality::Final` (`LOD0..=LOD3` strictly
+    //     decreasing + Zstd `.ktx2`).
     let preview_ws = TempWorkspace::new("ac2_fast_preview");
     preview_ws.write_file("characters/knight.glb", &build_rigged_knight_glb());
+    preview_ws.write_file("textures/preview_albedo.png", &build_png_rgba(16, 16, 77));
     let preview_pipe = AssetPipeline::open(preview_ws.path()).expect("open preview pipeline");
 
     let preview_opts = IngestOptions {
@@ -1583,7 +1857,7 @@ fn blake3_cache_under_5ms_two_tier_import_invalidation_racy_clean_and_generation
     let t_prev = Instant::now();
     let prev_out = preview_pipe
         .ingest_asset_detailed("characters/knight.glb", &preview_opts)
-        .expect("fast_preview ingest");
+        .expect("fast_preview mesh ingest");
     let prev_ms = t_prev.elapsed().as_secs_f64() * 1_000.0;
     assert_eq!(prev_out.manifest.cook_quality, CookQuality::Preview);
     assert_eq!(prev_out.manifest.lods.len(), 1);
@@ -1593,16 +1867,97 @@ fn blake3_cache_under_5ms_two_tier_import_invalidation_racy_clean_and_generation
         prev_ms < 100.0,
         "fast_preview must complete synchronously in < 100 ms, took {prev_ms:.2} ms"
     );
+    let prev_mesh_rel = prev_out.manifest.cooked_artifacts["mesh"].clone();
+    let prev_mesh = CookedMesh::read_from_file(&preview_ws.path().join(&prev_mesh_rel))
+        .expect("decode preview .tmesh");
+    assert_eq!(
+        prev_mesh.lods.len(),
+        1,
+        "Preview .tmesh must contain LOD0 only"
+    );
 
-    // Wait for background refinement or force immediate Final ingest -> must produce CookQuality::Final with LOD0..3
+    let tex_prev_out = preview_pipe
+        .ingest_asset_detailed("textures/preview_albedo.png", &preview_opts)
+        .expect("fast_preview texture ingest");
+    assert_eq!(tex_prev_out.manifest.cook_quality, CookQuality::Preview);
+    let tex_prev_rel = tex_prev_out.manifest.cooked_artifacts["texture"].clone();
+    let tex_prev_hdr = Ktx2HeaderSummary::parse_bytes(
+        &fs::read(preview_ws.path().join(&tex_prev_rel)).expect("read preview .ktx2"),
+    )
+    .expect("parse preview .ktx2 header");
+    assert_eq!(
+        tex_prev_hdr.supercompression_scheme, 0,
+        "Preview .ktx2 must use supercompressionScheme = 0 (uncompressed)"
+    );
+
+    // Wait for background refinement, then strip `.final.json` & `.tethys/cooked/<short>/final/`
+    // and reopen `AssetPipeline::open(root)` so the cache contains ONLY Preview records.
     preview_pipe.wait_background_jobs();
-    let final_out = preview_pipe
-        .ingest_asset_detailed("characters/knight.glb", &IngestOptions::default())
-        .expect("final ingest after preview");
-    assert_eq!(final_out.manifest.cook_quality, CookQuality::Final);
+    for (hash, preview_artifact_rel) in [
+        (&prev_out.manifest.content_hash, &prev_mesh_rel),
+        (&tex_prev_out.manifest.content_hash, &tex_prev_rel),
+    ] {
+        let final_record = preview_ws
+            .path()
+            .join(".tethys/cache")
+            .join(format!("{hash}.final.json"));
+        if final_record.exists() {
+            fs::remove_file(&final_record).expect("remove .final.json cache record");
+        }
+        let final_cooked_dir = preview_ws
+            .path()
+            .join(preview_artifact_rel)
+            .parent()
+            .expect("preview tier dir")
+            .parent()
+            .expect("short hash cooked dir")
+            .join("final");
+        if final_cooked_dir.exists() {
+            fs::remove_dir_all(&final_cooked_dir).expect("remove .tethys/cooked/.../final dir");
+        }
+    }
+
+    let reopened = AssetPipeline::open(preview_ws.path()).expect("reopen preview-only pipeline");
+    let final_opts = IngestOptions {
+        fast_preview: false,
+        ..IngestOptions::default()
+    };
+    let final_out = reopened
+        .ingest_asset_detailed("characters/knight.glb", &final_opts)
+        .expect("final mesh ingest on preview-only cache");
     assert!(
-        final_out.manifest.lods.len() >= 2,
-        "Final cook must upgrade LOD0 -> LOD0..3"
+        !final_out.cache_hit,
+        "AssetPipeline with fast_preview: false MUST reject Preview-only cache (require_final = true)"
+    );
+    assert_eq!(final_out.manifest.cook_quality, CookQuality::Final);
+    let final_mesh = CookedMesh::read_from_file(
+        &preview_ws
+            .path()
+            .join(&final_out.manifest.cooked_artifacts["mesh"]),
+    )
+    .expect("decode final .tmesh");
+    assert_strictly_decreasing_four_lods(&final_mesh, "characters/knight.glb (reopened Final)");
+
+    let tex_final_out = reopened
+        .ingest_asset_detailed("textures/preview_albedo.png", &final_opts)
+        .expect("final texture ingest on preview-only cache");
+    assert!(
+        !tex_final_out.cache_hit,
+        "AssetPipeline with fast_preview: false MUST reject Preview-only texture cache"
+    );
+    assert_eq!(tex_final_out.manifest.cook_quality, CookQuality::Final);
+    let tex_final_hdr = Ktx2HeaderSummary::parse_bytes(
+        &fs::read(
+            preview_ws
+                .path()
+                .join(&tex_final_out.manifest.cooked_artifacts["texture"]),
+        )
+        .expect("read final .ktx2"),
+    )
+    .expect("parse final .ktx2 header");
+    assert_eq!(
+        tex_final_hdr.supercompression_scheme, 2,
+        "Final .ktx2 must upgrade to Zstd supercompressionScheme = 2"
     );
 
     // Also prove directly on AssetCache that a Preview-only cache record NEVER satisfies `require_final = true`.
@@ -1745,11 +2100,12 @@ fn blake3_cache_under_5ms_two_tier_import_invalidation_racy_clean_and_generation
             .is_none()
     );
 
-    // (e) Generation fence: re-ingesting V2 while V1's `fast_preview` background refinement is
-    //     running NEVER overwrites V2 on disk or leaves the publish hook stale!
+    // (e) Generation fence: re-ingesting V2 while V1's heavier `fast_preview` background
+    //     refinement (subdivided 864-tri concave mesh + V-HACD) is genuinely in-flight NEVER
+    //     publishes a stale V1 Final event after V2 commits and NEVER overwrites V2 on disk!
     let fence_ws = TempWorkspace::new("ac2_gen_fence");
     let fence_rel = "props/fenced.glb";
-    fence_ws.write_file(fence_rel, &build_small_crate_glb(0.5, "mat_v1"));
+    fence_ws.write_file(fence_rel, &build_heavy_concave_v1_glb("mat_v1"));
 
     type PublishedEvent = (String, CookQuality, Vec<String>);
     let published: Arc<Mutex<Vec<PublishedEvent>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1764,13 +2120,24 @@ fn blake3_cache_under_5ms_two_tier_import_invalidation_racy_clean_and_generation
             ));
         }));
 
-    // Ingest V1 with fast_preview: true (spawns background V1 Final refinement)
+    // Ingest heavier V1 with fast_preview: true + CompoundVhacd (spawns background V1 Final job)
+    let v1_preview_opts = IngestOptions {
+        fast_preview: true,
+        collider_mode: Some(ColliderMode::CompoundVhacd),
+        vhacd_max_hulls: Some(8),
+        ..IngestOptions::default()
+    };
     let v1_out = fence_pipe
-        .ingest_asset_detailed(fence_rel, &preview_opts)
+        .ingest_asset_detailed(fence_rel, &v1_preview_opts)
         .unwrap();
     assert_eq!(v1_out.manifest.materials, vec!["mat_v1"]);
+    assert_eq!(v1_out.manifest.cook_quality, CookQuality::Preview);
+    assert!(
+        v1_out.background_upgrade_scheduled,
+        "V1 fast_preview must schedule background Final upgrade"
+    );
 
-    // Immediately overwrite with V2 and ingest Final synchronously -> bumps generation!
+    // Immediately overwrite with V2 and ingest Final synchronously while V1 background is in-flight!
     fence_ws.write_file(fence_rel, &build_small_crate_glb(0.9, "mat_v2"));
     let v2_out = fence_pipe
         .ingest_asset_detailed(fence_rel, &IngestOptions::default())
@@ -1779,10 +2146,10 @@ fn blake3_cache_under_5ms_two_tier_import_invalidation_racy_clean_and_generation
     assert_eq!(v2_out.manifest.cook_quality, CookQuality::Final);
     assert!(v2_out.generation > v1_out.generation);
 
-    // Wait for any background V1 job to exit cleanly
+    // Wait for background V1 job to observe the generation fence and exit cleanly
     fence_pipe.wait_background_jobs();
 
-    // Verify persisted `.manifest.json` on disk is STILL V2 (never clobbered by V1 background job)
+    // Verify persisted `.manifest.json` on disk is STILL V2 Final (never clobbered by V1)
     let disk_manifest_path = fence_pipe.manifest_path(fence_rel).unwrap();
     let disk_manifest: AssetManifest =
         serde_json::from_str(&fs::read_to_string(&disk_manifest_path).unwrap()).unwrap();
@@ -1790,8 +2157,19 @@ fn blake3_cache_under_5ms_two_tier_import_invalidation_racy_clean_and_generation
     assert_eq!(disk_manifest.materials, vec!["mat_v2"]);
     assert_eq!(disk_manifest.cook_quality, CookQuality::Final);
 
-    // Verify the final publish hook event is V2 Final (never overwritten by stale V1 Final)
+    // Verify NO V1 Final event was ever published AFTER V2 committed, and the last event is V2 Final
     let events = published.lock().unwrap();
+    let v2_pos = events
+        .iter()
+        .position(|e| e.0 == v2_out.manifest.content_hash && e.1 == CookQuality::Final)
+        .expect("V2 Final publish hook event must be recorded");
+    assert!(
+        !events[v2_pos + 1..]
+            .iter()
+            .any(|e| e.0 == v1_out.manifest.content_hash && e.1 == CookQuality::Final),
+        "stale V1 Final event was published AFTER V2 committed: {:?}",
+        *events
+    );
     let last_event = events.last().expect("at least one publish hook event");
     assert_eq!(last_event.0, v2_out.manifest.content_hash);
     assert_eq!(last_event.1, CookQuality::Final);
