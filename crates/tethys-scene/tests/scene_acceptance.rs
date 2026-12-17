@@ -1165,6 +1165,7 @@ fn ac2_third_op_invalid_cancels_first_two_ops_atomic_rollback_matrix() {
         )]),
         overrides: BTreeMap::new(),
         removed_components: BTreeSet::new(),
+        assets: Default::default(),
     };
     let op2_valid_update = PatchOp::UpdateComponent {
         layer: Some("gameplay".to_owned()),
@@ -1233,6 +1234,7 @@ fn ac2_third_op_invalid_cancels_first_two_ops_atomic_rollback_matrix() {
                 components: BTreeMap::new(),
                 overrides: BTreeMap::new(),
                 removed_components: BTreeSet::new(),
+                assets: Default::default(),
             },
             expected_code: SceneErrorCode::ErrDuplicateEntityId,
             expected_path_prefix: "/ops/2/entity",
@@ -1258,6 +1260,7 @@ fn ac2_third_op_invalid_cancels_first_two_ops_atomic_rollback_matrix() {
                 extends: Some(Some("slime_boss".to_owned())),
                 set_components: BTreeMap::new(),
                 remove_components: BTreeSet::new(),
+                assets: Default::default(),
             },
             expected_code: SceneErrorCode::ErrPrefabCycle,
             expected_path_prefix: "/ops/2/",
@@ -1310,6 +1313,7 @@ fn ac2_third_op_invalid_cancels_first_two_ops_atomic_rollback_matrix() {
                 extends: None,
                 set_components: BTreeMap::new(),
                 remove_components: BTreeSet::from(["Collider".to_owned()]),
+                assets: Default::default(),
             },
             expected_code: SceneErrorCode::ErrComponentNotPresent,
             expected_path_prefix: "/ops/2/prefab",
@@ -1399,6 +1403,7 @@ fn ac2_all_eight_ops_cross_layer_hierarchy_prefab_state_machine_and_multi_ui() {
             components: BTreeMap::new(),
             overrides: BTreeMap::new(),
             removed_components: BTreeSet::new(),
+            assets: Default::default(),
         }],
     };
     let err = ws.apply_patch(&ambiguous_spawn).unwrap_err();
@@ -1417,6 +1422,7 @@ fn ac2_all_eight_ops_cross_layer_hierarchy_prefab_state_machine_and_multi_ui() {
             components: BTreeMap::from([("LightEmitter".to_owned(), BTreeMap::new())]),
             overrides: BTreeMap::new(),
             removed_components: BTreeSet::new(),
+            assets: Default::default(),
         }],
     };
     let receipt = ws.apply_patch(&single_layer_spawn).unwrap();
@@ -1448,6 +1454,7 @@ fn ac2_all_eight_ops_cross_layer_hierarchy_prefab_state_machine_and_multi_ui() {
                 )]),
                 overrides: BTreeMap::new(),
                 removed_components: BTreeSet::new(),
+                assets: Default::default(),
             },
             // 2) add_component
             PatchOp::AddComponent {
@@ -1490,6 +1497,7 @@ fn ac2_all_eight_ops_cross_layer_hierarchy_prefab_state_machine_and_multi_ui() {
                     BTreeMap::from([("hp".to_owned(), json!(600.0))]),
                 )]),
                 remove_components: BTreeSet::new(),
+                assets: Default::default(),
             },
             // 8) update_ui_node targeting ONLY `ui/pause.ui.json`'s `"root"`
             PatchOp::UpdateUiNode {
@@ -1717,6 +1725,7 @@ fn ac3_prefab_cycles_unknown_keys_raw_parent_and_duplicate_keys_diagnostics() {
         extends: Some(extends.to_owned()),
         components: BTreeMap::new(),
         removed_components: BTreeSet::new(),
+        assets: Default::default(),
     };
 
     let self_cycle = BTreeMap::from([("prefabs/a.prefab.json".to_owned(), mk_prefab("a", "a"))]);

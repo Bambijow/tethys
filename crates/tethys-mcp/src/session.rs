@@ -1854,6 +1854,7 @@ return M
                         components: BTreeMap::new(),
                         overrides: BTreeMap::new(),
                         removed_components: BTreeSet::new(),
+                        assets: Default::default(),
                     },
                 ],
             };
@@ -1891,6 +1892,7 @@ return M
                     components: BTreeMap::new(),
                     overrides: BTreeMap::new(),
                     removed_components: BTreeSet::new(),
+                    assets: Default::default(),
                 }],
             };
             let (_receipt, invalidated) = session.apply_scene_patch(&rank_shifting_patch)?;
@@ -2011,6 +2013,7 @@ return M
                         BTreeMap::from([("half_extents".to_owned(), json!([1.0, 3.0, 1.0]))]),
                     )]),
                     remove_components: BTreeSet::new(),
+                    assets: Default::default(),
                 }],
             };
             let (_receipt, invalidated) = session.apply_scene_patch(&prefab_patch)?;

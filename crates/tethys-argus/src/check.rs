@@ -2151,6 +2151,7 @@ return M
                 components: BTreeMap::new(),
                 overrides: BTreeMap::new(),
                 removed_components: BTreeSet::new(),
+                assets: Default::default(),
             });
             layer.entities.push(tethys_scene::EntitySpec {
                 id: "bad_comp_ent".to_owned(),
@@ -2162,6 +2163,7 @@ return M
                 )]),
                 overrides: BTreeMap::new(),
                 removed_components: BTreeSet::new(),
+                assets: Default::default(),
             });
             layer.entities.push(tethys_scene::EntitySpec {
                 id: "bad_prefab_ent".to_owned(),
@@ -2170,6 +2172,7 @@ return M
                 components: BTreeMap::new(),
                 overrides: BTreeMap::new(),
                 removed_components: BTreeSet::new(),
+                assets: Default::default(),
             });
         }
 
