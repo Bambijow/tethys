@@ -1,0 +1,2109 @@
+//! Thread-safe 16-session Copy-on-Write RAM [`SimSession`] pool, immutable [`SharedProjectBase`],
+//! per-scene `Arc<StaticColliders>` invalidation, transport-scoped lease reclamation, and
+//! poisoned mutex slot recovery.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tethys_argus::{RecordedRun, build_static_colliders};
+use tethys_core::StateHasher;
+use tethys_ecs::World;
+use tethys_scene::{
+    ComponentMap, PatchReceipt, ProjectWorkspace, ScenePatch, resolve_entity,
+    validate_relative_path,
+};
+use tethys_script::{
+    ComponentCatalog, ScriptPhase, ScriptRuntime, ValidatorConfig, register_script_events,
+    validate_script,
+};
+use tethys_sim::{
+    ColliderFlags, SimClock, StaticColliders, WorldProfileConfig, register_sim_defaults,
+};
+
+use crate::error::{McpError, McpResult};
+
+/// Default maximum concurrent `SimSession` slots in [`SessionPool`] (`16`).
+pub const DEFAULT_MAX_SESSIONS: usize = 16;
+
+/// Default maximum retained [`RecordedRun`] artifacts per [`SimSession`] (`16`).
+pub const DEFAULT_MAX_RUNS_PER_SESSION: usize = 16;
+
+/// Domain-separation prefix for deterministic script bundle hashing.
+const SCRIPTS_HASH_DOMAIN: &[u8] = b"tethys.mcp.scripts_bundle.v1";
+
+/// Simulation session identifier (e.g. `"sim_0001"`), strictly distinct from
+/// [`TransportSessionId`].
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SimSessionId(pub String);
+
+impl SimSessionId {
+    /// Returns the underlying string slice.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SimSessionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<String> for SimSessionId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for SimSessionId {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+/// Transport connection/session identifier (`Mcp-Session-Id` on HTTP or stdio pipe lease),
+/// strictly distinct from [`SimSessionId`].
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TransportSessionId(pub String);
+
+impl TransportSessionId {
+    /// Returns the underlying string slice.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for TransportSessionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<String> for TransportSessionId {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for TransportSessionId {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+/// Validates a workspace-relative Luau script path (`scripts/**/*.luau`), rejecting traversal,
+/// absolute paths, backslashes, NUL/control bytes, and non-`scripts/` or non-`.luau` paths.
+pub fn validate_script_path(path: &str) -> McpResult<()> {
+    let _ = validate_relative_path(path, "/path").map_err(|err| McpError::InvalidPath {
+        path: path.to_owned(),
+        reason: err.message,
+    })?;
+    let Some(rest) = path.strip_prefix("scripts/") else {
+        return Err(McpError::InvalidPath {
+            path: path.to_owned(),
+            reason: "script path must start with 'scripts/'".to_owned(),
+        });
+    };
+    let Some(stem) = rest.strip_suffix(".luau") else {
+        return Err(McpError::InvalidPath {
+            path: path.to_owned(),
+            reason: "script path must end with '.luau'".to_owned(),
+        });
+    };
+    let file_stem = stem.rsplit('/').next().unwrap_or(stem);
+    if stem.is_empty() || file_stem.is_empty() {
+        return Err(McpError::InvalidPath {
+            path: path.to_owned(),
+            reason: "script filename stem before '.luau' must not be empty".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Immutable startup snapshot shared read-only via `Arc` across all forked [`SimSession`]s.
+#[derive(Debug)]
+pub struct SharedProjectBase {
+    /// Validated, canonicalized baseline project workspace.
+    pub workspace: ProjectWorkspace,
+    /// Baseline Luau source map keyed by canonical workspace-relative path (`scripts/**/*.luau`).
+    pub scripts: BTreeMap<String, String>,
+    /// Precomputed baseline workspace revision hash (`"rev_..."`).
+    pub base_rev: String,
+    /// Precomputed BLAKE3 digest of canonical `(script_path, source)` pairs.
+    pub scripts_rev: String,
+    /// Pre-built per-scene `Arc<StaticColliders>` keyed by canonical scene directory
+    /// (e.g. `"scenes/arena"`), shared in `O(1)` across all forked sessions until a static
+    /// collider in that scene is patched.
+    pub static_colliders: BTreeMap<String, Arc<StaticColliders>>,
+}
+
+impl SharedProjectBase {
+    /// Loads a [`SharedProjectBase`] once from a project directory `root` on disk, discovering
+    /// all `ProjectWorkspace` files plus `scripts/**/*.luau` with strict symlink and root-escape
+    /// rejection.
+    pub fn load_from_dir(root: &Path) -> McpResult<Arc<Self>> {
+        let workspace = ProjectWorkspace::load_from_dir(root)?;
+        let root_label = root.display().to_string();
+        let canonical_root = std::fs::canonicalize(root).map_err(|err| McpError::Io {
+            reason: format!("failed to canonicalize workspace root '{root_label}': {err}"),
+        })?;
+
+        let mut scripts = BTreeMap::new();
+        let scripts_dir = root.join("scripts");
+        if std::fs::symlink_metadata(&scripts_dir).is_ok() {
+            collect_luau_scripts_recursive(&scripts_dir, "scripts", &canonical_root, &mut scripts)?;
+        }
+
+        Self::from_in_memory(workspace, scripts)
+    }
+
+    /// Constructs a [`SharedProjectBase`] purely in memory from an already validated
+    /// [`ProjectWorkspace`] and `scripts` map, precomputing `base_rev` and per-scene
+    /// `Arc<StaticColliders>`.
+    pub fn from_in_memory(
+        mut workspace: ProjectWorkspace,
+        scripts: BTreeMap<String, String>,
+    ) -> McpResult<Arc<Self>> {
+        workspace.validate_and_canonicalize()?;
+        for path in scripts.keys() {
+            validate_script_path(path)?;
+        }
+
+        let base_rev = workspace.revision_hash()?;
+        let scripts_rev = compute_scripts_hash(&scripts);
+
+        let mut static_colliders = BTreeMap::new();
+        for scene_dir in workspace.scenes.keys() {
+            let built = build_static_colliders(&workspace, scene_dir)?;
+            static_colliders.insert(scene_dir.clone(), built);
+        }
+
+        Ok(Arc::new(Self {
+            workspace,
+            scripts,
+            base_rev,
+            scripts_rev,
+            static_colliders,
+        }))
+    }
+}
+
+fn compute_scripts_hash(scripts: &BTreeMap<String, String>) -> String {
+    let mut hasher = StateHasher::new();
+    hasher.update_bytes(SCRIPTS_HASH_DOMAIN);
+    hasher.update_u64(scripts.len() as u64);
+    for (path, source) in scripts {
+        hasher.update_str(path);
+        hasher.update_str(source);
+    }
+    let hex = hasher.finish().to_hex();
+    format!("srev_{}", &hex[..16])
+}
+
+fn collect_luau_scripts_recursive(
+    dir: &Path,
+    rel_dir: &str,
+    canonical_root: &Path,
+    out: &mut BTreeMap<String, String>,
+) -> McpResult<()> {
+    let dir_meta = std::fs::symlink_metadata(dir).map_err(|err| McpError::Io {
+        reason: format!("failed to inspect directory '{rel_dir}': {err}"),
+    })?;
+    if dir_meta.file_type().is_symlink() {
+        return Err(McpError::InvalidPath {
+            path: rel_dir.to_owned(),
+            reason: "symlink directories are forbidden inside workspace 'scripts/'".to_owned(),
+        });
+    }
+    if !dir_meta.is_dir() {
+        return Err(McpError::InvalidPath {
+            path: rel_dir.to_owned(),
+            reason: "expected directory inside workspace 'scripts/'".to_owned(),
+        });
+    }
+    let canonical_dir = std::fs::canonicalize(dir).map_err(|err| McpError::Io {
+        reason: format!("failed to canonicalize directory '{rel_dir}': {err}"),
+    })?;
+    if !canonical_dir.starts_with(canonical_root) {
+        return Err(McpError::InvalidPath {
+            path: rel_dir.to_owned(),
+            reason: "directory escapes workspace root".to_owned(),
+        });
+    }
+
+    let read_dir = std::fs::read_dir(dir).map_err(|err| McpError::Io {
+        reason: format!("failed to read directory '{rel_dir}': {err}"),
+    })?;
+
+    let mut sorted_entries = BTreeMap::new();
+    for entry_res in read_dir {
+        let entry = entry_res.map_err(|err| McpError::Io {
+            reason: format!("failed reading directory entry in '{rel_dir}': {err}"),
+        })?;
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            return Err(McpError::InvalidPath {
+                path: rel_dir.to_owned(),
+                reason: "non-UTF-8 filename inside 'scripts/' is forbidden".to_owned(),
+            });
+        };
+        sorted_entries.insert(name_str.to_owned(), entry.path());
+    }
+
+    for (name, entry_path) in sorted_entries {
+        let rel_path = format!("{rel_dir}/{name}");
+        let meta = std::fs::symlink_metadata(&entry_path).map_err(|err| McpError::Io {
+            reason: format!("failed to stat '{rel_path}': {err}"),
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(McpError::InvalidPath {
+                path: rel_path,
+                reason: "symlink files are forbidden inside workspace 'scripts/'".to_owned(),
+            });
+        }
+        if meta.is_dir() {
+            collect_luau_scripts_recursive(&entry_path, &rel_path, canonical_root, out)?;
+        } else if meta.is_file() && rel_path.ends_with(".luau") {
+            validate_script_path(&rel_path)?;
+            let canonical_file =
+                std::fs::canonicalize(&entry_path).map_err(|err| McpError::Io {
+                    reason: format!("failed to canonicalize '{rel_path}': {err}"),
+                })?;
+            if !canonical_file.starts_with(canonical_root) {
+                return Err(McpError::InvalidPath {
+                    path: rel_path,
+                    reason: "script file escapes workspace root".to_owned(),
+                });
+            }
+            let content = std::fs::read_to_string(&entry_path).map_err(|err| McpError::Io {
+                reason: format!("failed to read '{rel_path}': {err}"),
+            })?;
+            out.insert(rel_path, content);
+        }
+    }
+
+    Ok(())
+}
+
+/// Output summary of a [`SimSession::put_script`] RAM update and hot-reload.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScriptPutOutcome {
+    /// Canonical workspace-relative script path (`scripts/**/*.luau`).
+    pub path: String,
+    /// Active phase (`PrePhysics` or `PostPhysics`) in which the script is registered.
+    pub phase: ScriptPhase,
+    /// Sorted set of component names statically queried via `world:query`.
+    pub queried_components: BTreeSet<String>,
+    /// Sorted set of exported module function names.
+    pub exported_functions: BTreeSet<String>,
+    /// Wall-clock bytecode compile & VM hot-reload duration in milliseconds.
+    pub hot_reload_ms: f64,
+}
+
+/// Canonical per-scene fingerprint of all static-collider entities (`ColliderFlags::STATIC`),
+/// their resolved components, and their ancestor transform chains.
+#[derive(Clone, Debug, PartialEq)]
+struct SceneStaticSignature {
+    static_entities: Vec<StaticEntityEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct AncestorPoseEntry {
+    id: String,
+    transform: Option<BTreeMap<String, Value>>,
+    global_transform: Option<BTreeMap<String, Value>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct StaticEntityEntry {
+    id: String,
+    layer: String,
+    components: ComponentMap,
+    ancestors: Vec<AncestorPoseEntry>,
+}
+
+fn compute_scene_static_signatures(
+    workspace: &ProjectWorkspace,
+) -> McpResult<BTreeMap<String, SceneStaticSignature>> {
+    let mut out = BTreeMap::new();
+
+    for (scene_dir, loaded_scene) in &workspace.scenes {
+        let mut resolved_by_id = BTreeMap::new();
+        for (layer_name, layer_doc) in loaded_scene.ordered_layers() {
+            for entity_spec in &layer_doc.entities {
+                let resolved = resolve_entity(
+                    entity_spec,
+                    layer_name,
+                    &workspace.resolved_prefabs,
+                    &workspace.registry,
+                )?;
+                resolved_by_id.insert(resolved.id.clone(), resolved);
+            }
+        }
+
+        let mut static_entities = Vec::new();
+        for resolved in resolved_by_id.values() {
+            let is_static = resolved
+                .components
+                .get("Collider")
+                .and_then(|c| c.get("flags"))
+                .and_then(Value::as_u64)
+                .is_some_and(|flags| (flags & u64::from(ColliderFlags::STATIC)) != 0);
+            if !is_static {
+                continue;
+            }
+
+            let mut ancestors = Vec::new();
+            let mut cursor = resolved.parent.as_deref();
+            let mut visited = BTreeSet::new();
+            while let Some(parent_id) = cursor {
+                if !visited.insert(parent_id) {
+                    break;
+                }
+                if let Some(parent_ent) = resolved_by_id.get(parent_id) {
+                    ancestors.push(AncestorPoseEntry {
+                        id: parent_ent.id.clone(),
+                        transform: parent_ent.components.get("Transform3D").cloned(),
+                        global_transform: parent_ent.components.get("GlobalTransform3D").cloned(),
+                    });
+                    cursor = parent_ent.parent.as_deref();
+                } else {
+                    break;
+                }
+            }
+
+            static_entities.push(StaticEntityEntry {
+                id: resolved.id.clone(),
+                layer: resolved.layer.clone(),
+                components: resolved.components.clone(),
+                ancestors,
+            });
+        }
+
+        out.insert(scene_dir.clone(), SceneStaticSignature { static_entities });
+    }
+
+    Ok(out)
+}
+
+/// Isolated Copy-on-Write in-memory simulation and authoring session forked from
+/// [`SharedProjectBase`].
+///
+/// All mutations (`scene.patch`, `script.put`) and playtest runs (`critic.check`, `critic.play`,
+/// `argus.*`) operate 100% in RAM without touching the filesystem.
+#[derive(Debug)]
+pub struct SimSession {
+    id: SimSessionId,
+    /// Private CoW project workspace overlay.
+    pub workspace: ProjectWorkspace,
+    /// Private CoW Luau script source overlay.
+    pub scripts: BTreeMap<String, String>,
+    /// Active default canonical scene directory (e.g. `"scenes/arena"`).
+    pub scene: String,
+    /// Per-scene CoW `Arc<StaticColliders>` handles cloned in `O(1)` from [`SharedProjectBase`]
+    /// and selectively invalidated per scene when static colliders change.
+    static_colliders_cache: BTreeMap<String, Arc<StaticColliders>>,
+    /// Warm sandboxed Luau [`ScriptRuntime`] cached for `<= 5 ms` `script.put` hot-reloads.
+    cached_runtime: Option<ScriptRuntime>,
+    /// Bounded FIFO/LRU map of retained [`RecordedRun`] artifacts keyed by `run_id`.
+    runs: BTreeMap<String, RecordedRun>,
+    run_order: VecDeque<String>,
+    max_runs_per_session: usize,
+    next_run_seq: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+impl SimSession {
+    fn new(
+        id: SimSessionId,
+        base: &SharedProjectBase,
+        active_scene: String,
+        max_runs_per_session: usize,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
+        // O(1) per-scene Arc::clone of pre-built StaticColliders handles!
+        let mut static_colliders_cache = BTreeMap::new();
+        for (scene_dir, arc) in &base.static_colliders {
+            static_colliders_cache.insert(scene_dir.clone(), Arc::clone(arc));
+        }
+
+        Self {
+            id,
+            workspace: base.workspace.clone(),
+            scripts: base.scripts.clone(),
+            scene: active_scene,
+            static_colliders_cache,
+            cached_runtime: None,
+            runs: BTreeMap::new(),
+            run_order: VecDeque::new(),
+            max_runs_per_session: max_runs_per_session.max(1),
+            next_run_seq: 1,
+            cancel,
+        }
+    }
+
+    /// Returns this session's unique [`SimSessionId`].
+    #[inline]
+    pub fn id(&self) -> &SimSessionId {
+        &self.id
+    }
+
+    /// Returns the cooperative cancellation flag bound to this session.
+    #[inline]
+    pub fn cancel_flag(&self) -> &Arc<AtomicBool> {
+        &self.cancel
+    }
+
+    /// Returns a read-only reference to the currently cached `Arc<StaticColliders>` for
+    /// `scene_path` (`None` if invalidated and awaiting lazy rebuild on next `critic.play`).
+    pub fn cached_static_colliders(&self, scene_path: &str) -> Option<&Arc<StaticColliders>> {
+        let (scene_dir, _) = self.workspace.lookup_scene(scene_path)?;
+        self.static_colliders_cache.get(scene_dir)
+    }
+
+    /// Looks up the cached `Arc<StaticColliders>` for `scene_path`, lazily rebuilding and caching
+    /// a session-local `Arc<StaticColliders>` if the scene's static colliders were invalidated by
+    /// a committed `scene.patch`.
+    pub fn get_or_build_static_colliders(
+        &mut self,
+        scene_path: &str,
+    ) -> McpResult<Arc<StaticColliders>> {
+        let (scene_dir_ref, _) = self.workspace.lookup_scene(scene_path).ok_or_else(|| {
+            McpError::Scene(Box::new(tethys_scene::SceneError::new(
+                tethys_scene::SceneErrorCode::ErrSceneNotFound,
+                "/scene",
+                format!("scene '{scene_path}' not found in workspace"),
+            )))
+        })?;
+        let scene_dir = scene_dir_ref.to_owned();
+
+        if let Some(existing) = self.static_colliders_cache.get(&scene_dir) {
+            return Ok(Arc::clone(existing));
+        }
+
+        let rebuilt = build_static_colliders(&self.workspace, &scene_dir)?;
+        self.static_colliders_cache
+            .insert(scene_dir, Arc::clone(&rebuilt));
+        Ok(rebuilt)
+    }
+
+    /// Applies a [`ScenePatch`] transaction atomically in RAM, preserving all cached
+    /// `Arc<StaticColliders>` on rollback and invalidating ONLY scenes whose static-collider
+    /// geometry or ancestor transforms changed on commit.
+    pub fn apply_scene_patch(
+        &mut self,
+        patch: &ScenePatch,
+    ) -> McpResult<(PatchReceipt, Vec<String>)> {
+        // Check base_rev up front so `ERR_BASE_REV_MISMATCH` maps cleanly to McpError::BaseRevMismatch.
+        if let Some(ref expected_rev) = patch.base_rev {
+            let current_rev = self.workspace.revision_hash()?;
+            if expected_rev != &current_rev {
+                return Err(McpError::BaseRevMismatch {
+                    expected: expected_rev.clone(),
+                    actual: current_rev,
+                });
+            }
+        }
+
+        let before_sigs = compute_scene_static_signatures(&self.workspace)?;
+        let prev_resolved_prefabs = self.workspace.resolved_prefabs.clone();
+
+        // Transactional RAM apply: on error, `self.workspace`, `self.static_colliders_cache`, and
+        // `self.cached_runtime` remain completely untouched!
+        let receipt = self.workspace.apply_patch(patch)?;
+
+        let after_sigs = compute_scene_static_signatures(&self.workspace)?;
+        let mut invalidated_scenes = Vec::new();
+
+        for (scene_dir, after_sig) in &after_sigs {
+            if before_sigs.get(scene_dir) != Some(after_sig) {
+                self.static_colliders_cache.remove(scene_dir);
+                invalidated_scenes.push(scene_dir.clone());
+            }
+        }
+        // Clean up any scene keys no longer present in `workspace.scenes`.
+        let stale_keys: Vec<String> = self
+            .static_colliders_cache
+            .keys()
+            .filter(|k| !self.workspace.scenes.contains_key(*k))
+            .cloned()
+            .collect();
+        for stale in stale_keys {
+            self.static_colliders_cache.remove(&stale);
+            if !invalidated_scenes.contains(&stale) {
+                invalidated_scenes.push(stale);
+            }
+        }
+        invalidated_scenes.sort();
+
+        // Refresh the cached ScriptRuntime's pre-baked prefab spawner if any prefab changed.
+        if self.workspace.resolved_prefabs != prev_resolved_prefabs
+            && let Some(ref mut rt) = self.cached_runtime
+        {
+            rt.set_prefab_spawner(Box::new(self.workspace.prefab_spawner()));
+        }
+
+        Ok((receipt, invalidated_scenes))
+    }
+
+    /// Validates a Luau script (`--!strict`, stateless purity, [`ComponentCatalog`] conformance),
+    /// compiles and hot-reloads the session's warm [`ScriptRuntime`], and commits the updated
+    /// script into the RAM overlay only if all checks succeed.
+    pub fn put_script<F>(
+        &mut self,
+        path: &str,
+        source: &str,
+        requested_phase: Option<ScriptPhase>,
+        measure_ms: F,
+    ) -> McpResult<ScriptPutOutcome>
+    where
+        F: FnOnce(&mut dyn FnMut() -> McpResult<()>) -> (McpResult<()>, f64),
+    {
+        validate_script_path(path)?;
+
+        let catalog = self.build_catalog()?;
+        let validated = validate_script(path, source, Some(&catalog), &ValidatorConfig::default())?;
+
+        let in_pre = self
+            .workspace
+            .config
+            .scripts
+            .pre_physics
+            .iter()
+            .any(|p| p == path);
+        let in_post = self
+            .workspace
+            .config
+            .scripts
+            .post_physics
+            .iter()
+            .any(|p| p == path);
+
+        let target_phase = match requested_phase {
+            Some(explicit) => explicit,
+            None => {
+                if in_post && !in_pre {
+                    ScriptPhase::PostPhysics
+                } else {
+                    ScriptPhase::PrePhysics
+                }
+            }
+        };
+
+        let phase_switched = (target_phase == ScriptPhase::PrePhysics && in_post)
+            || (target_phase == ScriptPhase::PostPhysics && in_pre);
+
+        // Warm existing runtime before measuring the single-script hot-reload when uninitialized
+        // and not switching phases, so `hot_reload_ms` measures the script reload accurately.
+        if self.cached_runtime.is_none() && !phase_switched {
+            self.try_warm_existing_runtime(&catalog);
+        }
+
+        let mut reload_err: Option<McpError> = None;
+        let (res, hot_reload_ms) = measure_ms(&mut || {
+            if phase_switched {
+                // Build a clean runtime reflecting the phase migration before mutating state.
+                let mut staged_pre = self.workspace.config.scripts.pre_physics.clone();
+                let mut staged_post = self.workspace.config.scripts.post_physics.clone();
+                staged_pre.retain(|p| p != path);
+                staged_post.retain(|p| p != path);
+                match target_phase {
+                    ScriptPhase::PrePhysics => staged_pre.push(path.to_owned()),
+                    ScriptPhase::PostPhysics => staged_post.push(path.to_owned()),
+                }
+
+                let mut staged_scripts = self.scripts.clone();
+                staged_scripts.insert(path.to_owned(), source.to_owned());
+
+                let fresh_rt = build_warm_runtime(
+                    &catalog,
+                    &self.workspace,
+                    &staged_pre,
+                    &staged_post,
+                    &staged_scripts,
+                    path,
+                    target_phase,
+                    source,
+                )?;
+                self.cached_runtime = Some(fresh_rt);
+                return Ok(());
+            }
+
+            if let Some(ref mut rt) = self.cached_runtime {
+                if rt.has_script(path) {
+                    rt.hot_reload(path, source)?;
+                } else {
+                    rt.load_script(path, target_phase, source)?;
+                }
+                Ok(())
+            } else {
+                let mut staged_scripts = self.scripts.clone();
+                staged_scripts.insert(path.to_owned(), source.to_owned());
+                let mut staged_pre = self.workspace.config.scripts.pre_physics.clone();
+                let mut staged_post = self.workspace.config.scripts.post_physics.clone();
+                if !in_pre && !in_post {
+                    match target_phase {
+                        ScriptPhase::PrePhysics => staged_pre.push(path.to_owned()),
+                        ScriptPhase::PostPhysics => staged_post.push(path.to_owned()),
+                    }
+                }
+                let fresh_rt = build_warm_runtime(
+                    &catalog,
+                    &self.workspace,
+                    &staged_pre,
+                    &staged_post,
+                    &staged_scripts,
+                    path,
+                    target_phase,
+                    source,
+                )?;
+                self.cached_runtime = Some(fresh_rt);
+                Ok(())
+            }
+        });
+
+        if let Err(err) = res {
+            reload_err = Some(err);
+        }
+        if let Some(err) = reload_err {
+            return Err(err);
+        }
+
+        // Commit RAM script source and phase registration atomically after VM validation succeeds.
+        self.scripts.insert(path.to_owned(), source.to_owned());
+        if phase_switched {
+            self.workspace
+                .config
+                .scripts
+                .pre_physics
+                .retain(|p| p != path);
+            self.workspace
+                .config
+                .scripts
+                .post_physics
+                .retain(|p| p != path);
+        }
+        match target_phase {
+            ScriptPhase::PrePhysics => {
+                if !self
+                    .workspace
+                    .config
+                    .scripts
+                    .pre_physics
+                    .iter()
+                    .any(|p| p == path)
+                {
+                    self.workspace
+                        .config
+                        .scripts
+                        .pre_physics
+                        .push(path.to_owned());
+                }
+            }
+            ScriptPhase::PostPhysics => {
+                if !self
+                    .workspace
+                    .config
+                    .scripts
+                    .post_physics
+                    .iter()
+                    .any(|p| p == path)
+                {
+                    self.workspace
+                        .config
+                        .scripts
+                        .post_physics
+                        .push(path.to_owned());
+                }
+            }
+        }
+
+        Ok(ScriptPutOutcome {
+            path: path.to_owned(),
+            phase: target_phase,
+            queried_components: validated.queried_components,
+            exported_functions: validated.exported_functions,
+            hot_reload_ms,
+        })
+    }
+
+    /// Returns a shared reference to the session's cached [`ScriptRuntime`], if initialized.
+    #[inline]
+    pub fn cached_runtime(&self) -> Option<&ScriptRuntime> {
+        self.cached_runtime.as_ref()
+    }
+
+    /// Inserts a [`RecordedRun`] under a deterministic `"run_XXXX"` identifier, evicting the
+    /// oldest retained run when exceeding `max_runs_per_session`.
+    pub fn insert_run(&mut self, run: RecordedRun) -> String {
+        let run_id = format!("run_{:04}", self.next_run_seq);
+        self.next_run_seq = self.next_run_seq.saturating_add(1);
+
+        self.runs.insert(run_id.clone(), run);
+        self.run_order.push_back(run_id.clone());
+
+        while self.runs.len() > self.max_runs_per_session {
+            if let Some(oldest_id) = self.run_order.pop_front() {
+                self.runs.remove(&oldest_id);
+            } else {
+                break;
+            }
+        }
+
+        run_id
+    }
+
+    /// Looks up a retained [`RecordedRun`] by `run_id`.
+    pub fn get_run(&self, run_id: &str) -> McpResult<&RecordedRun> {
+        self.runs.get(run_id).ok_or_else(|| McpError::RunNotFound {
+            session_id: self.id.0.clone(),
+            run_id: run_id.to_owned(),
+        })
+    }
+
+    /// Returns the number of currently retained [`RecordedRun`]s in this session.
+    #[inline]
+    pub fn retained_run_count(&self) -> usize {
+        self.runs.len()
+    }
+
+    fn build_catalog(&self) -> McpResult<ComponentCatalog> {
+        let fixed_tick = self.workspace.config.to_fixed_tick()?;
+        let clock = SimClock::from_fixed_tick(fixed_tick).map_err(tethys_argus::ArgusError::Sim)?;
+        let profile: WorldProfileConfig = self.workspace.config.to_world_profile_config()?;
+
+        let mut probe_world = World::with_seed(0);
+        register_sim_defaults(&mut probe_world, clock, profile)
+            .map_err(tethys_argus::ArgusError::Sim)?;
+        register_script_events(&mut probe_world)?;
+        if let Some(ref schema) = self.workspace.component_schema {
+            schema.stage_into_world(&mut probe_world)?;
+        }
+        probe_world.seal().map_err(tethys_argus::ArgusError::Ecs)?;
+        Ok(ComponentCatalog::from_sealed_world(
+            &probe_world,
+            self.workspace.component_schema.as_ref(),
+        )?)
+    }
+
+    fn try_warm_existing_runtime(&mut self, catalog: &ComponentCatalog) {
+        let Ok(mut rt) = ScriptRuntime::with_defaults(catalog.clone()) else {
+            return;
+        };
+        rt.set_prefab_spawner(Box::new(self.workspace.prefab_spawner()));
+
+        for path in &self.workspace.config.scripts.pre_physics {
+            let Some(src) = self.scripts.get(path) else {
+                return;
+            };
+            if rt.load_script(path, ScriptPhase::PrePhysics, src).is_err() {
+                return;
+            }
+        }
+        for path in &self.workspace.config.scripts.post_physics {
+            let Some(src) = self.scripts.get(path) else {
+                return;
+            };
+            if rt.load_script(path, ScriptPhase::PostPhysics, src).is_err() {
+                return;
+            }
+        }
+        self.cached_runtime = Some(rt);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_warm_runtime(
+    catalog: &ComponentCatalog,
+    workspace: &ProjectWorkspace,
+    pre_paths: &[String],
+    post_paths: &[String],
+    scripts_map: &BTreeMap<String, String>,
+    target_path: &str,
+    target_phase: ScriptPhase,
+    target_source: &str,
+) -> McpResult<ScriptRuntime> {
+    // Always verify target script bytecode compilation, module freeze, and phase entry function!
+    let mut probe_rt = ScriptRuntime::with_defaults(catalog.clone())?;
+    probe_rt.set_prefab_spawner(Box::new(workspace.prefab_spawner()));
+    probe_rt.load_script(target_path, target_phase, target_source)?;
+
+    // Attempt to build the full ordered runtime across all registered scripts; if all sibling
+    // scripts are valid, cache the full runtime, otherwise cache `probe_rt` containing `target_path`.
+    let mut full_rt = ScriptRuntime::with_defaults(catalog.clone())?;
+    full_rt.set_prefab_spawner(Box::new(workspace.prefab_spawner()));
+    let mut all_siblings_ok = true;
+
+    for p in pre_paths {
+        if let Some(src) = scripts_map.get(p) {
+            if full_rt
+                .load_script(p, ScriptPhase::PrePhysics, src)
+                .is_err()
+            {
+                all_siblings_ok = false;
+                break;
+            }
+        } else {
+            all_siblings_ok = false;
+            break;
+        }
+    }
+    if all_siblings_ok {
+        for p in post_paths {
+            if let Some(src) = scripts_map.get(p) {
+                if full_rt
+                    .load_script(p, ScriptPhase::PostPhysics, src)
+                    .is_err()
+                {
+                    all_siblings_ok = false;
+                    break;
+                }
+            } else {
+                all_siblings_ok = false;
+                break;
+            }
+        }
+    }
+
+    if all_siblings_ok {
+        Ok(full_rt)
+    } else {
+        Ok(probe_rt)
+    }
+}
+
+struct SessionEntry {
+    session: Arc<Mutex<SimSession>>,
+    cancel: Arc<AtomicBool>,
+    owner_transport: Option<TransportSessionId>,
+}
+
+#[derive(Default)]
+struct PoolState {
+    sessions: BTreeMap<SimSessionId, SessionEntry>,
+    transport_leases: BTreeMap<TransportSessionId, BTreeSet<SimSessionId>>,
+}
+
+impl PoolState {
+    fn evict_session(&mut self, session_id: &SimSessionId) -> Option<SessionEntry> {
+        let entry = self.sessions.remove(session_id)?;
+        entry.cancel.store(true, Ordering::SeqCst);
+        if let Some(ref owner) = entry.owner_transport
+            && let Some(leased) = self.transport_leases.get_mut(owner)
+        {
+            leased.remove(session_id);
+            if leased.is_empty() {
+                self.transport_leases.remove(owner);
+            }
+        }
+        Some(entry)
+    }
+
+    fn sweep_poisoned(&mut self) -> usize {
+        let poisoned_ids: Vec<SimSessionId> = self
+            .sessions
+            .iter()
+            .filter(|(_, entry)| entry.session.is_poisoned())
+            .map(|(id, _)| id.clone())
+            .collect();
+        let count = poisoned_ids.len();
+        for id in poisoned_ids {
+            let _ = self.evict_session(&id);
+        }
+        count
+    }
+}
+
+/// Thread-safe bounded Copy-on-Write RAM [`SimSession`] pool (`16` sessions by default).
+///
+/// Holds the pool mutex only for brief `O(log N)` table lookups so concurrent sessions run
+/// `critic.play`, `critic.check`, `scene.patch`, and `script.put` completely in parallel without
+/// cross-session lock contention.
+pub struct SessionPool {
+    base: Arc<SharedProjectBase>,
+    max_sessions: usize,
+    max_runs_per_session: usize,
+    next_session_seq: AtomicU64,
+    next_transport_seq: AtomicU64,
+    state: Mutex<PoolState>,
+}
+
+impl fmt::Debug for SessionPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionPool")
+            .field("base_rev", &self.base.base_rev)
+            .field("max_sessions", &self.max_sessions)
+            .field("max_runs_per_session", &self.max_runs_per_session)
+            .field("active_sessions", &self.active_sessions())
+            .finish()
+    }
+}
+
+impl SessionPool {
+    /// Creates a [`SessionPool`] with [`DEFAULT_MAX_SESSIONS`] (`16`) and
+    /// [`DEFAULT_MAX_RUNS_PER_SESSION`] (`16`).
+    pub fn new(base: Arc<SharedProjectBase>) -> Arc<Self> {
+        Self::with_limits(base, DEFAULT_MAX_SESSIONS, DEFAULT_MAX_RUNS_PER_SESSION)
+    }
+
+    /// Creates a [`SessionPool`] with custom `max_sessions` and `max_runs_per_session` limits.
+    pub fn with_limits(
+        base: Arc<SharedProjectBase>,
+        max_sessions: usize,
+        max_runs_per_session: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            base,
+            max_sessions,
+            max_runs_per_session: max_runs_per_session.max(1),
+            next_session_seq: AtomicU64::new(1),
+            next_transport_seq: AtomicU64::new(1),
+            state: Mutex::new(PoolState::default()),
+        })
+    }
+
+    /// Returns a shared reference to the immutable [`SharedProjectBase`].
+    #[inline]
+    pub fn base(&self) -> &Arc<SharedProjectBase> {
+        &self.base
+    }
+
+    /// Returns the configured maximum concurrent [`SimSession`] capacity.
+    #[inline]
+    pub fn max_sessions(&self) -> usize {
+        self.max_sessions
+    }
+
+    /// Returns the configured maximum retained [`RecordedRun`] count per [`SimSession`].
+    #[inline]
+    pub fn max_runs_per_session(&self) -> usize {
+        self.max_runs_per_session
+    }
+
+    /// Returns the current number of active (non-poisoned) [`SimSession`]s in the pool.
+    pub fn active_sessions(&self) -> usize {
+        let mut guard = self.lock_state();
+        let _ = guard.sweep_poisoned();
+        guard.sessions.len()
+    }
+
+    /// Allocates a unique [`TransportSessionId`] with the given transport `prefix` (e.g. `"stdio"`
+    /// or `"http"`).
+    pub fn allocate_transport_id(&self, prefix: &str) -> TransportSessionId {
+        let seq = self.next_transport_seq.fetch_add(1, Ordering::SeqCst);
+        TransportSessionId(format!("mcp_{prefix}_{seq:04}"))
+    }
+
+    /// Forks a new Copy-on-Write [`SimSession`] from [`SharedProjectBase`], validating optional
+    /// `base_rev` and `scene`, enforcing `max_sessions`, and optionally binding ownership to
+    /// `owner_transport` for automatic disconnect reclamation.
+    pub fn fork_session(
+        &self,
+        expected_base_rev: Option<&str>,
+        requested_scene: Option<&str>,
+        owner_transport: Option<TransportSessionId>,
+    ) -> McpResult<(SimSessionId, String, String)> {
+        if let Some(expected) = expected_base_rev
+            && expected != self.base.base_rev
+        {
+            return Err(McpError::BaseRevMismatch {
+                expected: expected.to_owned(),
+                actual: self.base.base_rev.clone(),
+            });
+        }
+
+        let active_scene = self.resolve_fork_scene(requested_scene)?;
+
+        let mut state = self.lock_state();
+        let _ = state.sweep_poisoned();
+
+        let active_count = state.sessions.len();
+        if active_count >= self.max_sessions {
+            return Err(McpError::SessionPoolFull {
+                active: active_count,
+                max: self.max_sessions,
+            });
+        }
+
+        let seq = self.next_session_seq.fetch_add(1, Ordering::SeqCst);
+        let session_id = SimSessionId(format!("sim_{seq:04}"));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let session = SimSession::new(
+            session_id.clone(),
+            &self.base,
+            active_scene.clone(),
+            self.max_runs_per_session,
+            Arc::clone(&cancel),
+        );
+
+        if let Some(ref transport_id) = owner_transport {
+            state
+                .transport_leases
+                .entry(transport_id.clone())
+                .or_default()
+                .insert(session_id.clone());
+        }
+
+        state.sessions.insert(
+            session_id.clone(),
+            SessionEntry {
+                session: Arc::new(Mutex::new(session)),
+                cancel,
+                owner_transport,
+            },
+        );
+
+        Ok((session_id, self.base.base_rev.clone(), active_scene))
+    }
+
+    /// Closes an active [`SimSession`], setting its cooperative cancellation flag and immediately
+    /// releasing its pool slot.
+    pub fn close_session(&self, session_id: &SimSessionId) -> McpResult<()> {
+        let mut state = self.lock_state();
+        if state.evict_session(session_id).is_none() {
+            return Err(McpError::SessionNotFound {
+                session_id: session_id.0.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Cancels and reclaims all [`SimSession`]s leased to `transport_id`, immediately freeing
+    /// their pool slots and returning the number of reclaimed sessions.
+    pub fn reclaim_transport(&self, transport_id: &TransportSessionId) -> usize {
+        let mut state = self.lock_state();
+        let mut reclaimed = 0usize;
+
+        if let Some(owned_ids) = state.transport_leases.remove(transport_id) {
+            for sim_id in owned_ids {
+                if let Some(entry) = state.sessions.remove(&sim_id) {
+                    entry.cancel.store(true, Ordering::SeqCst);
+                    reclaimed += 1;
+                }
+            }
+        }
+
+        // Defensive sweep in case any entry carries `owner_transport == Some(transport_id)`.
+        let residual: Vec<SimSessionId> = state
+            .sessions
+            .iter()
+            .filter(|(_, entry)| entry.owner_transport.as_ref() == Some(transport_id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for sim_id in residual {
+            if let Some(entry) = state.sessions.remove(&sim_id) {
+                entry.cancel.store(true, Ordering::SeqCst);
+                reclaimed += 1;
+            }
+        }
+
+        reclaimed
+    }
+
+    /// Looks up `session_id` under a brief pool lock, drops the pool lock immediately, locks ONLY
+    /// the target session's `Mutex<SimSession>`, and executes `f`.
+    ///
+    /// If the target session's mutex was poisoned by a prior panic — or if `f` itself panics —
+    /// the session is cancelled, cleanly evicted from the pool so the 16-slot capacity never leaks,
+    /// and a structured [`McpError::Internal`] (`ERR_INTERNAL`) is returned.
+    pub fn with_session<T, F>(&self, session_id: &SimSessionId, f: F) -> McpResult<T>
+    where
+        F: FnOnce(&mut SimSession, &Arc<AtomicBool>) -> McpResult<T>,
+    {
+        let (session_arc, cancel_arc) = {
+            let state = self.lock_state();
+            let entry =
+                state
+                    .sessions
+                    .get(session_id)
+                    .ok_or_else(|| McpError::SessionNotFound {
+                        session_id: session_id.0.clone(),
+                    })?;
+            (Arc::clone(&entry.session), Arc::clone(&entry.cancel))
+        };
+
+        if session_arc.is_poisoned() {
+            self.evict_if_matching(session_id, &session_arc);
+            return Err(McpError::Internal {
+                reason: format!(
+                    "session '{}' mutex was poisoned and has been evicted",
+                    session_id.0
+                ),
+            });
+        }
+
+        let guard = match session_arc.lock() {
+            Ok(g) => g,
+            Err(_poisoned) => {
+                self.evict_if_matching(session_id, &session_arc);
+                return Err(McpError::Internal {
+                    reason: format!(
+                        "session '{}' mutex was poisoned and has been evicted",
+                        session_id.0
+                    ),
+                });
+            }
+        };
+
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let mut session_guard = guard;
+            f(&mut session_guard, &cancel_arc)
+        }));
+
+        match outcome {
+            Ok(res) => res,
+            Err(_panic_payload) => {
+                cancel_arc.store(true, Ordering::SeqCst);
+                self.evict_if_matching(session_id, &session_arc);
+                Err(McpError::Internal {
+                    reason: format!(
+                        "panic caught while executing on session '{}'; session evicted",
+                        session_id.0
+                    ),
+                })
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raw_session_mutex(
+        &self,
+        session_id: &SimSessionId,
+    ) -> Option<Arc<Mutex<SimSession>>> {
+        let state = self.lock_state();
+        state
+            .sessions
+            .get(session_id)
+            .map(|e| Arc::clone(&e.session))
+    }
+
+    fn evict_if_matching(&self, session_id: &SimSessionId, target_arc: &Arc<Mutex<SimSession>>) {
+        let mut state = self.lock_state();
+        let matches = state
+            .sessions
+            .get(session_id)
+            .is_some_and(|e| Arc::ptr_eq(&e.session, target_arc));
+        if matches {
+            let _ = state.evict_session(session_id);
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn resolve_fork_scene(&self, requested_scene: Option<&str>) -> McpResult<String> {
+        if let Some(target) = requested_scene {
+            let (scene_dir, _) = self.base.workspace.lookup_scene(target).ok_or_else(|| {
+                McpError::Scene(Box::new(tethys_scene::SceneError::new(
+                    tethys_scene::SceneErrorCode::ErrSceneNotFound,
+                    "/scene",
+                    format!("scene '{target}' not found in workspace"),
+                )))
+            })?;
+            return Ok(scene_dir.to_owned());
+        }
+
+        if let Some(ref entry_scene) = self.base.workspace.config.entry_scene
+            && let Some((scene_dir, _)) = self.base.workspace.lookup_scene(entry_scene)
+        {
+            return Ok(scene_dir.to_owned());
+        }
+
+        if let Some(first_scene) = self.base.workspace.scenes.keys().next() {
+            return Ok(first_scene.clone());
+        }
+
+        Ok(String::new())
+    }
+}
+
+/// RAII lease guard that automatically calls [`SessionPool::reclaim_transport`] on drop (`EOF`,
+/// transport error, or panic unwind).
+#[derive(Debug)]
+pub struct TransportLeaseGuard {
+    pool: Arc<SessionPool>,
+    transport_id: TransportSessionId,
+}
+
+impl TransportLeaseGuard {
+    /// Creates a new RAII [`TransportLeaseGuard`] bound to `(pool, transport_id)`.
+    pub fn new(pool: Arc<SessionPool>, transport_id: TransportSessionId) -> Self {
+        Self { pool, transport_id }
+    }
+
+    /// Returns the guarded [`TransportSessionId`].
+    #[inline]
+    pub fn transport_id(&self) -> &TransportSessionId {
+        &self.transport_id
+    }
+}
+
+impl Drop for TransportLeaseGuard {
+    fn drop(&mut self) {
+        let _ = self.pool.reclaim_transport(&self.transport_id);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::path::PathBuf;
+    use std::thread;
+
+    use serde_json::json;
+    use tethys_scene::PatchOp;
+
+    use super::*;
+
+    static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempTestDir {
+        path: PathBuf,
+    }
+
+    impl TempTestDir {
+        fn new(label: &str) -> Self {
+            let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir()
+                .join(format!("tethys_mcp_{label}_{}_{seq}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self { path: dir }
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    pub(crate) fn multi_scene_fixture() -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+        let project_toml = r#"
+schema_version = 1
+name = "mcp_multi_scene_fixture"
+profile = "Pure2D"
+physics_plane = "XY"
+gravity = [0.0, -9.81, 0.0]
+entry_scene = "scenes/arena/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+
+[input]
+include_default_ui_bindings = true
+
+[input.actions.jump]
+keys = ["space"]
+
+[input.actions.spawn_orb]
+keys = ["key_e"]
+
+[scripts]
+pre_physics = ["scripts/controller.luau"]
+post_physics = ["scripts/post_observe.luau"]
+"#
+        .to_owned();
+
+        let components_json = r#"{
+            "schema_version": 1,
+            "components": {
+                "ActorScore": {
+                    "fields": [
+                        { "name": "jumps", "type": "u32", "default": 0 },
+                        { "name": "alive_flag", "type": "bool", "default": true },
+                        { "name": "impulse", "type": "f32", "default": 0.0 }
+                    ]
+                }
+            }
+        }"#
+        .to_owned();
+
+        let orb_prefab = r#"{
+            "schema_version": 1,
+            "id": "OrbPrefab",
+            "components": {
+                "Transform3D": { "pos": [0.0, 4.0, 0.0] },
+                "RigidBody": { "body_type": 0 },
+                "Collider": { "shape_kind": 1, "half_extents": [0.25, 0.25, 0.25] }
+            }
+        }"#
+        .to_owned();
+
+        let static_pillar_prefab = format!(
+            r#"{{
+                "schema_version": 1,
+                "id": "StaticPillarPrefab",
+                "components": {{
+                    "Transform3D": {{ "pos": [4.0, 0.0, 0.0] }},
+                    "Collider": {{
+                        "shape_kind": 0,
+                        "flags": {},
+                        "half_extents": [0.5, 2.0, 0.5]
+                    }}
+                }}
+            }}"#,
+            ColliderFlags::STATIC
+        );
+
+        let hud_ui = r#"{
+            "schema_version": 1,
+            "root": {
+                "id": "Root",
+                "style": {
+                    "width": { "px": 1280.0 },
+                    "height": { "px": 720.0 }
+                },
+                "children": [
+                    {
+                        "id": "PauseModal",
+                        "z_index": 50,
+                        "visible": false,
+                        "interactive": true,
+                        "modal": true,
+                        "style": {
+                            "position": "absolute",
+                            "inset": {
+                                "left": { "px": 100.0 },
+                                "top": { "px": 100.0 },
+                                "right": "auto",
+                                "bottom": "auto"
+                            },
+                            "width": { "px": 300.0 },
+                            "height": { "px": 200.0 }
+                        }
+                    }
+                ]
+            }
+        }"#
+        .to_owned();
+
+        let arena_scene = r#"{
+            "schema_version": 1,
+            "id": "arena",
+            "camera": {
+                "projection": "orthographic",
+                "pos": [0.0, 2.0, 10.0],
+                "target": [0.0, 2.0, 0.0],
+                "ortho_height": 12.0
+            },
+            "layers": ["terrain", "actors"],
+            "ui": ["ui/hud.ui.json"]
+        }"#
+        .to_owned();
+
+        let arena_terrain = format!(
+            r#"{{
+                "schema_version": 1,
+                "name": "terrain",
+                "entities": [
+                    {{
+                        "id": "floor_root",
+                        "components": {{
+                            "Transform3D": {{ "pos": [0.0, -2.0, 0.0] }}
+                        }}
+                    }},
+                    {{
+                        "id": "floor_slab",
+                        "parent": "floor_root",
+                        "components": {{
+                            "Transform3D": {{ "pos": [0.0, 1.0, 0.0] }},
+                            "Collider": {{
+                                "shape_kind": 0,
+                                "flags": {},
+                                "half_extents": [20.0, 0.5, 0.0]
+                            }}
+                        }}
+                    }},
+                    {{
+                        "id": "high_ledge",
+                        "components": {{
+                            "Transform3D": {{ "pos": [8.0, 6.0, 0.0] }},
+                            "Collider": {{
+                                "shape_kind": 0,
+                                "flags": {},
+                                "half_extents": [1.5, 0.5, 0.0]
+                            }}
+                        }}
+                    }}
+                ]
+            }}"#,
+            ColliderFlags::STATIC,
+            ColliderFlags::STATIC
+        );
+
+        let arena_actors = r#"{
+            "schema_version": 1,
+            "name": "actors",
+            "entities": [
+                {
+                    "id": "hero",
+                    "components": {
+                        "Transform3D": { "pos": [0.0, 0.5, 0.0] },
+                        "RigidBody": { "body_type": 0 },
+                        "Collider": { "shape_kind": 1, "half_extents": [0.5, 0.5, 0.5] },
+                        "ActorScore": { "jumps": 0, "alive_flag": true, "impulse": 0.0 }
+                    }
+                },
+                {
+                    "id": "orb_01",
+                    "prefab": "prefabs/orb.prefab.json",
+                    "overrides": {
+                        "Transform3D": { "pos": [-3.0, 3.0, 0.0] }
+                    }
+                }
+            ]
+        }"#
+        .to_owned();
+
+        let vault_scene = r#"{
+            "schema_version": 1,
+            "id": "vault",
+            "camera": {
+                "projection": "orthographic",
+                "pos": [0.0, 0.0, 10.0],
+                "target": [0.0, 0.0, 0.0],
+                "ortho_height": 10.0
+            },
+            "layers": ["main"]
+        }"#
+        .to_owned();
+
+        let vault_main = r#"{
+            "schema_version": 1,
+            "name": "main",
+            "entities": [
+                {
+                    "id": "vault_pillar",
+                    "prefab": "prefabs/static_pillar.prefab.json"
+                }
+            ]
+        }"#
+        .to_owned();
+
+        let files = BTreeMap::from([
+            ("project.toml".to_owned(), project_toml),
+            ("schemas/components.json".to_owned(), components_json),
+            ("prefabs/orb.prefab.json".to_owned(), orb_prefab),
+            (
+                "prefabs/static_pillar.prefab.json".to_owned(),
+                static_pillar_prefab,
+            ),
+            ("ui/hud.ui.json".to_owned(), hud_ui),
+            ("scenes/arena/scene.json".to_owned(), arena_scene),
+            (
+                "scenes/arena/layers/terrain.layer.json".to_owned(),
+                arena_terrain,
+            ),
+            (
+                "scenes/arena/layers/actors.layer.json".to_owned(),
+                arena_actors,
+            ),
+            ("scenes/vault/scene.json".to_owned(), vault_scene),
+            ("scenes/vault/layers/main.layer.json".to_owned(), vault_main),
+        ]);
+
+        let controller_luau = r#"--!strict
+local M = {}
+
+function M.on_pre_physics(world: World, cmd: CommandBuffer): ()
+    local jumped: boolean = tethys.input.just_pressed("jump")
+    local spawn_now: boolean = tethys.input.just_pressed("spawn_orb")
+    if jumped then
+        tethys.guard("can_jump", true, { tick = tethys.tick() })
+        world:query({ "RigidBody", "ActorScore" }, function(batch)
+            if batch.count > 0 then
+                local rbuf = batch.RigidBody.buffer
+                local vy_off: number = batch.RigidBody.offsets.linear_velocity_y
+                buffer.writef32(rbuf, vy_off, 5.5)
+
+                local sbuf = batch.ActorScore.buffer
+                local j_off: number = batch.ActorScore.offsets.jumps
+                local cur: number = buffer.readu32(sbuf, j_off)
+                buffer.writeu32(sbuf, j_off, cur + 1)
+            end
+        end)
+    end
+    if spawn_now then
+        cmd:spawn("prefabs/orb.prefab.json", {
+            Transform3D = { pos = { 1.5, 5.0, 0.0 } },
+        })
+    end
+end
+
+return M
+"#
+        .to_owned();
+
+        let post_luau = r#"--!strict
+local M = {}
+
+function M.on_post_physics(world: World, _cmd: CommandBuffer): ()
+    local cols = world:collisions()
+    if cols.count > 0 then
+        tethys.guard("contact_observed", true, { n = cols.count })
+    end
+end
+
+return M
+"#
+        .to_owned();
+
+        let scripts = BTreeMap::from([
+            ("scripts/controller.luau".to_owned(), controller_luau),
+            ("scripts/post_observe.luau".to_owned(), post_luau),
+        ]);
+
+        (files, scripts)
+    }
+
+    pub(crate) fn build_test_pool() -> Arc<SessionPool> {
+        let (files, scripts) = multi_scene_fixture();
+        let ws = ProjectWorkspace::load_from_files(&files).unwrap();
+        let base = SharedProjectBase::from_in_memory(ws, scripts).unwrap();
+        SessionPool::new(base)
+    }
+
+    #[test]
+    fn sixteen_concurrent_forks_succeed_seventeenth_fails_and_closing_frees_slot() {
+        let pool = build_test_pool();
+        assert_eq!(pool.max_sessions(), DEFAULT_MAX_SESSIONS);
+        assert_eq!(pool.active_sessions(), 0);
+
+        // Wrong base_rev fails cleanly before consuming a slot.
+        let bad_rev = pool
+            .fork_session(Some("rev_0000000000000000"), None, None)
+            .unwrap_err();
+        assert_eq!(bad_rev.code(), "ERR_BASE_REV_MISMATCH");
+        assert_eq!(pool.active_sessions(), 0);
+
+        // Fork 16 concurrent sessions in parallel across 16 OS threads.
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let p = Arc::clone(&pool);
+            handles.push(thread::spawn(move || p.fork_session(None, None, None)));
+        }
+
+        let mut forked_ids = Vec::new();
+        for h in handles {
+            let (sim_id, rev, scene) = h.join().unwrap().unwrap();
+            assert_eq!(rev, pool.base().base_rev);
+            assert_eq!(scene, "scenes/arena");
+            forked_ids.push(sim_id);
+        }
+        assert_eq!(forked_ids.len(), 16);
+        assert_eq!(pool.active_sessions(), 16);
+
+        // 17th concurrent session MUST fail with ERR_SESSION_POOL_FULL.
+        let err_17 = pool.fork_session(None, None, None).unwrap_err();
+        assert_eq!(err_17.code(), "ERR_SESSION_POOL_FULL");
+        assert_eq!(err_17.json_rpc_code(), -32001);
+
+        // Close 1 session -> frees slot -> next fork succeeds immediately.
+        pool.close_session(&forked_ids[0]).unwrap();
+        assert_eq!(pool.active_sessions(), 15);
+
+        // Closing the same session twice returns ERR_SESSION_NOT_FOUND.
+        let close_again = pool.close_session(&forked_ids[0]).unwrap_err();
+        assert_eq!(close_again.code(), "ERR_SESSION_NOT_FOUND");
+
+        let (replacement_id, _, vault_scene) = pool
+            .fork_session(Some(&pool.base().base_rev), Some("vault"), None)
+            .unwrap();
+        assert_eq!(vault_scene, "scenes/vault");
+        assert_eq!(pool.active_sessions(), 16);
+
+        // Clean up remaining slots.
+        pool.close_session(&replacement_id).unwrap();
+        for id in &forked_ids[1..] {
+            pool.close_session(id).unwrap();
+        }
+        assert_eq!(pool.active_sessions(), 0);
+    }
+
+    #[test]
+    fn per_scene_cow_static_colliders_share_arcs_invalidate_selectively_and_preserve_on_rollback() {
+        let pool = build_test_pool();
+        let base_arena_arc = Arc::clone(&pool.base().static_colliders["scenes/arena"]);
+        let base_vault_arc = Arc::clone(&pool.base().static_colliders["scenes/vault"]);
+
+        let (sim_id, _, _) = pool.fork_session(None, Some("scenes/arena"), None).unwrap();
+
+        // 1. Right after fork: O(1) Arc::ptr_eq sharing on EVERY scene!
+        pool.with_session(&sim_id, |session, _| {
+            assert!(Arc::ptr_eq(
+                &base_arena_arc,
+                session.cached_static_colliders("scenes/arena").unwrap()
+            ));
+            assert!(Arc::ptr_eq(
+                &base_vault_arc,
+                session.cached_static_colliders("scenes/vault").unwrap()
+            ));
+            Ok(())
+        })
+        .unwrap();
+
+        // 2. Non-static scene.patch (moving dynamic `hero` AND spawning dynamic `extra_orb`):
+        //    MUST NOT invalidate either scene's Arc<StaticColliders>!
+        pool.with_session(&sim_id, |session, _| {
+            let non_static_patch = ScenePatch {
+                schema_version: 1,
+                base_rev: None,
+                scene: Some("scenes/arena".to_owned()),
+                ops: vec![
+                    PatchOp::UpdateComponent {
+                        layer: Some("actors".to_owned()),
+                        entity: "hero".to_owned(),
+                        component: "Transform3D".to_owned(),
+                        fields: BTreeMap::from([("pos".to_owned(), json!([1.25, 3.5, 0.0]))]),
+                    },
+                    PatchOp::SpawnEntity {
+                        layer: Some("actors".to_owned()),
+                        entity: "aaa_dynamic_actor".to_owned(),
+                        parent: None,
+                        prefab: Some("prefabs/orb.prefab.json".to_owned()),
+                        components: BTreeMap::new(),
+                        overrides: BTreeMap::new(),
+                        removed_components: BTreeSet::new(),
+                    },
+                ],
+            };
+            let (_receipt, invalidated) = session.apply_scene_patch(&non_static_patch)?;
+            assert!(
+                invalidated.is_empty(),
+                "non-static patch must not invalidate any StaticColliders: {invalidated:?}"
+            );
+            assert!(Arc::ptr_eq(
+                &base_arena_arc,
+                session.cached_static_colliders("scenes/arena").unwrap()
+            ));
+            assert!(Arc::ptr_eq(
+                &base_vault_arc,
+                session.cached_static_colliders("scenes/vault").unwrap()
+            ));
+            Ok(())
+        })
+        .unwrap();
+
+        // 3. Failing multi-op scene.patch that touches static `floor_slab` in op 0 and fails on
+        //    op 1 (unknown entity) -> atomic rollback MUST preserve both cached Arcs untouched!
+        pool.with_session(&sim_id, |session, _| {
+            let failing_patch = ScenePatch {
+                schema_version: 1,
+                base_rev: None,
+                scene: Some("scenes/arena".to_owned()),
+                ops: vec![
+                    PatchOp::UpdateComponent {
+                        layer: Some("terrain".to_owned()),
+                        entity: "floor_slab".to_owned(),
+                        component: "Collider".to_owned(),
+                        fields: BTreeMap::from([(
+                            "half_extents".to_owned(),
+                            json!([50.0, 1.0, 0.0]),
+                        )]),
+                    },
+                    PatchOp::DespawnEntity {
+                        layer: Some("terrain".to_owned()),
+                        entity: "non_existent_entity".to_owned(),
+                        cascade: false,
+                    },
+                ],
+            };
+            let err = session.apply_scene_patch(&failing_patch).unwrap_err();
+            assert_eq!(err.code(), "ERR_SCENE_ERROR");
+            assert!(Arc::ptr_eq(
+                &base_arena_arc,
+                session.cached_static_colliders("scenes/arena").unwrap()
+            ));
+            assert!(Arc::ptr_eq(
+                &base_vault_arc,
+                session.cached_static_colliders("scenes/vault").unwrap()
+            ));
+            Ok(())
+        })
+        .unwrap();
+
+        // 4. Committed static-collider patch on `scenes/arena` (moving `floor_root`, the parent
+        //    of static `floor_slab`!) -> invalidates ONLY `scenes/arena`, keeping `scenes/vault`
+        //    sharing `SharedProjectBase`'s `Arc<StaticColliders>`!
+        pool.with_session(&sim_id, |session, _| {
+            let parent_move_patch = ScenePatch {
+                schema_version: 1,
+                base_rev: None,
+                scene: Some("scenes/arena".to_owned()),
+                ops: vec![PatchOp::UpdateComponent {
+                    layer: Some("terrain".to_owned()),
+                    entity: "floor_root".to_owned(),
+                    component: "Transform3D".to_owned(),
+                    fields: BTreeMap::from([("pos".to_owned(), json!([0.0, -3.5, 0.0]))]),
+                }],
+            };
+            let (_receipt, invalidated) = session.apply_scene_patch(&parent_move_patch)?;
+            assert_eq!(invalidated, vec!["scenes/arena".to_owned()]);
+            assert!(session.cached_static_colliders("scenes/arena").is_none());
+            // `scenes/vault` MUST still share the exact baseline Arc!
+            assert!(Arc::ptr_eq(
+                &base_vault_arc,
+                session.cached_static_colliders("scenes/vault").unwrap()
+            ));
+
+            // Lazy rebuild of `scenes/arena` creates a new session-local Arc while `SharedProjectBase`
+            // and `scenes/vault` remain untouched.
+            let rebuilt_arena = session.get_or_build_static_colliders("scenes/arena")?;
+            assert!(!Arc::ptr_eq(&base_arena_arc, &rebuilt_arena));
+            assert!(Arc::ptr_eq(
+                &rebuilt_arena,
+                session.cached_static_colliders("scenes/arena").unwrap()
+            ));
+            assert!(Arc::ptr_eq(
+                &base_vault_arc,
+                session.cached_static_colliders("scenes/vault").unwrap()
+            ));
+            Ok(())
+        })
+        .unwrap();
+
+        // 5. Updating `StaticPillarPrefab` (instantiated only in `scenes/vault`) invalidates
+        //    ONLY `scenes/vault`, leaving `scenes/arena`'s rebuilt session Arc untouched!
+        pool.with_session(&sim_id, |session, _| {
+            let arena_before = Arc::clone(session.cached_static_colliders("scenes/arena").unwrap());
+            let prefab_patch = ScenePatch {
+                schema_version: 1,
+                base_rev: None,
+                scene: None,
+                ops: vec![PatchOp::UpdatePrefab {
+                    prefab: "prefabs/static_pillar.prefab.json".to_owned(),
+                    extends: None,
+                    set_components: BTreeMap::from([(
+                        "Collider".to_owned(),
+                        BTreeMap::from([("half_extents".to_owned(), json!([1.0, 3.0, 1.0]))]),
+                    )]),
+                    remove_components: BTreeSet::new(),
+                }],
+            };
+            let (_receipt, invalidated) = session.apply_scene_patch(&prefab_patch)?;
+            assert_eq!(invalidated, vec!["scenes/vault".to_owned()]);
+            assert!(session.cached_static_colliders("scenes/vault").is_none());
+            assert!(Arc::ptr_eq(
+                &arena_before,
+                session.cached_static_colliders("scenes/arena").unwrap()
+            ));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn reclaim_transport_cancels_owned_sessions_and_poisoned_session_mutex_never_leaks_slot() {
+        let pool = build_test_pool();
+        let transport_a = pool.allocate_transport_id("http");
+        let transport_b = pool.allocate_transport_id("http");
+
+        let mut a_cancels = Vec::new();
+        for _ in 0..10 {
+            let (id, _, _) = pool
+                .fork_session(None, None, Some(transport_a.clone()))
+                .unwrap();
+            let cancel = pool
+                .with_session(&id, |s, _| Ok(Arc::clone(s.cancel_flag())))
+                .unwrap();
+            a_cancels.push((id, cancel));
+        }
+        let mut b_ids = Vec::new();
+        for _ in 0..6 {
+            let (id, _, _) = pool
+                .fork_session(None, None, Some(transport_b.clone()))
+                .unwrap();
+            b_ids.push(id);
+        }
+        assert_eq!(pool.active_sessions(), 16);
+        assert_eq!(
+            pool.fork_session(None, None, None).unwrap_err().code(),
+            "ERR_SESSION_POOL_FULL"
+        );
+
+        // Reclaiming transport A cancels all 10 of A's sessions and frees 10 slots immediately.
+        let reclaimed = pool.reclaim_transport(&transport_a);
+        assert_eq!(reclaimed, 10);
+        assert_eq!(pool.active_sessions(), 6);
+        for (id, cancel) in &a_cancels {
+            assert!(cancel.load(Ordering::SeqCst));
+            assert_eq!(
+                pool.with_session(id, |_, _| Ok(())).unwrap_err().code(),
+                "ERR_SESSION_NOT_FOUND"
+            );
+        }
+
+        // Fill pool back up to 16/16 so we can test poison recovery under full capacity!
+        let mut extra_ids = Vec::new();
+        for _ in 0..10 {
+            let (id, _, _) = pool.fork_session(None, None, None).unwrap();
+            extra_ids.push(id);
+        }
+        assert_eq!(pool.active_sessions(), 16);
+
+        // Case A: External thread panics while holding `b_ids[0]`'s Mutex<SimSession>.
+        let poisoned_id_1 = b_ids[0].clone();
+        let raw_mtx_1 = pool.raw_session_mutex(&poisoned_id_1).unwrap();
+        let join_err = thread::spawn(move || {
+            let _guard = raw_mtx_1.lock().unwrap();
+            panic!("simulated worker panic holding session lock 1");
+        })
+        .join();
+        assert!(join_err.is_err());
+
+        // Calling `with_session` on the poisoned session detects poison, evicts it, and returns ERR_INTERNAL.
+        let poison_err = pool
+            .with_session(&poisoned_id_1, |_, _| Ok(()))
+            .unwrap_err();
+        assert_eq!(poison_err.code(), "ERR_INTERNAL");
+        assert_eq!(pool.active_sessions(), 15);
+
+        // Slot was freed: fork a new session back to 16/16!
+        let (refill_1, _, _) = pool.fork_session(None, None, None).unwrap();
+        assert_eq!(pool.active_sessions(), 16);
+
+        // Case B: External thread panics while holding `b_ids[1]`'s Mutex when pool is 16/16,
+        // and the NEXT call is `fork_session` directly -> `sweep_poisoned` evicts the poisoned
+        // slot automatically so capacity never wedges!
+        let poisoned_id_2 = b_ids[1].clone();
+        let raw_mtx_2 = pool.raw_session_mutex(&poisoned_id_2).unwrap();
+        let _ = thread::spawn(move || {
+            let _guard = raw_mtx_2.lock().unwrap();
+            panic!("simulated worker panic holding session lock 2");
+        })
+        .join();
+
+        let (refill_2, _, _) = pool
+            .fork_session(None, None, None)
+            .expect("fork_session must sweep poisoned session and not wedge at 16/16");
+        assert_eq!(pool.active_sessions(), 16);
+
+        // Case C: Panic inside `with_session` closure itself is caught, returns ERR_INTERNAL,
+        // and evicts the session cleanly!
+        let panic_in_closure_err = pool
+            .with_session(&refill_2, |_, _| -> McpResult<()> {
+                panic!("simulated panic inside with_session closure");
+            })
+            .unwrap_err();
+        assert_eq!(panic_in_closure_err.code(), "ERR_INTERNAL");
+        assert_eq!(pool.active_sessions(), 15);
+
+        let _ = pool.close_session(&refill_1);
+        let _ = pool.reclaim_transport(&transport_b);
+        for id in extra_ids {
+            let _ = pool.close_session(&id);
+        }
+        assert_eq!(pool.active_sessions(), 0);
+    }
+
+    #[test]
+    fn load_from_dir_loads_scripts_rejects_symlinks_and_performs_zero_disk_writes() {
+        let tmp = TempTestDir::new("load_dir");
+        let (files, scripts) = multi_scene_fixture();
+        let ws = ProjectWorkspace::load_from_files(&files).unwrap();
+        ws.save_to_dir(&tmp.path).unwrap();
+
+        let scripts_dir = tmp.path.join("scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        for (rel_path, src) in &scripts {
+            std::fs::write(tmp.path.join(rel_path), src.as_bytes()).unwrap();
+        }
+
+        let base = SharedProjectBase::load_from_dir(&tmp.path).unwrap();
+        assert_eq!(base.scripts.len(), 2);
+
+        // Snapshot exact disk byte contents of every file in the directory tree.
+        let snapshot_disk = |root: &Path| -> BTreeMap<PathBuf, Vec<u8>> {
+            fn walk(dir: &Path, acc: &mut BTreeMap<PathBuf, Vec<u8>>) {
+                for entry in std::fs::read_dir(dir).unwrap() {
+                    let entry = entry.unwrap();
+                    let p = entry.path();
+                    if p.is_dir() {
+                        walk(&p, acc);
+                    } else {
+                        acc.insert(p.clone(), std::fs::read(&p).unwrap());
+                    }
+                }
+            }
+            let mut map = BTreeMap::new();
+            walk(root, &mut map);
+            map
+        };
+
+        let before_disk = snapshot_disk(&tmp.path);
+        let pool = SessionPool::new(base);
+        let (sim_id, _, _) = pool.fork_session(None, None, None).unwrap();
+
+        pool.with_session(&sim_id, |session, _| {
+            let patch = ScenePatch {
+                schema_version: 1,
+                base_rev: None,
+                scene: Some("scenes/arena".to_owned()),
+                ops: vec![PatchOp::UpdateComponent {
+                    layer: Some("actors".to_owned()),
+                    entity: "hero".to_owned(),
+                    component: "Transform3D".to_owned(),
+                    fields: BTreeMap::from([("pos".to_owned(), json!([4.0, 5.0, 0.0]))]),
+                }],
+            };
+            session.apply_scene_patch(&patch)?;
+            session.put_script(
+                "scripts/new_ram_only.luau",
+                "--!strict\nlocal M = {}\nfunction M.on_pre_physics(_w: World, _c: CommandBuffer): ()\nend\nreturn M\n",
+                Some(ScriptPhase::PrePhysics),
+                |op| (op(), 0.1),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let after_disk = snapshot_disk(&tmp.path);
+        assert_eq!(
+            before_disk, after_disk,
+            "session mutations must perform ZERO disk writes"
+        );
+        assert!(!tmp.path.join("scripts/new_ram_only.luau").exists());
+
+        // Symlink inside `scripts/` must be rejected on `SharedProjectBase::load_from_dir`.
+        #[cfg(unix)]
+        {
+            let outside_file = std::env::temp_dir()
+                .join(format!("tethys_outside_secret_{}.luau", std::process::id()));
+            std::fs::write(&outside_file, b"--!strict\nreturn {}\n").unwrap();
+            let symlink_path = scripts_dir.join("escape_link.luau");
+            std::os::unix::fs::symlink(&outside_file, &symlink_path).unwrap();
+
+            let sym_err = SharedProjectBase::load_from_dir(&tmp.path).unwrap_err();
+            let _ = std::fs::remove_file(&outside_file);
+            assert_eq!(sym_err.code(), "ERR_INVALID_PATH");
+        }
+    }
+
+    #[test]
+    fn sixteen_parallel_sessions_patch_hot_reload_and_play_without_contention_and_evict_runs_fifo()
+    {
+        let (files, scripts) = multi_scene_fixture();
+        let ws = ProjectWorkspace::load_from_files(&files).unwrap();
+        let base = SharedProjectBase::from_in_memory(ws, scripts).unwrap();
+        let pool = SessionPool::with_limits(base, 16, 2);
+
+        // 1. 16 concurrent threads each fork, apply a disjoint RAM patch, and run critic.play!
+        let mut threads = Vec::new();
+        for worker_idx in 0..16usize {
+            let p = Arc::clone(&pool);
+            threads.push(thread::spawn(move || {
+                let (sim_id, _, _) = p.fork_session(None, None, None).unwrap();
+                let x_offset = (worker_idx as f32) * 0.5;
+                let patch_res = crate::tools::call_tool(
+                    &p,
+                    None,
+                    "scene.patch",
+                    json!({
+                        "session_id": sim_id.as_str(),
+                        "ops": [
+                            {
+                                "op": "update_component",
+                                "layer": "actors",
+                                "entity": "hero",
+                                "component": "Transform3D",
+                                "fields": { "pos": [x_offset, 1.0, 0.0] }
+                            }
+                        ]
+                    }),
+                )
+                .unwrap();
+                assert_eq!(patch_res["applied_ops"], 1);
+
+                let play_res = crate::tools::call_tool(
+                    &p,
+                    None,
+                    "critic.play",
+                    json!({
+                        "session_id": sim_id.as_str(),
+                        "max_ticks": 15,
+                        "seeds": [worker_idx as u64],
+                        "scenario": { "kind": "timeline", "entries": [] },
+                        "invariants": [
+                            { "kind": "no_script_errors", "id": "ok" }
+                        ]
+                    }),
+                )
+                .unwrap();
+                assert_eq!(play_res["passed"], true);
+                sim_id
+            }));
+        }
+
+        let mut ids = Vec::new();
+        for t in threads {
+            ids.push(t.join().unwrap());
+        }
+
+        // 2. Verify `max_runs_per_session = 2` evicts `run_0001` once `run_0002` and `run_0003` run!
+        let target_sim = &ids[0];
+        for expected_run in ["run_0002", "run_0003"] {
+            let play_res = crate::tools::call_tool(
+                &pool,
+                None,
+                "critic.play",
+                json!({
+                    "session_id": target_sim.as_str(),
+                    "max_ticks": 5,
+                    "scenario": { "kind": "timeline", "entries": [] }
+                }),
+            )
+            .unwrap();
+            assert_eq!(play_res["run_id"], expected_run);
+        }
+
+        let evicted_err = crate::tools::call_tool(
+            &pool,
+            None,
+            "argus.diff_entity",
+            json!({
+                "session_id": target_sim.as_str(),
+                "run_id": "run_0001",
+                "entity": "hero",
+                "tick_a": 0,
+                "tick_b": 1
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(evicted_err.code(), "ERR_RUN_NOT_FOUND");
+
+        // `run_0002` and `run_0003` remain retained.
+        for retained in ["run_0002", "run_0003"] {
+            let ok = crate::tools::call_tool(
+                &pool,
+                None,
+                "argus.diff_entity",
+                json!({
+                    "session_id": target_sim.as_str(),
+                    "run_id": retained,
+                    "entity": "hero",
+                    "tick_a": 0,
+                    "tick_b": 1
+                }),
+            )
+            .unwrap();
+            assert_eq!(ok["entity"], "hero");
+        }
+
+        for id in ids {
+            pool.close_session(&id).unwrap();
+        }
+        assert_eq!(pool.active_sessions(), 0);
+    }
+}

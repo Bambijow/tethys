@@ -1,14 +1,53 @@
 //! Model Context Protocol (MCP) server and tool dispatch layer for Tethys and Open-Argus.
 //!
 //! This crate exposes deterministic scene authoring, simulation playback, causal flight-recorder
-//! inspection, invariant checking, and failure diagnosis tools over JSON-RPC.
+//! inspection, invariant checking, and failure diagnosis tools over JSON-RPC 2.0 via both pure
+//! stdio and hardened pure-`std::net::TcpListener` Streamable HTTP/SSE transports.
+//!
+//! All session authoring (`session.fork`, `scene.patch`, `script.put`) and evaluation
+//! (`critic.check`, `critic.play`, `argus.*`) execute purely in Copy-on-Write RAM overlays with
+//! zero disk writes.
 
 #![deny(missing_docs)]
 
-use {
-    serde as _, serde_json as _, tethys_argus as _, tethys_core as _, tethys_ecs as _,
-    tethys_scene as _, tethys_script as _, tethys_sim as _, thiserror as _,
+pub mod error;
+pub mod protocol;
+pub mod session;
+pub mod tools;
+pub mod transport_http;
+pub mod transport_stdio;
+
+pub use error::{McpError, McpResult};
+pub use protocol::{
+    CallToolResult, DispatchOutcome, MCP_PROTOCOL_VERSION, ToolTextContent, build_error_response,
+    build_success_response, dispatch_json_rpc_str, dispatch_json_rpc_value,
 };
+pub use session::{
+    DEFAULT_MAX_RUNS_PER_SESSION, DEFAULT_MAX_SESSIONS, ScriptPutOutcome, SessionPool,
+    SharedProjectBase, SimSession, SimSessionId, TransportLeaseGuard, TransportSessionId,
+    validate_script_path,
+};
+pub use tools::{
+    DEFAULT_SCENE_QUERY_LIMIT, ToolDefinition, call_tool, glob_matches, is_known_tool,
+    list_tool_definitions,
+};
+pub use transport_http::{
+    DEFAULT_HTTP_BIND, DEFAULT_HTTP_MAX_BODY_BYTES, DEFAULT_HTTP_MAX_CONNECTIONS,
+    DEFAULT_HTTP_READ_TIMEOUT_MS, DEFAULT_HTTP_WRITE_TIMEOUT_MS, HttpServerConfig,
+    HttpServerHandle, constant_time_bytes_eq, prefers_sse_response, serve_http, verify_bearer_auth,
+};
+pub use transport_stdio::{DEFAULT_MAX_STDIO_LINE_BYTES, serve_stdio, serve_stdio_with_max_line};
 
 /// Canonical crate version string reported by the Tethys MCP server handshake.
 pub const TETHYS_MCP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Scoped Tooling-Plane wall-clock duration measurement helper (`elapsed_ms`, `ticks_per_sec`,
+/// `hot_reload_ms`) isolated behind a single private helper so all other code in `tethys-mcp`
+/// remains free of `clippy.toml` disallowed types.
+#[allow(clippy::disallowed_types)]
+pub(crate) fn measure_wall_time_ms<T, F: FnOnce() -> T>(f: F) -> (T, f64) {
+    let start = std::time::Instant::now();
+    let out = f();
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
+    (out, elapsed_ms)
+}
