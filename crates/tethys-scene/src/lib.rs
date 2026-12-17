@@ -26,6 +26,9 @@
 //! - Full-workspace loading, BLAKE3 revision hashing, atomic directory persistence, and
 //!   deterministic Frame-0 ECS hydration ([`ProjectWorkspace`], [`LoadedScene`],
 //!   [`HydratedScene`]).
+//! - Transactional semantic `scene.patch` parsing, validation, multi-layer/multi-UI execution,
+//!   cross-scene prefab blast-radius verification, and atomic rollback ([`ScenePatch`],
+//!   [`PatchOp`], [`PatchReceipt`]).
 
 #![deny(missing_docs)]
 // `SceneError` carries 6 public structured diagnostic fields (128 bytes total) and is only
@@ -37,6 +40,7 @@ use {blake3 as _, thiserror as _};
 pub mod canonical;
 pub mod error;
 pub mod model;
+pub mod patch;
 pub mod prefab;
 pub mod project;
 pub mod registry;
@@ -57,6 +61,7 @@ pub use model::{
     SceneDocument, is_valid_semantic_id, validate_prefab_ref, validate_relative_path,
     validate_semantic_id,
 };
+pub use patch::{PatchOp, PatchReceipt, ScenePatch};
 pub use prefab::{
     ResolvedEntity, ResolvedPrefab, ScenePrefabSpawner, lookup_resolved_prefab, minimize_entity,
     minimize_entity_at_path, minimize_prefab, resolve_all_prefabs, resolve_entity,

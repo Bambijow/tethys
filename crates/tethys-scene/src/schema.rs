@@ -7,8 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::de::{DeserializeSeed, Error as DeError, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value, json};
+use tethys_ecs::SimComponent;
 use tethys_script::COMPONENT_SCHEMA_VERSION;
-use tethys_sim::UI_SCHEMA_VERSION;
+use tethys_sim::{Parent, UI_SCHEMA_VERSION};
 
 use crate::error::{
     SceneError, SceneErrorCode, SceneResult, join_json_pointer, join_json_pointer_index,
@@ -413,7 +414,16 @@ impl SchemaRegistry {
         }
 
         let root_schema = self.schema(kind);
-        self.validate_node(root_schema, value, "", root_schema, 0, 0)?;
+        let forbid_derived_parent = kind == SchemaKind::ScenePatch;
+        self.validate_node(
+            root_schema,
+            value,
+            "",
+            root_schema,
+            0,
+            0,
+            forbid_derived_parent,
+        )?;
 
         if kind == SchemaKind::ScenePatch {
             self.validate_scene_patch_semantics(value)?;
@@ -435,7 +445,7 @@ impl SchemaRegistry {
                 continue;
             };
             match op_name {
-                "add_component" | "set_component" => {
+                "add_component" | "update_component" => {
                     let comp_name = op_obj
                         .get("component")
                         .and_then(Value::as_str)
@@ -448,6 +458,9 @@ impl SchemaRegistry {
                             format!("unknown component '{comp_name}'"),
                         )
                         .with_hint(self.component_registry.known_components_hint()));
+                    }
+                    if comp_name == Parent::NAME {
+                        return Err(reject_derived_parent_schema_err(comp_path));
                     }
                     if let Some(Value::Object(fields)) = op_obj.get("fields") {
                         let fields_base = join_json_pointer(&op_path, "fields");
@@ -462,36 +475,16 @@ impl SchemaRegistry {
                         }
                     }
                 }
-                "set_field" => {
+                "remove_component" => {
                     let comp_name = op_obj
                         .get("component")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
-                    let comp_path = join_json_pointer(&op_path, "component");
-                    let Some(comp_spec) = self.component_registry.get(comp_name) else {
-                        return Err(SceneError::new(
-                            SceneErrorCode::ErrUnknownComponent,
-                            comp_path,
-                            format!("unknown component '{comp_name}'"),
-                        )
-                        .with_hint(self.component_registry.known_components_hint()));
-                    };
-                    let field_name = op_obj
-                        .get("field")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    if !comp_spec.fields.contains_key(field_name) {
-                        return Err(SceneError::new(
-                            SceneErrorCode::ErrUnknownField,
-                            join_json_pointer(&op_path, "field"),
-                            format!("component '{comp_name}' has no field '{field_name}'"),
-                        ));
-                    }
-                    if let Some(field_val) = op_obj.get("value") {
-                        let val_path = join_json_pointer(&op_path, "value");
-                        let _ = self.component_registry.canonicalize_and_validate_field(
-                            comp_name, field_name, field_val, &val_path,
-                        )?;
+                    if comp_name == Parent::NAME {
+                        return Err(reject_derived_parent_schema_err(join_json_pointer(
+                            &op_path,
+                            "component",
+                        )));
                     }
                 }
                 _ => {}
@@ -500,7 +493,12 @@ impl SchemaRegistry {
         Ok(())
     }
 
-    fn validate_component_map_value(&self, value: &Value, json_path: &str) -> SceneResult<()> {
+    fn validate_component_map_value(
+        &self,
+        value: &Value,
+        json_path: &str,
+        forbid_derived_parent: bool,
+    ) -> SceneResult<()> {
         let Some(obj) = value.as_object() else {
             return Err(SceneError::new(
                 SceneErrorCode::ErrSchemaValidation,
@@ -517,6 +515,9 @@ impl SchemaRegistry {
                     format!("unknown component '{comp_name}'"),
                 )
                 .with_hint(self.component_registry.known_components_hint()));
+            }
+            if forbid_derived_parent && comp_name == Parent::NAME {
+                return Err(reject_derived_parent_schema_err(comp_path));
             }
             let Some(field_obj) = comp_val.as_object() else {
                 return Err(SceneError::new(
@@ -538,6 +539,7 @@ impl SchemaRegistry {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn validate_node(
         &self,
         schema: &Value,
@@ -546,6 +548,7 @@ impl SchemaRegistry {
         root_schema: &Value,
         depth: usize,
         ref_chain_depth: usize,
+        forbid_derived_parent: bool,
     ) -> SceneResult<()> {
         enum ValidationWork<'a> {
             Node {
@@ -602,6 +605,7 @@ impl SchemaRegistry {
                                 root_schema,
                                 depth + 1,
                                 ref_chain_depth,
+                                forbid_derived_parent,
                             )?;
                         }
                     }
@@ -617,6 +621,7 @@ impl SchemaRegistry {
                                 root_schema,
                                 depth + 1,
                                 ref_chain_depth,
+                                forbid_derived_parent,
                             ) {
                                 Ok(()) => {
                                     matched = true;
@@ -661,6 +666,7 @@ impl SchemaRegistry {
                                 root_schema,
                                 depth,
                                 ref_chain_depth,
+                                forbid_derived_parent,
                             )?;
                         }
                     }
@@ -674,6 +680,7 @@ impl SchemaRegistry {
                                 root_schema,
                                 depth + 1,
                                 ref_chain_depth,
+                                forbid_derived_parent,
                             )
                             .is_ok()
                         {
@@ -694,6 +701,7 @@ impl SchemaRegistry {
                                 root_schema,
                                 depth + 1,
                                 ref_chain_depth,
+                                forbid_derived_parent,
                             )
                             .is_ok()
                         {
@@ -755,7 +763,11 @@ impl SchemaRegistry {
                     if let Some(Value::String(ref_str)) = s_obj.get("$ref") {
                         match ref_str.as_str() {
                             "#/$defs/component_map" => {
-                                self.validate_component_map_value(value, &json_path)?;
+                                self.validate_component_map_value(
+                                    value,
+                                    &json_path,
+                                    forbid_derived_parent,
+                                )?;
                             }
                             "#/$defs/component_name" => {
                                 let Some(name) = value.as_str() else {
@@ -772,6 +784,9 @@ impl SchemaRegistry {
                                         format!("unknown component '{name}'"),
                                     )
                                     .with_hint(self.component_registry.known_components_hint()));
+                                }
+                                if forbid_derived_parent && name == Parent::NAME {
+                                    return Err(reject_derived_parent_schema_err(json_path));
                                 }
                             }
                             "#/$defs/semantic_id" => {
@@ -1099,6 +1114,7 @@ impl SchemaRegistry {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn validate_one_of(
         &self,
         branches: &[Value],
@@ -1107,6 +1123,7 @@ impl SchemaRegistry {
         root_schema: &Value,
         depth: usize,
         ref_chain_depth: usize,
+        forbid_derived_parent: bool,
     ) -> SceneResult<()> {
         let mut pass_count = 0usize;
         let mut best_err: Option<SceneError> = None;
@@ -1118,6 +1135,7 @@ impl SchemaRegistry {
                 root_schema,
                 depth + 1,
                 ref_chain_depth,
+                forbid_derived_parent,
             ) {
                 Ok(()) => pass_count += 1,
                 Err(err) => {
@@ -1143,6 +1161,17 @@ impl SchemaRegistry {
             }))
         }
     }
+}
+
+fn reject_derived_parent_schema_err(json_path: String) -> SceneError {
+    SceneError::new(
+        SceneErrorCode::ErrInvalidFieldValue,
+        json_path,
+        "component 'Parent' is derived from the semantic 'parent' field and cannot be authored directly",
+    )
+    .with_hint(
+        "set the entity-level 'parent' semantic ID instead of authoring a raw ECS 'Parent' component",
+    )
 }
 
 fn resolve_op_discriminated_branch<'a>(
@@ -2257,22 +2286,33 @@ fn build_scene_patch_schema(component_map_schema: &Value, component_names: &[Val
     defs.insert("semantic_id".to_owned(), semantic_id_def());
     defs.insert("relative_path".to_owned(), relative_path_def());
     defs.insert("prefab_ref".to_owned(), prefab_ref_def());
-    defs.insert(
-        "vec3".to_owned(),
-        json!({
-            "type": "array",
-            "items": { "type": "number" },
-            "minItems": 3,
-            "maxItems": 3
-        }),
-    );
-    defs.insert("camera".to_owned(), camera_def());
-    defs.insert("environment".to_owned(), environment_def());
+
+    let authorable_component_names: Vec<Value> = component_names
+        .iter()
+        .filter(|v| v.as_str() != Some(Parent::NAME))
+        .cloned()
+        .collect();
+    let mut authorable_component_map = component_map_schema.clone();
+    if let Some(props) = authorable_component_map
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    {
+        props.remove(Parent::NAME);
+    }
+
     defs.insert(
         "component_name".to_owned(),
-        json!({ "type": "string", "enum": component_names }),
+        json!({ "type": "string", "enum": authorable_component_names }),
     );
-    defs.insert("component_map".to_owned(), component_map_schema.clone());
+    defs.insert("component_map".to_owned(), authorable_component_map);
+
+    let optional_layer = json!({
+        "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/semantic_id" }
+        ]
+    });
+
     defs.insert(
         "op_spawn_entity".to_owned(),
         json!({
@@ -2281,7 +2321,7 @@ fn build_scene_patch_schema(component_map_schema: &Value, component_names: &[Val
             "required": ["op", "entity"],
             "properties": {
                 "op": { "const": "spawn_entity" },
-                "layer": { "$ref": "#/$defs/semantic_id" },
+                "layer": optional_layer,
                 "entity": { "$ref": "#/$defs/semantic_id" },
                 "parent": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/semantic_id" }] },
                 "prefab": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/prefab_ref" }] },
@@ -2309,30 +2349,16 @@ fn build_scene_patch_schema(component_map_schema: &Value, component_names: &[Val
         }),
     );
     defs.insert(
-        "op_delete_entity".to_owned(),
+        "op_despawn_entity".to_owned(),
         json!({
             "type": "object",
             "additionalProperties": false,
             "required": ["op", "entity"],
             "properties": {
-                "op": { "const": "delete_entity" },
-                "layer": { "$ref": "#/$defs/semantic_id" },
+                "op": { "const": "despawn_entity" },
+                "layer": optional_layer,
                 "entity": { "$ref": "#/$defs/semantic_id" },
-                "recursive": { "type": "boolean" }
-            }
-        }),
-    );
-    defs.insert(
-        "op_reparent_entity".to_owned(),
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["op", "entity", "parent"],
-            "properties": {
-                "op": { "const": "reparent_entity" },
-                "layer": { "$ref": "#/$defs/semantic_id" },
-                "entity": { "$ref": "#/$defs/semantic_id" },
-                "parent": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/semantic_id" }] }
+                "cascade": { "type": "boolean" }
             }
         }),
     );
@@ -2344,7 +2370,7 @@ fn build_scene_patch_schema(component_map_schema: &Value, component_names: &[Val
             "required": ["op", "entity", "component"],
             "properties": {
                 "op": { "const": "add_component" },
-                "layer": { "$ref": "#/$defs/semantic_id" },
+                "layer": optional_layer,
                 "entity": { "$ref": "#/$defs/semantic_id" },
                 "component": { "$ref": "#/$defs/component_name" },
                 "fields": { "type": "object" }
@@ -2359,21 +2385,21 @@ fn build_scene_patch_schema(component_map_schema: &Value, component_names: &[Val
             "required": ["op", "entity", "component"],
             "properties": {
                 "op": { "const": "remove_component" },
-                "layer": { "$ref": "#/$defs/semantic_id" },
+                "layer": optional_layer,
                 "entity": { "$ref": "#/$defs/semantic_id" },
                 "component": { "$ref": "#/$defs/component_name" }
             }
         }),
     );
     defs.insert(
-        "op_set_component".to_owned(),
+        "op_update_component".to_owned(),
         json!({
             "type": "object",
             "additionalProperties": false,
             "required": ["op", "entity", "component", "fields"],
             "properties": {
-                "op": { "const": "set_component" },
-                "layer": { "$ref": "#/$defs/semantic_id" },
+                "op": { "const": "update_component" },
+                "layer": optional_layer,
                 "entity": { "$ref": "#/$defs/semantic_id" },
                 "component": { "$ref": "#/$defs/component_name" },
                 "fields": { "type": "object" }
@@ -2381,102 +2407,74 @@ fn build_scene_patch_schema(component_map_schema: &Value, component_names: &[Val
         }),
     );
     defs.insert(
-        "op_set_field".to_owned(),
+        "op_reparent_entity".to_owned(),
         json!({
             "type": "object",
             "additionalProperties": false,
-            "required": ["op", "entity", "component", "field", "value"],
+            "required": ["op", "entity", "parent"],
             "properties": {
-                "op": { "const": "set_field" },
-                "layer": { "$ref": "#/$defs/semantic_id" },
+                "op": { "const": "reparent_entity" },
+                "layer": optional_layer,
                 "entity": { "$ref": "#/$defs/semantic_id" },
-                "component": { "$ref": "#/$defs/component_name" },
-                "field": { "type": "string", "minLength": 1 },
-                "value": {}
+                "parent": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/semantic_id" }] }
             }
         }),
     );
     defs.insert(
-        "op_set_camera".to_owned(),
+        "op_update_prefab".to_owned(),
         json!({
             "type": "object",
             "additionalProperties": false,
-            "required": ["op", "camera"],
+            "required": ["op", "prefab"],
             "properties": {
-                "op": { "const": "set_camera" },
-                "camera": { "$ref": "#/$defs/camera" }
+                "op": { "const": "update_prefab" },
+                "prefab": { "$ref": "#/$defs/prefab_ref" },
+                "extends": {
+                    "oneOf": [
+                        { "type": "null" },
+                        { "$ref": "#/$defs/prefab_ref" }
+                    ]
+                },
+                "set_components": { "$ref": "#/$defs/component_map" },
+                "remove_components": {
+                    "type": "array",
+                    "uniqueItems": true,
+                    "items": { "$ref": "#/$defs/component_name" }
+                }
             }
         }),
     );
     defs.insert(
-        "op_set_environment".to_owned(),
+        "op_update_ui_node".to_owned(),
         json!({
             "type": "object",
             "additionalProperties": false,
-            "required": ["op", "environment"],
+            "required": ["op", "ui", "node"],
             "properties": {
-                "op": { "const": "set_environment" },
-                "environment": { "$ref": "#/$defs/environment" }
-            }
-        }),
-    );
-    defs.insert(
-        "op_set_ui_node".to_owned(),
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["op", "ui", "node_id"],
-            "properties": {
-                "op": { "const": "set_ui_node" },
+                "op": { "const": "update_ui_node" },
                 "ui": { "$ref": "#/$defs/relative_path" },
-                "node_id": { "type": "string", "minLength": 1 },
+                "node": { "type": "string", "minLength": 1 },
+                "visible": { "type": "boolean" },
+                "interactive": { "type": "boolean" },
+                "modal": { "type": "boolean" },
+                "focusable": { "type": "boolean" },
                 "z_index": {
                     "oneOf": [
                         { "type": "null" },
                         { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX }
                     ]
                 },
-                "visible": { "type": "boolean" },
-                "interactive": { "type": "boolean" },
-                "modal": { "type": "boolean" },
-                "focusable": { "type": "boolean" },
                 "tab_index": {
                     "oneOf": [
                         { "type": "null" },
                         { "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX }
                     ]
                 },
-                "focus_neighbors": { "$ref": "#/$defs/focus_neighbors" },
                 "text": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/ui_text" }] },
-                "style": { "$ref": "#/$defs/ui_style" }
-            }
-        }),
-    );
-    defs.insert(
-        "op_add_ui_node".to_owned(),
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["op", "ui", "parent_id", "node"],
-            "properties": {
-                "op": { "const": "add_ui_node" },
-                "ui": { "$ref": "#/$defs/relative_path" },
-                "parent_id": { "type": "string", "minLength": 1 },
-                "index": { "type": "integer", "minimum": 0 },
-                "node": { "$ref": "#/$defs/ui_node" }
-            }
-        }),
-    );
-    defs.insert(
-        "op_remove_ui_node".to_owned(),
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["op", "ui", "node_id"],
-            "properties": {
-                "op": { "const": "remove_ui_node" },
-                "ui": { "$ref": "#/$defs/relative_path" },
-                "node_id": { "type": "string", "minLength": 1 }
+                "style": { "$ref": "#/$defs/ui_style" },
+                "focus_neighbors": { "$ref": "#/$defs/focus_neighbors" },
+                "add_child": { "$ref": "#/$defs/ui_node" },
+                "remove_child": { "type": "string", "minLength": 1 }
             }
         }),
     );
@@ -2487,29 +2485,34 @@ fn build_scene_patch_schema(component_map_schema: &Value, component_names: &[Val
         "title": "Tethys Transactional ScenePatch Document",
         "type": "object",
         "additionalProperties": false,
-        "required": ["schema_version", "base_rev", "ops"],
+        "required": ["ops"],
         "properties": {
             "schema_version": { "type": "integer", "const": PATCH_SCHEMA_VERSION },
-            "base_rev": { "type": "string", "minLength": 1 },
-            "scene": { "$ref": "#/$defs/semantic_id" },
-            "description": { "type": "string" },
+            "base_rev": {
+                "oneOf": [
+                    { "type": "null" },
+                    { "type": "string", "minLength": 1 }
+                ]
+            },
+            "scene": {
+                "oneOf": [
+                    { "type": "null" },
+                    { "$ref": "#/$defs/prefab_ref" }
+                ]
+            },
             "ops": {
                 "type": "array",
                 "minItems": 1,
                 "items": {
                     "oneOf": [
                         { "$ref": "#/$defs/op_spawn_entity" },
-                        { "$ref": "#/$defs/op_delete_entity" },
-                        { "$ref": "#/$defs/op_reparent_entity" },
+                        { "$ref": "#/$defs/op_despawn_entity" },
                         { "$ref": "#/$defs/op_add_component" },
                         { "$ref": "#/$defs/op_remove_component" },
-                        { "$ref": "#/$defs/op_set_component" },
-                        { "$ref": "#/$defs/op_set_field" },
-                        { "$ref": "#/$defs/op_set_camera" },
-                        { "$ref": "#/$defs/op_set_environment" },
-                        { "$ref": "#/$defs/op_set_ui_node" },
-                        { "$ref": "#/$defs/op_add_ui_node" },
-                        { "$ref": "#/$defs/op_remove_ui_node" }
+                        { "$ref": "#/$defs/op_update_component" },
+                        { "$ref": "#/$defs/op_reparent_entity" },
+                        { "$ref": "#/$defs/op_update_prefab" },
+                        { "$ref": "#/$defs/op_update_ui_node" }
                     ]
                 }
             }
@@ -2689,30 +2692,71 @@ mod tests {
         let ui_val = serde_json::to_value(&ui_doc).unwrap();
         schemas.validate_value(SchemaKind::Ui, &ui_val).unwrap();
 
-        // 6. ScenePatch
-        let patch_json = json!({
-            "schema_version": 1,
-            "base_rev": "blake3:0123456789abcdef",
+        // 6. ScenePatch (exact RFC-003 §2 wire format omitting schema_version + all 8 ops)
+        let rfc_patch_json = json!({
+            "base_rev": "rev_8f2a9c10",
+            "scene": "scenes/level_01",
             "ops": [
                 {
-                    "op": "spawn_entity",
-                    "entity": "crate_01",
-                    "components": {
-                        "Transform3D": { "pos": [1.0, 2.0, 3.0] },
-                        "Health": { "hp": 50 }
-                    }
+                    "op": "update_component",
+                    "layer": "gameplay",
+                    "entity": "player_spawn",
+                    "component": "Transform3D",
+                    "fields": { "pos": [1.5, 2.0, 0.0] }
                 },
                 {
-                    "op": "set_field",
-                    "entity": "crate_01",
+                    "op": "spawn_entity",
+                    "layer": "gameplay",
+                    "entity": "door_14",
+                    "prefab": "prefabs/iron_door.prefab.json",
+                    "overrides": { "Transform3D": { "pos": [12.0, 0.0, 0.0] } }
+                },
+                {
+                    "op": "despawn_entity",
+                    "layer": "gameplay",
+                    "entity": "old_crate",
+                    "cascade": true
+                },
+                {
+                    "op": "add_component",
+                    "entity": "door_14",
                     "component": "Health",
-                    "field": "armor",
-                    "value": 12
+                    "fields": { "hp": 50.0, "armor": 12 }
+                },
+                {
+                    "op": "remove_component",
+                    "entity": "door_14",
+                    "component": "Collider"
+                },
+                {
+                    "op": "reparent_entity",
+                    "entity": "door_14",
+                    "parent": "player_spawn"
+                },
+                {
+                    "op": "update_prefab",
+                    "prefab": "prefabs/iron_door.prefab.json",
+                    "extends": null,
+                    "set_components": {
+                        "Health": { "hp": 120.0 }
+                    },
+                    "remove_components": ["RigidBody"]
+                },
+                {
+                    "op": "update_ui_node",
+                    "ui": "ui/hud.ui.json",
+                    "node": "hud_root",
+                    "visible": true,
+                    "z_index": null,
+                    "tab_index": 2,
+                    "text": { "content": "Ready", "font_size": 18.0 },
+                    "add_child": { "id": "badge" },
+                    "remove_child": "old_badge"
                 }
             ]
         });
         schemas
-            .validate_value(SchemaKind::ScenePatch, &patch_json)
+            .validate_value(SchemaKind::ScenePatch, &rfc_patch_json)
             .unwrap();
     }
 
@@ -2801,31 +2845,106 @@ mod tests {
         assert_eq!(err.code, SceneErrorCode::ErrUnknownComponent);
         assert_eq!(err.json_path, "/removed_components/0");
 
-        // ScenePatch: unknown component in spawn_entity -> ERR_UNKNOWN_COMPONENT
-        let patch_unknown_comp = json!({
-            "schema_version": 1,
-            "base_rev": "rev1",
-            "ops": [
-                {
-                    "op": "spawn_entity",
-                    "entity": "e1",
-                    "components": { "Bogus": {} }
-                }
-            ]
-        });
-        let err = schemas
-            .validate_value(SchemaKind::ScenePatch, &patch_unknown_comp)
-            .unwrap_err();
-        assert_eq!(err.code, SceneErrorCode::ErrUnknownComponent);
-        assert_eq!(err.json_path, "/ops/0/components/Bogus");
+        // ScenePatch: unknown component across all component positions -> ERR_UNKNOWN_COMPONENT
+        for (patch_doc, expected_path) in [
+            (
+                json!({
+                    "ops": [{
+                        "op": "spawn_entity",
+                        "entity": "e1",
+                        "components": { "Bogus": {} }
+                    }]
+                }),
+                "/ops/0/components/Bogus",
+            ),
+            (
+                json!({
+                    "ops": [{
+                        "op": "spawn_entity",
+                        "entity": "e1",
+                        "prefab": "prefabs/goblin.prefab.json",
+                        "overrides": { "Bogus": {} }
+                    }]
+                }),
+                "/ops/0/overrides/Bogus",
+            ),
+            (
+                json!({
+                    "ops": [{
+                        "op": "spawn_entity",
+                        "entity": "e1",
+                        "prefab": "prefabs/goblin.prefab.json",
+                        "removed_components": ["Bogus"]
+                    }]
+                }),
+                "/ops/0/removed_components/0",
+            ),
+            (
+                json!({
+                    "ops": [{
+                        "op": "add_component",
+                        "entity": "e1",
+                        "component": "Bogus"
+                    }]
+                }),
+                "/ops/0/component",
+            ),
+            (
+                json!({
+                    "ops": [{
+                        "op": "remove_component",
+                        "entity": "e1",
+                        "component": "Bogus"
+                    }]
+                }),
+                "/ops/0/component",
+            ),
+            (
+                json!({
+                    "ops": [{
+                        "op": "update_component",
+                        "entity": "e1",
+                        "component": "Bogus",
+                        "fields": {}
+                    }]
+                }),
+                "/ops/0/component",
+            ),
+            (
+                json!({
+                    "ops": [{
+                        "op": "update_prefab",
+                        "prefab": "prefabs/goblin.prefab.json",
+                        "set_components": { "Bogus": {} }
+                    }]
+                }),
+                "/ops/0/set_components/Bogus",
+            ),
+            (
+                json!({
+                    "ops": [{
+                        "op": "update_prefab",
+                        "prefab": "prefabs/goblin.prefab.json",
+                        "remove_components": ["Bogus"]
+                    }]
+                }),
+                "/ops/0/remove_components/0",
+            ),
+        ] {
+            let err = schemas
+                .validate_value(SchemaKind::ScenePatch, &patch_doc)
+                .unwrap_err();
+            assert_eq!(err.code, SceneErrorCode::ErrUnknownComponent);
+            assert_eq!(err.json_path, expected_path);
+        }
 
-        // ScenePatch: unknown field in set_component -> ERR_UNKNOWN_FIELD
+        // ScenePatch: unknown field & invalid field value in update_component / add_component / set_components
         let patch_unknown_field = json!({
             "schema_version": 1,
             "base_rev": "rev1",
             "ops": [
                 {
-                    "op": "set_component",
+                    "op": "update_component",
                     "entity": "e1",
                     "component": "Health",
                     "fields": { "mana": 10 }
@@ -2838,17 +2957,13 @@ mod tests {
         assert_eq!(err.code, SceneErrorCode::ErrUnknownField);
         assert_eq!(err.json_path, "/ops/0/fields/mana");
 
-        // ScenePatch: invalid value in set_field -> ERR_INVALID_FIELD_VALUE
         let patch_bad_field_val = json!({
-            "schema_version": 1,
-            "base_rev": "rev1",
             "ops": [
                 {
-                    "op": "set_field",
+                    "op": "add_component",
                     "entity": "e1",
                     "component": "Health",
-                    "field": "armor",
-                    "value": -5
+                    "fields": { "armor": -5 }
                 }
             ]
         });
@@ -2856,7 +2971,117 @@ mod tests {
             .validate_value(SchemaKind::ScenePatch, &patch_bad_field_val)
             .unwrap_err();
         assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
-        assert_eq!(err.json_path, "/ops/0/value");
+        assert_eq!(err.json_path, "/ops/0/fields/armor");
+
+        let patch_bad_prefab_field = json!({
+            "ops": [
+                {
+                    "op": "update_prefab",
+                    "prefab": "goblin",
+                    "set_components": {
+                        "Health": { "unknown_stat": 1 }
+                    }
+                }
+            ]
+        });
+        let err = schemas
+            .validate_value(SchemaKind::ScenePatch, &patch_bad_prefab_field)
+            .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrUnknownField);
+        assert_eq!(err.json_path, "/ops/0/set_components/Health/unknown_stat");
+
+        // ScenePatch: directly authored "Parent" component -> ERR_INVALID_FIELD_VALUE
+        for (parent_doc, expected_path) in [
+            (
+                json!({
+                    "ops": [{
+                        "op": "spawn_entity",
+                        "entity": "e1",
+                        "components": { "Parent": { "entity": [0, 0] } }
+                    }]
+                }),
+                "/ops/0/components/Parent",
+            ),
+            (
+                json!({
+                    "ops": [{
+                        "op": "spawn_entity",
+                        "entity": "e1",
+                        "prefab": "goblin",
+                        "overrides": { "Parent": {} }
+                    }]
+                }),
+                "/ops/0/overrides/Parent",
+            ),
+            (
+                json!({
+                    "ops": [{
+                        "op": "spawn_entity",
+                        "entity": "e1",
+                        "prefab": "goblin",
+                        "removed_components": ["Parent"]
+                    }]
+                }),
+                "/ops/0/removed_components/0",
+            ),
+            (
+                json!({
+                    "ops": [{
+                        "op": "add_component",
+                        "entity": "e1",
+                        "component": "Parent"
+                    }]
+                }),
+                "/ops/0/component",
+            ),
+            (
+                json!({
+                    "ops": [{
+                        "op": "remove_component",
+                        "entity": "e1",
+                        "component": "Parent"
+                    }]
+                }),
+                "/ops/0/component",
+            ),
+            (
+                json!({
+                    "ops": [{
+                        "op": "update_component",
+                        "entity": "e1",
+                        "component": "Parent",
+                        "fields": { "entity": null }
+                    }]
+                }),
+                "/ops/0/component",
+            ),
+            (
+                json!({
+                    "ops": [{
+                        "op": "update_prefab",
+                        "prefab": "goblin",
+                        "set_components": { "Parent": {} }
+                    }]
+                }),
+                "/ops/0/set_components/Parent",
+            ),
+            (
+                json!({
+                    "ops": [{
+                        "op": "update_prefab",
+                        "prefab": "goblin",
+                        "remove_components": ["Parent"]
+                    }]
+                }),
+                "/ops/0/remove_components/0",
+            ),
+        ] {
+            let err = schemas
+                .validate_value(SchemaKind::ScenePatch, &parent_doc)
+                .unwrap_err();
+            assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+            assert_eq!(err.json_path, expected_path);
+        }
 
         // ScenePatch: empty ops -> ERR_EMPTY_PATCH
         let empty_patch = json!({
@@ -2870,17 +3095,24 @@ mod tests {
         assert_eq!(err.code, SceneErrorCode::ErrEmptyPatch);
         assert_eq!(err.json_path, "/ops");
 
-        // ScenePatch: unknown op -> ERR_INVALID_PATCH_OP
-        let unknown_op = json!({
-            "schema_version": 1,
-            "base_rev": "rev1",
-            "ops": [{ "op": "teleport_moon" }]
-        });
-        let err = schemas
-            .validate_value(SchemaKind::ScenePatch, &unknown_op)
-            .unwrap_err();
-        assert_eq!(err.code, SceneErrorCode::ErrInvalidPatchOp);
-        assert_eq!(err.json_path, "/ops/0/op");
+        // ScenePatch: unknown op (including retired ops) -> ERR_INVALID_PATCH_OP
+        for retired_or_unknown in [
+            "teleport_moon",
+            "set_field",
+            "set_component",
+            "delete_entity",
+        ] {
+            let unknown_op = json!({
+                "base_rev": null,
+                "scene": null,
+                "ops": [{ "op": retired_or_unknown }]
+            });
+            let err = schemas
+                .validate_value(SchemaKind::ScenePatch, &unknown_op)
+                .unwrap_err();
+            assert_eq!(err.code, SceneErrorCode::ErrInvalidPatchOp);
+            assert_eq!(err.json_path, "/ops/0/op");
+        }
 
         // Semantic ID violation in Layer -> ERR_INVALID_SEMANTIC_ID
         let bad_id_layer = json!({
