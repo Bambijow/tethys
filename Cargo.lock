@@ -1196,7 +1196,6 @@ dependencies = [
  "tethys-ecs",
  "tethys-script",
  "tethys-sim",
- "thiserror",
  "toml",
 ]
 

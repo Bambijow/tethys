@@ -35,8 +35,6 @@
 // returned on cold scene-loading, validation, and patching paths, never inside per-tick loops.
 #![allow(clippy::result_large_err)]
 
-use {blake3 as _, thiserror as _};
-
 pub mod canonical;
 pub mod error;
 pub mod model;

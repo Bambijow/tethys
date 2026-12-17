@@ -11,7 +11,8 @@ use tethys_sim::{FocusNeighborsSpec, Parent, UiDocument, UiNodeSpec, UiStyleSpec
 
 use crate::canonical::{format_canonical_serializable, to_canonical_value};
 use crate::error::{
-    SceneError, SceneErrorCode, SceneResult, join_json_pointer, join_json_pointer_index,
+    SceneError, SceneErrorCode, SceneResult, derived_parent_component_error, join_json_pointer,
+    join_json_pointer_index,
 };
 use crate::model::{
     ComponentMap, EntitySpec, MAX_HIERARCHY_DEPTH, PATCH_SCHEMA_VERSION, PrefabDocument,
@@ -523,15 +524,16 @@ fn canonical_layer_file_path(scene_dir: &str, layer_name: &str) -> String {
     format!("{scene_dir}/layers/{layer_name}.layer.json")
 }
 
-fn reject_derived_parent_err(json_path: String) -> SceneError {
-    SceneError::new(
-        SceneErrorCode::ErrInvalidFieldValue,
-        json_path,
-        "component 'Parent' is derived from the semantic 'parent' field and cannot be authored directly",
-    )
-    .with_hint(
-        "set the entity-level 'parent' semantic ID instead of authoring a raw ECS 'Parent' component",
-    )
+fn is_prefab_component_active(
+    entity: &EntitySpec,
+    parent_prefab: &ResolvedPrefab,
+    component: &str,
+) -> (bool, bool) {
+    let in_parent = parent_prefab.components.contains_key(component);
+    let is_removed = entity.removed_components.contains(component);
+    let is_active =
+        (in_parent && !is_removed) || (!in_parent && entity.overrides.contains_key(component));
+    (in_parent, is_active)
 }
 
 fn resolve_target_scene_dir(
@@ -739,7 +741,7 @@ fn validate_authorable_component_name(
         .with_hint(registry.known_components_hint()));
     }
     if component == Parent::NAME {
-        return Err(reject_derived_parent_err(comp_ptr.to_owned()));
+        return Err(derived_parent_component_error(comp_ptr));
     }
     Ok(())
 }
@@ -1086,10 +1088,7 @@ fn exec_add_component(
     if let Some(ref prefab_ref) = updated_entity.prefab {
         let parent_prefab =
             lookup_resolved_prefab_or_err(prefab_ref, &staged.resolved_prefabs, op_path, entity)?;
-        let in_parent = parent_prefab.components.contains_key(component);
-        let is_removed = updated_entity.removed_components.contains(component);
-        let is_active = (in_parent && !is_removed)
-            || (!in_parent && updated_entity.overrides.contains_key(component));
+        let (_, is_active) = is_prefab_component_active(&updated_entity, parent_prefab, component);
 
         if is_active {
             return Err(SceneError::new(
@@ -1174,10 +1173,8 @@ fn exec_remove_component(
     if let Some(ref prefab_ref) = updated_entity.prefab {
         let parent_prefab =
             lookup_resolved_prefab_or_err(prefab_ref, &staged.resolved_prefabs, op_path, entity)?;
-        let in_parent = parent_prefab.components.contains_key(component);
-        let is_removed = updated_entity.removed_components.contains(component);
-        let is_active = (in_parent && !is_removed)
-            || (!in_parent && updated_entity.overrides.contains_key(component));
+        let (in_parent, is_active) =
+            is_prefab_component_active(&updated_entity, parent_prefab, component);
 
         if !is_active {
             return Err(SceneError::new(
@@ -1192,10 +1189,8 @@ fn exec_remove_component(
             updated_entity
                 .removed_components
                 .insert(component.to_owned());
-            updated_entity.overrides.remove(component);
-        } else {
-            updated_entity.overrides.remove(component);
         }
+        updated_entity.overrides.remove(component);
     } else {
         if !updated_entity.components.contains_key(component) {
             return Err(SceneError::new(
@@ -1252,10 +1247,7 @@ fn exec_update_component(
     if let Some(ref prefab_ref) = updated_entity.prefab {
         let parent_prefab =
             lookup_resolved_prefab_or_err(prefab_ref, &staged.resolved_prefabs, op_path, entity)?;
-        let in_parent = parent_prefab.components.contains_key(component);
-        let is_removed = updated_entity.removed_components.contains(component);
-        let is_active = (in_parent && !is_removed)
-            || (!in_parent && updated_entity.overrides.contains_key(component));
+        let (_, is_active) = is_prefab_component_active(&updated_entity, parent_prefab, component);
 
         if !is_active {
             return Err(SceneError::new(
@@ -1398,7 +1390,7 @@ fn exec_update_prefab(
     // Validate `set_components` and `remove_components` before mutating the prefab document.
     let set_comps_ptr = join_json_pointer(op_path, "set_components");
     if set_components.contains_key(Parent::NAME) {
-        return Err(reject_derived_parent_err(join_json_pointer(
+        return Err(derived_parent_component_error(join_json_pointer(
             &set_comps_ptr,
             Parent::NAME,
         )));
@@ -1409,7 +1401,7 @@ fn exec_update_prefab(
 
     let remove_comps_ptr = join_json_pointer(op_path, "remove_components");
     if remove_components.contains(Parent::NAME) {
-        return Err(reject_derived_parent_err(remove_comps_ptr));
+        return Err(derived_parent_component_error(remove_comps_ptr));
     }
     for comp_name in remove_components {
         if staged.registry.get(comp_name).is_none() {
@@ -1588,10 +1580,7 @@ fn exec_update_prefab(
         } else {
             err.json_path.clone_from(&prefab_ptr);
         }
-        if err.file.is_none() {
-            err.file = Some(target_prefab_path.clone());
-        }
-        err
+        err.with_file_if_absent(&target_prefab_path)
     })?;
 
     touched_files.insert(target_prefab_path.clone());
@@ -1637,10 +1626,7 @@ fn exec_update_prefab(
         )
         .map_err(|mut err| {
             err.json_path.clone_from(&prefab_ptr);
-            if err.file.is_none() {
-                err.file = Some(p_path.clone());
-            }
-            err
+            err.with_file_if_absent(&p_path)
         })?;
         let cur_doc = staged
             .prefabs

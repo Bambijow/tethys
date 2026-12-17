@@ -2,7 +2,7 @@
 //! deterministic Draft 2020-12 schema validator with semantic error-code routing.
 
 use core::fmt;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::de::{DeserializeSeed, Error as DeError, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,8 @@ use tethys_script::COMPONENT_SCHEMA_VERSION;
 use tethys_sim::{Parent, UI_SCHEMA_VERSION};
 
 use crate::error::{
-    SceneError, SceneErrorCode, SceneResult, join_json_pointer, join_json_pointer_index,
+    SceneError, SceneErrorCode, SceneResult, derived_parent_component_error, join_json_pointer,
+    join_json_pointer_index,
 };
 use crate::model::{
     LAYER_SCHEMA_VERSION, MAX_SEMANTIC_ID_LEN, PATCH_SCHEMA_VERSION, PREFAB_SCHEMA_VERSION,
@@ -243,10 +244,9 @@ impl<'de> Visitor<'de> for UniqueKeyValueVisitor<'_> {
         A: MapAccess<'de>,
     {
         let mut out = Map::new();
-        let mut seen = BTreeSet::new();
         while let Some(key) = map.next_key::<String>()? {
             let child_path = join_json_pointer(self.path, &key);
-            if !seen.insert(key.clone()) {
+            if out.contains_key(&key) {
                 if self.ctx.error.is_none() {
                     self.ctx.error = Some(
                         SceneError::new(
@@ -460,7 +460,7 @@ impl SchemaRegistry {
                         .with_hint(self.component_registry.known_components_hint()));
                     }
                     if comp_name == Parent::NAME {
-                        return Err(reject_derived_parent_schema_err(comp_path));
+                        return Err(derived_parent_component_error(comp_path));
                     }
                     if let Some(Value::Object(fields)) = op_obj.get("fields") {
                         let fields_base = join_json_pointer(&op_path, "fields");
@@ -481,7 +481,7 @@ impl SchemaRegistry {
                         .and_then(Value::as_str)
                         .unwrap_or_default();
                     if comp_name == Parent::NAME {
-                        return Err(reject_derived_parent_schema_err(join_json_pointer(
+                        return Err(derived_parent_component_error(join_json_pointer(
                             &op_path,
                             "component",
                         )));
@@ -537,7 +537,7 @@ impl SchemaRegistry {
                 .with_hint(self.component_registry.known_components_hint()));
             }
             if forbid_derived_parent && comp_name == Parent::NAME {
-                return Err(reject_derived_parent_schema_err(comp_path));
+                return Err(derived_parent_component_error(comp_path));
             }
             let Some(field_obj) = comp_val.as_object() else {
                 return Err(SceneError::new(
@@ -806,7 +806,7 @@ impl SchemaRegistry {
                                     .with_hint(self.component_registry.known_components_hint()));
                                 }
                                 if forbid_derived_parent && name == Parent::NAME {
-                                    return Err(reject_derived_parent_schema_err(json_path));
+                                    return Err(derived_parent_component_error(json_path));
                                 }
                             }
                             "#/$defs/semantic_id" => {
@@ -1181,17 +1181,6 @@ impl SchemaRegistry {
             }))
         }
     }
-}
-
-fn reject_derived_parent_schema_err(json_path: String) -> SceneError {
-    SceneError::new(
-        SceneErrorCode::ErrInvalidFieldValue,
-        json_path,
-        "component 'Parent' is derived from the semantic 'parent' field and cannot be authored directly",
-    )
-    .with_hint(
-        "set the entity-level 'parent' semantic ID instead of authoring a raw ECS 'Parent' component",
-    )
 }
 
 fn resolve_op_discriminated_branch<'a>(

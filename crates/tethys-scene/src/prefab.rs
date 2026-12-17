@@ -10,7 +10,9 @@ use tethys_script::{
 };
 use tethys_sim::Parent;
 
-use crate::error::{SceneError, SceneErrorCode, SceneResult, join_json_pointer};
+use crate::error::{
+    SceneError, SceneErrorCode, SceneResult, derived_parent_component_error, join_json_pointer,
+};
 use crate::model::{
     ComponentMap, EntitySpec, MAX_PREFAB_DEPTH, PREFAB_SCHEMA_VERSION, PrefabDocument,
     validate_prefab_ref, validate_semantic_id,
@@ -344,23 +346,12 @@ fn validate_prefab_header(doc: &PrefabDocument, file_path: &str) -> SceneResult<
     Ok(())
 }
 
-fn reject_derived_parent_component_err(json_path: String) -> SceneError {
-    SceneError::new(
-        SceneErrorCode::ErrInvalidFieldValue,
-        json_path,
-        "component 'Parent' is derived from the semantic 'parent' field and cannot be authored directly",
-    )
-    .with_hint(
-        "set the entity-level 'parent' semantic ID instead of authoring a raw ECS 'Parent' component",
-    )
-}
-
 fn reject_derived_parent_in_map(
     components: &ComponentMap,
     base_json_path: &str,
 ) -> SceneResult<()> {
     if components.contains_key(Parent::NAME) {
-        return Err(reject_derived_parent_component_err(join_json_pointer(
+        return Err(derived_parent_component_error(join_json_pointer(
             base_json_path,
             Parent::NAME,
         )));
@@ -373,9 +364,7 @@ fn reject_derived_parent_in_removed(
     removed_base_path: &str,
 ) -> SceneResult<()> {
     if removed_components.contains(Parent::NAME) {
-        return Err(reject_derived_parent_component_err(
-            removed_base_path.to_owned(),
-        ));
+        return Err(derived_parent_component_error(removed_base_path));
     }
     Ok(())
 }
@@ -453,7 +442,7 @@ pub fn resolve_entity_at_path(
 ) -> SceneResult<ResolvedEntity> {
     entity
         .validate_invariants(base_json_path)
-        .map_err(|e| attach_entity_if_absent(e, &entity.id))?;
+        .map_err(|e| e.with_entity_if_absent(&entity.id))?;
 
     let mut materialized = ComponentMap::new();
     let resolved_prefab_path = if let Some(prefab_ref) = &entity.prefab {
@@ -486,36 +475,37 @@ pub fn resolve_entity_at_path(
             &removed_path,
             registry,
         )
-        .map_err(|e| attach_entity_if_absent(e, &entity.id))?;
+        .map_err(|e| e.with_entity_if_absent(&entity.id))?;
 
         let overrides_path = join_json_pointer(base_json_path, "overrides");
         reject_derived_parent_in_map(&entity.overrides, &overrides_path)
-            .map_err(|e| attach_entity_if_absent(e, &entity.id))?;
+            .map_err(|e| e.with_entity_if_absent(&entity.id))?;
         let canonical_overrides = registry
             .validate_and_canonicalize_component_map(&entity.overrides, &overrides_path)
-            .map_err(|e| attach_entity_if_absent(e, &entity.id))?;
+            .map_err(|e| e.with_entity_if_absent(&entity.id))?;
 
         layer_components_onto_materialized(&mut materialized, canonical_overrides, registry)
-            .map_err(|e| attach_entity_if_absent(e, &entity.id))?;
+            .map_err(|e| e.with_entity_if_absent(&entity.id))?;
 
         if materialized.contains_key(Parent::NAME) {
-            return Err(attach_entity_if_absent(
-                reject_derived_parent_component_err(join_json_pointer(base_json_path, "prefab")),
-                &entity.id,
-            ));
+            return Err(derived_parent_component_error(join_json_pointer(
+                base_json_path,
+                "prefab",
+            ))
+            .with_entity_if_absent(&entity.id));
         }
 
         Some(parent_prefab.path.clone())
     } else {
         let comps_path = join_json_pointer(base_json_path, "components");
         reject_derived_parent_in_map(&entity.components, &comps_path)
-            .map_err(|e| attach_entity_if_absent(e, &entity.id))?;
+            .map_err(|e| e.with_entity_if_absent(&entity.id))?;
         let canonical_comps = registry
             .validate_and_canonicalize_component_map(&entity.components, &comps_path)
-            .map_err(|e| attach_entity_if_absent(e, &entity.id))?;
+            .map_err(|e| e.with_entity_if_absent(&entity.id))?;
 
         layer_components_onto_materialized(&mut materialized, canonical_comps, registry)
-            .map_err(|e| attach_entity_if_absent(e, &entity.id))?;
+            .map_err(|e| e.with_entity_if_absent(&entity.id))?;
 
         None
     };
@@ -527,13 +517,6 @@ pub fn resolve_entity_at_path(
         prefab: resolved_prefab_path,
         components: materialized,
     })
-}
-
-fn attach_entity_if_absent(mut err: SceneError, entity_id: &str) -> SceneError {
-    if err.entity.is_none() {
-        err.entity = Some(entity_id.to_owned());
-    }
-    err
 }
 
 /// Computes the Rev 1 parent-baseline differential representation `(minimized_map, minimized_removed)`

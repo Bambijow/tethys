@@ -216,6 +216,20 @@ impl SceneError {
         self
     }
 
+    pub(crate) fn with_file_if_absent(mut self, file: &str) -> Self {
+        if self.file.is_none() {
+            self.file = Some(file.to_owned());
+        }
+        self
+    }
+
+    pub(crate) fn with_entity_if_absent(mut self, entity: &str) -> Self {
+        if self.entity.is_none() {
+            self.entity = Some(entity.to_owned());
+        }
+        self
+    }
+
     /// Prepends an RFC 6901 `prefix` pointer onto [`Self::json_path`].
     pub fn prefix_json_path(mut self, prefix: &str) -> Self {
         if prefix.is_empty() {
@@ -264,6 +278,17 @@ impl std::error::Error for SceneError {}
 
 /// Convenience result alias for `tethys-scene` operations.
 pub type SceneResult<T> = Result<T, SceneError>;
+
+pub(crate) fn derived_parent_component_error(json_path: impl Into<String>) -> SceneError {
+    SceneError::new(
+        SceneErrorCode::ErrInvalidFieldValue,
+        json_path,
+        "component 'Parent' is derived from the semantic 'parent' field and cannot be authored directly",
+    )
+    .with_hint(
+        "set the entity-level 'parent' semantic ID instead of authoring a raw ECS 'Parent' component",
+    )
+}
 
 #[cfg(test)]
 mod tests {

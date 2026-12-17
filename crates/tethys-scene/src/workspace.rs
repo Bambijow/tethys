@@ -15,7 +15,8 @@ use tethys_sim::{GlobalTransform3D, HierarchyCache, Parent, SimError, Transform3
 
 use crate::canonical::{format_canonical_json, format_canonical_serializable, to_canonical_value};
 use crate::error::{
-    SceneError, SceneErrorCode, SceneResult, join_json_pointer, join_json_pointer_index,
+    SceneError, SceneErrorCode, SceneResult, derived_parent_component_error, join_json_pointer,
+    join_json_pointer_index,
 };
 use crate::model::{
     LayerDocument, MAX_HIERARCHY_DEPTH, PrefabDocument, SceneDocument, validate_relative_path,
@@ -621,22 +622,13 @@ impl ProjectWorkspace {
                     .expect("verified layer exists");
                 for (ent_idx, entity) in layer_doc.entities.iter_mut().enumerate() {
                     let ent_ptr = join_json_pointer_index("/entities", ent_idx);
-                    let _ = resolve_entity_at_path(
-                        entity,
-                        layer_name,
-                        &ent_ptr,
-                        &self.resolved_prefabs,
-                        &self.registry,
-                    )
-                    .map_err(|e| attach_file_if_absent(e, layer_file_path))?;
-                    let minimized = minimize_entity_at_path(
+                    *entity = minimize_entity_at_path(
                         entity,
                         &ent_ptr,
                         &self.resolved_prefabs,
                         &self.registry,
                     )
-                    .map_err(|e| attach_file_if_absent(e, layer_file_path))?;
-                    *entity = minimized;
+                    .map_err(|e| e.with_file_if_absent(layer_file_path))?;
                 }
                 layer_doc.entities.sort_by(|a, b| a.id.cmp(&b.id));
             }
@@ -1006,16 +998,9 @@ impl ProjectWorkspace {
             let mut encoded_rows = Vec::with_capacity(resolved.components.len());
             for (comp_name, fields) in &resolved.components {
                 if comp_name == Parent::NAME {
-                    return Err(SceneError::new(
-                        SceneErrorCode::ErrInvalidFieldValue,
-                        "",
-                        "component 'Parent' is derived from the semantic 'parent' field and cannot be authored directly",
-                    )
-                    .with_file(layer_file.clone())
-                    .with_entity(resolved.id.clone())
-                    .with_hint(
-                        "set the entity-level 'parent' semantic ID instead of authoring a raw ECS 'Parent' component",
-                    ));
+                    return Err(derived_parent_component_error("")
+                        .with_file(layer_file.clone())
+                        .with_entity(resolved.id.clone()));
                 }
                 let layout = catalog.by_name(comp_name).ok_or_else(|| {
                     SceneError::new(
