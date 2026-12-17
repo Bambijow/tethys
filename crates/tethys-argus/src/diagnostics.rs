@@ -4,11 +4,12 @@
 //! zero-dependency conservative structural JSON token pruning.
 //!
 //! # Tick Convention
-//! - `trace_input(run, tick, action)` accepts the **0-based pre-step input tick** (`pre_tick`,
-//!   matching [`crate::play::TimelineEntry::tick_start`], [`tethys_sim::TickInputFrame::tick`],
-//!   [`tethys_sim::InputTrace::tick`], and [`tethys_script::GuardEval::tick`]) whose step output
-//!   is stored in [`crate::recorder::CausalRing`] at `post_tick = pre_tick + 1`, and transparently
-//!   falls back to `CausalRing::get(tick)` when callers pass a 1-based `post_tick` directly.
+//! - `trace_input(run, tick, action)` uses **0-based pre-step input ticks** (`pre_tick`, matching
+//!   [`crate::play::TimelineEntry::tick_start`], [`tethys_sim::TickInputFrame::tick`],
+//!   [`tethys_sim::InputTrace::tick`], and [`tethys_script::GuardEval::tick`]) exclusively; each
+//!   step's causal record is stored in [`crate::recorder::CausalRing`] at `post_tick = pre_tick + 1`
+//!   (including an aborting step at `pre_tick == latest_tick`, whose causal record sits at
+//!   `latest_tick + 1`).
 //! - `diff_entity` and `diagnose_failure` operate on **recorded ECS state ticks**
 //!   (`0..=ticks_executed`, where `0` is the initial Frame-0 state and `1..=N` are post-step states).
 
@@ -30,7 +31,7 @@ use crate::play::{
     Aabb3, CompareOp, PlayInvariant, PredicateMode, RecordedRun, build_live_shape_2d,
     build_live_shape_3d, build_zone_shape_2d, build_zone_shape_3d, resolve_live_world_pose_3d,
 };
-use crate::recorder::{ScriptErrorRecord, TickCausalRecord};
+use crate::recorder::ScriptErrorRecord;
 
 /// Default token ceiling for [`diff_entity`] (`299` -> strictly `< 300` tokens).
 pub const DEFAULT_DIFF_ENTITY_MAX_TOKENS: usize = 299;
@@ -672,12 +673,12 @@ impl InputTraceReport {
     }
 }
 
-/// Traces the complete UI -> Luau Guard -> Rapier Physics causal chain for `action` at `tick`.
+/// Traces the complete UI -> Luau Guard -> Rapier Physics causal chain for `action` at 0-based
+/// pre-step simulation tick `tick`.
 ///
-/// Handles the `SimWorld` `pre_tick` (`InputTrace.tick == pre_tick`) vs `FlightRecorder`
-/// `post_tick` (`CausalRing` stored at `pre_tick + 1`) convention unambiguously: checks
-/// `CausalRing::get(tick + 1)` for `InputTrace.tick == tick` first, then falls back to
-/// `CausalRing::get(tick)` when callers pass a 1-based `post_tick`.
+/// Looks up `CausalRing::get(tick + 1)` unambiguously (including `tick == latest_tick`, so causal
+/// telemetry stored at `latest_tick + 1` for a mid-tick script abort is reachable). Never falls
+/// back to `CausalRing::get(tick)`.
 pub fn trace_input(run: &RecordedRun, tick: u64, action: &str) -> ArgusResult<InputTraceReport> {
     let (Some(oldest), Some(latest)) = (
         run.recorder.oldest_reconstructible_tick(),
@@ -690,7 +691,16 @@ pub fn trace_input(run: &RecordedRun, tick: u64, action: &str) -> ArgusResult<In
         });
     };
 
-    if tick > latest || tick.saturating_add(1) < oldest {
+    let Some(post_tick) = tick.checked_add(1) else {
+        return Err(ArgusError::TickOutOfRange {
+            requested: tick,
+            oldest: Some(oldest),
+            latest: Some(latest),
+        });
+    };
+
+    let ring = run.recorder.causal_ring();
+    if post_tick < oldest || (tick > latest && ring.get(post_tick).is_none()) {
         return Err(ArgusError::TickOutOfRange {
             requested: tick,
             oldest: Some(oldest),
@@ -698,43 +708,9 @@ pub fn trace_input(run: &RecordedRun, tick: u64, action: &str) -> ArgusResult<In
         });
     }
 
-    let ring = run.recorder.causal_ring();
-    let rec_plus_one = tick
-        .checked_add(1)
-        .filter(|&t| t <= latest)
-        .and_then(|t| ring.get(t));
-    let rec_exact = (tick >= oldest && tick <= latest)
-        .then(|| ring.get(tick))
-        .flatten();
-
-    let trace_matches = |rec: &TickCausalRecord| -> bool {
-        rec.input_traces
-            .iter()
-            .any(|tr| tr.action == action || action == "*")
-    };
-
-    let (resolved_pre_tick, selected_record) = if let Some(r1) = rec_plus_one
-        && trace_matches(r1)
-    {
-        (tick, Some(r1))
-    } else if let Some(r0) = rec_exact
-        && trace_matches(r0)
-    {
-        (
-            r0.input_traces
-                .first()
-                .map_or_else(|| tick.saturating_sub(1), |tr| tr.tick),
-            Some(r0),
-        )
-    } else if tick < latest {
-        (tick, rec_plus_one)
-    } else {
-        (tick.saturating_sub(1), rec_exact)
-    };
-
-    let Some(record) = selected_record else {
+    let Some(record) = ring.get(post_tick) else {
         return Ok(InputTraceReport {
-            tick: resolved_pre_tick,
+            tick,
             stages: Vec::new(),
             outcome: InputTraceOutcomeKind::NoInputRecorded,
         });
@@ -748,7 +724,7 @@ pub fn trace_input(run: &RecordedRun, tick: u64, action: &str) -> ArgusResult<In
 
     if matching_traces.is_empty() {
         return Ok(InputTraceReport {
-            tick: resolved_pre_tick,
+            tick,
             stages: Vec::new(),
             outcome: InputTraceOutcomeKind::NoInputRecorded,
         });
@@ -830,7 +806,7 @@ pub fn trace_input(run: &RecordedRun, tick: u64, action: &str) -> ArgusResult<In
     };
 
     Ok(InputTraceReport {
-        tick: resolved_pre_tick,
+        tick,
         stages,
         outcome,
     })
@@ -3472,5 +3448,250 @@ return M
         assert_eq!(se.code, "SCRIPT_RUNTIME_ERROR");
         assert!(se.line > 0);
         assert!(estimate_json_tokens(&diag_err.to_json_string().unwrap()) <= 600);
+    }
+
+    fn make_trace_pre_tick_workspace(include_post_physics: bool) -> ProjectWorkspace {
+        let post_line = if include_post_physics {
+            "post_physics = [\"scripts/post_crash.luau\"]\n"
+        } else {
+            ""
+        };
+        let project_toml = format!(
+            r#"
+schema_version = 1
+name = "trace_input_strict_pre_tick"
+profile = "Pure2D"
+physics_plane = "XY"
+gravity = [0.0, -9.81, 0.0]
+entry_scene = "scenes/arena/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+
+[input]
+include_default_ui_bindings = false
+
+[input.actions.jump]
+keys = ["space"]
+
+[scripts]
+pre_physics = ["scripts/ctrl.luau"]
+{post_line}"#
+        );
+        let scene_json = r#"{
+            "schema_version": 1,
+            "id": "arena",
+            "camera": {
+                "projection": "orthographic",
+                "pos": [0.0, 2.0, 10.0],
+                "target": [0.0, 2.0, 0.0],
+                "ortho_height": 10.0
+            },
+            "layers": ["world"],
+            "ui": []
+        }"#;
+        let world_layer = format!(
+            r#"{{
+                "schema_version": 1,
+                "name": "world",
+                "entities": [
+                    {{
+                        "id": "floor",
+                        "components": {{
+                            "Transform3D": {{ "pos": [0.0, -0.5, 0.0] }},
+                            "Collider": {{
+                                "shape_kind": 0,
+                                "flags": {},
+                                "half_extents": [10.0, 0.5, 1.0]
+                            }}
+                        }}
+                    }},
+                    {{
+                        "id": "hero",
+                        "components": {{
+                            "Transform3D": {{ "pos": [0.0, 0.5, 0.0] }},
+                            "RigidBody": {{ "body_type": 0 }},
+                            "Collider": {{
+                                "shape_kind": 0,
+                                "half_extents": [0.4, 0.5, 0.4]
+                            }}
+                        }}
+                    }}
+                ]
+            }}"#,
+            ColliderFlags::STATIC
+        );
+        let files = BTreeMap::from([
+            ("project.toml".to_owned(), project_toml),
+            ("scenes/arena/scene.json".to_owned(), scene_json.to_owned()),
+            (
+                "scenes/arena/layers/world.layer.json".to_owned(),
+                world_layer,
+            ),
+        ]);
+        ProjectWorkspace::load_from_files(&files).unwrap()
+    }
+
+    #[test]
+    fn trace_input_reaches_aborting_tick_ui_taffy_and_script_guard_chain() {
+        let ws = make_trace_pre_tick_workspace(true);
+
+        // Aborting tick `N = 3`: `pre_physics` commits a failing `script_guard` on `jump`, then
+        // `post_physics` aborts with a script error on that same tick (`latest_tick == 3`,
+        // aborted causal record stored at `post_tick == 4`).
+        let pre_script = r#"
+--!strict
+local M = {}
+
+function M.on_pre_physics(_world: World, _cmd: CommandBuffer): ()
+    if tethys.input.just_pressed("jump") then
+        tethys.guard("abort_precheck", false, { tick_seen = tethys.tick() })
+    end
+end
+
+return M
+"#;
+        let post_crash_script = r#"
+--!strict
+local M = {}
+
+function M.on_post_physics(_world: World, _cmd: CommandBuffer): ()
+    if tethys.input.just_pressed("jump") then
+        error("crash_on_jump")
+    end
+end
+
+return M
+"#;
+        let abort_scripts = BTreeMap::from([
+            ("scripts/ctrl.luau".to_owned(), pre_script.to_owned()),
+            (
+                "scripts/post_crash.luau".to_owned(),
+                post_crash_script.to_owned(),
+            ),
+        ]);
+        let abort_out = critic_play(
+            &ws,
+            &abort_scripts,
+            &PlayRequest {
+                scene: None,
+                scenario: PlayScenario::Timeline {
+                    entries: vec![TimelineEntry::raw_event(
+                        3,
+                        InputEvent::Key {
+                            code: KeyCode::Space,
+                            state: InputButtonState::Pressed,
+                        },
+                    )],
+                },
+                seeds: vec![0],
+                max_ticks: 10,
+                invariants: vec![PlayInvariant::NoScriptErrors {
+                    id: "no_err".to_owned(),
+                }],
+                budgets: PlayBudgets::default(),
+                recorder_config: None,
+                limits: None,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(abort_out.recorded_run.recorder.latest_tick(), Some(3));
+        let tr_abort = trace_input(&abort_out.recorded_run, 3, "jump").unwrap();
+        assert_eq!(tr_abort.tick, 3);
+        assert_eq!(tr_abort.outcome, InputTraceOutcomeKind::BlockedByGuard);
+        let tr_abort_json: Value =
+            serde_json::from_str(&tr_abort.to_json_string().unwrap()).unwrap();
+        assert_eq!(tr_abort_json["stages"][0]["stage"], json!("ui_taffy"));
+        assert_eq!(tr_abort_json["stages"][0]["result"], json!("pass_through"));
+        assert_eq!(tr_abort_json["stages"][1]["stage"], json!("script_guard"));
+        assert_eq!(tr_abort_json["stages"][1]["guard"], json!("abort_precheck"));
+        assert_eq!(tr_abort_json["stages"][1]["passed"], json!(false));
+        assert_eq!(
+            tr_abort_json["stages"][1]["metrics"]["tick_seen"],
+            json!(3.0)
+        );
+    }
+
+    #[test]
+    fn trace_input_on_idle_tick_between_presses_returns_no_input_recorded_never_previous_tick() {
+        let ws = make_trace_pre_tick_workspace(false);
+
+        // Presses at `N - 1` (`2`) and `N + 1` (`4`), idle at `N` (`3`):
+        // querying `trace_input(run, 3, "jump")` MUST return `no_input_recorded` with `tick == 3`
+        // and NEVER fall back to tick `2`'s trace!
+        let clean_script = r#"
+--!strict
+local M = {}
+
+function M.on_pre_physics(_world: World, _cmd: CommandBuffer): ()
+    if tethys.input.just_pressed("jump") then
+        tethys.guard("jump_ok", true, { tick_seen = tethys.tick() })
+    end
+end
+
+return M
+"#;
+        let clean_scripts =
+            BTreeMap::from([("scripts/ctrl.luau".to_owned(), clean_script.to_owned())]);
+        let clean_out = critic_play(
+            &ws,
+            &clean_scripts,
+            &PlayRequest {
+                scene: None,
+                scenario: PlayScenario::Timeline {
+                    entries: vec![
+                        TimelineEntry::raw_event(
+                            2,
+                            InputEvent::Key {
+                                code: KeyCode::Space,
+                                state: InputButtonState::Pressed,
+                            },
+                        ),
+                        TimelineEntry::raw_event(
+                            4,
+                            InputEvent::Key {
+                                code: KeyCode::Space,
+                                state: InputButtonState::Pressed,
+                            },
+                        ),
+                    ],
+                },
+                seeds: vec![0],
+                max_ticks: 8,
+                invariants: vec![],
+                budgets: PlayBudgets::default(),
+                recorder_config: None,
+                limits: None,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+
+        let tr_prev = trace_input(&clean_out.recorded_run, 2, "jump").unwrap();
+        assert_eq!(tr_prev.tick, 2);
+        assert_eq!(tr_prev.outcome, InputTraceOutcomeKind::Applied);
+
+        let tr_idle = trace_input(&clean_out.recorded_run, 3, "jump").unwrap();
+        assert_eq!(tr_idle.tick, 3);
+        assert_eq!(tr_idle.outcome, InputTraceOutcomeKind::NoInputRecorded);
+        assert!(tr_idle.stages.is_empty());
+        let tr_idle_json: Value = serde_json::from_str(&tr_idle.to_json_string().unwrap()).unwrap();
+        assert_eq!(tr_idle_json["outcome"], json!("no_input_recorded"));
+        assert_eq!(tr_idle_json["tick"], json!(3));
+
+        let tr_next = trace_input(&clean_out.recorded_run, 4, "jump").unwrap();
+        assert_eq!(tr_next.tick, 4);
+        assert_eq!(tr_next.outcome, InputTraceOutcomeKind::Applied);
+
+        // Out-of-range tick strictly past `latest` returns `TickOutOfRange`.
+        assert!(matches!(
+            trace_input(&clean_out.recorded_run, 9, "jump"),
+            Err(ArgusError::TickOutOfRange { .. })
+        ));
     }
 }

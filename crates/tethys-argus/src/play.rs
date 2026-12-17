@@ -78,10 +78,6 @@ const fn default_rollback_every_n_ticks() -> Option<u32> {
     Some(DEFAULT_ROLLBACK_EVERY_N_TICKS)
 }
 
-fn default_seeds() -> Vec<u64> {
-    vec![0]
-}
-
 mod serde_state_hash {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
     use tethys_core::StateHash;
@@ -432,8 +428,12 @@ pub struct PlayRequest {
     pub scene: Option<String>,
     /// Scripted timeline or `.tethys-replay` driving scenario.
     pub scenario: PlayScenario,
-    /// Deterministic RNG seeds evaluated in parallel on `rayon` (defaults to `vec![0]`).
-    #[serde(default = "default_seeds")]
+    /// Deterministic RNG seeds evaluated in parallel on `rayon`.
+    ///
+    /// When empty (or omitted in JSON), resolves to `[replay.seed]` for
+    /// [`PlayScenario::Replay`] / [`PlayScenario::ReplayBytes`] and `[0]` for
+    /// [`PlayScenario::Timeline`].
+    #[serde(default)]
     pub seeds: Vec<u64>,
     /// Number of fixed simulation ticks to execute per seed (`0..=limits.max_ticks_limit`).
     pub max_ticks: u64,
@@ -541,6 +541,7 @@ pub struct RecordedRun {
     pub invariants: Vec<PlayInvariant>,
     fixed_tick: FixedTick,
     component_schema: Option<ComponentSchemaFile>,
+    aborted_mid_tick: bool,
 }
 
 impl RecordedRun {
@@ -564,13 +565,19 @@ impl RecordedRun {
 
     /// Exports the retained seed's recorded input stream as a deterministic `.tethys-replay`
     /// ([`ReplayFile`]).
+    ///
+    /// Passes `None` for `final_state_hash` when the retained seed aborted mid-tick so an
+    /// aborted run never embeds an unverified hash.
     pub fn export_replay(&self) -> ArgusResult<ReplayFile> {
-        let final_hash = self
-            .report
-            .seed_results
-            .iter()
-            .find(|r| r.seed == self.retained_seed)
-            .map(|r| r.final_state_hash);
+        let final_hash = if self.aborted_mid_tick {
+            None
+        } else {
+            self.report
+                .seed_results
+                .iter()
+                .find(|r| r.seed == self.retained_seed)
+                .map(|r| r.final_state_hash)
+        };
         self.recorder.export_replay(
             &self.report.base_rev,
             &self.report.scene,
@@ -600,7 +607,7 @@ pub fn critic_play(
     shared_static: Option<Arc<StaticColliders>>,
     cancel: Option<&AtomicBool>,
 ) -> ArgusResult<PlayOutcome> {
-    check_cancelled(cancel, "critic.play cancelled before startup")?;
+    check_cancelled(cancel, || "critic.play cancelled before startup".to_owned())?;
 
     let limits = request.limits.unwrap_or_default();
     if request.max_ticks > limits.max_ticks_limit {
@@ -689,7 +696,9 @@ pub fn critic_play(
         .cloned()
         .collect();
 
-    check_cancelled(cancel, "critic.play cancelled after pre-flight setup")?;
+    check_cancelled(cancel, || {
+        "critic.play cancelled after pre-flight setup".to_owned()
+    })?;
 
     // Stream-retain ONLY the single winning `FlightRecorder` across `rayon` threads so at most
     // `O(num_threads)` recorders ever coexist in RAM, immediately dropping non-winning recorders!
@@ -817,6 +826,7 @@ pub fn critic_play(
         invariants: request.invariants.clone(),
         fixed_tick,
         component_schema: workspace.component_schema.clone(),
+        aborted_mid_tick: retained_winner.aborted_mid_tick,
     };
 
     Ok(PlayOutcome {
@@ -829,6 +839,7 @@ struct RetainedRecorderCandidate {
     seed_idx: usize,
     seed: u64,
     failed: bool,
+    aborted_mid_tick: bool,
     recorder: FlightRecorder,
     catalog: ComponentCatalog,
     entity_ids: BTreeMap<String, EntityId>,
@@ -906,10 +917,9 @@ fn execute_single_seed(
     seed: u64,
     ctx: SeedExecContext<'_>,
 ) -> ArgusResult<SeedWorkerSummary> {
-    check_cancelled(
-        ctx.cancel,
-        &format!("critic.play cancelled before seed {seed}"),
-    )?;
+    check_cancelled(ctx.cancel, || {
+        format!("critic.play cancelled before seed {seed}")
+    })?;
 
     // Normal recorded pass uses `checkpoint_slots = 0` because `FlightRecorder` captures POD ECS
     // keyframes/deltas directly without allocating Rapier physics snapshot pools.
@@ -925,6 +935,7 @@ fn execute_single_seed(
 
     let mut recorder = FlightRecorder::new(ctx.recorder_config)?;
     recorder.record_initial(booted.sim.world_mut())?;
+    let mut last_clean_state_hash = booted.sim.state_hash();
 
     let mut trackers: Vec<InvariantTracker> = ctx
         .compiled_invariants
@@ -962,10 +973,9 @@ fn execute_single_seed(
 
     for step_idx in 0..ctx.max_ticks {
         if step_idx % ctx.cancel_interval == 0 {
-            check_cancelled(
-                ctx.cancel,
-                &format!("critic.play cancelled at seed {seed} tick {step_idx}"),
-            )?;
+            check_cancelled(ctx.cancel, || {
+                format!("critic.play cancelled at seed {seed} tick {step_idx}")
+            })?;
         }
 
         let input_frame = ctx
@@ -975,6 +985,7 @@ fn execute_single_seed(
         match recorder.step_and_record(&mut booted.sim, &mut booted.scripts, input_frame) {
             Ok(post_tick) => {
                 ticks_executed = post_tick;
+                last_clean_state_hash = booted.sim.state_hash();
 
                 let tick_fuel = sum_tick_script_fuel(&booted, ctx.loaded_script_paths);
                 if tick_fuel > max_script_fuel_observed {
@@ -1036,7 +1047,11 @@ fn execute_single_seed(
         }
     }
 
-    let final_state_hash = booted.sim.state_hash();
+    let final_state_hash = last_clean_state_hash;
+    let aborted_mid_tick = runtime_abort_err.is_some();
+    let expected_abort = runtime_abort_err
+        .as_ref()
+        .map(|(abort_tick, err)| (*abort_tick, err.code()));
 
     // Execute Hot-VM Single-Slot (`checkpoint_slots = 1`) Rollback verification if requested!
     let mut extra_verification_ticks = 0u64;
@@ -1051,6 +1066,7 @@ fn execute_single_seed(
                 *rollback_every_n_ticks,
                 ticks_executed,
                 final_state_hash,
+                expected_abort,
                 ctx,
             )?;
             extra_verification_ticks =
@@ -1097,7 +1113,9 @@ fn execute_single_seed(
         ));
     }
     if let Some((abort_tick, ref script_err)) = runtime_abort_err {
-        let covered_by_assertion = assertions.iter().any(|a| !a.passed);
+        let covered_by_assertion = assertions
+            .iter()
+            .any(|a| !a.passed && (a.kind == "no_script_errors" || a.kind == "no_fuel_exhausted"));
         if !covered_by_assertion {
             budget_violations.push(format!(
                 "unhandled script abort at tick {abort_tick} ({}): {}",
@@ -1140,6 +1158,7 @@ fn execute_single_seed(
                 seed_idx,
                 seed,
                 failed,
+                aborted_mid_tick,
                 recorder,
                 catalog: booted.catalog,
                 entity_ids: booted.hydrated.entity_ids,
@@ -1167,13 +1186,17 @@ struct RollbackCheckOutcome {
 /// - Periodically snapshots slot `0` + `scripts.snapshot_input_state()`, steps forward `k_rb`
 ///   lookahead ticks, and restores slot `0` + `scripts.restore_input_state(&saved_input)` while
 ///   keeping the **exact same hot `ScriptRuntime` instance** (never recreating `ScriptRuntime`!).
-/// - Compares both intermediate post-rollback lookahead hashes and the final `SimWorld::state_hash`
-///   against `continuous_final_hash`.
+/// - Compares both intermediate post-rollback lookahead hashes and the final clean
+///   `SimWorld::state_hash` against `continuous_final_hash`.
+/// - When `expected_abort` is `Some((abort_post_tick, expected_code))`, also steps the aborting
+///   tick after verifying clean rollback parity through `target_ticks` and verifies it reproduces
+///   the exact same [`ScriptError::code`].
 fn run_hot_vm_single_slot_rollback_check(
     seed: u64,
     rollback_every_n_ticks: u32,
     target_ticks: u64,
     continuous_final_hash: StateHash,
+    expected_abort: Option<(u64, &'static str)>,
     ctx: SeedExecContext<'_>,
 ) -> ArgusResult<RollbackCheckOutcome> {
     let mut rb = build_scene_sim(
@@ -1202,10 +1225,9 @@ fn run_hot_vm_single_slot_rollback_check(
 
     for step_idx in 0..target_ticks {
         if step_idx % ctx.cancel_interval == 0 {
-            check_cancelled(
-                ctx.cancel,
-                &format!("critic.play determinism_check cancelled at seed {seed} tick {step_idx}"),
-            )?;
+            check_cancelled(ctx.cancel, || {
+                format!("critic.play determinism_check cancelled at seed {seed} tick {step_idx}")
+            })?;
         }
 
         let trigger_rollback =
@@ -1218,7 +1240,6 @@ fn run_hot_vm_single_slot_rollback_check(
                 let saved_input = rb.scripts.snapshot_input_state();
 
                 let mut lookahead_cursor = main_cursor;
-                let mut lookahead_ok = true;
                 for offset in 0..k_rb {
                     let la_tick = step_idx + offset;
                     if let Some(frame) = ctx
@@ -1227,16 +1248,26 @@ fn run_hot_vm_single_slot_rollback_check(
                     {
                         rb.sim.stage_input_frame(frame);
                     }
-                    if rb.scripts.step_sim_world(&mut rb.sim).is_err() {
-                        lookahead_ok = false;
-                        break;
+                    if let Err(err) = rb.scripts.step_sim_world(&mut rb.sim) {
+                        rb.scripts.clear_guards();
+                        rb.scripts.clear_audio_cmds();
+                        return Ok(RollbackCheckOutcome {
+                            passed: false,
+                            fail_tick: Some(la_tick + 1),
+                            detail: format!(
+                                "unexpected script error ({}) during hot-VM single-slot rollback lookahead at tick {}: {err}",
+                                err.code(),
+                                la_tick + 1
+                            ),
+                            ticks_stepped,
+                        });
                     }
                     rb.scripts.clear_guards();
                     rb.scripts.clear_audio_cmds();
                     ticks_stepped = ticks_stepped.saturating_add(1);
                 }
 
-                let lookahead_hash = lookahead_ok.then(|| rb.sim.state_hash());
+                let lookahead_hash = rb.sim.state_hash();
 
                 // Restore single rolling slot `0` and `ScriptInputState` on the EXACT SAME hot
                 // `ScriptRuntime` instance!
@@ -1246,10 +1277,8 @@ fn run_hot_vm_single_slot_rollback_check(
                 rb.scripts.clear_audio_cmds();
                 rollbacks_performed = rollbacks_performed.saturating_add(1);
 
-                if pending_lookahead_check.is_none()
-                    && let Some(la_hash) = lookahead_hash
-                {
-                    pending_lookahead_check = Some((step_idx + k_rb, la_hash));
+                if pending_lookahead_check.is_none() {
+                    pending_lookahead_check = Some((step_idx + k_rb, lookahead_hash));
                 }
             }
         }
@@ -1260,7 +1289,20 @@ fn run_hot_vm_single_slot_rollback_check(
         {
             rb.sim.stage_input_frame(frame);
         }
-        rb.scripts.step_sim_world(&mut rb.sim)?;
+        if let Err(err) = rb.scripts.step_sim_world(&mut rb.sim) {
+            rb.scripts.clear_guards();
+            rb.scripts.clear_audio_cmds();
+            return Ok(RollbackCheckOutcome {
+                passed: false,
+                fail_tick: Some(step_idx + 1),
+                detail: format!(
+                    "unexpected script error ({}) during hot-VM single-slot rollback replay at tick {}: {err}",
+                    err.code(),
+                    step_idx + 1
+                ),
+                ticks_stepped,
+            });
+        }
         rb.scripts.clear_guards();
         rb.scripts.clear_audio_cmds();
         ticks_stepped = ticks_stepped.saturating_add(1);
@@ -1288,7 +1330,7 @@ fn run_hot_vm_single_slot_rollback_check(
 
     let final_rb_hash = rb.sim.state_hash();
     if final_rb_hash != continuous_final_hash {
-        Ok(RollbackCheckOutcome {
+        return Ok(RollbackCheckOutcome {
             passed: false,
             fail_tick: Some(target_ticks),
             detail: format!(
@@ -1297,26 +1339,76 @@ fn run_hot_vm_single_slot_rollback_check(
                 final_rb_hash.to_hex()
             ),
             ticks_stepped,
-        })
-    } else {
-        Ok(RollbackCheckOutcome {
-            passed: true,
-            fail_tick: None,
-            detail: format!(
-                "state_hash matched bit-for-bit ({}) across {rollbacks_performed} hot-VM single-slot rollback(s)",
-                final_rb_hash.to_hex()
-            ),
-            ticks_stepped,
-        })
+        });
     }
+
+    if let Some((abort_post_tick, expected_code)) = expected_abort {
+        if let Some(frame) = ctx
+            .compiled_inputs
+            .next_for_tick(target_ticks, &mut main_cursor)
+        {
+            rb.sim.stage_input_frame(frame);
+        }
+        return match rb.scripts.step_sim_world(&mut rb.sim) {
+            Ok(_) => {
+                rb.scripts.clear_guards();
+                rb.scripts.clear_audio_cmds();
+                ticks_stepped = ticks_stepped.saturating_add(1);
+                Ok(RollbackCheckOutcome {
+                    passed: false,
+                    fail_tick: Some(abort_post_tick),
+                    detail: format!(
+                        "hot-VM single-slot rollback replay unexpectedly succeeded at tick {abort_post_tick} where continuous run aborted with {expected_code}"
+                    ),
+                    ticks_stepped,
+                })
+            }
+            Err(err) => {
+                rb.scripts.clear_guards();
+                rb.scripts.clear_audio_cmds();
+                let actual_code = err.code();
+                if actual_code != expected_code {
+                    Ok(RollbackCheckOutcome {
+                        passed: false,
+                        fail_tick: Some(abort_post_tick),
+                        detail: format!(
+                            "hot-VM single-slot rollback replay aborted with {actual_code} at tick {abort_post_tick}, expected {expected_code}: {err}"
+                        ),
+                        ticks_stepped,
+                    })
+                } else {
+                    Ok(RollbackCheckOutcome {
+                        passed: true,
+                        fail_tick: None,
+                        detail: format!(
+                            "state_hash matched bit-for-bit ({}) through tick {target_ticks} across {rollbacks_performed} hot-VM single-slot rollback(s) and reproduced abort {expected_code} at tick {abort_post_tick}",
+                            final_rb_hash.to_hex()
+                        ),
+                        ticks_stepped,
+                    })
+                }
+            }
+        };
+    }
+
+    Ok(RollbackCheckOutcome {
+        passed: true,
+        fail_tick: None,
+        detail: format!(
+            "state_hash matched bit-for-bit ({}) across {rollbacks_performed} hot-VM single-slot rollback(s)",
+            final_rb_hash.to_hex()
+        ),
+        ticks_stepped,
+    })
 }
 
 #[inline]
-fn check_cancelled(cancel: Option<&AtomicBool>, reason: &str) -> ArgusResult<()> {
+fn check_cancelled(
+    cancel: Option<&AtomicBool>,
+    reason: impl FnOnce() -> String,
+) -> ArgusResult<()> {
     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-        return Err(ArgusError::Cancelled {
-            reason: reason.to_owned(),
-        });
+        return Err(ArgusError::Cancelled { reason: reason() });
     }
     Ok(())
 }
@@ -3789,5 +3881,207 @@ return M
         assert!(fuel_assertions[0].passed);
         assert!(!fuel_assertions[1].passed);
         assert_eq!(fuel_assertions[1].fail_tick, Some(3));
+    }
+
+    #[test]
+    fn mid_tick_script_abort_with_determinism_check_keeps_clean_hash_verifies_rollback_and_surfaces_unhandled_abort()
+     {
+        // Script mutates `Stats.jumps` BEFORE throwing on a tick carrying a pressed `jump` input,
+        // proving `final_state_hash` keeps the last clean tick's hash (not the partially mutated
+        // post-abort world), `DeterminismCheck` passes without a spurious rollback mismatch,
+        // `export_replay` omits `final_state_hash` (`None`), and an unrelated failing assertion
+        // never hides the unhandled script abort!
+        let abort_on_jump_script = r#"
+--!strict
+local M = {}
+
+function M.on_pre_physics(world: World, _cmd: CommandBuffer): ()
+    if tethys.input.just_pressed("jump") then
+        world:query({ "Stats" }, function(batch)
+            if batch.count > 0 then
+                local sbuf = batch.Stats.buffer
+                local j_off: number = batch.Stats.offsets.jumps
+                buffer.writeu32(sbuf, j_off, 777)
+            end
+        end)
+        error("abort_after_partial_mutation")
+    end
+end
+
+return M
+"#;
+        let (ws, scripts) = make_play_fixture(abort_on_jump_script);
+
+        // Clean reference run of 4 ticks (ticks 0..4, no `jump` press) for exact clean hash parity.
+        let clean_ref = critic_play(
+            &ws,
+            &scripts,
+            &PlayRequest {
+                scene: None,
+                scenario: PlayScenario::Timeline { entries: vec![] },
+                seeds: vec![19],
+                max_ticks: 4,
+                invariants: vec![],
+                budgets: PlayBudgets::default(),
+                recorder_config: None,
+                limits: None,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        let expected_clean_hash = clean_ref.report.seed_results[0].final_state_hash;
+
+        // Abort on pre_tick 4 (carrying `jump` pressed), paired with `DeterminismCheck` AND an
+        // unrelated failing `ComponentPredicate`, with NO `NoScriptErrors` assertion.
+        let abort_req = PlayRequest {
+            scene: None,
+            scenario: PlayScenario::Timeline {
+                entries: vec![TimelineEntry::action(4, 4, "jump", None)],
+            },
+            seeds: vec![19],
+            max_ticks: 12,
+            invariants: vec![
+                PlayInvariant::DeterminismCheck {
+                    id: "det_check".to_owned(),
+                    rollback_every_n_ticks: Some(2),
+                },
+                PlayInvariant::ComponentPredicate {
+                    id: "unrelated_fail".to_owned(),
+                    entity: "hero".to_owned(),
+                    component: "Stats".to_owned(),
+                    field: "jumps".to_owned(),
+                    op: CompareOp::Eq,
+                    value: serde_json::json!(99),
+                    mode: PredicateMode::Eventually,
+                },
+            ],
+            budgets: PlayBudgets::default(),
+            recorder_config: None,
+            limits: None,
+        };
+
+        let out = critic_play(&ws, &scripts, &abort_req, None, None).unwrap();
+        assert!(!out.report.passed);
+        let sr = &out.report.seed_results[0];
+        assert_eq!(sr.ticks_executed, 4);
+        assert_eq!(
+            sr.final_state_hash, expected_clean_hash,
+            "aborted run must preserve last_clean_state_hash (tick 4), not partially mutated tick 5 state"
+        );
+
+        let det = sr
+            .assertions
+            .iter()
+            .find(|a| a.id == "det_check")
+            .expect("DeterminismCheck result present");
+        assert!(
+            det.passed,
+            "DeterminismCheck must NOT report a spurious rollback mismatch on deterministic abort: {det:?}"
+        );
+        assert!(
+            det.detail.contains("SCRIPT_RUNTIME_ERROR"),
+            "DeterminismCheck detail should confirm reproduced abort code: {}",
+            det.detail
+        );
+
+        let unrelated = sr
+            .assertions
+            .iter()
+            .find(|a| a.id == "unrelated_fail")
+            .expect("unrelated predicate result present");
+        assert!(!unrelated.passed);
+
+        assert!(
+            sr.budget_violations
+                .iter()
+                .any(|v| v.contains("unhandled script abort") && v.contains("SCRIPT_RUNTIME_ERROR")),
+            "unhandled script abort must NEVER be hidden by an unrelated failed assertion: {:?}",
+            sr.budget_violations
+        );
+
+        // `export_replay()` on an aborted run must pass `None` for `final_state_hash`.
+        let exported = out.recorded_run.export_replay().unwrap();
+        assert_eq!(exported.tick_count, 4);
+        assert_eq!(exported.final_state_hash, None);
+    }
+
+    #[test]
+    fn replay_json_with_omitted_seeds_defaults_to_replay_seed_and_matches_final_state_hash() {
+        let (ws, scripts) = make_play_fixture(STANDARD_CTRL_SCRIPT);
+
+        // 1. Record a run with `seed = 42` and export a deterministic `.tethys-replay`.
+        let orig_req = PlayRequest {
+            scene: None,
+            scenario: PlayScenario::Timeline {
+                entries: vec![
+                    TimelineEntry::action(1, 3, "jump", None),
+                    TimelineEntry::action(1, 30, "move_right", Some(0.8)),
+                ],
+            },
+            seeds: vec![42],
+            max_ticks: 40,
+            invariants: vec![],
+            budgets: PlayBudgets::default(),
+            recorder_config: None,
+            limits: None,
+        };
+        let orig_out = critic_play(&ws, &scripts, &orig_req, None, None).unwrap();
+        let expected_hash = orig_out.report.seed_results[0].final_state_hash;
+        let exported_replay = orig_out.recorded_run.export_replay().unwrap();
+        let replay_bytes = exported_replay.to_bytes().unwrap();
+
+        // 2. Deserialize `PlayRequest` JSON with `PlayScenario::Replay` and OMITTED `seeds`.
+        let replay_json = serde_json::json!({
+            "scenario": {
+                "kind": "replay",
+                "replay": exported_replay
+            },
+            "max_ticks": 40
+        });
+        let req_replay: PlayRequest = serde_json::from_value(replay_json).unwrap();
+        assert!(
+            req_replay.seeds.is_empty(),
+            "omitted JSON 'seeds' must deserialize to empty Vec so replay.seed takes effect"
+        );
+        let out_replay = critic_play(&ws, &scripts, &req_replay, None, None).unwrap();
+        assert_eq!(out_replay.report.retained_seed, 42);
+        assert_eq!(out_replay.report.seed_results[0].seed, 42);
+        assert_eq!(
+            out_replay.report.seed_results[0].final_state_hash,
+            expected_hash
+        );
+
+        // 3. Deserialize `PlayRequest` JSON with `PlayScenario::ReplayBytes` and OMITTED `seeds`.
+        let replay_bytes_json = serde_json::json!({
+            "scenario": {
+                "kind": "replay_bytes",
+                "bytes": replay_bytes
+            },
+            "max_ticks": 40
+        });
+        let req_replay_bytes: PlayRequest = serde_json::from_value(replay_bytes_json).unwrap();
+        assert!(req_replay_bytes.seeds.is_empty());
+        let out_replay_bytes = critic_play(&ws, &scripts, &req_replay_bytes, None, None).unwrap();
+        assert_eq!(out_replay_bytes.report.retained_seed, 42);
+        assert_eq!(out_replay_bytes.report.seed_results[0].seed, 42);
+        assert_eq!(
+            out_replay_bytes.report.seed_results[0].final_state_hash,
+            expected_hash
+        );
+
+        // 4. Deserialize `PlayRequest` JSON with `PlayScenario::Timeline` and OMITTED `seeds` -> `[0]`.
+        let timeline_json = serde_json::json!({
+            "scenario": {
+                "kind": "timeline",
+                "entries": []
+            },
+            "max_ticks": 5
+        });
+        let req_timeline: PlayRequest = serde_json::from_value(timeline_json).unwrap();
+        assert!(req_timeline.seeds.is_empty());
+        let out_timeline = critic_play(&ws, &scripts, &req_timeline, None, None).unwrap();
+        assert_eq!(out_timeline.report.retained_seed, 0);
+        assert_eq!(out_timeline.report.seed_results[0].seed, 0);
     }
 }
