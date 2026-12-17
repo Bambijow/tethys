@@ -828,6 +828,104 @@ impl ProjectWorkspace {
         None
     }
 
+    /// Resolves all entities in `scene_path` (including inherited and overridden
+    /// [`crate::EntityAssetBindings`]) in deterministic `(topological_depth, layer_index, entity_id)`
+    /// order without mutating an ECS [`World`].
+    pub fn resolve_scene_entities(&self, scene_path: &str) -> SceneResult<Vec<ResolvedEntity>> {
+        let (scene_dir, loaded_scene) = self.lookup_scene(scene_path).ok_or_else(|| {
+            SceneError::new(
+                SceneErrorCode::ErrSceneNotFound,
+                "",
+                format!("scene '{scene_path}' not found in workspace"),
+            )
+        })?;
+        let scene_file = format!("{scene_dir}/scene.json");
+
+        let mut entity_meta: BTreeMap<String, EntityLocationMeta> = BTreeMap::new();
+        let mut ordered_ids: Vec<String> = Vec::new();
+        let mut resolved_with_layer: Vec<(usize, ResolvedEntity)> = Vec::new();
+
+        for (layer_index, layer_entry) in loaded_scene.scene.layers.iter().enumerate() {
+            let layer_ptr = join_json_pointer_index("/layers", layer_index);
+            let (layer_name, layer_file) =
+                resolve_scene_layer_entry(scene_dir, layer_entry, &layer_ptr)
+                    .map_err(|e| attach_file_if_absent(e, &scene_file))?;
+            let layer_doc = loaded_scene.layers.get(&layer_name).ok_or_else(|| {
+                SceneError::new(
+                    SceneErrorCode::ErrLayerNotFound,
+                    layer_ptr,
+                    format!(
+                        "layer '{layer_name}' declared in scene '{}' not found",
+                        loaded_scene.scene.id
+                    ),
+                )
+                .with_file(scene_file.clone())
+            })?;
+
+            for (ent_idx, entity_spec) in layer_doc.entities.iter().enumerate() {
+                let ent_ptr = join_json_pointer_index("/entities", ent_idx);
+                if entity_meta.contains_key(&entity_spec.id) {
+                    return Err(SceneError::new(
+                        SceneErrorCode::ErrDuplicateEntityId,
+                        join_json_pointer(&ent_ptr, "id"),
+                        format!(
+                            "duplicate entity id '{}' in scene '{}'",
+                            entity_spec.id, loaded_scene.scene.id
+                        ),
+                    )
+                    .with_file(layer_file.clone())
+                    .with_entity(entity_spec.id.clone()));
+                }
+                entity_meta.insert(
+                    entity_spec.id.clone(),
+                    EntityLocationMeta {
+                        layer_file: layer_file.clone(),
+                        entity_index: ent_idx,
+                        parent: entity_spec.parent.clone(),
+                    },
+                );
+                ordered_ids.push(entity_spec.id.clone());
+
+                let resolved = resolve_entity_at_path(
+                    entity_spec,
+                    &layer_name,
+                    &ent_ptr,
+                    &self.resolved_prefabs,
+                    &self.registry,
+                )
+                .map_err(|e| attach_file_if_absent(e, &layer_file))?;
+                resolved_with_layer.push((layer_index, resolved));
+            }
+        }
+
+        for id in &ordered_ids {
+            let meta = &entity_meta[id];
+            if let Some(ref parent_id) = meta.parent
+                && !entity_meta.contains_key(parent_id)
+            {
+                let parent_ptr = join_json_pointer(
+                    &join_json_pointer_index("/entities", meta.entity_index),
+                    "parent",
+                );
+                return Err(SceneError::new(
+                    SceneErrorCode::ErrEntityNotFound,
+                    parent_ptr,
+                    format!(
+                        "parent entity '{parent_id}' referenced by entity '{id}' does not exist"
+                    ),
+                )
+                .with_file(meta.layer_file.clone())
+                .with_entity(id.clone()));
+            }
+        }
+
+        let depths = compute_scene_hierarchy_depths(&ordered_ids, &entity_meta)?;
+        resolved_with_layer.sort_by(|a, b| {
+            (depths[&a.1.id], a.0, a.1.id.as_str()).cmp(&(depths[&b.1.id], b.0, b.1.id.as_str()))
+        });
+        Ok(resolved_with_layer.into_iter().map(|(_, r)| r).collect())
+    }
+
     /// Deterministically hydrates `scene_path` into an ECS [`World`] on Frame 0:
     /// - Resolves every entity across all layers into full default-expanded component maps.
     /// - Sorts entities strictly by `(topological_depth, layer_index, entity_id)`.

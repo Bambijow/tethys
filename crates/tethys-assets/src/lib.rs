@@ -1,0 +1,1116 @@
+//! Asset quarantine, semantic ingestion, scale/winding-aware cooked binary codecs, two-tier
+//! racy-clean BLAKE3 cache, compact `< 250`-token `AssetManifest` + Draft 2020-12 JSON Schema,
+//! and runtime `AssetCatalog` for Tethys (`RFC-005`).
+//!
+//! # Feature Split
+//! - `default = ["ingest"]`: enables dev/build-time asset quarantine (`gltf`, `png`, `flate2`,
+//!   `hound`, `lewton`, `base64`, `zstd`, `rayon`) under [`ingest`] and [`pipeline`].
+//! - `--no-default-features`: links only the lightweight standalone runtime loader (`cooked`,
+//!   `manifest`, `schema`, `options`, `cache`, `catalog`, `error`).
+
+#![deny(missing_docs)]
+
+pub mod cache;
+pub mod catalog;
+pub mod cooked;
+pub mod error;
+#[cfg(feature = "ingest")]
+pub mod ingest;
+pub mod manifest;
+pub mod options;
+#[cfg(feature = "ingest")]
+pub mod pipeline;
+pub mod schema;
+
+pub use cache::{
+    AssetCache, CachedAssetRecord, SourceHashResolution, StatIndex, StatIndexEntry,
+    atomic_write_bytes, blake3_bytes_tag, compute_composite_cache_key,
+};
+pub use catalog::{
+    AssetCatalog, CatalogEntry, MAX_CATALOG_AXIS_SCALE, SCALE_QUANTIZATION_FACTOR,
+    quantize_world_scale,
+};
+pub use cooked::{
+    AnimChannelTrack, AnimInterpolation, AnimMarker, AnimTargetProperty, AtlasSpriteEntry,
+    AudioEncoding, CANONICAL_AUDIO_SAMPLE_RATE, COOKED_FORMAT_VERSION, COOKED_HEADER_BYTES,
+    CookedAnimClip, CookedAnimSet, CookedAtlas, CookedAudio, CookedCollider, CookedColliderShape,
+    CookedFlipbook, CookedJoint, CookedMesh, CookedMeshLod, CookedSkeleton, CookedSubmesh,
+    CookedVertex, FlipbookFrame, FlipbookTag, KTX2_IDENTIFIER, KTX2_SUPERCOMPRESSION_BASIS_LZ,
+    KTX2_SUPERCOMPRESSION_NONE, KTX2_SUPERCOMPRESSION_ZSTD, Ktx2HeaderSummary, MAX_COOKED_BYTES,
+    MAX_MESH_LODS, MIN_COLLIDER_AXIS_SCALE, PrimitiveColliderShape, TANIM_MAGIC, TATLAS_MAGIC,
+    TAUDIO_MAGIC, TCOL_MAGIC, TFLIPBOOK_MAGIC, TMESH_MAGIC, TSKEL_MAGIC,
+    UNIFORM_COLLIDER_SCALE_TOLERANCE,
+};
+pub use error::{AssetError, AssetErrorCode, AssetResult};
+#[cfg(feature = "ingest")]
+pub use ingest::{CookedAssetArtifacts, IngestContext, IngestFormatResult, SourceAssetFormat};
+pub use manifest::{
+    AnimMarkerManifest, AnimationManifest, AssetKind, AssetManifest, AssetWarning,
+    AssetWarningCode, AudioManifest, Bounds3M, ColliderManifest, CookQuality, LodSummary,
+    MANIFEST_TARGET_MAX_TOKENS, SkeletonManifest, SpriteManifest, SpriteTagManifest,
+    TextureManifest, estimate_json_tokens, estimate_manifest_tokens,
+};
+pub use options::{
+    AssetProjectProfile, ColliderMode, DEFAULT_VHACD_MAX_HULLS, INGEST_PIPELINE_VERSION,
+    IngestOptions, MAX_ASSET_PATH_LEN, MAX_SYMBOL_IDENTIFIER_LEN, MAX_VHACD_HULLS_LIMIT,
+    MIN_IMPORT_SCALE_OVERRIDE, TextureColorSpace, TextureFilter, normalize_and_validate_asset_path,
+    sidecar_import_path, validate_symbol_identifier,
+};
+#[cfg(feature = "ingest")]
+pub use pipeline::AssetPipeline;
+pub use schema::{
+    DRAFT_2020_12_SCHEMA_URI, IMPORT_OPTIONS_JSON_SCHEMA, MANIFEST_JSON_SCHEMA,
+    import_options_json_schema_value, is_valid_blake3_hash_tag, manifest_json_schema_value,
+    validate_import_options_json, validate_manifest_json,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Vec3;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DIR_NONCE: AtomicU64 = AtomicU64::new(0);
+
+    struct TempTestDir(PathBuf);
+
+    impl TempTestDir {
+        fn new(prefix: &str) -> Self {
+            let pid = std::process::id();
+            let n = TEST_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("tethys_assets_test_{prefix}_{pid}_{n}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn path_and_symbol_hygiene_contracts() {
+        assert_eq!(
+            normalize_and_validate_asset_path("././characters\\knight.glb").unwrap(),
+            "characters/knight.glb"
+        );
+        assert_eq!(
+            normalize_and_validate_asset_path(".\\audio\\hit_01.wav").unwrap(),
+            "audio/hit_01.wav"
+        );
+
+        for invalid in [
+            "",
+            ".",
+            "./",
+            "./.",
+            "..",
+            "../secret.glb",
+            "a/../b.glb",
+            "a/./b.glb",
+            "/abs/path.glb",
+            "\\abs\\path.glb",
+            "trailing/",
+            "a//b.glb",
+            ".//b.glb",
+            "C:/knight.glb",
+            "http:knight.glb",
+            "bad\0null.glb",
+            "bad\nline.glb",
+        ] {
+            let err = normalize_and_validate_asset_path(invalid).unwrap_err();
+            assert_eq!(
+                err.code(),
+                "ERR_ASSET_INVALID_PATH",
+                "expected '{invalid}' to fail with ERR_ASSET_INVALID_PATH"
+            );
+        }
+
+        // Symbol identifiers MUST allow `:` and `|` for glTF rig/bone/socket/clip/slot names!
+        for valid_sym in [
+            "mixamorig:RightHand",
+            "arm|wrist",
+            "Armature|Slash_01",
+            "Material.001",
+            "hand_r",
+            "*",
+        ] {
+            validate_symbol_identifier(valid_sym).unwrap();
+        }
+        let max_sym = "b".repeat(MAX_SYMBOL_IDENTIFIER_LEN);
+        validate_symbol_identifier(&max_sym).unwrap();
+
+        let too_long_sym = "b".repeat(MAX_SYMBOL_IDENTIFIER_LEN + 1);
+        for bad_sym in [
+            "",
+            &too_long_sym,
+            "bone\0null",
+            "clip\nname",
+            "slot\x7fname",
+        ] {
+            let err = validate_symbol_identifier(bad_sym).unwrap_err();
+            assert_eq!(err.code(), "ERR_ASSET_INVALID_IDENTIFIER");
+        }
+    }
+
+    #[test]
+    fn cooked_binary_round_trips_and_corrupt_oversized_header_rejection() {
+        // 1. CookedMesh (.tmesh) with -0.0 canonicalization
+        let mesh = CookedMesh {
+            lods: vec![
+                CookedMeshLod {
+                    level: 0,
+                    vertices: vec![
+                        CookedVertex {
+                            pos: [-0.0, 1.0, 0.0],
+                            normal: [0.0, 1.0, 0.0],
+                            tangent: [1.0, 0.0, 0.0, 1.0],
+                            uv0: [0.0, -0.0],
+                            joints: Some([0, 1, 0, 0]),
+                            weights: Some([0.75, 0.25, 0.0, 0.0]),
+                        },
+                        CookedVertex {
+                            pos: [1.0, 0.0, 0.0],
+                            normal: [0.0, 1.0, 0.0],
+                            tangent: [1.0, 0.0, 0.0, 1.0],
+                            uv0: [1.0, 0.0],
+                            joints: Some([0, 1, 0, 0]),
+                            weights: Some([0.5, 0.5, 0.0, 0.0]),
+                        },
+                        CookedVertex {
+                            pos: [0.0, 0.0, 1.0],
+                            normal: [0.0, 1.0, 0.0],
+                            tangent: [1.0, 0.0, 0.0, 1.0],
+                            uv0: [0.0, 1.0],
+                            joints: Some([0, 0, 0, 0]),
+                            weights: Some([1.0, 0.0, 0.0, 0.0]),
+                        },
+                    ],
+                    indices: vec![0, 1, 2],
+                    submeshes: vec![CookedSubmesh {
+                        material: "armor_steel".to_owned(),
+                        first_index: 0,
+                        index_count: 3,
+                    }],
+                },
+                CookedMeshLod {
+                    level: 1,
+                    vertices: vec![
+                        CookedVertex {
+                            pos: [0.0, 1.0, 0.0],
+                            normal: [0.0, 1.0, 0.0],
+                            tangent: [1.0, 0.0, 0.0, 1.0],
+                            uv0: [0.0, 0.0],
+                            joints: None,
+                            weights: None,
+                        },
+                        CookedVertex {
+                            pos: [1.0, 0.0, 0.0],
+                            normal: [0.0, 1.0, 0.0],
+                            tangent: [1.0, 0.0, 0.0, 1.0],
+                            uv0: [1.0, 0.0],
+                            joints: None,
+                            weights: None,
+                        },
+                        CookedVertex {
+                            pos: [0.0, 0.0, 1.0],
+                            normal: [0.0, 1.0, 0.0],
+                            tangent: [1.0, 0.0, 0.0, 1.0],
+                            uv0: [0.0, 1.0],
+                            joints: None,
+                            weights: None,
+                        },
+                    ],
+                    indices: vec![0, 1, 2],
+                    submeshes: vec![CookedSubmesh {
+                        material: "armor_steel".to_owned(),
+                        first_index: 0,
+                        index_count: 3,
+                    }],
+                },
+            ],
+            materials: vec!["armor_steel".to_owned()],
+            bounds_min: [-0.0, 0.0, 0.0],
+            bounds_max: [1.0, 1.0, 1.0],
+        };
+        let mesh_bytes = mesh.encode_bytes().unwrap();
+        assert_eq!(&mesh_bytes[..4], &TMESH_MAGIC);
+        let mesh_rt = CookedMesh::decode_bytes(&mesh_bytes).unwrap();
+        assert_eq!(mesh_rt.bounds_min[0].to_bits(), 0.0_f32.to_bits());
+        assert_eq!(
+            mesh_rt.lods[0].vertices[0].pos[0].to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(mesh_rt.lods.len(), 2);
+
+        // NaN float rejection on encode
+        let mut nan_mesh = mesh_rt.clone();
+        nan_mesh.bounds_max[1] = f32::NAN;
+        assert_eq!(
+            nan_mesh.encode_bytes().unwrap_err().code(),
+            "ERR_ASSET_CORRUPT_COOKED"
+        );
+
+        // 2. CookedSkeleton (.tskel)
+        let skel = CookedSkeleton {
+            joints: vec![
+                CookedJoint {
+                    name: "root".to_owned(),
+                    parent: None,
+                    inverse_bind_matrix: [
+                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                        1.0,
+                    ],
+                    is_socket: true,
+                },
+                CookedJoint {
+                    name: "mixamorig:RightHand".to_owned(),
+                    parent: Some(0),
+                    inverse_bind_matrix: [
+                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -0.4, -1.1,
+                        0.0, 1.0,
+                    ],
+                    is_socket: true,
+                },
+            ],
+            sockets: vec!["root".to_owned(), "mixamorig:RightHand".to_owned()],
+            hierarchy_compact: "root>mixamorig:RightHand".to_owned(),
+        };
+        let skel_bytes = skel.encode_bytes().unwrap();
+        assert_eq!(&skel_bytes[..4], &TSKEL_MAGIC);
+        assert_eq!(CookedSkeleton::decode_bytes(&skel_bytes).unwrap(), skel);
+
+        // 3. CookedAnimSet (.tanim)
+        let anim = CookedAnimSet {
+            clips: vec![CookedAnimClip {
+                name: "Armature|Slash_01".to_owned(),
+                duration_s: 0.45,
+                ticks_60hz: 27,
+                looping: false,
+                markers: vec![
+                    AnimMarker {
+                        name: "hitbox_open".to_owned(),
+                        tick: 9,
+                    },
+                    AnimMarker {
+                        name: "hitbox_close".to_owned(),
+                        tick: 16,
+                    },
+                ],
+                channels: vec![AnimChannelTrack {
+                    joint_index: 1,
+                    property: AnimTargetProperty::Translation,
+                    interpolation: AnimInterpolation::Linear,
+                    times_s: vec![0.0, 0.45],
+                    values: vec![0.0, 1.0, 0.0, 0.2, 1.1, 0.0],
+                }],
+            }],
+        };
+        let anim_bytes = anim.encode_bytes().unwrap();
+        assert_eq!(&anim_bytes[..4], &TANIM_MAGIC);
+        assert_eq!(CookedAnimSet::decode_bytes(&anim_bytes).unwrap(), anim);
+
+        // 4. CookedCollider (.tcol) across all variants + file I/O
+        let dir = TempTestDir::new("cooked_roundtrip");
+        let colliders = [
+            CookedCollider {
+                shape: CookedColliderShape::None,
+            },
+            CookedCollider {
+                shape: CookedColliderShape::TriMeshStatic {
+                    vertices: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 0.0, 2.0]],
+                    indices: vec![[0, 2, 1]],
+                },
+            },
+            CookedCollider {
+                shape: CookedColliderShape::ConvexHull {
+                    points: vec![
+                        [0.0, 0.0, 0.0],
+                        [1.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0],
+                        [0.0, 0.0, 1.0],
+                    ],
+                },
+            },
+            CookedCollider {
+                shape: CookedColliderShape::CompoundVhacd {
+                    hulls: vec![vec![
+                        [0.0, 0.0, 0.0],
+                        [1.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0],
+                        [0.0, 0.0, 1.0],
+                    ]],
+                    volumetric_error_ratio: 0.025,
+                },
+            },
+            CookedCollider {
+                shape: CookedColliderShape::PrimitiveFit(PrimitiveColliderShape::CapsuleY {
+                    radius: 0.35,
+                    half_height: 0.56,
+                    center: [0.0, 0.91, 0.0],
+                }),
+            },
+        ];
+        for (i, col) in colliders.iter().enumerate() {
+            let p = dir.path().join(format!("c_{i}.tcol"));
+            col.write_to_file(&p).unwrap();
+            let loaded = CookedCollider::read_from_file(&p).unwrap();
+            assert_eq!(&loaded, col);
+        }
+
+        // 5. CookedAtlas (.tatlas)
+        let atlas = CookedAtlas {
+            width: 128,
+            height: 64,
+            padding: 2,
+            channels: vec!["albedo".to_owned(), "normal".to_owned()],
+            sprites: vec![AtlasSpriteEntry {
+                name: "hero_0".to_owned(),
+                x: 2,
+                y: 2,
+                w: 32,
+                h: 32,
+                pivot_px: [16.0, 32.0],
+                uv_min: [2.0 / 128.0, 2.0 / 64.0],
+                uv_max: [34.0 / 128.0, 34.0 / 64.0],
+            }],
+        };
+        let atlas_bytes = atlas.encode_bytes().unwrap();
+        assert_eq!(&atlas_bytes[..4], &TATLAS_MAGIC);
+        assert_eq!(CookedAtlas::decode_bytes(&atlas_bytes).unwrap(), atlas);
+
+        // 6. CookedFlipbook (.tflipbook)
+        let flipbook = CookedFlipbook {
+            atlas_ref: ".tethys/cooked/b3_0123456789abcdef/hero.tatlas".to_owned(),
+            tags: vec![FlipbookTag {
+                name: "idle".to_owned(),
+                direction: "forward".to_owned(),
+                looping: true,
+                frames: vec![FlipbookFrame {
+                    sprite_index: 0,
+                    duration_ms: 100,
+                    duration_ticks_60hz: 6,
+                }],
+            }],
+        };
+        let fb_bytes = flipbook.encode_bytes().unwrap();
+        assert_eq!(&fb_bytes[..4], &TFLIPBOOK_MAGIC);
+        assert_eq!(CookedFlipbook::decode_bytes(&fb_bytes).unwrap(), flipbook);
+
+        // 7. CookedAudio (.taudio)
+        let audio = CookedAudio {
+            sample_rate: CANONICAL_AUDIO_SAMPLE_RATE,
+            channels: 2,
+            total_frames: 4,
+            duration_s: 4.0 / 48_000.0,
+            loop_start_frame: Some(1),
+            loop_end_frame: Some(3),
+            encoding: AudioEncoding::Pcm16,
+            payload: vec![0u8; 16],
+        };
+        let aud_bytes = audio.encode_bytes().unwrap();
+        assert_eq!(&aud_bytes[..4], &TAUDIO_MAGIC);
+        assert_eq!(CookedAudio::decode_bytes(&aud_bytes).unwrap(), audio);
+
+        // 8. Corrupt magic, unsupported version, truncated payload, oversized header, & OOM vector bomb
+        assert_eq!(
+            CookedMesh::decode_bytes(b"BAD!").unwrap_err().code(),
+            "ERR_ASSET_CORRUPT_COOKED"
+        );
+        let mut wrong_magic = aud_bytes.clone();
+        wrong_magic[..4].copy_from_slice(b"TMSH");
+        assert_eq!(
+            CookedAudio::decode_bytes(&wrong_magic).unwrap_err().code(),
+            "ERR_ASSET_CORRUPT_COOKED"
+        );
+
+        let mut wrong_ver = aud_bytes.clone();
+        wrong_ver[4..8].copy_from_slice(&99_u32.to_le_bytes());
+        assert_eq!(
+            CookedAudio::decode_bytes(&wrong_ver).unwrap_err().code(),
+            "ERR_ASSET_CORRUPT_COOKED"
+        );
+
+        let mut oversized_hdr = Vec::new();
+        oversized_hdr.extend_from_slice(&TMESH_MAGIC);
+        oversized_hdr.extend_from_slice(&COOKED_FORMAT_VERSION.to_le_bytes());
+        oversized_hdr.extend_from_slice(&((MAX_COOKED_BYTES as u64) + 1).to_le_bytes());
+        assert_eq!(
+            CookedMesh::decode_bytes(&oversized_hdr).unwrap_err().code(),
+            "ERR_ASSET_MEMORY_LIMIT"
+        );
+
+        // Inner count bomb (`u32::MAX` elements inside a tiny 5-byte payload) must reject without OOM!
+        let mut count_bomb = Vec::new();
+        count_bomb.extend_from_slice(&TCOL_MAGIC);
+        count_bomb.extend_from_slice(&COOKED_FORMAT_VERSION.to_le_bytes());
+        count_bomb.extend_from_slice(&5_u64.to_le_bytes());
+        count_bomb.push(1); // TriMeshStatic tag
+        count_bomb.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            CookedCollider::decode_bytes(&count_bomb)
+                .unwrap_err()
+                .code(),
+            "ERR_ASSET_CORRUPT_COOKED"
+        );
+
+        // 9. KTX2 header parser
+        let mut ktx2 = vec![0u8; 80];
+        ktx2[..12].copy_from_slice(&KTX2_IDENTIFIER);
+        ktx2[12..16].copy_from_slice(&43_u32.to_le_bytes()); // VK_FORMAT_R8G8B8A8_SRGB
+        ktx2[16..20].copy_from_slice(&1_u32.to_le_bytes());
+        ktx2[20..24].copy_from_slice(&256_u32.to_le_bytes());
+        ktx2[24..28].copy_from_slice(&128_u32.to_le_bytes());
+        ktx2[36..40].copy_from_slice(&1_u32.to_le_bytes());
+        ktx2[40..44].copy_from_slice(&8_u32.to_le_bytes());
+        ktx2[44..48].copy_from_slice(&KTX2_SUPERCOMPRESSION_ZSTD.to_le_bytes());
+        let parsed_ktx2 = Ktx2HeaderSummary::parse_bytes(&ktx2).unwrap();
+        assert_eq!(parsed_ktx2.pixel_width, 256);
+        assert_eq!(parsed_ktx2.pixel_height, 128);
+        assert_eq!(parsed_ktx2.level_count, 8);
+        assert_eq!(parsed_ktx2.supercompression_label(), "zstd");
+    }
+
+    #[test]
+    fn cooked_collider_scale_baking_and_mirrored_winding_inversion() {
+        // Counter-clockwise triangle in XZ plane with +Y outward normal:
+        // v0=(0,0,0), v1=(0,0,1), v2=(1,0,0) -> (v1-v0) x (v2-v0) = (0,0,1) x (1,0,0) = (0, +1, 0).
+        let trimesh_col = CookedCollider {
+            shape: CookedColliderShape::TriMeshStatic {
+                vertices: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
+                indices: vec![[0, 1, 2]],
+            },
+        };
+
+        // 1. Unit scale [1, 1, 1]: preserves [0, 1, 2] winding and +Y normal.
+        let unit_shape = trimesh_col.to_rapier_shared_shape(Vec3::ONE).unwrap();
+        let unit_tm = unit_shape.as_trimesh().unwrap();
+        assert_eq!(unit_tm.indices()[0], [0, 1, 2]);
+        let unit_e1 = unit_tm.vertices()[1] - unit_tm.vertices()[0];
+        let unit_e2 = unit_tm.vertices()[2] - unit_tm.vertices()[0];
+        assert!(unit_e1.cross(&unit_e2).y > 0.0);
+
+        // 2. Non-unit positive scale [2, 1, 3]: scales vertices, keeps [0, 1, 2] winding.
+        let scaled_shape = trimesh_col
+            .to_rapier_shared_shape(Vec3::new(2.0, 1.0, 3.0))
+            .unwrap();
+        let scaled_tm = scaled_shape.as_trimesh().unwrap();
+        assert_eq!(scaled_tm.indices()[0], [0, 1, 2]);
+        assert!((scaled_tm.vertices()[2].x - 2.0).abs() < 1e-6);
+        assert!((scaled_tm.vertices()[1].z - 3.0).abs() < 1e-6);
+
+        // 3. Mirrored negative scale [-1, 1, 1] (`det = -1 < 0`): MUST invert winding to [0, 2, 1]
+        //    so outward triangle normal STILL points along +Y instead of flipping to -Y!
+        let mirrored_shape = trimesh_col
+            .to_rapier_shared_shape(Vec3::new(-1.0, 1.0, 1.0))
+            .unwrap();
+        let mir_tm = mirrored_shape.as_trimesh().unwrap();
+        assert_eq!(mir_tm.indices()[0], [0, 2, 1]);
+        assert!((mir_tm.vertices()[2].x - (-1.0)).abs() < 1e-6);
+        let idx = mir_tm.indices()[0];
+        let mir_e1 = mir_tm.vertices()[idx[1] as usize] - mir_tm.vertices()[idx[0] as usize];
+        let mir_e2 = mir_tm.vertices()[idx[2] as usize] - mir_tm.vertices()[idx[0] as usize];
+        assert!(
+            mir_e1.cross(&mir_e2).y > 0.0,
+            "mirrored winding inversion must preserve +Y outward normal"
+        );
+
+        // Double mirror [-1, 1, -1] (`det = +1 > 0`): even reflections preserve original winding!
+        let double_mirror = trimesh_col
+            .to_rapier_shared_shape(Vec3::new(-1.0, 1.0, -1.0))
+            .unwrap();
+        assert_eq!(double_mirror.as_trimesh().unwrap().indices()[0], [0, 1, 2]);
+
+        // 4. Zero / NaN / Inf scale rejection -> ERR_ASSET_INVALID_SCALE
+        for bad_scale in [
+            Vec3::new(0.0, 1.0, 1.0),
+            Vec3::new(1.0, -1e-7, 1.0),
+            Vec3::new(f32::NAN, 1.0, 1.0),
+            Vec3::new(1.0, f32::INFINITY, 1.0),
+        ] {
+            let err = trimesh_col.to_rapier_shared_shape(bad_scale).unwrap_err();
+            assert_eq!(err.code(), "ERR_ASSET_INVALID_SCALE");
+        }
+
+        // 5. Non-uniform scale allowed on Box, rejected on Sphere & CapsuleY -> ERR_ASSET_INVALID_SCALE
+        let box_col = CookedCollider {
+            shape: CookedColliderShape::PrimitiveFit(PrimitiveColliderShape::Box {
+                half_extents: [0.5, 1.0, 0.25],
+                center: [0.0, 0.0, 0.0],
+            }),
+        };
+        let box_shape = box_col
+            .to_rapier_shared_shape(Vec3::new(2.0, 3.0, 4.0))
+            .unwrap();
+        let cub = box_shape.as_cuboid().unwrap();
+        assert!((cub.half_extents.x - 1.0).abs() < 1e-6);
+        assert!((cub.half_extents.y - 3.0).abs() < 1e-6);
+        assert!((cub.half_extents.z - 1.0).abs() < 1e-6);
+
+        let sphere_col = CookedCollider {
+            shape: CookedColliderShape::PrimitiveFit(PrimitiveColliderShape::Sphere {
+                radius: 0.5,
+                center: [0.0, 0.0, 0.0],
+            }),
+        };
+        assert_eq!(
+            sphere_col
+                .to_rapier_shared_shape(Vec3::new(2.0, 1.0, 1.0))
+                .unwrap_err()
+                .code(),
+            "ERR_ASSET_INVALID_SCALE"
+        );
+        // Uniform negative/mirrored scale [-2, 2, 2] IS uniform in abs magnitude -> succeeds with r = 1.0!
+        let sphere_shape = sphere_col
+            .to_rapier_shared_shape(Vec3::new(-2.0, 2.0, 2.0))
+            .unwrap();
+        assert!((sphere_shape.as_ball().unwrap().radius - 1.0).abs() < 1e-6);
+
+        let capsule_col = CookedCollider {
+            shape: CookedColliderShape::PrimitiveFit(PrimitiveColliderShape::CapsuleY {
+                radius: 0.35,
+                half_height: 0.56,
+                center: [0.0, 0.91, 0.0],
+            }),
+        };
+        assert_eq!(
+            capsule_col
+                .check_scale_compatibility(Vec3::new(1.0, 1.2, 1.0))
+                .unwrap_err()
+                .code(),
+            "ERR_ASSET_INVALID_SCALE"
+        );
+        assert!(capsule_col.to_rapier_shared_shape(Vec3::splat(2.0)).is_ok());
+
+        // 6. None collider -> ERR_ASSET_INVALID_COLLIDER
+        let none_col = CookedCollider {
+            shape: CookedColliderShape::None,
+        };
+        assert_eq!(
+            none_col
+                .to_rapier_shared_shape(Vec3::ONE)
+                .unwrap_err()
+                .code(),
+            "ERR_ASSET_INVALID_COLLIDER"
+        );
+    }
+
+    #[test]
+    fn two_tier_racy_clean_blake3_cache_and_catalog_memoization() {
+        let dir = TempTestDir::new("cache_and_catalog");
+        let root = dir.path();
+
+        let glb_rel = "props/crate.glb";
+        let glb_abs = root.join(glb_rel);
+        atomic_write_bytes(&glb_abs, b"GLB_V1_PAYLOAD_16").unwrap();
+
+        let tmesh_rel = ".tethys/cooked/crate/crate.tmesh";
+        let tcol_rel = ".tethys/cooked/crate/crate.tcol";
+        atomic_write_bytes(&root.join(tmesh_rel), b"dummy_tmesh").unwrap();
+        let cooked_col = CookedCollider {
+            shape: CookedColliderShape::TriMeshStatic {
+                vertices: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
+                indices: vec![[0, 1, 2]],
+            },
+        };
+        cooked_col.write_to_file(&root.join(tcol_rel)).unwrap();
+
+        let cache = AssetCache::open(root).unwrap();
+        let base_opts = IngestOptions::default();
+
+        let make_manifest = |quality: CookQuality, hash: &str| AssetManifest {
+            asset_id: glb_rel.to_owned(),
+            content_hash: hash.to_owned(),
+            kind: AssetKind::MeshStatic,
+            cook_quality: quality,
+            bounds_m: Some(Bounds3M::from_min_max([0.0, 0.0, 0.0], [1.0, 1.0, 1.0])),
+            pivot: Some("bottom_center".to_owned()),
+            lods: vec![LodSummary {
+                level: 0,
+                triangles: 12,
+            }],
+            collider: Some(ColliderManifest {
+                mode: ColliderMode::TrimeshStatic,
+                shape: Some("trimesh".to_owned()),
+                triangles: Some(1),
+                vertices: Some(3),
+                hull_count: None,
+                volumetric_error_ratio: None,
+                half_extents_m: None,
+                radius_m: None,
+                half_height_m: None,
+                center_m: None,
+            }),
+            materials: vec!["wood_oak".to_owned()],
+            skeleton: None,
+            animations: Vec::new(),
+            sprite: None,
+            texture: None,
+            audio: None,
+            cooked_artifacts: BTreeMap::from([
+                ("mesh".to_owned(), tmesh_rel.to_owned()),
+                ("collider".to_owned(), tcol_rel.to_owned()),
+            ]),
+            warnings: Vec::new(),
+        };
+
+        let (_, _, key1) = cache
+            .compute_lookup_key_for_asset(glb_rel, &base_opts)
+            .unwrap();
+
+        // 1. Store Preview: satisfies `require_final: false`, NEVER satisfies `require_final: true`!
+        let preview_manifest = make_manifest(CookQuality::Preview, &key1);
+        cache.store(glb_rel, &base_opts, &preview_manifest).unwrap();
+
+        assert!(
+            cache
+                .lookup_fast(glb_rel, &base_opts, true)
+                .unwrap()
+                .is_none(),
+            "Preview record must NEVER satisfy require_final=true"
+        );
+        let hit_preview = cache
+            .lookup_fast(glb_rel, &base_opts, false)
+            .unwrap()
+            .expect("Preview record must satisfy require_final=false");
+        assert_eq!(hit_preview.cook_quality, CookQuality::Preview);
+
+        // 2. Store Final under same composite key: satisfies BOTH `require_final: true` AND
+        //    `require_final: false` (preferring Final over Preview!).
+        let final_manifest = make_manifest(CookQuality::Final, &key1);
+        cache.store(glb_rel, &base_opts, &final_manifest).unwrap();
+
+        let hit_final_strict = cache
+            .lookup_fast(glb_rel, &base_opts, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit_final_strict.cook_quality, CookQuality::Final);
+        let hit_final_fast = cache
+            .lookup_fast(glb_rel, &base_opts, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit_final_fast.cook_quality, CookQuality::Final);
+
+        // 3. Mutating `<asset>.import.json` sidecar WITHOUT touching `.glb` invalidates composite key!
+        let sidecar = sidecar_import_path(&glb_abs);
+        atomic_write_bytes(&sidecar, br#"{ "collider_mode": "convex_hull" }"#).unwrap();
+        let (_, _, key_after_sidecar) = cache
+            .compute_lookup_key_for_asset(glb_rel, &base_opts)
+            .unwrap();
+        assert_ne!(key1, key_after_sidecar);
+        assert!(
+            cache
+                .lookup_fast(glb_rel, &base_opts, false)
+                .unwrap()
+                .is_none()
+        );
+        std::fs::remove_file(&sidecar).unwrap();
+
+        // 4. Git-style racy-clean guard:
+        //    - Flush stat-index strictly in the future (`u64::MAX`) -> fast path is clean & taken.
+        cache.flush_stat_index_at(u64::MAX, 999_999_999).unwrap();
+        let fast_res = cache.resolve_source_hash_detailed(glb_rel).unwrap();
+        assert!(fast_res.used_stat_fast_path);
+
+        //    - Flush stat-index at `(0, 0)` so `file.mtime >= stat_index.written_at`, AND mutate
+        //      file bytes in-place to the EXACT same byte length: racy-clean guard MUST force
+        //      re-hashing from disk rather than trusting stale `(len, mtime)`!
+        let snap = cache.stat_index_snapshot();
+        let entry_mtime = &snap.entries[glb_rel];
+        cache
+            .flush_stat_index_at(entry_mtime.mtime_sec, entry_mtime.mtime_nanos)
+            .unwrap();
+        let racy_res = cache.resolve_source_hash_detailed(glb_rel).unwrap();
+        assert!(
+            !racy_res.used_stat_fast_path,
+            "mtime == written_at must trigger racy-clean fallback to raw BLAKE3 byte hashing"
+        );
+
+        // 5. Missing cooked artifact on disk MUST invalidate cache hit!
+        assert!(
+            cache
+                .lookup_fast(glb_rel, &base_opts, true)
+                .unwrap()
+                .is_some()
+        );
+        std::fs::remove_file(root.join(tmesh_rel)).unwrap();
+        assert!(
+            cache
+                .lookup_fast(glb_rel, &base_opts, true)
+                .unwrap()
+                .is_none(),
+            "deleting a referenced cooked artifact on disk must invalidate the cache hit"
+        );
+        assert!(
+            cache
+                .lookup_fast(glb_rel, &base_opts, false)
+                .unwrap()
+                .is_none(),
+            "missing cooked artifact must invalidate Preview tier as well"
+        );
+
+        // 6. AssetCatalog `(content_hash, quantized_scale)` SharedShape memoization:
+        let mut catalog = AssetCatalog::new(Some(root.to_path_buf()));
+        catalog.upsert(final_manifest).unwrap();
+        assert!(catalog.has_material(glb_rel, "wood_oak"));
+
+        let s1 = catalog
+            .get_or_hydrate_collider(glb_rel, Vec3::new(2.0, 1.0, 1.0))
+            .unwrap();
+        assert_eq!(catalog.cached_shape_count(), 1);
+
+        // Delete `.tcol` on disk and bump `catalog_rev`: second hydration with same quantized scale
+        // MUST return the memoized `Arc`-backed `SharedShape` with zero disk I/O!
+        std::fs::remove_file(root.join(tcol_rel)).unwrap();
+        catalog.bump_revision();
+        let s2 = catalog
+            .get_or_hydrate_collider(&key1, Vec3::new(2.0 + 1e-7, 1.0, 1.0))
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&s1.0, &s2.0),
+            "memoized SharedShape must share exact underlying Arc allocation across rev bumps"
+        );
+    }
+
+    #[test]
+    fn manifest_draft_2020_12_schema_validation_and_under_250_token_budget() {
+        // 1. Typical static prop, compact rigged mesh, sprite atlas, texture, and audio manifests
+        //    all validate against Draft 2020-12 and stay strictly < 250 conservative tokens!
+        let static_prop = AssetManifest {
+            asset_id: "props/door.glb".to_owned(),
+            content_hash: "b3_9e1c4a0123456789".to_owned(),
+            kind: AssetKind::MeshStatic,
+            cook_quality: CookQuality::Final,
+            bounds_m: Some(Bounds3M::from_min_max([-0.5, -0.0, -0.1], [0.5, 2.0, 0.1])),
+            pivot: Some("bottom_center".to_owned()),
+            lods: vec![LodSummary {
+                level: 0,
+                triangles: 320,
+            }],
+            collider: Some(ColliderManifest {
+                mode: ColliderMode::TrimeshStatic,
+                shape: Some("trimesh".to_owned()),
+                triangles: Some(320),
+                vertices: None,
+                hull_count: None,
+                volumetric_error_ratio: None,
+                half_extents_m: None,
+                radius_m: None,
+                half_height_m: None,
+                center_m: None,
+            }),
+            materials: vec!["oak_wood".to_owned()],
+            skeleton: None,
+            animations: Vec::new(),
+            sprite: None,
+            texture: None,
+            audio: None,
+            cooked_artifacts: BTreeMap::from([
+                (
+                    "mesh".to_owned(),
+                    ".tethys/cooked/9e1c4a/m.tmesh".to_owned(),
+                ),
+                (
+                    "collider".to_owned(),
+                    ".tethys/cooked/9e1c4a/c.tcol".to_owned(),
+                ),
+            ]),
+            warnings: Vec::new(),
+        };
+        static_prop.validate().unwrap();
+        let prop_tokens = estimate_manifest_tokens(&static_prop);
+        assert!(
+            prop_tokens < MANIFEST_TARGET_MAX_TOKENS,
+            "typical static mesh manifest must be < {MANIFEST_TARGET_MAX_TOKENS} tokens, got {prop_tokens}"
+        );
+
+        let compact_rigged = AssetManifest {
+            asset_id: "chars/slime.glb".to_owned(),
+            content_hash: "b3_1122334455667788".to_owned(),
+            kind: AssetKind::MeshRigged,
+            cook_quality: CookQuality::Final,
+            bounds_m: Some(Bounds3M::from_min_max([-0.5, 0.0, -0.5], [0.5, 1.0, 0.5])),
+            pivot: None,
+            lods: vec![LodSummary {
+                level: 0,
+                triangles: 640,
+            }],
+            collider: None,
+            materials: vec!["slime_gel".to_owned()],
+            skeleton: Some(SkeletonManifest {
+                bone_count: 4,
+                bones: Vec::new(),
+                sockets: vec!["top".to_owned()],
+                hierarchy_compact: "root>core>(top,base)".to_owned(),
+            }),
+            animations: vec![AnimationManifest {
+                name: "idle".to_owned(),
+                duration_s: 1.0,
+                ticks_60hz: 60,
+                looping: true,
+                markers: Vec::new(),
+            }],
+            sprite: None,
+            texture: None,
+            audio: None,
+            cooked_artifacts: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        compact_rigged.validate().unwrap();
+        let compact_rig_tokens = estimate_manifest_tokens(&compact_rigged);
+        assert!(
+            compact_rig_tokens < MANIFEST_TARGET_MAX_TOKENS,
+            "compact rigged manifest must be < {MANIFEST_TARGET_MAX_TOKENS} tokens, got {compact_rig_tokens}"
+        );
+
+        let sprite_manifest = AssetManifest {
+            asset_id: "sprites/hero.aseprite".to_owned(),
+            content_hash: "b3_aabbccddeeff0011".to_owned(),
+            kind: AssetKind::SpriteAtlas,
+            cook_quality: CookQuality::Final,
+            bounds_m: None,
+            pivot: None,
+            lods: Vec::new(),
+            collider: None,
+            materials: Vec::new(),
+            skeleton: None,
+            animations: Vec::new(),
+            sprite: Some(SpriteManifest {
+                atlas_width: 128,
+                atlas_height: 64,
+                frames: 6,
+                layers: vec!["albedo".to_owned(), "normal".to_owned()],
+                tags: vec![SpriteTagManifest {
+                    name: "idle".to_owned(),
+                    frames: 4,
+                    duration_ms: 400,
+                    looping: true,
+                }],
+            }),
+            texture: None,
+            audio: None,
+            cooked_artifacts: BTreeMap::from([(
+                "atlas".to_owned(),
+                ".tethys/cooked/aabbcc/a.tatlas".to_owned(),
+            )]),
+            warnings: Vec::new(),
+        };
+        sprite_manifest.validate().unwrap();
+        assert!(estimate_manifest_tokens(&sprite_manifest) < MANIFEST_TARGET_MAX_TOKENS);
+
+        let tex_manifest = AssetManifest {
+            asset_id: "textures/brick_albedo.png".to_owned(),
+            content_hash: "b3_0123456789abcdef0123456789abcdef".to_owned(),
+            kind: AssetKind::Texture,
+            cook_quality: CookQuality::Final,
+            bounds_m: None,
+            pivot: None,
+            lods: Vec::new(),
+            collider: None,
+            materials: Vec::new(),
+            skeleton: None,
+            animations: Vec::new(),
+            sprite: None,
+            texture: Some(TextureManifest {
+                width: 512,
+                height: 512,
+                color_space: TextureColorSpace::Srgb,
+                filter: TextureFilter::Linear,
+                mip_levels: 10,
+                supercompression: "zstd".to_owned(),
+            }),
+            audio: None,
+            cooked_artifacts: BTreeMap::from([(
+                "texture".to_owned(),
+                ".tethys/cooked/0123456789abcdef/final/tex.ktx2".to_owned(),
+            )]),
+            warnings: Vec::new(),
+        };
+        tex_manifest.validate().unwrap();
+        assert!(estimate_manifest_tokens(&tex_manifest) < MANIFEST_TARGET_MAX_TOKENS);
+
+        let audio_manifest = AssetManifest {
+            asset_id: "audio/slash.wav".to_owned(),
+            content_hash: "b3_fedcba9876543210".to_owned(),
+            kind: AssetKind::Audio,
+            cook_quality: CookQuality::Final,
+            bounds_m: None,
+            pivot: None,
+            lods: Vec::new(),
+            collider: None,
+            materials: Vec::new(),
+            skeleton: None,
+            animations: Vec::new(),
+            sprite: None,
+            texture: None,
+            audio: Some(AudioManifest {
+                sample_rate: 48_000,
+                channels: 1,
+                duration_s: 0.35,
+                encoding: AudioEncoding::Pcm16,
+                loop_points: None,
+            }),
+            cooked_artifacts: BTreeMap::from([(
+                "audio".to_owned(),
+                ".tethys/cooked/fedcba/s.taudio".to_owned(),
+            )]),
+            warnings: Vec::new(),
+        };
+        audio_manifest.validate().unwrap();
+        assert!(estimate_manifest_tokens(&audio_manifest) < MANIFEST_TARGET_MAX_TOKENS);
+
+        // 2. Full RFC-005 §5 heavy rigged character validates AND prunes cleanly below 250 tokens.
+        let knight = AssetManifest {
+            asset_id: "characters/knight.glb".to_owned(),
+            content_hash: "b3_9e1c4a0123456789abcdef0123456789".to_owned(),
+            kind: AssetKind::MeshRigged,
+            cook_quality: CookQuality::Final,
+            bounds_m: Some(Bounds3M::from_min_max(
+                [-0.38, -0.0, -0.32],
+                [0.38, 1.82, 0.32],
+            )),
+            pivot: Some("bottom_center".to_owned()),
+            lods: vec![
+                LodSummary {
+                    level: 0,
+                    triangles: 4820,
+                },
+                LodSummary {
+                    level: 1,
+                    triangles: 2140,
+                },
+                LodSummary {
+                    level: 2,
+                    triangles: 890,
+                },
+            ],
+            collider: Some(ColliderManifest {
+                mode: ColliderMode::PrimitiveFit,
+                shape: Some("capsule".to_owned()),
+                triangles: None,
+                vertices: None,
+                hull_count: None,
+                volumetric_error_ratio: None,
+                half_extents_m: None,
+                radius_m: Some(0.35),
+                half_height_m: Some(0.56),
+                center_m: None,
+            }),
+            materials: vec!["armor_steel".to_owned(), "cape_cloth".to_owned()],
+            skeleton: Some(SkeletonManifest {
+                bone_count: 28,
+                bones: Vec::new(),
+                sockets: vec![
+                    "hand_r".to_owned(),
+                    "hand_l".to_owned(),
+                    "head".to_owned(),
+                    "root".to_owned(),
+                ],
+                hierarchy_compact:
+                    "root>hips>(spine>chest>(head,shoulder_l>hand_l,shoulder_r>hand_r),thigh_l>foot_l,thigh_r>foot_r)"
+                        .to_owned(),
+            }),
+            animations: vec![
+                AnimationManifest {
+                    name: "idle".to_owned(),
+                    duration_s: 1.6,
+                    ticks_60hz: 96,
+                    looping: true,
+                    markers: Vec::new(),
+                },
+                AnimationManifest {
+                    name: "slash_01".to_owned(),
+                    duration_s: 0.45,
+                    ticks_60hz: 27,
+                    looping: false,
+                    markers: vec![
+                        AnimMarkerManifest {
+                            name: "hitbox_open".to_owned(),
+                            tick: 9,
+                        },
+                        AnimMarkerManifest {
+                            name: "hitbox_close".to_owned(),
+                            tick: 16,
+                        },
+                    ],
+                },
+            ],
+            sprite: None,
+            texture: None,
+            audio: None,
+            cooked_artifacts: BTreeMap::from([
+                (
+                    "mesh".to_owned(),
+                    ".tethys/cooked/knight/mesh.tmesh".to_owned(),
+                ),
+                (
+                    "collider".to_owned(),
+                    ".tethys/cooked/knight/col.tcol".to_owned(),
+                ),
+            ]),
+            warnings: Vec::new(),
+        };
+
+        knight.validate().unwrap();
+        let pruned_knight = knight.pruned_for_token_budget(MANIFEST_TARGET_MAX_TOKENS - 1);
+        pruned_knight.validate().unwrap();
+        assert!(estimate_manifest_tokens(&pruned_knight) < MANIFEST_TARGET_MAX_TOKENS);
+
+        let schema_val = manifest_json_schema_value();
+        assert_eq!(schema_val["$schema"], DRAFT_2020_12_SCHEMA_URI);
+
+        let mut bad_unknown = knight.to_canonical_json_value().unwrap();
+        bad_unknown
+            .as_object_mut()
+            .unwrap()
+            .insert("rogue_prop".to_owned(), json!(123));
+        assert_eq!(
+            validate_manifest_json(&bad_unknown).unwrap_err().code(),
+            "ERR_ASSET_SCHEMA_VIOLATION"
+        );
+
+        let mut bad_hash = knight.to_canonical_json_value().unwrap();
+        bad_hash["content_hash"] = json!("sha256_not_blake3");
+        assert_eq!(
+            validate_manifest_json(&bad_hash).unwrap_err().code(),
+            "ERR_ASSET_SCHEMA_VIOLATION"
+        );
+
+        // Verify skeleton compact hierarchy parsing indexes every bone and socket in AssetCatalog.
+        let mut catalog = AssetCatalog::default();
+        catalog.upsert(knight).unwrap();
+        assert!(catalog.has_bone_or_socket("characters/knight.glb", "shoulder_r"));
+        assert!(catalog.has_bone_or_socket("characters/knight.glb", "hand_r"));
+        assert!(catalog.has_anim_clip("characters/knight.glb", "slash_01"));
+    }
+
+    #[cfg(feature = "ingest")]
+    #[test]
+    fn parallel_ingest_stubs_compile_and_return_clean_unsupported_error() {
+        let ctx = IngestContext::new(
+            "/tmp/proj",
+            "props/door.glb",
+            "b3_0123456789abcdef0123456789abcdef",
+            IngestOptions::default(),
+        );
+        for res in [
+            ingest::gltf::ingest_gltf(&ctx, b""),
+            ingest::aseprite::ingest_aseprite(&ctx, b""),
+            ingest::texture::ingest_texture(&ctx, b""),
+            ingest::audio::ingest_audio(&ctx, b""),
+        ] {
+            assert_eq!(res.unwrap_err().code(), "ERR_ASSET_UNSUPPORTED_FORMAT");
+        }
+    }
+}

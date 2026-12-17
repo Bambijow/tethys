@@ -15,8 +15,9 @@ use crate::error::{
     join_json_pointer_index,
 };
 use crate::model::{
-    ComponentMap, EntitySpec, MAX_HIERARCHY_DEPTH, PATCH_SCHEMA_VERSION, PrefabDocument,
-    validate_prefab_ref, validate_relative_path, validate_semantic_id,
+    ComponentMap, EntityAssetBindings, EntitySpec, MAX_HIERARCHY_DEPTH, PATCH_SCHEMA_VERSION,
+    PrefabDocument, validate_and_normalize_material_value, validate_asset_path,
+    validate_asset_symbol_id, validate_prefab_ref, validate_relative_path, validate_semantic_id,
 };
 use crate::prefab::{
     ResolvedPrefab, lookup_resolved_prefab, minimize_entity_at_path, minimize_prefab,
@@ -52,6 +53,284 @@ mod double_option {
         D: Deserializer<'de>,
     {
         Option::<T>::deserialize(deserializer).map(Some)
+    }
+}
+
+#[inline]
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Differential asset-binding mutation payload used by [`PatchOp::UpdateAssets`] and
+/// [`PatchOp::UpdatePrefab`].
+///
+/// Omitted fields (`None`) leave the target binding unchanged; explicit JSON `null` (`Some(None)`)
+/// clears a field or material slot; present values (`Some(Some(v))`) set or override it. Also
+/// accepts singular `"material"` (`"<val>"` or `null`) as sugar for `"materials": { "*": ... }`,
+/// while serializing only canonical `materials`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AssetBindingsPatch {
+    /// Tri-state `mesh` update (`None` = unchanged, `Some(None)` = clear, `Some(Some(p))` = set).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub mesh: Option<Option<String>>,
+    /// Material slot updates (`slot -> Some(val)` sets slot; `slot -> None` clears slot).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub materials: BTreeMap<String, Option<String>>,
+    /// When `true`, clears all existing entries in `materials` before applying `self.materials`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clear_materials: bool,
+    /// Tri-state `anim_clip` update.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub anim_clip: Option<Option<String>>,
+    /// Tri-state `bone_socket` update.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub bone_socket: Option<Option<String>>,
+    /// Tri-state `sound` update.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub sound: Option<Option<String>>,
+    /// Tri-state `sprite` update.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub sprite: Option<Option<String>>,
+    /// Tri-state `flipbook` update.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub flipbook: Option<Option<String>>,
+    /// Tri-state `collider_mesh` update.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub collider_mesh: Option<Option<String>>,
+    /// Optional `use_mesh_collider` boolean update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_mesh_collider: Option<bool>,
+    /// Tri-state `collider_flags` update.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub collider_flags: Option<Option<u8>>,
+    /// Tri-state `collision_groups` update.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub collision_groups: Option<Option<u32>>,
+    /// Tri-state `collision_mask` update.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub collision_mask: Option<Option<u32>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAssetBindingsPatchWire {
+    #[serde(default, with = "double_option")]
+    mesh: Option<Option<String>>,
+    #[serde(default, with = "double_option")]
+    material: Option<Option<String>>,
+    #[serde(default)]
+    materials: BTreeMap<String, Option<String>>,
+    #[serde(default)]
+    clear_materials: bool,
+    #[serde(default, with = "double_option")]
+    anim_clip: Option<Option<String>>,
+    #[serde(default, with = "double_option")]
+    bone_socket: Option<Option<String>>,
+    #[serde(default, with = "double_option")]
+    sound: Option<Option<String>>,
+    #[serde(default, with = "double_option")]
+    sprite: Option<Option<String>>,
+    #[serde(default, with = "double_option")]
+    flipbook: Option<Option<String>>,
+    #[serde(default, with = "double_option")]
+    collider_mesh: Option<Option<String>>,
+    #[serde(default)]
+    use_mesh_collider: Option<bool>,
+    #[serde(default, with = "double_option")]
+    collider_flags: Option<Option<u8>>,
+    #[serde(default, with = "double_option")]
+    collision_groups: Option<Option<u32>>,
+    #[serde(default, with = "double_option")]
+    collision_mask: Option<Option<u32>>,
+}
+
+impl<'de> Deserialize<'de> for AssetBindingsPatch {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let mut raw = RawAssetBindingsPatchWire::deserialize(deserializer)?;
+        if let Some(singular) = raw.material {
+            if let Some(existing_star) = raw.materials.get("*")
+                && existing_star != &singular
+            {
+                return Err(serde::de::Error::custom(
+                    "conflicting singular 'material' and 'materials[\"*\"]' in AssetBindingsPatch",
+                ));
+            }
+            raw.materials.insert("*".to_owned(), singular);
+        }
+        Ok(Self {
+            mesh: raw.mesh,
+            materials: raw.materials,
+            clear_materials: raw.clear_materials,
+            anim_clip: raw.anim_clip,
+            bone_socket: raw.bone_socket,
+            sound: raw.sound,
+            sprite: raw.sprite,
+            flipbook: raw.flipbook,
+            collider_mesh: raw.collider_mesh,
+            use_mesh_collider: raw.use_mesh_collider,
+            collider_flags: raw.collider_flags,
+            collision_groups: raw.collision_groups,
+            collision_mask: raw.collision_mask,
+        })
+    }
+}
+
+impl AssetBindingsPatch {
+    /// Validates all non-null fields using Rev 1 scoped path vs. symbol rules and applies the
+    /// updates atomically onto `target`.
+    pub fn validate_and_apply(
+        &self,
+        target: &mut EntityAssetBindings,
+        base_path: &str,
+    ) -> SceneResult<()> {
+        let mut staged = target.clone();
+
+        if let Some(ref opt_mesh) = self.mesh {
+            staged.mesh = match opt_mesh {
+                Some(p) => Some(validate_asset_path(
+                    p,
+                    &join_json_pointer(base_path, "mesh"),
+                )?),
+                None => None,
+            };
+        }
+
+        if self.clear_materials {
+            staged.materials.clear();
+        }
+        let mats_base = join_json_pointer(base_path, "materials");
+        for (slot, opt_val) in &self.materials {
+            let slot_ptr = join_json_pointer(&mats_base, slot);
+            validate_asset_symbol_id(slot, &slot_ptr)?;
+            match opt_val {
+                Some(val) => {
+                    let norm_val = validate_and_normalize_material_value(val, &slot_ptr)?;
+                    staged.materials.insert(slot.clone(), norm_val);
+                }
+                None => {
+                    staged.materials.remove(slot);
+                }
+            }
+        }
+
+        if let Some(ref opt_clip) = self.anim_clip {
+            staged.anim_clip = match opt_clip {
+                Some(c) => {
+                    validate_asset_symbol_id(c, &join_json_pointer(base_path, "anim_clip"))?;
+                    Some(c.clone())
+                }
+                None => None,
+            };
+        }
+
+        if let Some(ref opt_sock) = self.bone_socket {
+            staged.bone_socket = match opt_sock {
+                Some(s) => {
+                    validate_asset_symbol_id(s, &join_json_pointer(base_path, "bone_socket"))?;
+                    Some(s.clone())
+                }
+                None => None,
+            };
+        }
+
+        if let Some(ref opt_sound) = self.sound {
+            staged.sound = match opt_sound {
+                Some(p) => Some(validate_asset_path(
+                    p,
+                    &join_json_pointer(base_path, "sound"),
+                )?),
+                None => None,
+            };
+        }
+
+        if let Some(ref opt_sprite) = self.sprite {
+            staged.sprite = match opt_sprite {
+                Some(p) => Some(validate_asset_path(
+                    p,
+                    &join_json_pointer(base_path, "sprite"),
+                )?),
+                None => None,
+            };
+        }
+
+        if let Some(ref opt_fb) = self.flipbook {
+            staged.flipbook = match opt_fb {
+                Some(p) => Some(validate_asset_path(
+                    p,
+                    &join_json_pointer(base_path, "flipbook"),
+                )?),
+                None => None,
+            };
+        }
+
+        if let Some(ref opt_cm) = self.collider_mesh {
+            staged.collider_mesh = match opt_cm {
+                Some(p) => Some(validate_asset_path(
+                    p,
+                    &join_json_pointer(base_path, "collider_mesh"),
+                )?),
+                None => None,
+            };
+        }
+
+        if let Some(use_col) = self.use_mesh_collider {
+            staged.use_mesh_collider = use_col;
+        }
+        if let Some(flags) = self.collider_flags {
+            staged.collider_flags = flags;
+        }
+        if let Some(groups) = self.collision_groups {
+            staged.collision_groups = groups;
+        }
+        if let Some(mask) = self.collision_mask {
+            staged.collision_mask = mask;
+        }
+
+        *target = staged;
+        Ok(())
     }
 }
 
@@ -139,6 +418,9 @@ pub enum PatchOp {
         /// Inherited prefab components suppressed on this instance (must be empty when `prefab` is `None`).
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
         removed_components: BTreeSet<String>,
+        /// Optional entity asset bindings (`mesh`, `materials`, `anim_clip`, `bone_socket`, etc.).
+        #[serde(default, skip_serializing_if = "EntityAssetBindings::is_empty")]
+        assets: EntityAssetBindings,
     },
     /// Despawns an entity (and optionally its cross-layer descendant subtree when `cascade` is `true`).
     DespawnEntity {
@@ -217,6 +499,19 @@ pub enum PatchOp {
         /// Active components to remove from the prefab (locally deleted or added to `removed_components` if inherited).
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
         remove_components: BTreeSet<String>,
+        /// Optional differential asset-binding updates applied to the prefab.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assets: Option<AssetBindingsPatch>,
+    },
+    /// Merges or clears [`EntityAssetBindings`] fields on an existing scene entity.
+    UpdateAssets {
+        /// Optional layer filter verifying the entity resides in a specific layer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer: Option<String>,
+        /// Semantic identifier of the target entity.
+        entity: String,
+        /// Differential asset-binding updates (`null` clears fields/slots; omitted fields remain unchanged).
+        assets: AssetBindingsPatch,
     },
     /// Mutates a semantic UI node inside an explicitly targeted `ui/*.ui.json` document.
     UpdateUiNode {
@@ -352,6 +647,7 @@ impl ProjectWorkspace {
                     components,
                     overrides,
                     removed_components,
+                    assets,
                 } => {
                     exec_spawn_entity(
                         &mut staged,
@@ -364,6 +660,7 @@ impl ProjectWorkspace {
                         components,
                         overrides,
                         removed_components,
+                        assets,
                         &mut touched_files,
                     )?;
                 }
@@ -451,6 +748,7 @@ impl ProjectWorkspace {
                     extends,
                     set_components,
                     remove_components,
+                    assets,
                 } => {
                     exec_update_prefab(
                         &mut staged,
@@ -459,6 +757,22 @@ impl ProjectWorkspace {
                         extends,
                         set_components,
                         remove_components,
+                        assets.as_ref(),
+                        &mut touched_files,
+                    )?;
+                }
+                PatchOp::UpdateAssets {
+                    layer,
+                    entity,
+                    assets,
+                } => {
+                    exec_update_assets(
+                        &mut staged,
+                        patch.scene.as_deref(),
+                        &op_path,
+                        layer.as_deref(),
+                        entity,
+                        assets,
                         &mut touched_files,
                     )?;
                 }
@@ -779,6 +1093,7 @@ fn exec_spawn_entity(
     components: &ComponentMap,
     overrides: &ComponentMap,
     removed_components: &BTreeSet<String>,
+    assets: &EntityAssetBindings,
     touched_files: &mut BTreeSet<String>,
 ) -> SceneResult<()> {
     let entity_ptr = join_json_pointer(op_path, "entity");
@@ -889,6 +1204,7 @@ fn exec_spawn_entity(
         components: components.clone(),
         overrides: overrides.clone(),
         removed_components: removed_components.clone(),
+        assets: assets.clone(),
     };
 
     let minimized = minimize_entity_at_path(
@@ -1375,6 +1691,7 @@ fn locate_prefab_path(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_update_prefab(
     staged: &mut ProjectWorkspace,
     op_path: &str,
@@ -1382,6 +1699,7 @@ fn exec_update_prefab(
     extends: &Option<Option<String>>,
     set_components: &ComponentMap,
     remove_components: &BTreeSet<String>,
+    assets_patch: Option<&AssetBindingsPatch>,
     touched_files: &mut BTreeSet<String>,
 ) -> SceneResult<()> {
     let prefab_ptr = join_json_pointer(op_path, "prefab");
@@ -1563,6 +1881,13 @@ fn exec_update_prefab(
                 prefab_doc.removed_components.insert(comp_name.clone());
             }
         }
+
+        if let Some(patch_assets) = assets_patch {
+            let assets_ptr = join_json_pointer(op_path, "assets");
+            patch_assets
+                .validate_and_apply(&mut prefab_doc.assets, &assets_ptr)
+                .map_err(|e| e.with_file_if_absent(&target_prefab_path))?;
+        }
     }
 
     // Rebuild all pre-baked `ResolvedPrefab` templates immediately (catching depth overflow or
@@ -1693,6 +2018,47 @@ fn exec_update_prefab(
             }
         }
     }
+
+    Ok(())
+}
+
+fn exec_update_assets(
+    staged: &mut ProjectWorkspace,
+    patch_scene: Option<&str>,
+    op_path: &str,
+    layer: Option<&str>,
+    entity: &str,
+    assets_patch: &AssetBindingsPatch,
+    touched_files: &mut BTreeSet<String>,
+) -> SceneResult<()> {
+    let scene_dir = resolve_target_scene_dir(staged, patch_scene)?;
+    let (entity_layer_name, entity_idx) =
+        locate_entity_in_scene(&staged.scenes[&scene_dir], layer, entity, op_path)?;
+
+    let mut updated_entity =
+        staged.scenes[&scene_dir].layers[&entity_layer_name].entities[entity_idx].clone();
+
+    let assets_ptr = join_json_pointer(op_path, "assets");
+    assets_patch
+        .validate_and_apply(&mut updated_entity.assets, &assets_ptr)
+        .map_err(|e| e.with_entity_if_absent(entity))?;
+
+    let minimized = minimize_entity_at_path(
+        &updated_entity,
+        op_path,
+        &staged.resolved_prefabs,
+        &staged.registry,
+    )?;
+
+    staged
+        .scenes
+        .get_mut(&scene_dir)
+        .expect("verified target scene exists")
+        .layers
+        .get_mut(&entity_layer_name)
+        .expect("verified target layer exists")
+        .entities[entity_idx] = minimized;
+    touched_files.insert(canonical_layer_file_path(&scene_dir, &entity_layer_name));
 
     Ok(())
 }
@@ -3300,6 +3666,7 @@ include_default_ui_bindings = true
                     components: BTreeMap::from([("Transform3D".to_owned(), BTreeMap::new())]),
                     overrides: BTreeMap::new(),
                     removed_components: BTreeSet::new(),
+                    assets: EntityAssetBindings::default(),
                 },
                 PatchOp::UpdatePrefab {
                     prefab: "prefabs/goblin.prefab.json".to_owned(),
@@ -3309,6 +3676,7 @@ include_default_ui_bindings = true
                         BTreeMap::from([("stage".to_owned(), json!(2))]),
                     )]),
                     remove_components: BTreeSet::from(["QuestTag".to_owned()]),
+                    assets: None,
                 },
             ],
         };
@@ -3318,5 +3686,191 @@ include_default_ui_bindings = true
         assert_eq!(ws.serialize_canonical_files().unwrap(), snapshot_files);
         assert_eq!(ws.resolved_prefabs, snapshot_resolved_prefabs);
         assert_eq!(ws.revision_hash().unwrap(), snapshot_rev);
+    }
+
+    #[test]
+    fn entity_asset_bindings_prefab_inheritance_update_assets_and_atomic_rollback() {
+        let mut files = build_multi_scene_workspace_files();
+        // Inject `assets` into existing `actor_base` and `goblin` prefabs to test multi-level
+        // inheritance + singular `material` normalization while keeping all existing components!
+        let mut base_json: Value =
+            serde_json::from_str(&files["prefabs/actor_base.prefab.json"]).unwrap();
+        base_json["assets"] = json!({
+            "mesh": "./characters\\actor_base.glb",
+            "material": "base_skin",
+            "materials": {
+                "armor": "iron_plate",
+                "cape": "cloth_blue"
+            },
+            "anim_clip": "Armature|Idle",
+            "use_mesh_collider": true
+        });
+        files.insert(
+            "prefabs/actor_base.prefab.json".to_owned(),
+            serde_json::to_string_pretty(&base_json).unwrap(),
+        );
+
+        let mut goblin_json: Value =
+            serde_json::from_str(&files["prefabs/goblin.prefab.json"]).unwrap();
+        goblin_json["assets"] = json!({
+            "materials": {
+                "armor": "iron_plate",
+                "cape": "cloth_green"
+            },
+            "sound": "audio/goblin_idle.ogg"
+        });
+        files.insert(
+            "prefabs/goblin.prefab.json".to_owned(),
+            serde_json::to_string_pretty(&goblin_json).unwrap(),
+        );
+
+        let mut ws = ProjectWorkspace::load_from_files(&files).unwrap();
+
+        // 1. Derived prefab minimization omitted redundant `"armor": "iron_plate"` while keeping `"cape": "cloth_green"`.
+        let goblin_min = &ws.prefabs["prefabs/goblin.prefab.json"];
+        assert!(!goblin_min.assets.materials.contains_key("armor"));
+        assert_eq!(
+            goblin_min.assets.materials.get("cape").map(String::as_str),
+            Some("cloth_green")
+        );
+        // Root prefab normalized path & singular `material` -> `materials["*"]`.
+        let base_min = &ws.prefabs["prefabs/actor_base.prefab.json"];
+        assert_eq!(
+            base_min.assets.mesh.as_deref(),
+            Some("characters/actor_base.glb")
+        );
+        assert_eq!(
+            base_min.assets.materials.get("*").map(String::as_str),
+            Some("base_skin")
+        );
+
+        // 2. Resolved entities inherit merged prefab `assets`.
+        let resolved_l1 = ws.resolve_scene_entities("scenes/level_01").unwrap();
+        let goblin_01 = resolved_l1.iter().find(|e| e.id == "goblin_01").unwrap();
+        assert_eq!(
+            goblin_01.assets.mesh.as_deref(),
+            Some("characters/actor_base.glb")
+        );
+        assert_eq!(goblin_01.assets.anim_clip.as_deref(), Some("Armature|Idle"));
+        assert_eq!(
+            goblin_01.assets.sound.as_deref(),
+            Some("audio/goblin_idle.ogg")
+        );
+        assert!(goblin_01.assets.use_mesh_collider);
+        assert_eq!(
+            goblin_01.assets.materials,
+            BTreeMap::from([
+                ("*".to_owned(), "base_skin".to_owned()),
+                ("armor".to_owned(), "iron_plate".to_owned()),
+                ("cape".to_owned(), "cloth_green".to_owned()),
+            ])
+        );
+
+        // 3. Positive `scene.patch` exercising `spawn_entity` (with `assets`), `update_assets`
+        //    (merging/clearing fields + glTF `:`/`|` rig sockets), and `update_prefab` (with `assets`).
+        let patch_ok = json!({
+            "scene": "scenes/level_01",
+            "ops": [
+                {
+                    "op": "spawn_entity",
+                    "layer": "gameplay",
+                    "entity": "sword_prop",
+                    "parent": "goblin_01",
+                    "components": { "Transform3D": {} },
+                    "assets": {
+                        "mesh": "./weapons\\iron_sword.glb",
+                        "material": "steel:polished",
+                        "bone_socket": "mixamorig:RightHand",
+                        "anim_clip": "weapon|gleam"
+                    }
+                },
+                {
+                    "op": "update_assets",
+                    "layer": "gameplay",
+                    "entity": "sword_prop",
+                    "assets": {
+                        "anim_clip": null,
+                        "materials": {
+                            "hilt|wrap": "leather_brown",
+                            "*": null
+                        },
+                        "collider_mesh": "weapons/iron_sword_col.glb",
+                        "use_mesh_collider": true,
+                        "collider_flags": 2
+                    }
+                },
+                {
+                    "op": "update_prefab",
+                    "prefab": "prefabs/goblin.prefab.json",
+                    "assets": {
+                        "anim_clip": "Armature|Patrol"
+                    }
+                }
+            ]
+        });
+        let receipt = ws
+            .apply_patch_json(&serde_json::to_string(&patch_ok).unwrap())
+            .unwrap();
+        assert_eq!(receipt.applied_ops, 3);
+
+        let post_entities = ws.resolve_scene_entities("scenes/level_01").unwrap();
+        let sword = post_entities.iter().find(|e| e.id == "sword_prop").unwrap();
+        assert_eq!(sword.assets.mesh.as_deref(), Some("weapons/iron_sword.glb"));
+        assert_eq!(
+            sword.assets.bone_socket.as_deref(),
+            Some("mixamorig:RightHand")
+        );
+        assert_eq!(sword.assets.anim_clip, None);
+        assert_eq!(
+            sword.assets.collider_mesh.as_deref(),
+            Some("weapons/iron_sword_col.glb")
+        );
+        assert!(sword.assets.use_mesh_collider);
+        assert_eq!(sword.assets.collider_flags, Some(2));
+        assert_eq!(
+            sword.assets.materials,
+            BTreeMap::from([("hilt|wrap".to_owned(), "leather_brown".to_owned())])
+        );
+
+        let goblin_after = post_entities.iter().find(|e| e.id == "goblin_01").unwrap();
+        assert_eq!(
+            goblin_after.assets.anim_clip.as_deref(),
+            Some("Armature|Patrol")
+        );
+
+        // 4. Atomic rollback when op #2 (`update_assets`) has an invalid `..` path traversal in `collider_mesh`!
+        let snap_rev = ws.revision_hash().unwrap();
+        let snap_files = ws.serialize_canonical_files().unwrap();
+        let snap_prefabs = ws.resolved_prefabs.clone();
+
+        let bad_patch = json!({
+            "scene": "scenes/level_01",
+            "ops": [
+                {
+                    "op": "update_assets",
+                    "layer": "gameplay",
+                    "entity": "sword_prop",
+                    "assets": {
+                        "sound": "audio/swing.wav"
+                    }
+                },
+                {
+                    "op": "update_assets",
+                    "layer": "gameplay",
+                    "entity": "sword_prop",
+                    "assets": {
+                        "collider_mesh": "weapons/../../secret.glb"
+                    }
+                }
+            ]
+        });
+        let err = ws
+            .apply_patch_json(&serde_json::to_string(&bad_patch).unwrap())
+            .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidPath);
+        assert_eq!(err.json_path, "/ops/1/assets/collider_mesh");
+        assert_eq!(ws.revision_hash().unwrap(), snap_rev);
+        assert_eq!(ws.serialize_canonical_files().unwrap(), snap_files);
+        assert_eq!(ws.resolved_prefabs, snap_prefabs);
     }
 }

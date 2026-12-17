@@ -16,8 +16,10 @@ use crate::error::{
     join_json_pointer_index,
 };
 use crate::model::{
-    LAYER_SCHEMA_VERSION, MAX_SEMANTIC_ID_LEN, PATCH_SCHEMA_VERSION, PREFAB_SCHEMA_VERSION,
-    SCENE_SCHEMA_VERSION, validate_prefab_ref, validate_relative_path, validate_semantic_id,
+    LAYER_SCHEMA_VERSION, MAX_ASSET_PATH_LEN, MAX_SEMANTIC_ID_LEN, PATCH_SCHEMA_VERSION,
+    PREFAB_SCHEMA_VERSION, SCENE_SCHEMA_VERSION, validate_and_normalize_material_value,
+    validate_asset_path, validate_asset_symbol_id, validate_prefab_ref, validate_relative_path,
+    validate_semantic_id,
 };
 use crate::registry::ComponentTypeRegistry;
 
@@ -839,6 +841,48 @@ impl SchemaRegistry {
                                 };
                                 validate_prefab_ref(p, &json_path)?;
                             }
+                            "#/$defs/entity_asset_bindings" => {
+                                validate_asset_bindings_object_semantics(value, &json_path, false)?;
+                                let target = resolve_internal_ref(
+                                    root_schema,
+                                    "#/$defs/entity_asset_bindings",
+                                )
+                                .ok_or_else(|| {
+                                    SceneError::new(
+                                        SceneErrorCode::ErrSchemaValidation,
+                                        &json_path,
+                                        "unresolvable schema $ref '#/$defs/entity_asset_bindings'",
+                                    )
+                                })?;
+                                pending.push(ValidationWork::Node {
+                                    schema: target,
+                                    value,
+                                    json_path: json_path.clone(),
+                                    depth: depth + 1,
+                                    ref_chain_depth: ref_chain_depth + 1,
+                                });
+                            }
+                            "#/$defs/asset_bindings_patch" => {
+                                validate_asset_bindings_object_semantics(value, &json_path, true)?;
+                                let target = resolve_internal_ref(
+                                    root_schema,
+                                    "#/$defs/asset_bindings_patch",
+                                )
+                                .ok_or_else(|| {
+                                    SceneError::new(
+                                        SceneErrorCode::ErrSchemaValidation,
+                                        &json_path,
+                                        "unresolvable schema $ref '#/$defs/asset_bindings_patch'",
+                                    )
+                                })?;
+                                pending.push(ValidationWork::Node {
+                                    schema: target,
+                                    value,
+                                    json_path: json_path.clone(),
+                                    depth: depth + 1,
+                                    ref_chain_depth: ref_chain_depth + 1,
+                                });
+                            }
                             other => {
                                 let target =
                                     resolve_internal_ref(root_schema, other).ok_or_else(|| {
@@ -1537,6 +1581,190 @@ fn prefab_ref_def() -> Value {
     })
 }
 
+fn validate_asset_bindings_object_semantics(
+    value: &Value,
+    json_path: &str,
+    allow_null_material_slots: bool,
+) -> SceneResult<()> {
+    let Some(obj) = value.as_object() else {
+        return Ok(());
+    };
+
+    for path_field in ["mesh", "sound", "sprite", "flipbook", "collider_mesh"] {
+        if let Some(Value::String(s)) = obj.get(path_field) {
+            let _ = validate_asset_path(s, &join_json_pointer(json_path, path_field))?;
+        }
+    }
+
+    for sym_field in ["anim_clip", "bone_socket"] {
+        if let Some(Value::String(s)) = obj.get(sym_field) {
+            validate_asset_symbol_id(s, &join_json_pointer(json_path, sym_field))?;
+        }
+    }
+
+    if let Some(mat_val) = obj.get("material") {
+        let mat_ptr = join_json_pointer(json_path, "material");
+        if let Some(s) = mat_val.as_str() {
+            let _ = validate_and_normalize_material_value(s, &mat_ptr)?;
+        }
+        if let Some(star_val) = obj
+            .get("materials")
+            .and_then(Value::as_object)
+            .and_then(|m| m.get("*"))
+            && !json_values_equal(mat_val, star_val)
+        {
+            return Err(SceneError::new(
+                SceneErrorCode::ErrInvalidFieldValue,
+                mat_ptr,
+                "conflicting singular 'material' and 'materials[\"*\"]' values",
+            ));
+        }
+    }
+
+    if let Some(Value::Object(mats)) = obj.get("materials") {
+        let mats_base = join_json_pointer(json_path, "materials");
+        for (slot, val) in mats {
+            let slot_ptr = join_json_pointer(&mats_base, slot);
+            validate_asset_symbol_id(slot, &slot_ptr)?;
+            if let Some(s) = val.as_str() {
+                let _ = validate_and_normalize_material_value(s, &slot_ptr)?;
+            } else if val.is_null() && !allow_null_material_slots {
+                return Err(SceneError::new(
+                    SceneErrorCode::ErrSchemaValidation,
+                    slot_ptr,
+                    "material slot value cannot be null outside patch operations",
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn entity_asset_bindings_def() -> Value {
+    let nullable_asset_path = json!({
+        "oneOf": [
+            { "type": "null" },
+            { "type": "string", "minLength": 1, "maxLength": MAX_ASSET_PATH_LEN }
+        ]
+    });
+    let nullable_symbol = json!({
+        "oneOf": [
+            { "type": "null" },
+            { "type": "string", "minLength": 1, "maxLength": MAX_SEMANTIC_ID_LEN }
+        ]
+    });
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "mesh": nullable_asset_path,
+            "material": {
+                "oneOf": [
+                    { "type": "null" },
+                    { "type": "string", "minLength": 1, "maxLength": MAX_ASSET_PATH_LEN }
+                ]
+            },
+            "materials": {
+                "type": "object",
+                "additionalProperties": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_ASSET_PATH_LEN
+                }
+            },
+            "anim_clip": nullable_symbol,
+            "bone_socket": nullable_symbol,
+            "sound": nullable_asset_path,
+            "sprite": nullable_asset_path,
+            "flipbook": nullable_asset_path,
+            "collider_mesh": nullable_asset_path,
+            "use_mesh_collider": { "type": "boolean" },
+            "collider_flags": {
+                "oneOf": [
+                    { "type": "null" },
+                    { "type": "integer", "minimum": 0, "maximum": u8::MAX }
+                ]
+            },
+            "collision_groups": {
+                "oneOf": [
+                    { "type": "null" },
+                    { "type": "integer", "minimum": 0, "maximum": u32::MAX }
+                ]
+            },
+            "collision_mask": {
+                "oneOf": [
+                    { "type": "null" },
+                    { "type": "integer", "minimum": 0, "maximum": u32::MAX }
+                ]
+            }
+        }
+    })
+}
+
+fn asset_bindings_patch_def() -> Value {
+    let nullable_asset_path = json!({
+        "oneOf": [
+            { "type": "null" },
+            { "type": "string", "minLength": 1, "maxLength": MAX_ASSET_PATH_LEN }
+        ]
+    });
+    let nullable_symbol = json!({
+        "oneOf": [
+            { "type": "null" },
+            { "type": "string", "minLength": 1, "maxLength": MAX_SEMANTIC_ID_LEN }
+        ]
+    });
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "mesh": nullable_asset_path,
+            "material": {
+                "oneOf": [
+                    { "type": "null" },
+                    { "type": "string", "minLength": 1, "maxLength": MAX_ASSET_PATH_LEN }
+                ]
+            },
+            "materials": {
+                "type": "object",
+                "additionalProperties": {
+                    "oneOf": [
+                        { "type": "null" },
+                        { "type": "string", "minLength": 1, "maxLength": MAX_ASSET_PATH_LEN }
+                    ]
+                }
+            },
+            "clear_materials": { "type": "boolean" },
+            "anim_clip": nullable_symbol,
+            "bone_socket": nullable_symbol,
+            "sound": nullable_asset_path,
+            "sprite": nullable_asset_path,
+            "flipbook": nullable_asset_path,
+            "collider_mesh": nullable_asset_path,
+            "use_mesh_collider": { "type": "boolean" },
+            "collider_flags": {
+                "oneOf": [
+                    { "type": "null" },
+                    { "type": "integer", "minimum": 0, "maximum": u8::MAX }
+                ]
+            },
+            "collision_groups": {
+                "oneOf": [
+                    { "type": "null" },
+                    { "type": "integer", "minimum": 0, "maximum": u32::MAX }
+                ]
+            },
+            "collision_mask": {
+                "oneOf": [
+                    { "type": "null" },
+                    { "type": "integer", "minimum": 0, "maximum": u32::MAX }
+                ]
+            }
+        }
+    })
+}
+
 fn camera_def() -> Value {
     json!({
         "type": "object",
@@ -1654,6 +1882,7 @@ fn build_layer_schema(component_map_schema: &Value, component_names: &[Value]) -
                 "enum": component_names
             },
             "component_map": component_map_schema,
+            "entity_asset_bindings": entity_asset_bindings_def(),
             "entity": {
                 "type": "object",
                 "additionalProperties": false,
@@ -1678,7 +1907,8 @@ fn build_layer_schema(component_map_schema: &Value, component_names: &[Value]) -
                         "type": "array",
                         "uniqueItems": true,
                         "items": { "$ref": "#/$defs/component_name" }
-                    }
+                    },
+                    "assets": { "$ref": "#/$defs/entity_asset_bindings" }
                 },
                 "if": {
                     "required": ["prefab"],
@@ -1722,7 +1952,8 @@ fn build_prefab_schema(component_map_schema: &Value, component_names: &[Value]) 
                 "type": "array",
                 "uniqueItems": true,
                 "items": { "$ref": "#/$defs/component_name" }
-            }
+            },
+            "assets": { "$ref": "#/$defs/entity_asset_bindings" }
         },
         "if": {
             "required": ["extends"],
@@ -1740,7 +1971,8 @@ fn build_prefab_schema(component_map_schema: &Value, component_names: &[Value]) 
                 "type": "string",
                 "enum": component_names
             },
-            "component_map": component_map_schema
+            "component_map": component_map_schema,
+            "entity_asset_bindings": entity_asset_bindings_def()
         }
     })
 }
@@ -2314,6 +2546,14 @@ fn build_scene_patch_schema(component_map_schema: &Value, component_names: &[Val
         json!({ "type": "string", "enum": authorable_component_names }),
     );
     defs.insert("component_map".to_owned(), authorable_component_map);
+    defs.insert(
+        "entity_asset_bindings".to_owned(),
+        entity_asset_bindings_def(),
+    );
+    defs.insert(
+        "asset_bindings_patch".to_owned(),
+        asset_bindings_patch_def(),
+    );
 
     let optional_layer = json!({
         "oneOf": [
@@ -2340,7 +2580,8 @@ fn build_scene_patch_schema(component_map_schema: &Value, component_names: &[Val
                     "type": "array",
                     "uniqueItems": true,
                     "items": { "$ref": "#/$defs/component_name" }
-                }
+                },
+                "assets": { "$ref": "#/$defs/entity_asset_bindings" }
             },
             "if": {
                 "required": ["prefab"],
@@ -2449,7 +2690,27 @@ fn build_scene_patch_schema(component_map_schema: &Value, component_names: &[Val
                     "type": "array",
                     "uniqueItems": true,
                     "items": { "$ref": "#/$defs/component_name" }
+                },
+                "assets": {
+                    "oneOf": [
+                        { "type": "null" },
+                        { "$ref": "#/$defs/asset_bindings_patch" }
+                    ]
                 }
+            }
+        }),
+    );
+    defs.insert(
+        "op_update_assets".to_owned(),
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["op", "entity", "assets"],
+            "properties": {
+                "op": { "const": "update_assets" },
+                "layer": optional_layer,
+                "entity": { "$ref": "#/$defs/semantic_id" },
+                "assets": { "$ref": "#/$defs/asset_bindings_patch" }
             }
         }),
     );
@@ -2521,6 +2782,7 @@ fn build_scene_patch_schema(component_map_schema: &Value, component_names: &[Val
                         { "$ref": "#/$defs/op_update_component" },
                         { "$ref": "#/$defs/op_reparent_entity" },
                         { "$ref": "#/$defs/op_update_prefab" },
+                        { "$ref": "#/$defs/op_update_assets" },
                         { "$ref": "#/$defs/op_update_ui_node" }
                     ]
                 }

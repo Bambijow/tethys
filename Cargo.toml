@@ -6,6 +6,7 @@ members = [
     "crates/tethys-sim",
     "crates/tethys-script",
     "crates/tethys-scene",
+    "crates/tethys-assets",
     "crates/tethys-argus",
     "crates/tethys-mcp",
     "crates/tethys-cli",
