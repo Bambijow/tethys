@@ -416,7 +416,6 @@ fn decode_ogg_bounded(raw_bytes: &[u8]) -> AssetResult<DecodedAudioSource> {
     validate_audio_header("ogg", channels, sample_rate)?;
 
     let mut samples_f32: Vec<f32> = Vec::new();
-    let max_decoded_samples = MAX_AUDIO_SAMPLES.min(MAX_AUDIO_DECOMPRESSED_BYTES / 2);
 
     while let Some(packet) = reader.read_dec_packet_itl().map_err(|err| {
         if limit_exceeded.load(std::sync::atomic::Ordering::Acquire) {
@@ -429,20 +428,7 @@ fn decode_ogg_bounded(raw_bytes: &[u8]) -> AssetResult<DecodedAudioSource> {
             AssetError::parse("ogg", format!("Vorbis packet decode failed: {err}"))
         }
     })? {
-        let next_len = samples_f32.len().checked_add(packet.len()).ok_or_else(|| {
-            AssetError::memory_limit(
-                "ogg decoded sample overflow",
-                u64::MAX,
-                MAX_AUDIO_SAMPLES as u64,
-            )
-        })?;
-        if next_len > max_decoded_samples {
-            return Err(AssetError::memory_limit(
-                "ogg Vorbis decompressed stream",
-                (next_len as u64).saturating_mul(2),
-                MAX_AUDIO_DECOMPRESSED_BYTES as u64,
-            ));
-        }
+        let next_len = check_ogg_decoded_sample_budget(samples_f32.len(), packet.len())?;
         let frames_so_far = (next_len / usize::from(channels)) as u64;
         validate_audio_duration_and_resampled_budget("ogg", frames_so_far, channels, sample_rate)?;
 
@@ -460,6 +446,27 @@ fn decode_ogg_bounded(raw_bytes: &[u8]) -> AssetResult<DecodedAudioSource> {
         samples_f32,
         loop_points: None,
     })
+}
+
+fn check_ogg_decoded_sample_budget(
+    current_samples: usize,
+    packet_len: usize,
+) -> AssetResult<usize> {
+    let next_len = current_samples.checked_add(packet_len).ok_or_else(|| {
+        AssetError::memory_limit(
+            "ogg decoded sample overflow",
+            u64::MAX,
+            MAX_AUDIO_SAMPLES as u64,
+        )
+    })?;
+    if next_len > MAX_AUDIO_SAMPLES {
+        return Err(AssetError::memory_limit(
+            "ogg decoded samples",
+            next_len as u64,
+            MAX_AUDIO_SAMPLES as u64,
+        ));
+    }
+    Ok(next_len)
 }
 
 fn validate_audio_header(format: &str, channels: u16, sample_rate: u32) -> AssetResult<()> {
@@ -1151,5 +1158,48 @@ mod tests {
         let ctx_wav = test_ctx("audio/bomb.wav");
         let wav_err = ingest_audio(&ctx_wav, &bomb_wav).unwrap_err();
         assert_eq!(wav_err.code(), "ERR_ASSET_MEMORY_LIMIT");
+    }
+
+    #[test]
+    fn ogg_decoded_sample_limit_matches_wav_ten_minute_stereo_budget() {
+        // 10-minute (600 s) stereo 48 kHz track = 28_800_000 frames = 57_600_000 interleaved
+        // samples (> 32M old cap, <= 64M MAX_AUDIO_SAMPLES cap).
+        let ten_min_stereo_frames = 600_u64 * u64::from(CANONICAL_AUDIO_SAMPLE_RATE);
+        let ten_min_stereo_samples = (ten_min_stereo_frames as usize) * 2;
+        assert_eq!(
+            check_ogg_decoded_sample_budget(0, ten_min_stereo_samples).unwrap(),
+            ten_min_stereo_samples
+        );
+        validate_audio_duration_and_resampled_budget(
+            "ogg",
+            ten_min_stereo_frames,
+            2,
+            CANONICAL_AUDIO_SAMPLE_RATE,
+        )
+        .unwrap();
+
+        // Exceeding MAX_AUDIO_SAMPLES (or overflowing usize) fails with ERR_ASSET_MEMORY_LIMIT.
+        assert_eq!(
+            check_ogg_decoded_sample_budget(MAX_AUDIO_SAMPLES, 1)
+                .unwrap_err()
+                .code(),
+            "ERR_ASSET_MEMORY_LIMIT"
+        );
+        assert_eq!(
+            check_ogg_decoded_sample_budget(usize::MAX, 1)
+                .unwrap_err()
+                .code(),
+            "ERR_ASSET_MEMORY_LIMIT"
+        );
+
+        // Compressed byte streaming guard still enforces its hard byte cap.
+        let exceeded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let data = [0u8; 32];
+        let mut cur = BoundedSeekCursor::new(&data, 16, std::sync::Arc::clone(&exceeded));
+        let mut buf = [0u8; 16];
+        assert_eq!(cur.read(&mut buf).unwrap(), 16);
+        assert!(!exceeded.load(std::sync::atomic::Ordering::Acquire));
+        assert!(cur.read(&mut buf).is_err());
+        assert!(exceeded.load(std::sync::atomic::Ordering::Acquire));
     }
 }

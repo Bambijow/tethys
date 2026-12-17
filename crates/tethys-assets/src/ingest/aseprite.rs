@@ -31,8 +31,11 @@ pub const MAX_ASEPRITE_FRAMES: u16 = 1024;
 /// Maximum permitted canvas or cel pixel dimension (`width` or `height`) in `.aseprite`.
 pub const MAX_ASEPRITE_CEL_DIM: u32 = 4096;
 
-/// Maximum permitted layer count in a single `.aseprite` document.
+/// Maximum permitted layer count in a single `.aseprite` document (also bounds cels per frame).
 pub const MAX_ASEPRITE_LAYERS: usize = 256;
+
+/// Maximum permitted total cel chunks across an entire `.aseprite` document.
+pub const MAX_ASEPRITE_TOTAL_CELS: usize = 16_384;
 
 /// Fixed byte length of the Aseprite file header (`128` bytes).
 pub const ASEPRITE_HEADER_SIZE: usize = 128;
@@ -233,6 +236,8 @@ pub fn ingest_aseprite(ctx: &IngestContext, raw_bytes: &[u8]) -> AssetResult<Ing
     let mut tags: Vec<AseTag> = Vec::new();
     let mut slice_pivots: Vec<AseSlicePivotKey> = Vec::new();
     let mut frames: Vec<AseFrame> = Vec::with_capacity(usize::from(frame_count));
+    let mut total_decoded_cel_bytes: usize = 0;
+    let mut total_cels: usize = 0;
 
     let mut offset = ASEPRITE_HEADER_SIZE;
     for frame_idx in 0..usize::from(frame_count) {
@@ -321,7 +326,24 @@ pub fn ingest_aseprite(ctx: &IngestContext, raw_bytes: &[u8]) -> AssetResult<Ing
                     layers.push(layer);
                 }
                 CHUNK_CEL => {
-                    if let Some(cel) = parse_cel_chunk(chunk_data, bytes_per_pixel)? {
+                    if cels.len() >= MAX_ASEPRITE_LAYERS {
+                        return Err(AssetError::memory_limit(
+                            format!("aseprite frame {frame_idx} cel count"),
+                            (cels.len() + 1) as u64,
+                            MAX_ASEPRITE_LAYERS as u64,
+                        ));
+                    }
+                    if total_cels >= MAX_ASEPRITE_TOTAL_CELS {
+                        return Err(AssetError::memory_limit(
+                            "aseprite total cel count",
+                            (total_cels + 1) as u64,
+                            MAX_ASEPRITE_TOTAL_CELS as u64,
+                        ));
+                    }
+                    total_cels += 1;
+                    if let Some(cel) =
+                        parse_cel_chunk(chunk_data, bytes_per_pixel, &mut total_decoded_cel_bytes)?
+                    {
                         cels.push(cel);
                     }
                 }
@@ -760,7 +782,11 @@ fn parse_layer_chunk(
     })
 }
 
-fn parse_cel_chunk(data: &[u8], bytes_per_pixel: usize) -> AssetResult<Option<AseCel>> {
+fn parse_cel_chunk(
+    data: &[u8],
+    bytes_per_pixel: usize,
+    total_decoded_cel_bytes: &mut usize,
+) -> AssetResult<Option<AseCel>> {
     if data.len() < 16 {
         return Err(AssetError::parse("aseprite", "truncated cel chunk header"));
     }
@@ -783,6 +809,7 @@ fn parse_cel_chunk(data: &[u8], bytes_per_pixel: usize) -> AssetResult<Option<As
             let w = u32::from(read_u16_le(body, 0));
             let h = u32::from(read_u16_le(body, 2));
             let expected = validate_cel_dimensions(w, h, bytes_per_pixel)?;
+            let next_total = reserve_cumulative_cel_bytes(*total_decoded_cel_bytes, expected)?;
             let pixel_slice = &body[4..];
             if pixel_slice.len() < expected {
                 return Err(AssetError::parse(
@@ -793,6 +820,7 @@ fn parse_cel_chunk(data: &[u8], bytes_per_pixel: usize) -> AssetResult<Option<As
                     ),
                 ));
             }
+            *total_decoded_cel_bytes = next_total;
             AseCelContent::Pixels {
                 width: w,
                 height: h,
@@ -816,8 +844,16 @@ fn parse_cel_chunk(data: &[u8], bytes_per_pixel: usize) -> AssetResult<Option<As
             let w = u32::from(read_u16_le(body, 0));
             let h = u32::from(read_u16_le(body, 2));
             let expected = validate_cel_dimensions(w, h, bytes_per_pixel)?;
+            let remaining_budget = MAX_DECOMPRESSED_BYTES.saturating_sub(*total_decoded_cel_bytes);
+            let next_total = reserve_cumulative_cel_bytes(*total_decoded_cel_bytes, expected)?;
             let compressed = &body[4..];
-            let raw_pixels = decompress_zlib_bounded(compressed, expected)?;
+            let raw_pixels = decompress_zlib_bounded(
+                compressed,
+                expected,
+                remaining_budget,
+                *total_decoded_cel_bytes,
+            )?;
+            *total_decoded_cel_bytes = next_total;
             AseCelContent::Pixels {
                 width: w,
                 height: h,
@@ -842,6 +878,24 @@ fn parse_cel_chunk(data: &[u8], bytes_per_pixel: usize) -> AssetResult<Option<As
         z_index,
         content,
     }))
+}
+
+fn reserve_cumulative_cel_bytes(current_total: usize, expected: usize) -> AssetResult<usize> {
+    let next_total = current_total.checked_add(expected).ok_or_else(|| {
+        AssetError::memory_limit(
+            "aseprite cumulative decoded cel bytes overflow",
+            u64::MAX,
+            MAX_DECOMPRESSED_BYTES as u64,
+        )
+    })?;
+    if next_total > MAX_DECOMPRESSED_BYTES {
+        return Err(AssetError::memory_limit(
+            "aseprite cumulative decoded cel bytes",
+            next_total as u64,
+            MAX_DECOMPRESSED_BYTES as u64,
+        ));
+    }
+    Ok(next_total)
 }
 
 fn validate_cel_dimensions(w: u32, h: u32, bytes_per_pixel: usize) -> AssetResult<usize> {
@@ -874,11 +928,16 @@ fn validate_cel_dimensions(w: u32, h: u32, bytes_per_pixel: usize) -> AssetResul
     Ok(expected)
 }
 
-/// Decompresses a zlib-encoded cel stream using `ZlibDecoder::new(...).take(MAX_DECOMPRESSED_BYTES + 1)`
-/// into a bounded buffer so zlib bombs are rejected cleanly with `ERR_ASSET_MEMORY_LIMIT` without
-/// ever allocating more than `expected_bytes` + 8 KiB.
-fn decompress_zlib_bounded(compressed: &[u8], expected_bytes: usize) -> AssetResult<Vec<u8>> {
-    let mut decoder = ZlibDecoder::new(compressed).take((MAX_DECOMPRESSED_BYTES as u64) + 1);
+/// Decompresses a zlib-encoded cel stream using `ZlibDecoder::new(...).take(max_stream_bytes + 1)`
+/// into a bounded buffer so single-cel and cumulative zlib bombs are rejected cleanly with
+/// `ERR_ASSET_MEMORY_LIMIT` without ever allocating more than `expected_bytes` + 8 KiB.
+fn decompress_zlib_bounded(
+    compressed: &[u8],
+    expected_bytes: usize,
+    max_stream_bytes: usize,
+    prior_decoded_bytes: usize,
+) -> AssetResult<Vec<u8>> {
+    let mut decoder = ZlibDecoder::new(compressed).take((max_stream_bytes as u64) + 1);
     let mut out = Vec::with_capacity(expected_bytes.min(1024 * 1024));
     let mut scratch = [0u8; 8192];
     let mut total_read = 0usize;
@@ -891,10 +950,10 @@ fn decompress_zlib_bounded(compressed: &[u8], expected_bytes: usize) -> AssetRes
             break;
         }
         total_read += n;
-        if total_read > MAX_DECOMPRESSED_BYTES {
+        if total_read > max_stream_bytes {
             return Err(AssetError::memory_limit(
                 "aseprite zlib cel stream",
-                total_read as u64,
+                (prior_decoded_bytes as u64).saturating_add(total_read as u64),
                 MAX_DECOMPRESSED_BYTES as u64,
             ));
         }
@@ -1077,8 +1136,8 @@ fn parse_slice_chunk(data: &[u8], slice_pivots: &mut Vec<AseSlicePivotKey>) -> A
             slice_pivots.push(AseSlicePivotKey {
                 frame_number,
                 pivot_px: [
-                    canonicalize_zero_f32((origin_x + px) as f32),
-                    canonicalize_zero_f32((origin_y + py) as f32),
+                    canonicalize_zero_f32(origin_x.saturating_add(px) as f32),
+                    canonicalize_zero_f32(origin_y.saturating_add(py) as f32),
                 ],
             });
         }
@@ -1715,5 +1774,129 @@ mod tests {
             ingest_aseprite(&ctx, &bomb_file).unwrap_err().code(),
             "ERR_ASSET_MEMORY_LIMIT"
         );
+    }
+
+    #[test]
+    fn multi_cel_cumulative_zlib_bomb_rejected_with_memory_limit() {
+        // Compress a single valid 4096x4096 RGBA32 (64 MiB) zero-filled buffer once (~65 KiB
+        // compressed), then embed 4 such cels in a tiny ~260 KiB `.aseprite` file (256 MiB total
+        // uncompressed). Cumulative decoded-cel accounting MUST reject on the 2nd cel BEFORE
+        // allocating or decompressing it!
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        let zeros = [0u8; 65536];
+        let cel_bytes = (4096usize) * (4096usize) * 4;
+        for _ in 0..(cel_bytes / zeros.len()) {
+            enc.write_all(&zeros).unwrap();
+        }
+        let compressed_4k_cel = enc.finish().unwrap();
+
+        let make_4k_cel_chunk = |layer_idx: u16| -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&layer_idx.to_le_bytes());
+            body.extend_from_slice(&0_i16.to_le_bytes());
+            body.extend_from_slice(&0_i16.to_le_bytes());
+            body.push(255);
+            body.extend_from_slice(&2_u16.to_le_bytes()); // Compressed
+            body.extend_from_slice(&0_i16.to_le_bytes());
+            body.extend_from_slice(&[0u8; 5]);
+            body.extend_from_slice(&4096_u16.to_le_bytes());
+            body.extend_from_slice(&4096_u16.to_le_bytes());
+            body.extend_from_slice(&compressed_4k_cel);
+            wrap_chunk(CHUNK_CEL, &body)
+        };
+
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        for li in 0..4u16 {
+            chunks.push(make_layer_chunk(&format!("layer_{li}"), true));
+        }
+        for li in 0..4u16 {
+            chunks.push(make_4k_cel_chunk(li));
+        }
+        let chunk_data: Vec<u8> = chunks.iter().flatten().copied().collect();
+
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&((16 + chunk_data.len()) as u32).to_le_bytes());
+        frame.extend_from_slice(&ASEPRITE_FRAME_MAGIC.to_le_bytes());
+        frame.extend_from_slice(&(chunks.len() as u16).to_le_bytes());
+        frame.extend_from_slice(&100_u16.to_le_bytes());
+        frame.extend_from_slice(&[0u8; 2]);
+        frame.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&chunk_data);
+
+        let mut bomb_file = vec![0u8; ASEPRITE_HEADER_SIZE];
+        let total = (ASEPRITE_HEADER_SIZE + frame.len()) as u32;
+        bomb_file[0..4].copy_from_slice(&total.to_le_bytes());
+        bomb_file[4..6].copy_from_slice(&ASEPRITE_MAGIC.to_le_bytes());
+        bomb_file[6..8].copy_from_slice(&1_u16.to_le_bytes());
+        bomb_file[8..10].copy_from_slice(&16_u16.to_le_bytes());
+        bomb_file[10..12].copy_from_slice(&16_u16.to_le_bytes());
+        bomb_file[12..14].copy_from_slice(&32_u16.to_le_bytes());
+        bomb_file.extend_from_slice(&frame);
+
+        assert!(
+            bomb_file.len() < 1024 * 1024,
+            "multi-cel zlib bomb fixture should stay small (< 1 MiB), got {}",
+            bomb_file.len()
+        );
+
+        let ctx = test_ctx("sprites/multi_cel_bomb.aseprite", IngestOptions::default());
+        assert_eq!(
+            ingest_aseprite(&ctx, &bomb_file).unwrap_err().code(),
+            "ERR_ASSET_MEMORY_LIMIT"
+        );
+    }
+
+    #[test]
+    fn aseprite_excessive_cels_per_frame_and_hostile_slice_pivot_overflow_handled() {
+        // 1. Per-frame cel count > MAX_ASEPRITE_LAYERS rejected cleanly with ERR_ASSET_MEMORY_LIMIT
+        let mut chunks: Vec<Vec<u8>> = vec![make_layer_chunk("albedo", true)];
+        let tiny_px = [255u8; 4];
+        for _ in 0..=MAX_ASEPRITE_LAYERS {
+            chunks.push(make_zlib_cel_chunk(0, 1, 1, &tiny_px));
+        }
+        let chunk_data: Vec<u8> = chunks.iter().flatten().copied().collect();
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&((16 + chunk_data.len()) as u32).to_le_bytes());
+        frame.extend_from_slice(&ASEPRITE_FRAME_MAGIC.to_le_bytes());
+        frame.extend_from_slice(&(chunks.len() as u16).to_le_bytes());
+        frame.extend_from_slice(&100_u16.to_le_bytes());
+        frame.extend_from_slice(&[0u8; 2]);
+        frame.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&chunk_data);
+
+        let mut too_many_cels = vec![0u8; ASEPRITE_HEADER_SIZE];
+        let total = (ASEPRITE_HEADER_SIZE + frame.len()) as u32;
+        too_many_cels[0..4].copy_from_slice(&total.to_le_bytes());
+        too_many_cels[4..6].copy_from_slice(&ASEPRITE_MAGIC.to_le_bytes());
+        too_many_cels[6..8].copy_from_slice(&1_u16.to_le_bytes());
+        too_many_cels[8..10].copy_from_slice(&4_u16.to_le_bytes());
+        too_many_cels[10..12].copy_from_slice(&4_u16.to_le_bytes());
+        too_many_cels[12..14].copy_from_slice(&32_u16.to_le_bytes());
+        too_many_cels.extend_from_slice(&frame);
+
+        let ctx = test_ctx("sprites/too_many_cels.aseprite", IngestOptions::default());
+        assert_eq!(
+            ingest_aseprite(&ctx, &too_many_cels).unwrap_err().code(),
+            "ERR_ASSET_MEMORY_LIMIT"
+        );
+
+        // 2. Hostile i32::MAX slice origin + pivot saturates cleanly instead of overflowing in debug
+        let mut slice_body = Vec::new();
+        slice_body.extend_from_slice(&1_u32.to_le_bytes()); // num_keys
+        slice_body.extend_from_slice(&2_u32.to_le_bytes()); // flags = has_pivot
+        slice_body.extend_from_slice(&0_u32.to_le_bytes()); // reserved
+        write_ase_string(&mut slice_body, "hostile_pivot");
+        slice_body.extend_from_slice(&0_u32.to_le_bytes()); // frame 0
+        slice_body.extend_from_slice(&i32::MAX.to_le_bytes()); // origin_x
+        slice_body.extend_from_slice(&i32::MIN.to_le_bytes()); // origin_y
+        slice_body.extend_from_slice(&16_u32.to_le_bytes());
+        slice_body.extend_from_slice(&16_u32.to_le_bytes());
+        slice_body.extend_from_slice(&i32::MAX.to_le_bytes()); // pivot_x
+        slice_body.extend_from_slice(&i32::MIN.to_le_bytes()); // pivot_y
+
+        let mut pivots = Vec::new();
+        parse_slice_chunk(&slice_body, &mut pivots).unwrap();
+        assert_eq!(pivots.len(), 1);
+        assert_eq!(pivots[0].pivot_px, [i32::MAX as f32, i32::MIN as f32]);
     }
 }
