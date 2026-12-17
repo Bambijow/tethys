@@ -348,10 +348,19 @@ impl ProjectConfig {
         let plane = self.physics_plane.to_physics_plane();
         let mut config = match self.profile {
             ProjectProfile::Pure2D => WorldProfileConfig::pure_2d(plane),
-            ProjectProfile::Side25D => WorldProfileConfig {
-                physics_plane: plane as u8,
-                ..WorldProfileConfig::side_25d()
-            },
+            ProjectProfile::Side25D => {
+                if self.physics_plane != PhysicsPlaneConfig::XY {
+                    return Err(SceneError::new(
+                        SceneErrorCode::ErrInvalidFieldValue,
+                        "/physics_plane",
+                        "Side25D only supports physics_plane = \"XY\" (got \"XZ\")",
+                    )
+                    .with_hint(
+                        "Side25D only supports physics_plane = \"XY\"; use Pure2D or Hd2D for XZ",
+                    ));
+                }
+                WorldProfileConfig::side_25d()
+            }
             ProjectProfile::Hd2D => WorldProfileConfig::hd_2d(plane),
             ProjectProfile::Full3D => WorldProfileConfig {
                 physics_plane: plane as u8,
@@ -371,7 +380,8 @@ impl ProjectConfig {
     }
 
     /// Builds a deterministic [`InputActionMap`] from [`Self::input`], rejecting empty action
-    /// names and physical key/button conflicts between distinct actions.
+    /// names and physical key/button conflicts between distinct actions (including collisions
+    /// against default UI bindings when `include_default_ui_bindings = true`).
     pub fn to_input_action_map(&self) -> SceneResult<InputActionMap> {
         let mut map = if self.input.include_default_ui_bindings {
             InputActionMap::default()
@@ -379,9 +389,9 @@ impl ProjectConfig {
             InputActionMap::new_empty()
         };
 
-        let mut claimed_keys: BTreeMap<KeyCode, &str> = BTreeMap::new();
-        let mut claimed_gamepad: BTreeMap<GamepadButton, &str> = BTreeMap::new();
-        let mut claimed_pointer: BTreeMap<PointerButton, &str> = BTreeMap::new();
+        let mut user_keys: BTreeSet<KeyCode> = BTreeSet::new();
+        let mut user_gamepad: BTreeSet<GamepadButton> = BTreeSet::new();
+        let mut user_pointer: BTreeSet<PointerButton> = BTreeSet::new();
 
         for (action_name, spec) in &self.input.actions {
             let action_ptr = join_json_pointer("/input/actions", action_name);
@@ -395,25 +405,36 @@ impl ProjectConfig {
 
             let keys_ptr = join_json_pointer(&action_ptr, "keys");
             for (idx, &key) in spec.keys.iter().enumerate() {
-                if let Some(&prev) = claimed_keys.get(&key) {
+                if let Some(prev) = map.key_action(key) {
                     if prev != action_name.as_str() {
+                        let is_default_conflict = !user_keys.contains(&key);
+                        let hint = if is_default_conflict {
+                            "assign a different key or set include_default_ui_bindings = false to disable default UI bindings"
+                        } else {
+                            "assign each physical key to at most one action"
+                        };
                         return Err(SceneError::new(
                             SceneErrorCode::ErrInputBindingConflict,
                             join_json_pointer_index(&keys_ptr, idx),
                             format!("key {key:?} is bound to both '{prev}' and '{action_name}'"),
                         )
-                        .with_hint("assign each physical key to at most one action"));
+                        .with_hint(hint));
                     }
-                } else {
-                    claimed_keys.insert(key, action_name.as_str());
                 }
+                user_keys.insert(key);
                 map.bind_key(key, action_name.as_str());
             }
 
             let gamepad_ptr = join_json_pointer(&action_ptr, "gamepad");
             for (idx, &button) in spec.gamepad.iter().enumerate() {
-                if let Some(&prev) = claimed_gamepad.get(&button) {
+                if let Some(prev) = map.gamepad_action(button) {
                     if prev != action_name.as_str() {
+                        let is_default_conflict = !user_gamepad.contains(&button);
+                        let hint = if is_default_conflict {
+                            "assign a different gamepad button or set include_default_ui_bindings = false to disable default UI bindings"
+                        } else {
+                            "assign each physical gamepad button to at most one action"
+                        };
                         return Err(SceneError::new(
                             SceneErrorCode::ErrInputBindingConflict,
                             join_json_pointer_index(&gamepad_ptr, idx),
@@ -421,18 +442,23 @@ impl ProjectConfig {
                                 "gamepad button {button:?} is bound to both '{prev}' and '{action_name}'"
                             ),
                         )
-                        .with_hint("assign each physical gamepad button to at most one action"));
+                        .with_hint(hint));
                     }
-                } else {
-                    claimed_gamepad.insert(button, action_name.as_str());
                 }
+                user_gamepad.insert(button);
                 map.bind_gamepad(button, action_name.as_str());
             }
 
             let pointer_ptr = join_json_pointer(&action_ptr, "pointer");
             for (idx, &button) in spec.pointer.iter().enumerate() {
-                if let Some(&prev) = claimed_pointer.get(&button) {
+                if let Some(prev) = map.pointer_action(button) {
                     if prev != action_name.as_str() {
+                        let is_default_conflict = !user_pointer.contains(&button);
+                        let hint = if is_default_conflict {
+                            "assign a different pointer button or set include_default_ui_bindings = false to disable default UI bindings"
+                        } else {
+                            "assign each physical pointer button to at most one action"
+                        };
                         return Err(SceneError::new(
                             SceneErrorCode::ErrInputBindingConflict,
                             join_json_pointer_index(&pointer_ptr, idx),
@@ -440,11 +466,10 @@ impl ProjectConfig {
                                 "pointer button {button:?} is bound to both '{prev}' and '{action_name}'"
                             ),
                         )
-                        .with_hint("assign each physical pointer button to at most one action"));
+                        .with_hint(hint));
                     }
-                } else {
-                    claimed_pointer.insert(button, action_name.as_str());
                 }
+                user_pointer.insert(button);
                 map.bind_pointer(button, action_name.as_str());
             }
         }
@@ -535,10 +560,10 @@ include_default_ui_bindings = true
 
 [input.actions.jump]
 keys = ["space", "key_w"]
-gamepad = ["south"]
+gamepad = ["west"]
 
 [input.actions.fire]
-pointer = ["primary"]
+pointer = [{{ aux = 1 }}]
 
 [scripts]
 pre_physics = ["scripts/movement.luau"]
@@ -557,15 +582,23 @@ post_physics = ["scripts/scoring.luau"]
             let input_map = cfg.to_input_action_map().unwrap();
             assert_eq!(input_map.key_action(KeyCode::Space), Some("jump"));
             assert_eq!(input_map.key_action(KeyCode::KeyW), Some("jump"));
-            assert_eq!(input_map.gamepad_action(GamepadButton::South), Some("jump"));
+            assert_eq!(input_map.gamepad_action(GamepadButton::West), Some("jump"));
             assert_eq!(
-                input_map.pointer_action(PointerButton::Primary),
+                input_map.pointer_action(PointerButton::Aux(1)),
                 Some("fire")
             );
-            // Default UI bindings remain active for non-overridden keys.
+            // Default UI bindings remain active alongside custom user bindings.
             assert_eq!(
                 input_map.key_action(KeyCode::Enter),
                 Some(tethys_sim::ACTION_UI_CONFIRM)
+            );
+            assert_eq!(
+                input_map.gamepad_action(GamepadButton::South),
+                Some(tethys_sim::ACTION_UI_CONFIRM)
+            );
+            assert_eq!(
+                input_map.pointer_action(PointerButton::Primary),
+                Some(tethys_sim::ACTION_POINTER_PRIMARY)
             );
         }
     }
@@ -665,6 +698,9 @@ keys = ["key_a", "space"]
 name = "conflict_gp"
 profile = "Pure2D"
 
+[input]
+include_default_ui_bindings = false
+
 [input.actions.attack]
 gamepad = ["south"]
 
@@ -679,6 +715,9 @@ gamepad = ["south"]
 name = "conflict_ptr"
 profile = "Pure2D"
 
+[input]
+include_default_ui_bindings = false
+
 [input.actions.aim]
 pointer = ["secondary"]
 
@@ -688,6 +727,128 @@ pointer = ["secondary"]
         let err = ProjectConfig::from_toml_str(pointer_conflict).unwrap_err();
         assert_eq!(err.code, SceneErrorCode::ErrInputBindingConflict);
         assert_eq!(err.json_path, "/input/actions/cancel/pointer/0");
+    }
+
+    #[test]
+    fn rejects_side25d_with_xz_physics_plane() {
+        let bad = r#"
+name = "side_scroller_xz"
+profile = "Side25D"
+physics_plane = "XZ"
+"#;
+        let err = ProjectConfig::from_toml_str(bad).unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+        assert_eq!(err.json_path, "/physics_plane");
+        assert!(
+            err.message.contains("XY"),
+            "unexpected error message: {}",
+            err.message
+        );
+
+        // Pure2D and Hd2D continue supporting XZ.
+        for profile in ["Pure2D", "Hd2D"] {
+            let ok = format!(
+                r#"
+name = "ok_{profile}"
+profile = "{profile}"
+physics_plane = "XZ"
+"#
+            );
+            let cfg = ProjectConfig::from_toml_str(&ok).unwrap();
+            assert_eq!(
+                cfg.to_world_profile_config().unwrap().plane().unwrap(),
+                PhysicsPlane::XZ
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_conflicts_against_default_ui_input_bindings() {
+        let key_default_conflict = r#"
+name = "default_key_conflict"
+profile = "Pure2D"
+
+[input]
+include_default_ui_bindings = true
+
+[input.actions.jump]
+keys = ["enter"]
+"#;
+        let err = ProjectConfig::from_toml_str(key_default_conflict).unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInputBindingConflict);
+        assert_eq!(err.json_path, "/input/actions/jump/keys/0");
+        assert!(
+            err.hint
+                .as_deref()
+                .is_some_and(|h| h.contains("include_default_ui_bindings = false")),
+            "expected hint mentioning include_default_ui_bindings = false, got {:?}",
+            err.hint
+        );
+
+        let key_disabled_defaults = r#"
+name = "default_key_disabled"
+profile = "Pure2D"
+
+[input]
+include_default_ui_bindings = false
+
+[input.actions.jump]
+keys = ["enter"]
+"#;
+        let cfg = ProjectConfig::from_toml_str(key_disabled_defaults).unwrap();
+        let map = cfg.to_input_action_map().unwrap();
+        assert_eq!(map.key_action(KeyCode::Enter), Some("jump"));
+
+        // Gamepad and pointer defaults also reject conflicting user bindings.
+        let gp_default_conflict = r#"
+name = "default_gp_conflict"
+profile = "Pure2D"
+
+[input.actions.jump]
+gamepad = ["south"]
+"#;
+        let err = ProjectConfig::from_toml_str(gp_default_conflict).unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInputBindingConflict);
+        assert_eq!(err.json_path, "/input/actions/jump/gamepad/0");
+        assert!(
+            err.hint
+                .as_deref()
+                .is_some_and(|h| h.contains("include_default_ui_bindings = false"))
+        );
+
+        let ptr_default_conflict = r#"
+name = "default_ptr_conflict"
+profile = "Pure2D"
+
+[input.actions.fire]
+pointer = ["primary"]
+"#;
+        let err = ProjectConfig::from_toml_str(ptr_default_conflict).unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInputBindingConflict);
+        assert_eq!(err.json_path, "/input/actions/fire/pointer/0");
+        assert!(
+            err.hint
+                .as_deref()
+                .is_some_and(|h| h.contains("include_default_ui_bindings = false"))
+        );
+
+        // Re-binding the exact same default action name is idempotent and allowed.
+        let idempotent = r#"
+name = "idempotent_default"
+profile = "Pure2D"
+
+[input]
+include_default_ui_bindings = true
+
+[input.actions.ui_confirm]
+keys = ["enter"]
+"#;
+        let cfg = ProjectConfig::from_toml_str(idempotent).unwrap();
+        let map = cfg.to_input_action_map().unwrap();
+        assert_eq!(
+            map.key_action(KeyCode::Enter),
+            Some(tethys_sim::ACTION_UI_CONFIRM)
+        );
     }
 
     #[test]

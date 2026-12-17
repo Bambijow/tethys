@@ -707,7 +707,7 @@ fn canonicalize_and_validate_pod_value(
             )),
         },
         PodFieldType::Handle => match value {
-            Value::Null => Ok(Value::Null),
+            Value::Null => Ok(json!(0u32)),
             other => {
                 canonicalize_unsigned_int(comp, field, "u32", u64::from(u32::MAX), other, json_path)
             }
@@ -1231,5 +1231,35 @@ mod tests {
         assert_eq!(props["Health"]["properties"]["hp"]["type"], "number");
         assert_eq!(props["Health"]["properties"]["shield"]["type"], "integer");
         assert_eq!(props["Health"]["properties"]["shield"]["maximum"], 65535);
+    }
+
+    #[test]
+    fn canonicalizes_handle_null_and_zero_to_single_form() {
+        let schema = ComponentSchemaFile::from_json_str(CUSTOM_SCHEMA_JSON).unwrap();
+        let registry = ComponentTypeRegistry::new(Some(&schema)).unwrap();
+
+        let from_null = registry
+            .canonicalize_and_validate_field(
+                "TargetLink",
+                "asset",
+                &Value::Null,
+                "/TargetLink/asset",
+            )
+            .unwrap();
+        let from_zero = registry
+            .canonicalize_and_validate_field("TargetLink", "asset", &json!(0), "/TargetLink/asset")
+            .unwrap();
+        let from_float_zero = registry
+            .canonicalize_and_validate_field(
+                "TargetLink",
+                "asset",
+                &json!(0.0),
+                "/TargetLink/asset",
+            )
+            .unwrap();
+
+        assert_eq!(from_null, json!(0u32));
+        assert_eq!(from_null, from_zero);
+        assert_eq!(from_null, from_float_zero);
     }
 }

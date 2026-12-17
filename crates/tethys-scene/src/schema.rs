@@ -24,10 +24,21 @@ pub const DRAFT_2020_12_SCHEMA_URI: &str = "https://json-schema.org/draft/2020-1
 
 /// Maximum JSON `{`/`[` bracket nesting depth permitted before rejecting input to guard against
 /// stack overflow when `serde_json`'s default 128-level recursion limit is disabled.
-pub const MAX_JSON_BRACKET_DEPTH: usize = 300;
+///
+/// Sized generously above a 64-level deep [`tethys_sim::UiDocument`] (`MAX_UI_DEPTH = 64`) with
+/// nested styles, grid tracks, text, and focus neighbors.
+pub const MAX_JSON_BRACKET_DEPTH: usize = 320;
 
-/// Maximum `$ref` resolution depth allowed during Draft 2020-12 schema validation.
-const MAX_SCHEMA_REF_DEPTH: usize = 128;
+/// Maximum total recursion depth allowed during Draft 2020-12 schema validation.
+///
+/// Sized to comfortably accommodate a depth-64 `UiDocument` (~3 recursion steps per nested
+/// `ui_node` plus leaf style/grid/text validation, even inside `ScenePatch` `add_ui_node`) while
+/// deterministically bounding runaway or adversarial recursion.
+const MAX_SCHEMA_VALIDATION_DEPTH: usize = 384;
+
+/// Maximum consecutive `$ref` resolution hops at a single JSON value without structural descent,
+/// bounding cyclic `$ref` chains independently of document tree depth.
+const MAX_SCHEMA_REF_CHAIN_DEPTH: usize = 32;
 
 /// Built-in document schema kinds managed by [`SchemaRegistry`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -367,19 +378,24 @@ impl SchemaRegistry {
     pub fn validate_value(&self, kind: SchemaKind, value: &Value) -> SceneResult<()> {
         if let Value::Object(obj) = value {
             if let Some(ver) = obj.get("schema_version") {
-                if !ver.is_null() {
-                    if let Some(n) = as_exact_integer_i64(ver) {
-                        let expected = i64::from(kind.expected_schema_version());
-                        if n != expected {
-                            return Err(SceneError::new(
-                                SceneErrorCode::ErrUnsupportedSchemaVersion,
-                                "/schema_version",
-                                format!(
-                                    "unsupported {} schema_version {n} (expected {expected})",
-                                    kind.as_str()
-                                ),
-                            ));
-                        }
+                if !ver.is_null() && is_json_integer(ver) {
+                    let expected = kind.expected_schema_version();
+                    let expected_num = Number::from(expected);
+                    let matches_expected = matches!(
+                        ver,
+                        Value::Number(num)
+                            if compare_json_numbers(num, &expected_num)
+                                == Some(core::cmp::Ordering::Equal)
+                    );
+                    if !matches_expected {
+                        return Err(SceneError::new(
+                            SceneErrorCode::ErrUnsupportedSchemaVersion,
+                            "/schema_version",
+                            format!(
+                                "unsupported {} schema_version {ver} (expected {expected})",
+                                kind.as_str()
+                            ),
+                        ));
                     }
                 }
             }
@@ -397,7 +413,7 @@ impl SchemaRegistry {
         }
 
         let root_schema = self.schema(kind);
-        self.validate_node(root_schema, value, "", root_schema, 0)?;
+        self.validate_node(root_schema, value, "", root_schema, 0, 0)?;
 
         if kind == SchemaKind::ScenePatch {
             self.validate_scene_patch_semantics(value)?;
@@ -528,393 +544,555 @@ impl SchemaRegistry {
         value: &Value,
         json_path: &str,
         root_schema: &Value,
-        ref_depth: usize,
+        depth: usize,
+        ref_chain_depth: usize,
     ) -> SceneResult<()> {
-        if ref_depth > MAX_SCHEMA_REF_DEPTH {
-            return Err(SceneError::new(
-                SceneErrorCode::ErrSchemaValidation,
-                json_path,
-                "JSON Schema validation recursion depth exceeded",
-            ));
+        enum ValidationWork<'a> {
+            Node {
+                schema: &'a Value,
+                value: &'a Value,
+                json_path: String,
+                depth: usize,
+                ref_chain_depth: usize,
+            },
+            RejectAdditionalProperty {
+                json_path: String,
+                key: &'a str,
+            },
+            Combinators {
+                s_obj: &'a Map<String, Value>,
+                value: &'a Value,
+                json_path: String,
+                depth: usize,
+                ref_chain_depth: usize,
+            },
         }
 
-        if let Some(b) = schema.as_bool() {
-            return if b {
-                Ok(())
-            } else {
-                Err(SceneError::new(
-                    SceneErrorCode::ErrSchemaValidation,
-                    json_path,
-                    "value is disallowed by false schema",
-                ))
-            };
-        }
+        let mut stack = vec![ValidationWork::Node {
+            schema,
+            value,
+            json_path: json_path.to_owned(),
+            depth,
+            ref_chain_depth,
+        }];
 
-        let Some(s_obj) = schema.as_object() else {
-            return Ok(());
-        };
-
-        // 1. $ref resolution with semantic error-code routing
-        if let Some(Value::String(ref_str)) = s_obj.get("$ref") {
-            match ref_str.as_str() {
-                "#/$defs/component_map" => {
-                    self.validate_component_map_value(value, json_path)?;
+        while let Some(work) = stack.pop() {
+            match work {
+                ValidationWork::RejectAdditionalProperty { json_path, key } => {
+                    return Err(SceneError::new(
+                        SceneErrorCode::ErrSchemaValidation,
+                        json_path,
+                        format!("unexpected additional property '{key}'"),
+                    ));
                 }
-                "#/$defs/component_name" => {
-                    let Some(name) = value.as_str() else {
-                        return Err(SceneError::new(
-                            SceneErrorCode::ErrSchemaValidation,
-                            json_path,
-                            "expected component name string",
-                        ));
-                    };
-                    if self.component_registry.get(name).is_none() {
-                        return Err(SceneError::new(
-                            SceneErrorCode::ErrUnknownComponent,
-                            json_path,
-                            format!("unknown component '{name}'"),
-                        )
-                        .with_hint(self.component_registry.known_components_hint()));
+                ValidationWork::Combinators {
+                    s_obj,
+                    value,
+                    json_path,
+                    depth,
+                    ref_chain_depth,
+                } => {
+                    // Preserve exact original combinator order: allOf, anyOf, oneOf, not, if/then/else.
+                    if let Some(Value::Array(all_of)) = s_obj.get("allOf") {
+                        for sub in all_of {
+                            self.validate_node(
+                                sub,
+                                value,
+                                &json_path,
+                                root_schema,
+                                depth + 1,
+                                ref_chain_depth,
+                            )?;
+                        }
                     }
-                }
-                "#/$defs/semantic_id" => {
-                    let Some(id) = value.as_str() else {
-                        return Err(SceneError::new(
-                            SceneErrorCode::ErrSchemaValidation,
-                            json_path,
-                            "expected semantic identifier string",
-                        ));
-                    };
-                    validate_semantic_id(id, json_path)?;
-                }
-                "#/$defs/relative_path" => {
-                    let Some(p) = value.as_str() else {
-                        return Err(SceneError::new(
-                            SceneErrorCode::ErrSchemaValidation,
-                            json_path,
-                            "expected relative path string",
-                        ));
-                    };
-                    let _ = validate_relative_path(p, json_path)?;
-                }
-                "#/$defs/prefab_ref" => {
-                    let Some(p) = value.as_str() else {
-                        return Err(SceneError::new(
-                            SceneErrorCode::ErrSchemaValidation,
-                            json_path,
-                            "expected prefab reference string",
-                        ));
-                    };
-                    validate_prefab_ref(p, json_path)?;
-                }
-                other => {
-                    let target = resolve_internal_ref(root_schema, other).ok_or_else(|| {
-                        SceneError::new(
-                            SceneErrorCode::ErrSchemaValidation,
-                            json_path,
-                            format!("unresolvable schema $ref '{other}'"),
-                        )
-                    })?;
-                    self.validate_node(target, value, json_path, root_schema, ref_depth + 1)?;
-                }
-            }
-        }
 
-        // 2. type
-        if let Some(type_val) = s_obj.get("type") {
-            if !matches_json_type(type_val, value) {
-                return Err(SceneError::new(
-                    SceneErrorCode::ErrSchemaValidation,
-                    json_path,
-                    format!(
-                        "type mismatch: expected {}, got {}",
-                        type_val,
-                        json_value_kind(value)
-                    ),
-                ));
-            }
-        }
+                    if let Some(Value::Array(any_of)) = s_obj.get("anyOf") {
+                        let mut best_err: Option<SceneError> = None;
+                        let mut matched = false;
+                        for sub in any_of {
+                            match self.validate_node(
+                                sub,
+                                value,
+                                &json_path,
+                                root_schema,
+                                depth + 1,
+                                ref_chain_depth,
+                            ) {
+                                Ok(()) => {
+                                    matched = true;
+                                    break;
+                                }
+                                Err(err) => {
+                                    best_err = Some(pick_more_specific_error(best_err, err));
+                                }
+                            }
+                        }
+                        if !matched {
+                            return Err(best_err.unwrap_or_else(|| {
+                                SceneError::new(
+                                    SceneErrorCode::ErrSchemaValidation,
+                                    &json_path,
+                                    "value did not satisfy any branch of 'anyOf'",
+                                )
+                            }));
+                        }
+                    }
 
-        // 3. const
-        if let Some(const_val) = s_obj.get("const") {
-            if !json_values_equal(const_val, value) {
-                return Err(SceneError::new(
-                    SceneErrorCode::ErrSchemaValidation,
-                    json_path,
-                    format!("value must equal constant {const_val}"),
-                ));
-            }
-        }
+                    if let Some(Value::Array(one_of)) = s_obj.get("oneOf") {
+                        if is_op_discriminated_union(one_of, root_schema) {
+                            let resolved = resolve_op_discriminated_branch(
+                                one_of,
+                                value,
+                                &json_path,
+                                root_schema,
+                            )?;
+                            stack.push(ValidationWork::Node {
+                                schema: resolved,
+                                value,
+                                json_path: json_path.clone(),
+                                depth: depth + 1,
+                                ref_chain_depth,
+                            });
+                        } else {
+                            self.validate_one_of(
+                                one_of,
+                                value,
+                                &json_path,
+                                root_schema,
+                                depth,
+                                ref_chain_depth,
+                            )?;
+                        }
+                    }
 
-        // 4. enum
-        if let Some(Value::Array(variants)) = s_obj.get("enum") {
-            if !variants.iter().any(|v| json_values_equal(v, value)) {
-                return Err(SceneError::new(
-                    SceneErrorCode::ErrSchemaValidation,
-                    json_path,
-                    format!("value {value} is not one of the allowed enum values"),
-                ));
-            }
-        }
-
-        // 5. Numeric keywords
-        if value.is_number() {
-            validate_numeric_keywords(s_obj, value, json_path)?;
-        }
-
-        // 6. String keywords
-        if let Some(s) = value.as_str() {
-            validate_string_keywords(s_obj, s, json_path)?;
-        }
-
-        // 7. Array keywords
-        if let Some(arr) = value.as_array() {
-            if let Some(min_items) = s_obj.get("minItems").and_then(Value::as_u64) {
-                if (arr.len() as u64) < min_items {
-                    return Err(SceneError::new(
-                        SceneErrorCode::ErrSchemaValidation,
-                        json_path,
-                        format!(
-                            "array length {} is less than minItems {min_items}",
-                            arr.len()
-                        ),
-                    ));
-                }
-            }
-            if let Some(max_items) = s_obj.get("maxItems").and_then(Value::as_u64) {
-                if (arr.len() as u64) > max_items {
-                    return Err(SceneError::new(
-                        SceneErrorCode::ErrSchemaValidation,
-                        json_path,
-                        format!("array length {} exceeds maxItems {max_items}", arr.len()),
-                    ));
-                }
-            }
-            if s_obj.get("uniqueItems").and_then(Value::as_bool) == Some(true) {
-                for i in 0..arr.len() {
-                    for j in (i + 1)..arr.len() {
-                        if json_values_equal(&arr[i], &arr[j]) {
+                    if let Some(not_schema) = s_obj.get("not") {
+                        if self
+                            .validate_node(
+                                not_schema,
+                                value,
+                                &json_path,
+                                root_schema,
+                                depth + 1,
+                                ref_chain_depth,
+                            )
+                            .is_ok()
+                        {
                             return Err(SceneError::new(
                                 SceneErrorCode::ErrSchemaValidation,
-                                join_json_pointer_index(json_path, j),
-                                "array contains duplicate item where uniqueItems is required",
+                                &json_path,
+                                "value matched forbidden 'not' sub-schema",
                             ));
                         }
                     }
-                }
-            }
 
-            let prefix_len = if let Some(Value::Array(prefix_schemas)) = s_obj.get("prefixItems") {
-                for (i, (item_val, item_schema)) in
-                    arr.iter().zip(prefix_schemas.iter()).enumerate()
-                {
-                    let item_path = join_json_pointer_index(json_path, i);
-                    self.validate_node(
-                        item_schema,
-                        item_val,
-                        &item_path,
-                        root_schema,
-                        ref_depth + 1,
-                    )?;
+                    if let Some(if_schema) = s_obj.get("if") {
+                        if self
+                            .validate_node(
+                                if_schema,
+                                value,
+                                &json_path,
+                                root_schema,
+                                depth + 1,
+                                ref_chain_depth,
+                            )
+                            .is_ok()
+                        {
+                            if let Some(then_schema) = s_obj.get("then") {
+                                stack.push(ValidationWork::Node {
+                                    schema: then_schema,
+                                    value,
+                                    json_path,
+                                    depth: depth + 1,
+                                    ref_chain_depth,
+                                });
+                            }
+                        } else if let Some(else_schema) = s_obj.get("else") {
+                            stack.push(ValidationWork::Node {
+                                schema: else_schema,
+                                value,
+                                json_path,
+                                depth: depth + 1,
+                                ref_chain_depth,
+                            });
+                        }
+                    }
                 }
-                prefix_schemas.len()
-            } else {
-                0
-            };
+                ValidationWork::Node {
+                    schema,
+                    value,
+                    json_path,
+                    depth,
+                    ref_chain_depth,
+                } => {
+                    if depth > MAX_SCHEMA_VALIDATION_DEPTH
+                        || ref_chain_depth > MAX_SCHEMA_REF_CHAIN_DEPTH
+                    {
+                        return Err(SceneError::new(
+                            SceneErrorCode::ErrSchemaValidation,
+                            json_path,
+                            "JSON Schema validation recursion depth exceeded",
+                        ));
+                    }
 
-            if let Some(items_schema) = s_obj.get("items") {
-                for (i, item_val) in arr.iter().enumerate().skip(prefix_len) {
-                    let item_path = join_json_pointer_index(json_path, i);
-                    self.validate_node(
-                        items_schema,
-                        item_val,
-                        &item_path,
-                        root_schema,
-                        ref_depth + 1,
-                    )?;
-                }
-            }
-        }
+                    if let Some(b) = schema.as_bool() {
+                        if b {
+                            continue;
+                        }
+                        return Err(SceneError::new(
+                            SceneErrorCode::ErrSchemaValidation,
+                            json_path,
+                            "value is disallowed by false schema",
+                        ));
+                    }
 
-        // 8. Object keywords
-        if let Some(obj) = value.as_object() {
-            if let Some(min_props) = s_obj.get("minProperties").and_then(Value::as_u64) {
-                if (obj.len() as u64) < min_props {
-                    return Err(SceneError::new(
-                        SceneErrorCode::ErrSchemaValidation,
-                        json_path,
-                        format!(
-                            "object has {} properties, fewer than minProperties {min_props}",
-                            obj.len()
-                        ),
-                    ));
-                }
-            }
-            if let Some(max_props) = s_obj.get("maxProperties").and_then(Value::as_u64) {
-                if (obj.len() as u64) > max_props {
-                    return Err(SceneError::new(
-                        SceneErrorCode::ErrSchemaValidation,
-                        json_path,
-                        format!(
-                            "object has {} properties, exceeding maxProperties {max_props}",
-                            obj.len()
-                        ),
-                    ));
-                }
-            }
+                    let Some(s_obj) = schema.as_object() else {
+                        continue;
+                    };
 
-            if let Some(Value::Array(req_keys)) = s_obj.get("required") {
-                for req in req_keys {
-                    if let Some(req_key) = req.as_str() {
-                        if !obj.contains_key(req_key) {
+                    let mut pending: Vec<ValidationWork<'_>> = Vec::new();
+
+                    // 1. $ref resolution with semantic error-code routing
+                    if let Some(Value::String(ref_str)) = s_obj.get("$ref") {
+                        match ref_str.as_str() {
+                            "#/$defs/component_map" => {
+                                self.validate_component_map_value(value, &json_path)?;
+                            }
+                            "#/$defs/component_name" => {
+                                let Some(name) = value.as_str() else {
+                                    return Err(SceneError::new(
+                                        SceneErrorCode::ErrSchemaValidation,
+                                        json_path,
+                                        "expected component name string",
+                                    ));
+                                };
+                                if self.component_registry.get(name).is_none() {
+                                    return Err(SceneError::new(
+                                        SceneErrorCode::ErrUnknownComponent,
+                                        json_path,
+                                        format!("unknown component '{name}'"),
+                                    )
+                                    .with_hint(self.component_registry.known_components_hint()));
+                                }
+                            }
+                            "#/$defs/semantic_id" => {
+                                let Some(id) = value.as_str() else {
+                                    return Err(SceneError::new(
+                                        SceneErrorCode::ErrSchemaValidation,
+                                        json_path,
+                                        "expected semantic identifier string",
+                                    ));
+                                };
+                                validate_semantic_id(id, &json_path)?;
+                            }
+                            "#/$defs/relative_path" => {
+                                let Some(p) = value.as_str() else {
+                                    return Err(SceneError::new(
+                                        SceneErrorCode::ErrSchemaValidation,
+                                        json_path,
+                                        "expected relative path string",
+                                    ));
+                                };
+                                let _ = validate_relative_path(p, &json_path)?;
+                            }
+                            "#/$defs/prefab_ref" => {
+                                let Some(p) = value.as_str() else {
+                                    return Err(SceneError::new(
+                                        SceneErrorCode::ErrSchemaValidation,
+                                        json_path,
+                                        "expected prefab reference string",
+                                    ));
+                                };
+                                validate_prefab_ref(p, &json_path)?;
+                            }
+                            other => {
+                                let target =
+                                    resolve_internal_ref(root_schema, other).ok_or_else(|| {
+                                        SceneError::new(
+                                            SceneErrorCode::ErrSchemaValidation,
+                                            &json_path,
+                                            format!("unresolvable schema $ref '{other}'"),
+                                        )
+                                    })?;
+                                if s_obj.len() == 1 {
+                                    stack.push(ValidationWork::Node {
+                                        schema: target,
+                                        value,
+                                        json_path,
+                                        depth: depth + 1,
+                                        ref_chain_depth: ref_chain_depth + 1,
+                                    });
+                                    continue;
+                                }
+                                pending.push(ValidationWork::Node {
+                                    schema: target,
+                                    value,
+                                    json_path: json_path.clone(),
+                                    depth: depth + 1,
+                                    ref_chain_depth: ref_chain_depth + 1,
+                                });
+                            }
+                        }
+                    }
+
+                    // 2. type
+                    if let Some(type_val) = s_obj.get("type") {
+                        if !matches_json_type(type_val, value) {
                             return Err(SceneError::new(
                                 SceneErrorCode::ErrSchemaValidation,
                                 json_path,
-                                format!("missing required property '{req_key}'"),
+                                format!(
+                                    "type mismatch: expected {}, got {}",
+                                    type_val,
+                                    json_value_kind(value)
+                                ),
                             ));
                         }
                     }
-                }
-            }
 
-            if let Some(Value::Object(dep_req)) = s_obj.get("dependentRequired") {
-                for (trigger_key, required_list) in dep_req {
-                    if obj.contains_key(trigger_key) {
-                        if let Some(req_arr) = required_list.as_array() {
-                            for req in req_arr {
-                                if let Some(req_key) = req.as_str() {
-                                    if !obj.contains_key(req_key) {
+                    // 3. const
+                    if let Some(const_val) = s_obj.get("const") {
+                        if !json_values_equal(const_val, value) {
+                            return Err(SceneError::new(
+                                SceneErrorCode::ErrSchemaValidation,
+                                json_path,
+                                format!("value must equal constant {const_val}"),
+                            ));
+                        }
+                    }
+
+                    // 4. enum
+                    if let Some(Value::Array(variants)) = s_obj.get("enum") {
+                        if !variants.iter().any(|v| json_values_equal(v, value)) {
+                            return Err(SceneError::new(
+                                SceneErrorCode::ErrSchemaValidation,
+                                json_path,
+                                format!("value {value} is not one of the allowed enum values"),
+                            ));
+                        }
+                    }
+
+                    // 5. Numeric keywords
+                    if value.is_number() {
+                        validate_numeric_keywords(s_obj, value, &json_path)?;
+                    }
+
+                    // 6. String keywords
+                    if let Some(s) = value.as_str() {
+                        validate_string_keywords(s_obj, s, &json_path)?;
+                    }
+
+                    // 7. Array keywords
+                    if let Some(arr) = value.as_array() {
+                        if let Some(min_items) = s_obj.get("minItems").and_then(Value::as_u64) {
+                            if (arr.len() as u64) < min_items {
+                                return Err(SceneError::new(
+                                    SceneErrorCode::ErrSchemaValidation,
+                                    json_path,
+                                    format!(
+                                        "array length {} is less than minItems {min_items}",
+                                        arr.len()
+                                    ),
+                                ));
+                            }
+                        }
+                        if let Some(max_items) = s_obj.get("maxItems").and_then(Value::as_u64) {
+                            if (arr.len() as u64) > max_items {
+                                return Err(SceneError::new(
+                                    SceneErrorCode::ErrSchemaValidation,
+                                    json_path,
+                                    format!(
+                                        "array length {} exceeds maxItems {max_items}",
+                                        arr.len()
+                                    ),
+                                ));
+                            }
+                        }
+                        if s_obj.get("uniqueItems").and_then(Value::as_bool) == Some(true) {
+                            for i in 0..arr.len() {
+                                for j in (i + 1)..arr.len() {
+                                    if json_values_equal(&arr[i], &arr[j]) {
                                         return Err(SceneError::new(
                                             SceneErrorCode::ErrSchemaValidation,
-                                            json_path,
-                                            format!(
-                                                "property '{trigger_key}' requires sibling property '{req_key}'"
-                                            ),
+                                            join_json_pointer_index(&json_path, j),
+                                            "array contains duplicate item where uniqueItems is required",
                                         ));
                                     }
                                 }
                             }
                         }
-                    }
-                }
-            }
 
-            let props_map = s_obj.get("properties").and_then(Value::as_object);
-            let pattern_props_map = s_obj.get("patternProperties").and_then(Value::as_object);
-            let additional_schema = s_obj.get("additionalProperties");
+                        let prefix_len =
+                            if let Some(Value::Array(prefix_schemas)) = s_obj.get("prefixItems") {
+                                for (i, (item_val, item_schema)) in
+                                    arr.iter().zip(prefix_schemas.iter()).enumerate()
+                                {
+                                    pending.push(ValidationWork::Node {
+                                        schema: item_schema,
+                                        value: item_val,
+                                        json_path: join_json_pointer_index(&json_path, i),
+                                        depth: depth + 1,
+                                        ref_chain_depth: 0,
+                                    });
+                                }
+                                prefix_schemas.len()
+                            } else {
+                                0
+                            };
 
-            for (key, prop_val) in obj {
-                let prop_path = join_json_pointer(json_path, key);
-                let mut matched = false;
-
-                if let Some(props) = props_map {
-                    if let Some(prop_schema) = props.get(key) {
-                        matched = true;
-                        self.validate_node(
-                            prop_schema,
-                            prop_val,
-                            &prop_path,
-                            root_schema,
-                            ref_depth + 1,
-                        )?;
-                    }
-                }
-
-                if let Some(pat_props) = pattern_props_map {
-                    for (pattern, pat_schema) in pat_props {
-                        if matches_supported_pattern(pattern, key) {
-                            matched = true;
-                            self.validate_node(
-                                pat_schema,
-                                prop_val,
-                                &prop_path,
-                                root_schema,
-                                ref_depth + 1,
-                            )?;
+                        if let Some(items_schema) = s_obj.get("items") {
+                            for (i, item_val) in arr.iter().enumerate().skip(prefix_len) {
+                                pending.push(ValidationWork::Node {
+                                    schema: items_schema,
+                                    value: item_val,
+                                    json_path: join_json_pointer_index(&json_path, i),
+                                    depth: depth + 1,
+                                    ref_chain_depth: 0,
+                                });
+                            }
                         }
                     }
-                }
 
-                if !matched {
-                    if let Some(add_schema) = additional_schema {
-                        if add_schema == &Value::Bool(false) {
-                            return Err(SceneError::new(
-                                SceneErrorCode::ErrSchemaValidation,
-                                prop_path,
-                                format!("unexpected additional property '{key}'"),
-                            ));
+                    // 8. Object keywords
+                    if let Some(obj) = value.as_object() {
+                        if let Some(min_props) = s_obj.get("minProperties").and_then(Value::as_u64)
+                        {
+                            if (obj.len() as u64) < min_props {
+                                return Err(SceneError::new(
+                                    SceneErrorCode::ErrSchemaValidation,
+                                    json_path,
+                                    format!(
+                                        "object has {} properties, fewer than minProperties {min_props}",
+                                        obj.len()
+                                    ),
+                                ));
+                            }
                         }
-                        self.validate_node(
-                            add_schema,
-                            prop_val,
-                            &prop_path,
-                            root_schema,
-                            ref_depth + 1,
-                        )?;
+                        if let Some(max_props) = s_obj.get("maxProperties").and_then(Value::as_u64)
+                        {
+                            if (obj.len() as u64) > max_props {
+                                return Err(SceneError::new(
+                                    SceneErrorCode::ErrSchemaValidation,
+                                    json_path,
+                                    format!(
+                                        "object has {} properties, exceeding maxProperties {max_props}",
+                                        obj.len()
+                                    ),
+                                ));
+                            }
+                        }
+
+                        if let Some(Value::Array(req_keys)) = s_obj.get("required") {
+                            for req in req_keys {
+                                if let Some(req_key) = req.as_str() {
+                                    if !obj.contains_key(req_key) {
+                                        return Err(SceneError::new(
+                                            SceneErrorCode::ErrSchemaValidation,
+                                            json_path,
+                                            format!("missing required property '{req_key}'"),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(Value::Object(dep_req)) = s_obj.get("dependentRequired") {
+                            for (trigger_key, required_list) in dep_req {
+                                if obj.contains_key(trigger_key) {
+                                    if let Some(req_arr) = required_list.as_array() {
+                                        for req in req_arr {
+                                            if let Some(req_key) = req.as_str() {
+                                                if !obj.contains_key(req_key) {
+                                                    return Err(SceneError::new(
+                                                        SceneErrorCode::ErrSchemaValidation,
+                                                        json_path,
+                                                        format!(
+                                                            "property '{trigger_key}' requires sibling property '{req_key}'"
+                                                        ),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let props_map = s_obj.get("properties").and_then(Value::as_object);
+                        let pattern_props_map =
+                            s_obj.get("patternProperties").and_then(Value::as_object);
+                        let additional_schema = s_obj.get("additionalProperties");
+
+                        for (key, prop_val) in obj {
+                            let prop_path = join_json_pointer(&json_path, key);
+                            let mut matched = false;
+
+                            if let Some(props) = props_map {
+                                if let Some(prop_schema) = props.get(key) {
+                                    matched = true;
+                                    pending.push(ValidationWork::Node {
+                                        schema: prop_schema,
+                                        value: prop_val,
+                                        json_path: prop_path.clone(),
+                                        depth: depth + 1,
+                                        ref_chain_depth: 0,
+                                    });
+                                }
+                            }
+
+                            if let Some(pat_props) = pattern_props_map {
+                                for (pattern, pat_schema) in pat_props {
+                                    if matches_supported_pattern(pattern, key, &prop_path)? {
+                                        matched = true;
+                                        pending.push(ValidationWork::Node {
+                                            schema: pat_schema,
+                                            value: prop_val,
+                                            json_path: prop_path.clone(),
+                                            depth: depth + 1,
+                                            ref_chain_depth: 0,
+                                        });
+                                    }
+                                }
+                            }
+
+                            if !matched {
+                                if let Some(add_schema) = additional_schema {
+                                    if add_schema == &Value::Bool(false) {
+                                        pending.push(ValidationWork::RejectAdditionalProperty {
+                                            json_path: prop_path,
+                                            key: key.as_str(),
+                                        });
+                                    } else {
+                                        pending.push(ValidationWork::Node {
+                                            schema: add_schema,
+                                            value: prop_val,
+                                            json_path: prop_path,
+                                            depth: depth + 1,
+                                            ref_chain_depth: 0,
+                                        });
+                                    }
+                                }
+                            }
+                        }
                     }
-                }
-            }
-        }
 
-        // 9. Combinators: allOf, anyOf, oneOf, not, if/then/else
-        if let Some(Value::Array(all_of)) = s_obj.get("allOf") {
-            for sub in all_of {
-                self.validate_node(sub, value, json_path, root_schema, ref_depth + 1)?;
-            }
-        }
-
-        if let Some(Value::Array(any_of)) = s_obj.get("anyOf") {
-            let mut best_err: Option<SceneError> = None;
-            let mut matched = false;
-            for sub in any_of {
-                match self.validate_node(sub, value, json_path, root_schema, ref_depth + 1) {
-                    Ok(()) => {
-                        matched = true;
-                        break;
+                    // 9. Combinators: defer until after child properties/items to preserve order
+                    if s_obj.contains_key("allOf")
+                        || s_obj.contains_key("anyOf")
+                        || s_obj.contains_key("oneOf")
+                        || s_obj.contains_key("not")
+                        || s_obj.contains_key("if")
+                    {
+                        pending.push(ValidationWork::Combinators {
+                            s_obj,
+                            value,
+                            json_path,
+                            depth,
+                            ref_chain_depth,
+                        });
                     }
-                    Err(err) => {
-                        best_err = Some(pick_more_specific_error(best_err, err));
-                    }
+
+                    stack.extend(pending.into_iter().rev());
                 }
-            }
-            if !matched {
-                return Err(best_err.unwrap_or_else(|| {
-                    SceneError::new(
-                        SceneErrorCode::ErrSchemaValidation,
-                        json_path,
-                        "value did not satisfy any branch of 'anyOf'",
-                    )
-                }));
-            }
-        }
-
-        if let Some(Value::Array(one_of)) = s_obj.get("oneOf") {
-            self.validate_one_of(one_of, value, json_path, root_schema, ref_depth)?;
-        }
-
-        if let Some(not_schema) = s_obj.get("not") {
-            if self
-                .validate_node(not_schema, value, json_path, root_schema, ref_depth + 1)
-                .is_ok()
-            {
-                return Err(SceneError::new(
-                    SceneErrorCode::ErrSchemaValidation,
-                    json_path,
-                    "value matched forbidden 'not' sub-schema",
-                ));
-            }
-        }
-
-        if let Some(if_schema) = s_obj.get("if") {
-            if self
-                .validate_node(if_schema, value, json_path, root_schema, ref_depth + 1)
-                .is_ok()
-            {
-                if let Some(then_schema) = s_obj.get("then") {
-                    self.validate_node(then_schema, value, json_path, root_schema, ref_depth + 1)?;
-                }
-            } else if let Some(else_schema) = s_obj.get("else") {
-                self.validate_node(else_schema, value, json_path, root_schema, ref_depth + 1)?;
             }
         }
 
@@ -927,48 +1105,20 @@ impl SchemaRegistry {
         value: &Value,
         json_path: &str,
         root_schema: &Value,
-        ref_depth: usize,
+        depth: usize,
+        ref_chain_depth: usize,
     ) -> SceneResult<()> {
-        // Fast, lossless error-preserving dispatch for `op`-discriminated unions (ScenePatch ops).
-        if is_op_discriminated_union(branches, root_schema) {
-            let Some(obj) = value.as_object() else {
-                return Err(SceneError::new(
-                    SceneErrorCode::ErrInvalidPatchOp,
-                    json_path,
-                    "patch operation must be a JSON object",
-                ));
-            };
-            let op_path = join_json_pointer(json_path, "op");
-            let Some(op_name) = obj.get("op").and_then(Value::as_str) else {
-                return Err(SceneError::new(
-                    SceneErrorCode::ErrInvalidPatchOp,
-                    op_path,
-                    "patch operation requires string field 'op'",
-                ));
-            };
-            for branch in branches {
-                let resolved = resolve_maybe_ref(branch, root_schema);
-                if branch_op_const(resolved) == Some(op_name) {
-                    return self.validate_node(
-                        resolved,
-                        value,
-                        json_path,
-                        root_schema,
-                        ref_depth + 1,
-                    );
-                }
-            }
-            return Err(SceneError::new(
-                SceneErrorCode::ErrInvalidPatchOp,
-                op_path,
-                format!("unknown patch operation '{op_name}'"),
-            ));
-        }
-
         let mut pass_count = 0usize;
         let mut best_err: Option<SceneError> = None;
         for branch in branches {
-            match self.validate_node(branch, value, json_path, root_schema, ref_depth + 1) {
+            match self.validate_node(
+                branch,
+                value,
+                json_path,
+                root_schema,
+                depth + 1,
+                ref_chain_depth,
+            ) {
                 Ok(()) => pass_count += 1,
                 Err(err) => {
                     best_err = Some(pick_more_specific_error(best_err, err));
@@ -993,6 +1143,40 @@ impl SchemaRegistry {
             }))
         }
     }
+}
+
+fn resolve_op_discriminated_branch<'a>(
+    branches: &'a [Value],
+    value: &Value,
+    json_path: &str,
+    root_schema: &'a Value,
+) -> SceneResult<&'a Value> {
+    let Some(obj) = value.as_object() else {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrInvalidPatchOp,
+            json_path,
+            "patch operation must be a JSON object",
+        ));
+    };
+    let op_path = join_json_pointer(json_path, "op");
+    let Some(op_name) = obj.get("op").and_then(Value::as_str) else {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrInvalidPatchOp,
+            op_path,
+            "patch operation requires string field 'op'",
+        ));
+    };
+    for branch in branches {
+        let resolved = resolve_maybe_ref(branch, root_schema);
+        if branch_op_const(resolved) == Some(op_name) {
+            return Ok(resolved);
+        }
+    }
+    Err(SceneError::new(
+        SceneErrorCode::ErrInvalidPatchOp,
+        op_path,
+        format!("unknown patch operation '{op_name}'"),
+    ))
 }
 
 fn error_specificity(code: SceneErrorCode) -> u8 {
@@ -1091,26 +1275,6 @@ fn is_json_integer(value: &Value) -> bool {
     }
     num.as_f64()
         .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
-}
-
-fn as_exact_integer_i64(value: &Value) -> Option<i64> {
-    let Value::Number(num) = value else {
-        return None;
-    };
-    if let Some(i) = num.as_i64() {
-        return Some(i);
-    }
-    if let Some(u) = num.as_u64() {
-        return i64::try_from(u).ok();
-    }
-    let f = num.as_f64()?;
-    if f.is_finite() && f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_992.0 {
-        let i = f as i64;
-        if (i as f64) == f {
-            return Some(i);
-        }
-    }
-    None
 }
 
 fn matches_single_type(expected: &str, value: &Value) -> bool {
@@ -1261,7 +1425,7 @@ fn validate_string_keywords(
         }
     }
     if let Some(pattern) = s_obj.get("pattern").and_then(Value::as_str) {
-        if !matches_supported_pattern(pattern, s) {
+        if !matches_supported_pattern(pattern, s, json_path)? {
             return Err(SceneError::new(
                 SceneErrorCode::ErrSchemaValidation,
                 json_path,
@@ -1293,11 +1457,15 @@ fn is_ascii_ident(s: &str) -> bool {
     bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn matches_supported_pattern(pattern: &str, s: &str) -> bool {
+fn matches_supported_pattern(pattern: &str, s: &str, json_path: &str) -> SceneResult<bool> {
     match pattern {
-        "^[A-Za-z_][A-Za-z0-9_.-]{0,127}$" => crate::model::is_valid_semantic_id(s),
-        "^[A-Za-z_][A-Za-z0-9_]*$" => is_ascii_ident(s),
-        _ => true,
+        "^[A-Za-z_][A-Za-z0-9_.-]{0,127}$" => Ok(crate::model::is_valid_semantic_id(s)),
+        "^[A-Za-z_][A-Za-z0-9_]*$" => Ok(is_ascii_ident(s)),
+        _ => Err(SceneError::new(
+            SceneErrorCode::ErrSchemaValidation,
+            json_path,
+            format!("unsupported JSON Schema pattern '{pattern}'"),
+        )),
     }
 }
 
@@ -2355,8 +2523,8 @@ mod tests {
     use super::*;
     use tethys_script::ComponentSchemaFile;
     use tethys_sim::{
-        UiDimension, UiDisplay, UiDocument, UiEdges, UiGridLine, UiGridPlacement, UiGridTrack,
-        UiGridTrackRepetition, UiGridTrackSize, UiLengthPercent, UiLengthPercentAuto,
+        MAX_UI_DEPTH, UiDimension, UiDisplay, UiDocument, UiEdges, UiGridLine, UiGridPlacement,
+        UiGridTrack, UiGridTrackRepetition, UiGridTrackSize, UiLengthPercent, UiLengthPercentAuto,
         UiMaxTrackSize, UiMinTrackSize, UiNodeSpec, UiTextSpec,
     };
 
@@ -2725,5 +2893,113 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, SceneErrorCode::ErrInvalidSemanticId);
         assert_eq!(err.json_path, "/entities/0/id");
+    }
+
+    #[test]
+    fn accepts_depth_64_ui_document_and_bounds_runaway_recursion() {
+        let schemas = test_registry();
+
+        // Build a valid depth-64 UiDocument (depth 0..=MAX_UI_DEPTH) with styles, grid tracks,
+        // text, and focus_neighbors at the deepest leaf to exercise full schema descent.
+        let mut node = UiNodeSpec::new(format!("node_{MAX_UI_DEPTH}"));
+        node.focusable = true;
+        node.interactive = true;
+        node.text = Some(UiTextSpec::new("Leaf"));
+        node.focus_neighbors.up = Some(format!("node_{}", MAX_UI_DEPTH - 1));
+        node.style.display = UiDisplay::Grid;
+        node.style.width = UiDimension::Px(64.0);
+        node.style.margin = UiEdges::all(UiLengthPercentAuto::Px(2.0));
+        node.style.padding = UiEdges::all(UiLengthPercent::Px(4.0));
+        node.style.grid_template_columns = vec![UiGridTrack::Repeat {
+            repetition: UiGridTrackRepetition::Count(2),
+            tracks: vec![UiGridTrackSize::MinMax {
+                min: UiMinTrackSize::Px(16.0),
+                max: UiMaxTrackSize::FitContent(UiLengthPercent::Px(128.0)),
+            }],
+        }];
+        for depth in (0..MAX_UI_DEPTH).rev() {
+            let mut parent = UiNodeSpec::new(format!("node_{depth}"));
+            parent.style.display = UiDisplay::Flex;
+            parent.style.padding = UiEdges::all(UiLengthPercent::Px(1.0));
+            parent.children.push(node);
+            node = parent;
+        }
+        let ui_doc = UiDocument::new(node);
+        ui_doc.validate().unwrap();
+
+        let json_str = serde_json::to_string(&ui_doc).unwrap();
+        let parsed = parse_json_no_duplicate_keys(&json_str).unwrap();
+        schemas.validate_value(SchemaKind::Ui, &parsed).unwrap();
+
+        // Runaway UI nesting that fits within MAX_JSON_BRACKET_DEPTH still hits the deterministic
+        // schema validation recursion cap without stack overflow.
+        let mut runaway = json!({ "id": "leaf" });
+        for depth in (0..140).rev() {
+            runaway = json!({
+                "id": format!("n_{depth}"),
+                "children": [runaway]
+            });
+        }
+        let runaway_doc = json!({
+            "schema_version": 1,
+            "root": runaway
+        });
+        let err = schemas
+            .validate_value(SchemaKind::Ui, &runaway_doc)
+            .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrSchemaValidation);
+        assert!(err.message.contains("recursion depth exceeded"));
+    }
+
+    #[test]
+    fn rejects_large_u64_schema_version_with_unsupported_schema_version() {
+        let schemas = test_registry();
+
+        for bad_ver in [
+            json!(u64::MAX),
+            json!(i64::MAX as u64 + 1),
+            json!(-1),
+            json!(2),
+        ] {
+            let scene = json!({
+                "schema_version": bad_ver,
+                "id": "main_scene",
+                "camera": {
+                    "projection": "perspective",
+                    "pos": [0.0, 5.0, 10.0],
+                    "target": [0.0, 0.0, 0.0]
+                }
+            });
+            let err = schemas
+                .validate_value(SchemaKind::Scene, &scene)
+                .unwrap_err();
+            assert_eq!(err.code, SceneErrorCode::ErrUnsupportedSchemaVersion);
+            assert_eq!(err.json_path, "/schema_version");
+        }
+
+        // Non-integer schema_version still routes to ERR_SCHEMA_VALIDATION.
+        let non_int = json!({
+            "schema_version": "1",
+            "id": "main_scene",
+            "camera": {
+                "projection": "perspective",
+                "pos": [0.0, 5.0, 10.0],
+                "target": [0.0, 0.0, 0.0]
+            }
+        });
+        let err = schemas
+            .validate_value(SchemaKind::Scene, &non_int)
+            .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrSchemaValidation);
+        assert_eq!(err.json_path, "/schema_version");
+    }
+
+    #[test]
+    fn matches_supported_pattern_fails_closed_on_unknown_pattern() {
+        assert!(matches_supported_pattern("^[A-Za-z_][A-Za-z0-9_]*$", "Health", "/name").unwrap());
+        assert!(!matches_supported_pattern("^[A-Za-z_][A-Za-z0-9_]*$", "0bad", "/name").unwrap());
+        let err = matches_supported_pattern("^[0-9]+$", "123", "/code").unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrSchemaValidation);
+        assert_eq!(err.json_path, "/code");
     }
 }
