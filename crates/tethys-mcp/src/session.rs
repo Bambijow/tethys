@@ -328,6 +328,7 @@ struct AncestorPoseEntry {
 struct StaticEntityEntry {
     id: String,
     layer: String,
+    hydration_rank: usize,
     components: ComponentMap,
     ancestors: Vec<AncestorPoseEntry>,
 }
@@ -339,7 +340,7 @@ fn compute_scene_static_signatures(
 
     for (scene_dir, loaded_scene) in &workspace.scenes {
         let mut resolved_by_id = BTreeMap::new();
-        for (layer_name, layer_doc) in loaded_scene.ordered_layers() {
+        for (layer_index, (layer_name, layer_doc)) in loaded_scene.ordered_layers().enumerate() {
             for entity_spec in &layer_doc.entities {
                 let resolved = resolve_entity(
                     entity_spec,
@@ -347,12 +348,55 @@ fn compute_scene_static_signatures(
                     &workspace.resolved_prefabs,
                     &workspace.registry,
                 )?;
-                resolved_by_id.insert(resolved.id.clone(), resolved);
+                if resolved_by_id
+                    .insert(resolved.id.clone(), (layer_index, resolved))
+                    .is_some()
+                {
+                    return Err(McpError::Internal {
+                        reason: format!(
+                            "duplicate entity id while computing static signature for scene '{scene_dir}'"
+                        ),
+                    });
+                }
             }
         }
 
+        // Compute every entity's topological depth across all layers and sort by
+        // `(topological_depth, layer_index, id)` to match `ProjectWorkspace::hydrate_scene_into_world`
+        // so any entity insertion/removal that shifts a static collider's hydrated `EntityId`
+        // deterministically invalidates the cached `Arc<StaticColliders>`.
+        let mut hydration_order: Vec<(usize, usize, String)> =
+            Vec::with_capacity(resolved_by_id.len());
+        for (id, (layer_index, resolved)) in &resolved_by_id {
+            let mut depth = 0usize;
+            let mut cursor = resolved.parent.as_deref();
+            let mut visited = BTreeSet::from([id.as_str()]);
+            while let Some(parent_id) = cursor {
+                if !visited.insert(parent_id) {
+                    return Err(McpError::Internal {
+                        reason: format!(
+                            "hierarchy cycle detected at entity '{parent_id}' in scene '{scene_dir}'"
+                        ),
+                    });
+                }
+                let Some((_, parent_ent)) = resolved_by_id.get(parent_id) else {
+                    return Err(McpError::Internal {
+                        reason: format!(
+                            "missing parent '{parent_id}' referenced by entity '{id}' in scene '{scene_dir}'"
+                        ),
+                    });
+                };
+                depth += 1;
+                cursor = parent_ent.parent.as_deref();
+            }
+            hydration_order.push((depth, *layer_index, id.clone()));
+        }
+
+        hydration_order.sort_by(|a, b| (a.0, a.1, a.2.as_str()).cmp(&(b.0, b.1, b.2.as_str())));
+
         let mut static_entities = Vec::new();
-        for resolved in resolved_by_id.values() {
+        for (hydration_rank, (_, _, id)) in hydration_order.into_iter().enumerate() {
+            let (_, resolved) = &resolved_by_id[&id];
             let is_static = resolved
                 .components
                 .get("Collider")
@@ -365,12 +409,12 @@ fn compute_scene_static_signatures(
 
             let mut ancestors = Vec::new();
             let mut cursor = resolved.parent.as_deref();
-            let mut visited = BTreeSet::new();
+            let mut visited = BTreeSet::from([id.as_str()]);
             while let Some(parent_id) = cursor {
                 if !visited.insert(parent_id) {
                     break;
                 }
-                if let Some(parent_ent) = resolved_by_id.get(parent_id) {
+                if let Some((_, parent_ent)) = resolved_by_id.get(parent_id) {
                     ancestors.push(AncestorPoseEntry {
                         id: parent_ent.id.clone(),
                         transform: parent_ent.components.get("Transform3D").cloned(),
@@ -385,6 +429,7 @@ fn compute_scene_static_signatures(
             static_entities.push(StaticEntityEntry {
                 id: resolved.id.clone(),
                 layer: resolved.layer.clone(),
+                hydration_rank,
                 components: resolved.components.clone(),
                 ancestors,
             });
@@ -515,36 +560,54 @@ impl SimSession {
             }
         }
 
-        let before_sigs = compute_scene_static_signatures(&self.workspace)?;
+        let before_sigs = compute_scene_static_signatures(&self.workspace).ok();
         let prev_resolved_prefabs = self.workspace.resolved_prefabs.clone();
 
         // Transactional RAM apply: on error, `self.workspace`, `self.static_colliders_cache`, and
         // `self.cached_runtime` remain completely untouched!
         let receipt = self.workspace.apply_patch(patch)?;
 
-        let after_sigs = compute_scene_static_signatures(&self.workspace)?;
-        let mut invalidated_scenes = Vec::new();
-
-        for (scene_dir, after_sig) in &after_sigs {
-            if before_sigs.get(scene_dir) != Some(after_sig) {
-                self.static_colliders_cache.remove(scene_dir);
-                invalidated_scenes.push(scene_dir.clone());
+        let invalidated_scenes = match (
+            before_sigs,
+            compute_scene_static_signatures(&self.workspace),
+        ) {
+            (Some(before_sigs), Ok(after_sigs)) => {
+                let mut invalidated = Vec::new();
+                for (scene_dir, after_sig) in &after_sigs {
+                    if before_sigs.get(scene_dir) != Some(after_sig) {
+                        self.static_colliders_cache.remove(scene_dir);
+                        invalidated.push(scene_dir.clone());
+                    }
+                }
+                // Clean up any scene keys no longer present in `workspace.scenes`.
+                let stale_keys: Vec<String> = self
+                    .static_colliders_cache
+                    .keys()
+                    .filter(|k| !self.workspace.scenes.contains_key(*k))
+                    .cloned()
+                    .collect();
+                for stale in stale_keys {
+                    self.static_colliders_cache.remove(&stale);
+                    if !invalidated.contains(&stale) {
+                        invalidated.push(stale);
+                    }
+                }
+                invalidated.sort();
+                invalidated
             }
-        }
-        // Clean up any scene keys no longer present in `workspace.scenes`.
-        let stale_keys: Vec<String> = self
-            .static_colliders_cache
-            .keys()
-            .filter(|k| !self.workspace.scenes.contains_key(*k))
-            .cloned()
-            .collect();
-        for stale in stale_keys {
-            self.static_colliders_cache.remove(&stale);
-            if !invalidated_scenes.contains(&stale) {
-                invalidated_scenes.push(stale);
+            _ => {
+                // Conservatively invalidate ALL cached `Arc<StaticColliders>` if signature
+                // recomputation failed for any reason after the patch committed.
+                let all_keys: BTreeSet<String> = self
+                    .static_colliders_cache
+                    .keys()
+                    .chain(self.workspace.scenes.keys())
+                    .cloned()
+                    .collect();
+                self.static_colliders_cache.clear();
+                all_keys.into_iter().collect()
             }
-        }
-        invalidated_scenes.sort();
+        };
 
         // Refresh the cached ScriptRuntime's pre-baked prefab spawner if any prefab changed.
         if self.workspace.resolved_prefabs != prev_resolved_prefabs
@@ -892,6 +955,7 @@ struct SessionEntry {
 struct PoolState {
     sessions: BTreeMap<SimSessionId, SessionEntry>,
     transport_leases: BTreeMap<TransportSessionId, BTreeSet<SimSessionId>>,
+    revoked_transports: BTreeSet<TransportSessionId>,
 }
 
 impl PoolState {
@@ -1024,17 +1088,31 @@ impl SessionPool {
 
         let active_scene = self.resolve_fork_scene(requested_scene)?;
 
-        let mut state = self.lock_state();
-        let _ = state.sweep_poisoned();
+        // Fast pre-check under a brief pool lock before cloning workspace/scripts so full pools
+        // or revoked transports fail immediately without unnecessary CoW allocation.
+        {
+            let mut state = self.lock_state();
+            let _ = state.sweep_poisoned();
 
-        let active_count = state.sessions.len();
-        if active_count >= self.max_sessions {
-            return Err(McpError::SessionPoolFull {
-                active: active_count,
-                max: self.max_sessions,
-            });
+            if let Some(ref tid) = owner_transport
+                && state.revoked_transports.contains(tid)
+            {
+                return Err(McpError::SessionNotFound {
+                    session_id: tid.0.clone(),
+                });
+            }
+
+            let active_count = state.sessions.len();
+            if active_count >= self.max_sessions {
+                return Err(McpError::SessionPoolFull {
+                    active: active_count,
+                    max: self.max_sessions,
+                });
+            }
         }
 
+        // Perform workspace/script cloning outside the global pool mutex so concurrent session
+        // lookups are never blocked by `session.fork`.
         let seq = self.next_session_seq.fetch_add(1, Ordering::SeqCst);
         let session_id = SimSessionId(format!("sim_{seq:04}"));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1045,6 +1123,29 @@ impl SessionPool {
             self.max_runs_per_session,
             Arc::clone(&cancel),
         );
+        let session_arc = Arc::new(Mutex::new(session));
+
+        // Atomically re-verify transport revocation and capacity under the pool lock before commit.
+        let mut state = self.lock_state();
+        let _ = state.sweep_poisoned();
+
+        if let Some(ref tid) = owner_transport
+            && state.revoked_transports.contains(tid)
+        {
+            cancel.store(true, Ordering::SeqCst);
+            return Err(McpError::SessionNotFound {
+                session_id: tid.0.clone(),
+            });
+        }
+
+        let active_count = state.sessions.len();
+        if active_count >= self.max_sessions {
+            cancel.store(true, Ordering::SeqCst);
+            return Err(McpError::SessionPoolFull {
+                active: active_count,
+                max: self.max_sessions,
+            });
+        }
 
         if let Some(ref transport_id) = owner_transport {
             state
@@ -1057,7 +1158,7 @@ impl SessionPool {
         state.sessions.insert(
             session_id.clone(),
             SessionEntry {
-                session: Arc::new(Mutex::new(session)),
+                session: session_arc,
                 cancel,
                 owner_transport,
             },
@@ -1066,22 +1167,33 @@ impl SessionPool {
         Ok((session_id, self.base.base_rev.clone(), active_scene))
     }
 
-    /// Closes an active [`SimSession`], setting its cooperative cancellation flag and immediately
-    /// releasing its pool slot.
-    pub fn close_session(&self, session_id: &SimSessionId) -> McpResult<()> {
+    /// Closes an active [`SimSession`] owned by `caller_transport`, setting its cooperative
+    /// cancellation flag and immediately releasing its pool slot.
+    pub fn close_session(
+        &self,
+        session_id: &SimSessionId,
+        caller_transport: Option<&TransportSessionId>,
+    ) -> McpResult<()> {
         let mut state = self.lock_state();
-        if state.evict_session(session_id).is_none() {
+        let is_owner = state
+            .sessions
+            .get(session_id)
+            .is_some_and(|entry| entry.owner_transport.as_ref() == caller_transport);
+        if !is_owner {
             return Err(McpError::SessionNotFound {
                 session_id: session_id.0.clone(),
             });
         }
+        let _ = state.evict_session(session_id);
         Ok(())
     }
 
-    /// Cancels and reclaims all [`SimSession`]s leased to `transport_id`, immediately freeing
-    /// their pool slots and returning the number of reclaimed sessions.
+    /// Cancels and reclaims all [`SimSession`]s leased to `transport_id`, permanently marks
+    /// `transport_id` revoked so concurrent in-flight `fork_session` calls cannot leak a zombie
+    /// session, immediately frees their pool slots, and returns the number of reclaimed sessions.
     pub fn reclaim_transport(&self, transport_id: &TransportSessionId) -> usize {
         let mut state = self.lock_state();
+        state.revoked_transports.insert(transport_id.clone());
         let mut reclaimed = 0usize;
 
         if let Some(owned_ids) = state.transport_leases.remove(transport_id) {
@@ -1110,25 +1222,48 @@ impl SessionPool {
         reclaimed
     }
 
-    /// Looks up `session_id` under a brief pool lock, drops the pool lock immediately, locks ONLY
-    /// the target session's `Mutex<SimSession>`, and executes `f`.
+    /// Cancels and drains ALL active [`SimSession`] entries in the pool directly (setting
+    /// `cancel = true` on every entry and revoking any owning transports), returning the number of
+    /// drained sessions.
+    pub fn reclaim_all_sessions(&self) -> usize {
+        let mut state = self.lock_state();
+        let drained = core::mem::take(&mut state.sessions);
+        let count = drained.len();
+        state.transport_leases.clear();
+        for (_, entry) in drained {
+            entry.cancel.store(true, Ordering::SeqCst);
+            if let Some(owner) = entry.owner_transport {
+                state.revoked_transports.insert(owner);
+            }
+        }
+        count
+    }
+
+    /// Looks up `session_id` under a brief pool lock (enforcing per-transport ownership against
+    /// `caller_transport`), drops the pool lock immediately, locks ONLY the target session's
+    /// `Mutex<SimSession>`, and executes `f`.
     ///
     /// If the target session's mutex was poisoned by a prior panic — or if `f` itself panics —
     /// the session is cancelled, cleanly evicted from the pool so the 16-slot capacity never leaks,
     /// and a structured [`McpError::Internal`] (`ERR_INTERNAL`) is returned.
-    pub fn with_session<T, F>(&self, session_id: &SimSessionId, f: F) -> McpResult<T>
+    pub fn with_session<T, F>(
+        &self,
+        session_id: &SimSessionId,
+        caller_transport: Option<&TransportSessionId>,
+        f: F,
+    ) -> McpResult<T>
     where
         F: FnOnce(&mut SimSession, &Arc<AtomicBool>) -> McpResult<T>,
     {
         let (session_arc, cancel_arc) = {
             let state = self.lock_state();
-            let entry =
-                state
-                    .sessions
-                    .get(session_id)
-                    .ok_or_else(|| McpError::SessionNotFound {
-                        session_id: session_id.0.clone(),
-                    })?;
+            let entry = state
+                .sessions
+                .get(session_id)
+                .filter(|entry| entry.owner_transport.as_ref() == caller_transport)
+                .ok_or_else(|| McpError::SessionNotFound {
+                    session_id: session_id.0.clone(),
+                })?;
             (Arc::clone(&entry.session), Arc::clone(&entry.cancel))
         };
 
@@ -1611,11 +1746,11 @@ return M
         assert_eq!(err_17.json_rpc_code(), -32001);
 
         // Close 1 session -> frees slot -> next fork succeeds immediately.
-        pool.close_session(&forked_ids[0]).unwrap();
+        pool.close_session(&forked_ids[0], None).unwrap();
         assert_eq!(pool.active_sessions(), 15);
 
         // Closing the same session twice returns ERR_SESSION_NOT_FOUND.
-        let close_again = pool.close_session(&forked_ids[0]).unwrap_err();
+        let close_again = pool.close_session(&forked_ids[0], None).unwrap_err();
         assert_eq!(close_again.code(), "ERR_SESSION_NOT_FOUND");
 
         let (replacement_id, _, vault_scene) = pool
@@ -1625,9 +1760,9 @@ return M
         assert_eq!(pool.active_sessions(), 16);
 
         // Clean up remaining slots.
-        pool.close_session(&replacement_id).unwrap();
+        pool.close_session(&replacement_id, None).unwrap();
         for id in &forked_ids[1..] {
-            pool.close_session(id).unwrap();
+            pool.close_session(id, None).unwrap();
         }
         assert_eq!(pool.active_sessions(), 0);
     }
@@ -1641,7 +1776,7 @@ return M
         let (sim_id, _, _) = pool.fork_session(None, Some("scenes/arena"), None).unwrap();
 
         // 1. Right after fork: O(1) Arc::ptr_eq sharing on EVERY scene!
-        pool.with_session(&sim_id, |session, _| {
+        pool.with_session(&sim_id, None, |session, _| {
             assert!(Arc::ptr_eq(
                 &base_arena_arc,
                 session.cached_static_colliders("scenes/arena").unwrap()
@@ -1654,10 +1789,12 @@ return M
         })
         .unwrap();
 
-        // 2. Non-static scene.patch (moving dynamic `hero` AND spawning dynamic `extra_orb`):
-        //    MUST NOT invalidate either scene's Arc<StaticColliders>!
-        pool.with_session(&sim_id, |session, _| {
-            let non_static_patch = ScenePatch {
+        // 2a. Non-shifting dynamic mutation (`update_component` on dynamic `hero` AND spawning a
+        //     depth-2 dynamic child parented to depth-1 `floor_slab`, which sorts strictly AFTER
+        //     every static entity in `scenes/arena`): MUST keep `Arc::ptr_eq` cache hits on BOTH
+        //     `scenes/arena` and `scenes/vault`!
+        pool.with_session(&sim_id, None, |session, _| {
+            let non_shifting_patch = ScenePatch {
                 schema_version: 1,
                 base_rev: None,
                 scene: Some("scenes/arena".to_owned()),
@@ -1670,8 +1807,8 @@ return M
                     },
                     PatchOp::SpawnEntity {
                         layer: Some("actors".to_owned()),
-                        entity: "aaa_dynamic_actor".to_owned(),
-                        parent: None,
+                        entity: "hero_trail_orb".to_owned(),
+                        parent: Some("floor_slab".to_owned()),
                         prefab: Some("prefabs/orb.prefab.json".to_owned()),
                         components: BTreeMap::new(),
                         overrides: BTreeMap::new(),
@@ -1679,10 +1816,10 @@ return M
                     },
                 ],
             };
-            let (_receipt, invalidated) = session.apply_scene_patch(&non_static_patch)?;
+            let (_receipt, invalidated) = session.apply_scene_patch(&non_shifting_patch)?;
             assert!(
                 invalidated.is_empty(),
-                "non-static patch must not invalidate any StaticColliders: {invalidated:?}"
+                "non-shifting dynamic patch must not invalidate any StaticColliders: {invalidated:?}"
             );
             assert!(Arc::ptr_eq(
                 &base_arena_arc,
@@ -1696,9 +1833,50 @@ return M
         })
         .unwrap();
 
+        // 2b. Shifting dynamic mutation: spawning depth-0 `aaa_dynamic_actor` sorts BEFORE
+        //     depth-1 static `floor_slab`, shifting `floor_slab`'s hydrated `EntityId`!
+        //     MUST invalidate ONLY `scenes/arena` while keeping `scenes/vault`'s `Arc::ptr_eq`
+        //     intact!
+        pool.with_session(&sim_id, None, |session, _| {
+            let rank_shifting_patch = ScenePatch {
+                schema_version: 1,
+                base_rev: None,
+                scene: Some("scenes/arena".to_owned()),
+                ops: vec![PatchOp::SpawnEntity {
+                    layer: Some("actors".to_owned()),
+                    entity: "aaa_dynamic_actor".to_owned(),
+                    parent: None,
+                    prefab: Some("prefabs/orb.prefab.json".to_owned()),
+                    components: BTreeMap::new(),
+                    overrides: BTreeMap::new(),
+                    removed_components: BTreeSet::new(),
+                }],
+            };
+            let (_receipt, invalidated) = session.apply_scene_patch(&rank_shifting_patch)?;
+            assert_eq!(
+                invalidated,
+                vec!["scenes/arena".to_owned()],
+                "depth-0 spawn shifting depth-1 static floor_slab rank must invalidate scenes/arena"
+            );
+            assert!(session.cached_static_colliders("scenes/arena").is_none());
+            assert!(Arc::ptr_eq(
+                &base_vault_arc,
+                session.cached_static_colliders("scenes/vault").unwrap()
+            ));
+
+            // Rebuild `scenes/arena` cache so subsequent rollback/static-mutation checks can
+            // assert `Arc::ptr_eq` against the rebuilt session-local Arc.
+            let rebuilt_after_shift = session.get_or_build_static_colliders("scenes/arena")?;
+            assert!(!Arc::ptr_eq(&base_arena_arc, &rebuilt_after_shift));
+            Ok(())
+        })
+        .unwrap();
+
         // 3. Failing multi-op scene.patch that touches static `floor_slab` in op 0 and fails on
         //    op 1 (unknown entity) -> atomic rollback MUST preserve both cached Arcs untouched!
-        pool.with_session(&sim_id, |session, _| {
+        pool.with_session(&sim_id, None, |session, _| {
+            let arena_before_rollback =
+                Arc::clone(session.cached_static_colliders("scenes/arena").unwrap());
             let failing_patch = ScenePatch {
                 schema_version: 1,
                 base_rev: None,
@@ -1723,7 +1901,7 @@ return M
             let err = session.apply_scene_patch(&failing_patch).unwrap_err();
             assert_eq!(err.code(), "ERR_SCENE_ERROR");
             assert!(Arc::ptr_eq(
-                &base_arena_arc,
+                &arena_before_rollback,
                 session.cached_static_colliders("scenes/arena").unwrap()
             ));
             assert!(Arc::ptr_eq(
@@ -1737,7 +1915,9 @@ return M
         // 4. Committed static-collider patch on `scenes/arena` (moving `floor_root`, the parent
         //    of static `floor_slab`!) -> invalidates ONLY `scenes/arena`, keeping `scenes/vault`
         //    sharing `SharedProjectBase`'s `Arc<StaticColliders>`!
-        pool.with_session(&sim_id, |session, _| {
+        pool.with_session(&sim_id, None, |session, _| {
+            let arena_before_move =
+                Arc::clone(session.cached_static_colliders("scenes/arena").unwrap());
             let parent_move_patch = ScenePatch {
                 schema_version: 1,
                 base_rev: None,
@@ -1761,7 +1941,7 @@ return M
             // Lazy rebuild of `scenes/arena` creates a new session-local Arc while `SharedProjectBase`
             // and `scenes/vault` remain untouched.
             let rebuilt_arena = session.get_or_build_static_colliders("scenes/arena")?;
-            assert!(!Arc::ptr_eq(&base_arena_arc, &rebuilt_arena));
+            assert!(!Arc::ptr_eq(&arena_before_move, &rebuilt_arena));
             assert!(Arc::ptr_eq(
                 &rebuilt_arena,
                 session.cached_static_colliders("scenes/arena").unwrap()
@@ -1776,7 +1956,7 @@ return M
 
         // 5. Updating `StaticPillarPrefab` (instantiated only in `scenes/vault`) invalidates
         //    ONLY `scenes/vault`, leaving `scenes/arena`'s rebuilt session Arc untouched!
-        pool.with_session(&sim_id, |session, _| {
+        pool.with_session(&sim_id, None, |session, _| {
             let arena_before = Arc::clone(session.cached_static_colliders("scenes/arena").unwrap());
             let prefab_patch = ScenePatch {
                 schema_version: 1,
@@ -1816,7 +1996,9 @@ return M
                 .fork_session(None, None, Some(transport_a.clone()))
                 .unwrap();
             let cancel = pool
-                .with_session(&id, |s, _| Ok(Arc::clone(s.cancel_flag())))
+                .with_session(&id, Some(&transport_a), |s, _| {
+                    Ok(Arc::clone(s.cancel_flag()))
+                })
                 .unwrap();
             a_cancels.push((id, cancel));
         }
@@ -1840,10 +2022,20 @@ return M
         for (id, cancel) in &a_cancels {
             assert!(cancel.load(Ordering::SeqCst));
             assert_eq!(
-                pool.with_session(id, |_, _| Ok(())).unwrap_err().code(),
+                pool.with_session(id, Some(&transport_a), |_, _| Ok(()))
+                    .unwrap_err()
+                    .code(),
                 "ERR_SESSION_NOT_FOUND"
             );
         }
+
+        // Revoked transport A must NOT be allowed to fork new sessions.
+        assert_eq!(
+            pool.fork_session(None, None, Some(transport_a.clone()))
+                .unwrap_err()
+                .code(),
+            "ERR_SESSION_NOT_FOUND"
+        );
 
         // Fill pool back up to 16/16 so we can test poison recovery under full capacity!
         let mut extra_ids = Vec::new();
@@ -1865,7 +2057,7 @@ return M
 
         // Calling `with_session` on the poisoned session detects poison, evicts it, and returns ERR_INTERNAL.
         let poison_err = pool
-            .with_session(&poisoned_id_1, |_, _| Ok(()))
+            .with_session(&poisoned_id_1, Some(&transport_b), |_, _| Ok(()))
             .unwrap_err();
         assert_eq!(poison_err.code(), "ERR_INTERNAL");
         assert_eq!(pool.active_sessions(), 15);
@@ -1893,17 +2085,17 @@ return M
         // Case C: Panic inside `with_session` closure itself is caught, returns ERR_INTERNAL,
         // and evicts the session cleanly!
         let panic_in_closure_err = pool
-            .with_session(&refill_2, |_, _| -> McpResult<()> {
+            .with_session(&refill_2, None, |_, _| -> McpResult<()> {
                 panic!("simulated panic inside with_session closure");
             })
             .unwrap_err();
         assert_eq!(panic_in_closure_err.code(), "ERR_INTERNAL");
         assert_eq!(pool.active_sessions(), 15);
 
-        let _ = pool.close_session(&refill_1);
+        let _ = pool.close_session(&refill_1, None);
         let _ = pool.reclaim_transport(&transport_b);
         for id in extra_ids {
-            let _ = pool.close_session(&id);
+            let _ = pool.close_session(&id, None);
         }
         assert_eq!(pool.active_sessions(), 0);
     }
@@ -1946,7 +2138,7 @@ return M
         let pool = SessionPool::new(base);
         let (sim_id, _, _) = pool.fork_session(None, None, None).unwrap();
 
-        pool.with_session(&sim_id, |session, _| {
+        pool.with_session(&sim_id, None, |session, _| {
             let patch = ScenePatch {
                 schema_version: 1,
                 base_rev: None,
@@ -2102,8 +2294,106 @@ return M
         }
 
         for id in ids {
-            pool.close_session(&id).unwrap();
+            pool.close_session(&id, None).unwrap();
         }
         assert_eq!(pool.active_sessions(), 0);
+    }
+
+    #[test]
+    fn per_transport_ownership_blocks_cross_client_tool_calls_and_reclaim_all_drains_pool() {
+        let pool = build_test_pool();
+        let client_a = pool.allocate_transport_id("http");
+        let client_b = pool.allocate_transport_id("http");
+
+        // Client A forks a SimSession via `session.fork`.
+        let fork_a =
+            crate::tools::call_tool(&pool, Some(&client_a), "session.fork", json!({})).unwrap();
+        let sim_a = fork_a["session_id"].as_str().unwrap().to_owned();
+
+        // Client B MUST NOT be able to `scene.inspect`, `scene.patch`, `critic.play`, or
+        // `session.close` Client A's SimSession (every call returns ERR_SESSION_NOT_FOUND).
+        let err_inspect = crate::tools::call_tool(
+            &pool,
+            Some(&client_b),
+            "scene.inspect",
+            json!({ "session_id": sim_a, "entity": "hero" }),
+        )
+        .unwrap_err();
+        assert_eq!(err_inspect.code(), "ERR_SESSION_NOT_FOUND");
+
+        let err_patch = crate::tools::call_tool(
+            &pool,
+            Some(&client_b),
+            "scene.patch",
+            json!({
+                "session_id": sim_a,
+                "ops": [{
+                    "op": "update_component",
+                    "layer": "actors",
+                    "entity": "hero",
+                    "component": "Transform3D",
+                    "fields": { "pos": [9.0, 9.0, 0.0] }
+                }]
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err_patch.code(), "ERR_SESSION_NOT_FOUND");
+
+        let err_play = crate::tools::call_tool(
+            &pool,
+            Some(&client_b),
+            "critic.play",
+            json!({
+                "session_id": sim_a,
+                "max_ticks": 5,
+                "scenario": { "kind": "timeline", "entries": [] }
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err_play.code(), "ERR_SESSION_NOT_FOUND");
+
+        let err_close = crate::tools::call_tool(
+            &pool,
+            Some(&client_b),
+            "session.close",
+            json!({ "session_id": sim_a }),
+        )
+        .unwrap_err();
+        assert_eq!(err_close.code(), "ERR_SESSION_NOT_FOUND");
+
+        // Direct Rust API caller with `caller_transport = None` also cannot touch Client A's session.
+        let err_direct = pool
+            .with_session(&SimSessionId(sim_a.clone()), None, |_, _| Ok(()))
+            .unwrap_err();
+        assert_eq!(err_direct.code(), "ERR_SESSION_NOT_FOUND");
+
+        // Client A can still inspect its own session untouched.
+        let ok_inspect = crate::tools::call_tool(
+            &pool,
+            Some(&client_a),
+            "scene.inspect",
+            json!({ "session_id": sim_a, "entity": "hero" }),
+        )
+        .unwrap();
+        assert_eq!(ok_inspect["entity"], "hero");
+
+        // Also fork an unowned direct-API session and verify `reclaim_all_sessions` drains ALL
+        // entries directly and cancels both.
+        let (unowned_id, _, _) = pool.fork_session(None, None, None).unwrap();
+        let cancel_a = pool
+            .with_session(&SimSessionId(sim_a.clone()), Some(&client_a), |s, _| {
+                Ok(Arc::clone(s.cancel_flag()))
+            })
+            .unwrap();
+        let cancel_unowned = pool
+            .with_session(&unowned_id, None, |s, _| Ok(Arc::clone(s.cancel_flag())))
+            .unwrap();
+
+        assert_eq!(pool.active_sessions(), 2);
+        let drained = pool.reclaim_all_sessions();
+        assert_eq!(drained, 2);
+        assert_eq!(pool.active_sessions(), 0);
+        assert!(cancel_a.load(Ordering::SeqCst));
+        assert!(cancel_unowned.load(Ordering::SeqCst));
     }
 }

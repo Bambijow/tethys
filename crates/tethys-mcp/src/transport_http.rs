@@ -9,7 +9,7 @@
 //! Bearer token authentication with `[REDACTED]` `Debug` formatting, and `DELETE /mcp` transport
 //! lease reclamation.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -21,6 +21,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::error::{McpError, McpResult};
+use crate::monotonic_now_ms;
 use crate::protocol::{
     DispatchOutcome, build_error_response, dispatch_json_rpc_value, is_initialize_payload,
 };
@@ -36,6 +37,10 @@ pub const DEFAULT_HTTP_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_HTTP_READ_TIMEOUT_MS: u64 = 30_000;
 /// Default socket write timeout in milliseconds (`30_000` ms = 30 s).
 pub const DEFAULT_HTTP_WRITE_TIMEOUT_MS: u64 = 30_000;
+/// Default HTTP session idle expiry timeout in milliseconds (`300_000` ms = 5 minutes).
+pub const DEFAULT_HTTP_SESSION_IDLE_TIMEOUT_MS: u64 = 300_000;
+/// Default maximum tracked HTTP `Mcp-Session-Id` entries (`128`).
+pub const DEFAULT_HTTP_MAX_SESSIONS: usize = DEFAULT_HTTP_MAX_CONNECTIONS * 2;
 
 /// Maximum permitted HTTP request header block size (`64 KiB`).
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
@@ -57,6 +62,12 @@ pub struct HttpServerConfig {
     pub read_timeout_ms: u64,
     /// Per-socket write timeout in milliseconds (`0` disables timeout).
     pub write_timeout_ms: u64,
+    /// Idle timeout in milliseconds after which inactive HTTP sessions and their leased
+    /// `SimSession`s are automatically reclaimed (`0` disables idle expiry).
+    pub session_idle_timeout_ms: u64,
+    /// Maximum tracked concurrent HTTP `Mcp-Session-Id` entries (`0` derives
+    /// `max_connections.saturating_mul(2).max(32)`).
+    pub max_http_sessions: usize,
 }
 
 impl Default for HttpServerConfig {
@@ -68,6 +79,8 @@ impl Default for HttpServerConfig {
             max_body_bytes: DEFAULT_HTTP_MAX_BODY_BYTES,
             read_timeout_ms: DEFAULT_HTTP_READ_TIMEOUT_MS,
             write_timeout_ms: DEFAULT_HTTP_WRITE_TIMEOUT_MS,
+            session_idle_timeout_ms: DEFAULT_HTTP_SESSION_IDLE_TIMEOUT_MS,
+            max_http_sessions: DEFAULT_HTTP_MAX_CONNECTIONS.saturating_mul(2).max(32),
         }
     }
 }
@@ -86,8 +99,21 @@ impl fmt::Debug for HttpServerConfig {
             .field("max_body_bytes", &self.max_body_bytes)
             .field("read_timeout_ms", &self.read_timeout_ms)
             .field("write_timeout_ms", &self.write_timeout_ms)
+            .field("session_idle_timeout_ms", &self.session_idle_timeout_ms)
+            .field("max_http_sessions", &self.max_http_sessions)
             .finish()
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HttpSessionMeta {
+    last_activity_ms: u64,
+    last_activity_seq: u64,
+}
+
+struct ActiveStreamEntry {
+    stream: TcpStream,
+    sse_session: Option<TransportSessionId>,
 }
 
 struct SharedHttpState {
@@ -95,77 +121,238 @@ struct SharedHttpState {
     config: HttpServerConfig,
     shutdown: AtomicBool,
     active_connections: AtomicUsize,
-    next_sse_stream_id: AtomicU64,
-    http_sessions: Mutex<BTreeSet<TransportSessionId>>,
-    sse_streams: Mutex<BTreeMap<u64, (TransportSessionId, TcpStream)>>,
+    next_stream_id: AtomicU64,
+    next_activity_seq: AtomicU64,
+    http_sessions: Mutex<BTreeMap<TransportSessionId, HttpSessionMeta>>,
+    active_streams: Mutex<BTreeMap<u64, ActiveStreamEntry>>,
 }
 
 impl SharedHttpState {
-    fn create_http_session(&self) -> TransportSessionId {
-        let tid = self.pool.allocate_transport_id("http");
-        self.lock_sessions().insert(tid.clone());
-        tid
-    }
-
-    fn has_http_session(&self, tid: &TransportSessionId) -> bool {
-        self.lock_sessions().contains(tid)
-    }
-
-    fn remove_http_session(&self, tid: &TransportSessionId) -> bool {
-        let removed = self.lock_sessions().remove(tid);
-        self.close_sse_streams_for_session(tid);
-        removed
-    }
-
-    fn register_sse_stream(&self, tid: TransportSessionId, stream: TcpStream) -> u64 {
-        let id = self.next_sse_stream_id.fetch_add(1, Ordering::SeqCst);
-        self.lock_sse().insert(id, (tid, stream));
-        id
-    }
-
-    fn unregister_sse_stream(&self, stream_id: u64) {
-        self.lock_sse().remove(&stream_id);
-    }
-
-    fn close_sse_streams_for_session(&self, target_tid: &TransportSessionId) {
-        let mut sse = self.lock_sse();
-        let matching_ids: Vec<u64> = sse
-            .iter()
-            .filter_map(|(&id, (tid, _))| (tid == target_tid).then_some(id))
-            .collect();
-        for id in matching_ids {
-            if let Some((_, sock)) = sse.remove(&id) {
-                let _ = sock.shutdown(Shutdown::Both);
-            }
+    fn effective_max_http_sessions(&self) -> usize {
+        if self.config.max_http_sessions == 0 {
+            self.config.max_connections.saturating_mul(2).max(32)
+        } else {
+            self.config.max_http_sessions
         }
     }
 
-    fn close_all_sse_streams(&self) {
-        let mut sse = self.lock_sse();
-        for (_, (_, sock)) in core::mem::take(&mut *sse) {
+    fn is_meta_expired(&self, meta: HttpSessionMeta, now_ms: u64) -> bool {
+        let timeout = self.config.session_idle_timeout_ms;
+        timeout > 0 && now_ms.saturating_sub(meta.last_activity_ms) >= timeout
+    }
+
+    fn sweep_expired_http_sessions(&self) -> usize {
+        if self.config.session_idle_timeout_ms == 0 {
+            return 0;
+        }
+        let now = monotonic_now_ms();
+        let expired: Vec<TransportSessionId> = {
+            let mut sessions = self.lock_sessions();
+            let expired_ids: Vec<TransportSessionId> = sessions
+                .iter()
+                .filter(|&(_, &meta)| self.is_meta_expired(meta, now))
+                .map(|(tid, _)| tid.clone())
+                .collect();
+            for tid in &expired_ids {
+                sessions.remove(tid);
+            }
+            expired_ids
+        };
+
+        let count = expired.len();
+        for tid in expired {
+            self.close_sse_streams_for_session(&tid);
+            let _ = self.pool.reclaim_transport(&tid);
+        }
+        count
+    }
+
+    fn create_http_session(&self) -> TransportSessionId {
+        let _ = self.sweep_expired_http_sessions();
+        let now = monotonic_now_ms();
+        let seq = self.next_activity_seq.fetch_add(1, Ordering::SeqCst);
+        let tid = self.pool.allocate_transport_id("http");
+        let limit = self.effective_max_http_sessions();
+
+        let evicted: Vec<TransportSessionId> = {
+            let mut sessions = self.lock_sessions();
+            let mut evicted_ids = Vec::new();
+            while sessions.len() >= limit {
+                let oldest = sessions
+                    .iter()
+                    .min_by_key(|(_, meta)| (meta.last_activity_ms, meta.last_activity_seq))
+                    .map(|(k, _)| k.clone());
+                let Some(old_tid) = oldest else {
+                    break;
+                };
+                sessions.remove(&old_tid);
+                evicted_ids.push(old_tid);
+            }
+            sessions.insert(
+                tid.clone(),
+                HttpSessionMeta {
+                    last_activity_ms: now,
+                    last_activity_seq: seq,
+                },
+            );
+            evicted_ids
+        };
+
+        for old_tid in evicted {
+            self.close_sse_streams_for_session(&old_tid);
+            let _ = self.pool.reclaim_transport(&old_tid);
+        }
+        tid
+    }
+
+    fn touch_http_session(&self, tid: &TransportSessionId) -> bool {
+        let now = monotonic_now_ms();
+        let expired = {
+            let mut sessions = self.lock_sessions();
+            let Some(meta) = sessions.get_mut(tid) else {
+                return false;
+            };
+            if self.is_meta_expired(*meta, now) {
+                sessions.remove(tid);
+                true
+            } else {
+                meta.last_activity_ms = now;
+                meta.last_activity_seq = self.next_activity_seq.fetch_add(1, Ordering::SeqCst);
+                return true;
+            }
+        };
+
+        if expired {
+            self.close_sse_streams_for_session(tid);
+            let _ = self.pool.reclaim_transport(tid);
+        }
+        false
+    }
+
+    fn has_http_session(&self, tid: &TransportSessionId) -> bool {
+        let now = monotonic_now_ms();
+        let expired = {
+            let mut sessions = self.lock_sessions();
+            let Some(&meta) = sessions.get(tid) else {
+                return false;
+            };
+            if self.is_meta_expired(meta, now) {
+                sessions.remove(tid);
+                true
+            } else {
+                return true;
+            }
+        };
+
+        if expired {
+            self.close_sse_streams_for_session(tid);
+            let _ = self.pool.reclaim_transport(tid);
+        }
+        false
+    }
+
+    fn remove_http_session(&self, tid: &TransportSessionId) -> bool {
+        let _ = self.sweep_expired_http_sessions();
+        let removed = self.lock_sessions().remove(tid).is_some();
+        if removed {
+            self.close_sse_streams_for_session(tid);
+        }
+        removed
+    }
+
+    fn register_active_stream(&self, stream: TcpStream) -> u64 {
+        let id = self.next_stream_id.fetch_add(1, Ordering::SeqCst);
+        self.lock_streams().insert(
+            id,
+            ActiveStreamEntry {
+                stream,
+                sse_session: None,
+            },
+        );
+        id
+    }
+
+    fn mark_stream_as_sse(&self, stream_id: u64, tid: TransportSessionId) {
+        if let Some(entry) = self.lock_streams().get_mut(&stream_id) {
+            entry.sse_session = Some(tid);
+        }
+    }
+
+    fn unregister_active_stream(&self, stream_id: u64) {
+        self.lock_streams().remove(&stream_id);
+    }
+
+    fn close_sse_streams_for_session(&self, target_tid: &TransportSessionId) {
+        let matching: Vec<TcpStream> = {
+            let mut streams = self.lock_streams();
+            let matching_ids: Vec<u64> = streams
+                .iter()
+                .filter_map(|(&id, entry)| {
+                    (entry.sse_session.as_ref() == Some(target_tid)).then_some(id)
+                })
+                .collect();
+            matching_ids
+                .into_iter()
+                .filter_map(|id| streams.remove(&id).map(|e| e.stream))
+                .collect()
+        };
+        for sock in matching {
             let _ = sock.shutdown(Shutdown::Both);
         }
     }
 
-    fn reclaim_all_sessions(&self) {
-        let all: BTreeSet<TransportSessionId> = core::mem::take(&mut *self.lock_sessions());
-        for tid in all {
-            let _ = self.pool.reclaim_transport(&tid);
+    fn close_all_active_streams(&self) {
+        let drained = {
+            let mut streams = self.lock_streams();
+            core::mem::take(&mut *streams)
+        };
+        for (_, entry) in drained {
+            let _ = entry.stream.shutdown(Shutdown::Both);
         }
     }
 
-    fn lock_sessions(&self) -> std::sync::MutexGuard<'_, BTreeSet<TransportSessionId>> {
+    fn reclaim_all_sessions(&self) {
+        let all: BTreeMap<TransportSessionId, HttpSessionMeta> =
+            core::mem::take(&mut *self.lock_sessions());
+        for tid in all.into_keys() {
+            let _ = self.pool.reclaim_transport(&tid);
+        }
+        let _ = self.pool.reclaim_all_sessions();
+    }
+
+    fn lock_sessions(
+        &self,
+    ) -> std::sync::MutexGuard<'_, BTreeMap<TransportSessionId, HttpSessionMeta>> {
         self.http_sessions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lock_sse(
-        &self,
-    ) -> std::sync::MutexGuard<'_, BTreeMap<u64, (TransportSessionId, TcpStream)>> {
-        self.sse_streams
+    fn lock_streams(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, ActiveStreamEntry>> {
+        self.active_streams
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+struct ActiveStreamGuard {
+    state: Arc<SharedHttpState>,
+    stream_id: u64,
+}
+
+impl ActiveStreamGuard {
+    fn register(state: &Arc<SharedHttpState>, stream: TcpStream) -> Self {
+        let stream_id = state.register_active_stream(stream);
+        Self {
+            state: Arc::clone(state),
+            stream_id,
+        }
+    }
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.state.unregister_active_stream(self.stream_id);
     }
 }
 
@@ -238,9 +425,10 @@ impl HttpServerHandle {
             config,
             shutdown: AtomicBool::new(false),
             active_connections: AtomicUsize::new(0),
-            next_sse_stream_id: AtomicU64::new(1),
-            http_sessions: Mutex::new(BTreeSet::new()),
-            sse_streams: Mutex::new(BTreeMap::new()),
+            next_stream_id: AtomicU64::new(1),
+            next_activity_seq: AtomicU64::new(1),
+            http_sessions: Mutex::new(BTreeMap::new()),
+            active_streams: Mutex::new(BTreeMap::new()),
         });
         let workers: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -273,11 +461,11 @@ impl HttpServerHandle {
         self.state.active_connections.load(Ordering::SeqCst)
     }
 
-    /// Signals cooperative server shutdown, wakes the accept listener, closes active SSE streams,
-    /// and reclaims any remaining transport-owned `SimSession`s.
+    /// Signals cooperative server shutdown, wakes the accept listener and all active keep-alive
+    /// or SSE TCP connections, and reclaims any remaining `SimSession`s.
     pub fn shutdown(&self) {
         let was_running = !self.state.shutdown.swap(true, Ordering::SeqCst);
-        self.state.close_all_sse_streams();
+        self.state.close_all_active_streams();
         if was_running {
             let _ = TcpStream::connect_timeout(&self.local_addr, Duration::from_millis(100));
         }
@@ -290,11 +478,18 @@ impl HttpServerHandle {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn tracked_http_session_count(&self) -> usize {
+        self.state.lock_sessions().len()
+    }
+
     fn shutdown_and_join_inner(&mut self) {
         self.shutdown();
         if let Some(accept_handle) = self.accept_thread.take() {
             let _ = accept_handle.join();
         }
+        // Close any stream accepted concurrently with `shutdown()` before joining workers.
+        self.state.close_all_active_streams();
         let handles: Vec<JoinHandle<()>> = {
             let mut guard = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
             core::mem::take(&mut *guard)
@@ -363,6 +558,16 @@ fn run_accept_loop(
             continue;
         };
 
+        let Ok(shutdown_clone) = stream.try_clone() else {
+            let _ = stream.shutdown(Shutdown::Both);
+            continue;
+        };
+        let stream_guard = ActiveStreamGuard::register(&state, shutdown_clone);
+        if state.shutdown.load(Ordering::SeqCst) {
+            let _ = stream.shutdown(Shutdown::Both);
+            break;
+        }
+
         // Prune already-completed worker JoinHandles before recording the new worker.
         {
             let mut guard = workers.lock().unwrap_or_else(PoisonError::into_inner);
@@ -374,7 +579,9 @@ fn run_accept_loop(
             .name("tethys-mcp-http-worker".to_owned())
             .spawn(move || {
                 let _slot = slot_guard;
-                handle_connection(stream, &worker_state);
+                let stream_id = stream_guard.stream_id;
+                let _active_stream = stream_guard;
+                handle_connection(stream, stream_id, &worker_state);
             })
         {
             let mut guard = workers.lock().unwrap_or_else(PoisonError::into_inner);
@@ -610,7 +817,7 @@ pub fn prefers_sse_response(accept_header: Option<&str>) -> bool {
     }
 }
 
-fn handle_connection(mut writer: TcpStream, state: &Arc<SharedHttpState>) {
+fn handle_connection(mut writer: TcpStream, stream_id: u64, state: &Arc<SharedHttpState>) {
     let Ok(reader_sock) = writer.try_clone() else {
         return;
     };
@@ -621,25 +828,29 @@ fn handle_connection(mut writer: TcpStream, state: &Arc<SharedHttpState>) {
         let head = match read_request_head(&mut reader) {
             ReadHeadOutcome::Eof | ReadHeadOutcome::Timeout => break,
             ReadHeadOutcome::HeaderTooLarge => {
-                let _ = write_json_status(
-                    &mut writer,
-                    431,
-                    "Request Header Fields Too Large",
-                    &[],
-                    &json!({"code": "ERR_PROTOCOL", "message": "HTTP headers exceed 64 KiB limit"}),
-                    false,
-                );
+                if !state.shutdown.load(Ordering::SeqCst) {
+                    let _ = write_json_status(
+                        &mut writer,
+                        431,
+                        "Request Header Fields Too Large",
+                        &[],
+                        &json!({"code": "ERR_PROTOCOL", "message": "HTTP headers exceed 64 KiB limit"}),
+                        false,
+                    );
+                }
                 break;
             }
             ReadHeadOutcome::Malformed => {
-                let _ = write_json_status(
-                    &mut writer,
-                    400,
-                    "Bad Request",
-                    &[],
-                    &json!({"code": "ERR_PROTOCOL", "message": "malformed HTTP/1.1 request"}),
-                    false,
-                );
+                if !state.shutdown.load(Ordering::SeqCst) {
+                    let _ = write_json_status(
+                        &mut writer,
+                        400,
+                        "Bad Request",
+                        &[],
+                        &json!({"code": "ERR_PROTOCOL", "message": "malformed HTTP/1.1 request"}),
+                        false,
+                    );
+                }
                 break;
             }
             ReadHeadOutcome::Head(parsed) => parsed,
@@ -650,7 +861,27 @@ fn handle_connection(mut writer: TcpStream, state: &Arc<SharedHttpState>) {
             head.headers.get("connection").map(String::as_str),
         );
 
-        // 1. Reject `Transfer-Encoding` (e.g. `chunked`) immediately with `501 Not Implemented`.
+        // 1. Constant-time Bearer authentication check right after headers and BEFORE reading any
+        //    request body so unauthenticated callers cannot force reading up to `max_body_bytes`!
+        if let Some(ref expected_token) = state.config.auth_token {
+            let auth_hdr = head.headers.get("authorization").map(String::as_str);
+            if !verify_bearer_auth(auth_hdr, expected_token) {
+                let _ = write_json_status(
+                    &mut writer,
+                    401,
+                    "Unauthorized",
+                    &[("WWW-Authenticate", "Bearer")],
+                    &json!({
+                        "code": "ERR_UNAUTHORIZED",
+                        "message": "missing or invalid Bearer authentication token"
+                    }),
+                    false,
+                );
+                break;
+            }
+        }
+
+        // 2. Reject `Transfer-Encoding` (e.g. `chunked`) immediately with `501 Not Implemented`.
         if head.headers.contains_key("transfer-encoding") {
             let _ = write_json_status(
                 &mut writer,
@@ -681,7 +912,7 @@ fn handle_connection(mut writer: TcpStream, state: &Arc<SharedHttpState>) {
             break;
         }
 
-        // 2. Enforce strict `Content-Length` framing without over-reading!
+        // 3. Enforce strict `Content-Length` framing without over-reading!
         let body: Vec<u8> = match head.headers.get("content-length") {
             None => {
                 if head.method.eq_ignore_ascii_case("POST") {
@@ -734,46 +965,24 @@ fn handle_connection(mut writer: TcpStream, state: &Arc<SharedHttpState>) {
                 }
                 let mut buf = vec![0u8; content_len];
                 if content_len > 0 && reader.read_exact(&mut buf).is_err() {
-                    let _ = write_json_status(
-                        &mut writer,
-                        400,
-                        "Bad Request",
-                        &[],
-                        &json!({
-                            "code": "ERR_PROTOCOL",
-                            "message": "unexpected EOF or timeout reading request body"
-                        }),
-                        false,
-                    );
+                    if !state.shutdown.load(Ordering::SeqCst) {
+                        let _ = write_json_status(
+                            &mut writer,
+                            400,
+                            "Bad Request",
+                            &[],
+                            &json!({
+                                "code": "ERR_PROTOCOL",
+                                "message": "unexpected EOF or timeout reading request body"
+                            }),
+                            false,
+                        );
+                    }
                     break;
                 }
                 buf
             }
         };
-
-        // 3. Constant-time Bearer authentication check when `auth_token` is configured.
-        if let Some(ref expected_token) = state.config.auth_token {
-            let auth_hdr = head.headers.get("authorization").map(String::as_str);
-            if !verify_bearer_auth(auth_hdr, expected_token) {
-                if write_json_status(
-                    &mut writer,
-                    401,
-                    "Unauthorized",
-                    &[("WWW-Authenticate", "Bearer")],
-                    &json!({
-                        "code": "ERR_UNAUTHORIZED",
-                        "message": "missing or invalid Bearer authentication token"
-                    }),
-                    keep_alive,
-                )
-                .is_err()
-                    || !keep_alive
-                {
-                    break;
-                }
-                continue;
-            }
-        }
 
         // 4. Route matching (`/mcp`).
         if head.path != "/mcp" {
@@ -803,9 +1012,21 @@ fn handle_connection(mut writer: TcpStream, state: &Arc<SharedHttpState>) {
                 break;
             }
         } else if head.method.eq_ignore_ascii_case("GET") {
-            let _ = handle_get_mcp(&mut writer, &mut reader, state, &head.headers, keep_alive);
-            // `GET /mcp` transitions the socket into a long-lived SSE stream until closed.
-            break;
+            match handle_get_mcp(
+                &mut writer,
+                &mut reader,
+                stream_id,
+                state,
+                &head.headers,
+                keep_alive,
+            ) {
+                Ok(true) | Err(_) => break,
+                Ok(false) => {
+                    if !keep_alive {
+                        break;
+                    }
+                }
+            }
         } else if head.method.eq_ignore_ascii_case("DELETE") {
             let ok = handle_delete_mcp(&mut writer, state, &head.headers, keep_alive);
             if ok.is_err() || !keep_alive {
@@ -832,25 +1053,69 @@ fn handle_connection(mut writer: TcpStream, state: &Arc<SharedHttpState>) {
     let _ = writer.shutdown(Shutdown::Both);
 }
 
+enum PostSessionResolution {
+    Active(TransportSessionId),
+    MissingForNonInit,
+    UnknownOrExpired,
+}
+
 fn resolve_or_create_post_session(
     state: &SharedHttpState,
     supplied_header: Option<&str>,
     is_init: bool,
-) -> Option<TransportSessionId> {
+) -> PostSessionResolution {
     match supplied_header.map(str::trim).filter(|s| !s.is_empty()) {
         Some(existing) => {
             let tid = TransportSessionId(existing.to_owned());
-            if state.has_http_session(&tid) {
-                Some(tid)
+            if state.touch_http_session(&tid) {
+                PostSessionResolution::Active(tid)
             } else {
-                None
+                PostSessionResolution::UnknownOrExpired
             }
         }
         None => {
-            let _ = is_init;
-            Some(state.create_http_session())
+            if is_init {
+                PostSessionResolution::Active(state.create_http_session())
+            } else {
+                PostSessionResolution::MissingForNonInit
+            }
         }
     }
+}
+
+fn payload_calls_session_fork(payload: &Value) -> bool {
+    match payload {
+        Value::Object(obj) => {
+            obj.get("method").and_then(Value::as_str) == Some("tools/call")
+                && obj
+                    .get("params")
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+                    == Some("session.fork")
+        }
+        Value::Array(items) => items.iter().any(payload_calls_session_fork),
+        _ => false,
+    }
+}
+
+fn is_single_session_fork_request(payload: &Value) -> bool {
+    matches!(payload, Value::Object(_)) && payload_calls_session_fork(payload)
+}
+
+fn is_pool_full_outcome(outcome: &DispatchOutcome) -> bool {
+    let DispatchOutcome::Response(resp) = outcome else {
+        return false;
+    };
+    resp.get("result")
+        .and_then(|r| r.get("isError"))
+        .and_then(Value::as_bool)
+        == Some(true)
+        && resp
+            .get("result")
+            .and_then(|r| r.get("structuredContent"))
+            .and_then(|sc| sc.get("code"))
+            .and_then(Value::as_str)
+            == Some("ERR_SESSION_POOL_FULL")
 }
 
 fn handle_post_mcp(
@@ -866,22 +1131,53 @@ fn handle_post_mcp(
     let parsed_json = serde_json::from_slice::<Value>(body);
     let is_init = parsed_json.as_ref().is_ok_and(is_initialize_payload);
 
-    let Some(transport_id) = resolve_or_create_post_session(state, supplied_tid, is_init) else {
-        return write_json_status(
-            writer,
-            404,
-            "Not Found",
-            &[],
-            &json!({
-                "code": "ERR_SESSION_NOT_FOUND",
-                "message": "unknown or expired Mcp-Session-Id"
-            }),
-            keep_alive,
-        );
+    let transport_id = match resolve_or_create_post_session(state, supplied_tid, is_init) {
+        PostSessionResolution::Active(tid) => tid,
+        PostSessionResolution::MissingForNonInit => {
+            return write_json_status(
+                writer,
+                400,
+                "Bad Request",
+                &[],
+                &json!({
+                    "code": "ERR_INVALID_PARAMS",
+                    "message": "POST /mcp requires an Mcp-Session-Id header for non-initialize requests"
+                }),
+                keep_alive,
+            );
+        }
+        PostSessionResolution::UnknownOrExpired => {
+            return write_json_status(
+                writer,
+                404,
+                "Not Found",
+                &[],
+                &json!({
+                    "code": "ERR_SESSION_NOT_FOUND",
+                    "message": "unknown or expired Mcp-Session-Id"
+                }),
+                keep_alive,
+            );
+        }
     };
 
     let outcome = match parsed_json {
-        Ok(payload) => dispatch_json_rpc_value(&state.pool, Some(&transport_id), payload),
+        Ok(payload) => {
+            let calls_fork = payload_calls_session_fork(&payload);
+            if calls_fork && state.pool.active_sessions() >= state.pool.max_sessions() {
+                let _ = state.sweep_expired_http_sessions();
+            }
+            let retry_payload = is_single_session_fork_request(&payload).then(|| payload.clone());
+            let first = dispatch_json_rpc_value(&state.pool, Some(&transport_id), payload);
+            if is_pool_full_outcome(&first)
+                && state.sweep_expired_http_sessions() > 0
+                && let Some(retry_val) = retry_payload
+            {
+                dispatch_json_rpc_value(&state.pool, Some(&transport_id), retry_val)
+            } else {
+                first
+            }
+        }
         Err(err) => {
             let mcp_err = McpError::ParseError {
                 reason: err.to_string(),
@@ -935,34 +1231,45 @@ fn handle_post_mcp(
 fn handle_get_mcp(
     writer: &mut TcpStream,
     reader: &mut BufReader<TcpStream>,
+    stream_id: u64,
     state: &Arc<SharedHttpState>,
     headers: &BTreeMap<String, String>,
     keep_alive: bool,
-) -> std::io::Result<()> {
-    let transport_id = match headers
+) -> std::io::Result<bool> {
+    let Some(existing) = headers
         .get("mcp-session-id")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-    {
-        Some(existing) => {
-            let tid = TransportSessionId(existing.to_owned());
-            if !state.has_http_session(&tid) {
-                return write_json_status(
-                    writer,
-                    404,
-                    "Not Found",
-                    &[],
-                    &json!({
-                        "code": "ERR_SESSION_NOT_FOUND",
-                        "message": "unknown or expired Mcp-Session-Id"
-                    }),
-                    keep_alive,
-                );
-            }
-            tid
-        }
-        None => state.create_http_session(),
+    else {
+        write_json_status(
+            writer,
+            400,
+            "Bad Request",
+            &[],
+            &json!({
+                "code": "ERR_INVALID_PARAMS",
+                "message": "GET /mcp requires an Mcp-Session-Id header"
+            }),
+            keep_alive,
+        )?;
+        return Ok(false);
     };
+
+    let transport_id = TransportSessionId(existing.to_owned());
+    if !state.touch_http_session(&transport_id) {
+        write_json_status(
+            writer,
+            404,
+            "Not Found",
+            &[],
+            &json!({
+                "code": "ERR_SESSION_NOT_FOUND",
+                "message": "unknown or expired Mcp-Session-Id"
+            }),
+            keep_alive,
+        )?;
+        return Ok(false);
+    }
 
     let header_block = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nMcp-Session-Id: {}\r\n\r\n: connected\n\n",
@@ -971,10 +1278,7 @@ fn handle_get_mcp(
     writer.write_all(header_block.as_bytes())?;
     writer.flush()?;
 
-    let sse_stream_id = writer
-        .try_clone()
-        .ok()
-        .map(|cloned| state.register_sse_stream(transport_id.clone(), cloned));
+    state.mark_stream_as_sse(stream_id, transport_id.clone());
 
     let _ = reader
         .get_ref()
@@ -1007,10 +1311,7 @@ fn handle_get_mcp(
         }
     }
 
-    if let Some(id) = sse_stream_id {
-        state.unregister_sse_stream(id);
-    }
-    Ok(())
+    Ok(true)
 }
 
 fn handle_delete_mcp(
@@ -1038,10 +1339,7 @@ fn handle_delete_mcp(
     };
 
     let tid = TransportSessionId(raw_tid.to_owned());
-    let reclaimed = state.pool.reclaim_transport(&tid);
-    let existed = state.remove_http_session(&tid);
-
-    if !existed && reclaimed == 0 {
+    if !state.remove_http_session(&tid) {
         return write_json_status(
             writer,
             404,
@@ -1055,6 +1353,7 @@ fn handle_delete_mcp(
         );
     }
 
+    let _ = state.pool.reclaim_transport(&tid);
     write_no_content_response(writer, &[("Mcp-Session-Id", tid.as_str())], keep_alive)
 }
 
@@ -1218,14 +1517,16 @@ mod tests {
                 max_body_bytes: 2048,
                 read_timeout_ms: 5_000,
                 write_timeout_ms: 5_000,
+                ..HttpServerConfig::default()
             },
         )
         .unwrap();
         let addr = server.local_addr();
 
-        // 1. Keep-alive pipelined burst on a SINGLE persistent TCP socket with mixed-case headers!
-        //    Sends `initialize` + `notifications/initialized` + `tools/list` (SSE Accept!) in ONE
-        //    `write_all` call to prove zero over-reading across strict `Content-Length` boundaries!
+        // 1. Initialize on a persistent keep-alive TCP socket with mixed-case headers, then send a
+        //    pipelined burst (`notifications/initialized` + `tools/list` with SSE Accept + `ping`)
+        //    in ONE `write_all` call to prove zero over-reading across strict `Content-Length`
+        //    boundaries!
         let mut sock = TcpStream::connect(addr).unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut reader = BufReader::new(sock.try_clone().unwrap());
@@ -1237,6 +1538,21 @@ mod tests {
             "params": { "protocolVersion": "2025-03-26" }
         }))
         .unwrap();
+        let init_req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\ncOnTeNt-LeNgTh: {}\r\naCcEpT: application/json\r\ncOnNeCtIoN: keep-alive\r\n\r\n{}",
+            b1.len(),
+            b1
+        );
+        sock.write_all(init_req.as_bytes()).unwrap();
+        sock.flush().unwrap();
+
+        let resp1 = read_raw_http_response(&mut reader);
+        assert_eq!(resp1.status, 200);
+        assert_eq!(resp1.headers["content-type"], "application/json");
+        let mcp_sid = resp1.headers["mcp-session-id"].clone();
+        assert!(mcp_sid.starts_with("mcp_http_"));
+        assert_eq!(resp1.body_json()["result"]["protocolVersion"], "2025-03-26");
+
         let b2 = serde_json::to_string(&json!({
             "jsonrpc": "2.0",
             "method": "notifications/initialized"
@@ -1248,32 +1564,31 @@ mod tests {
             "method": "tools/list"
         }))
         .unwrap();
+        let b4 = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "ping"
+        }))
+        .unwrap();
 
         let pipelined_burst = format!(
-            "POST /mcp HTTP/1.1\r\nHost: localhost\r\ncOnTeNt-LeNgTh: {}\r\naCcEpT: application/json\r\ncOnNeCtIoN: keep-alive\r\n\r\n{}\
-             POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}\
-             POST /mcp HTTP/1.1\r\nHost: localhost\r\nCONTENT-LENGTH: {}\r\nACCEPT: TEXT/EVENT-STREAM\r\nCONNECTION: keep-alive\r\n\r\n{}",
-            b1.len(),
-            b1,
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: {mcp_sid}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}\
+             POST /mcp HTTP/1.1\r\nHost: localhost\r\nMCP-SESSION-ID: {mcp_sid}\r\nCONTENT-LENGTH: {}\r\nACCEPT: TEXT/EVENT-STREAM\r\nCONNECTION: keep-alive\r\n\r\n{}\
+             POST /mcp HTTP/1.1\r\nHost: localhost\r\nmCp-SeSsIoN-iD: {mcp_sid}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             b2.len(),
             b2,
             b3.len(),
-            b3
+            b3,
+            b4.len(),
+            b4
         );
         sock.write_all(pipelined_burst.as_bytes()).unwrap();
         sock.flush().unwrap();
 
-        let resp1 = read_raw_http_response(&mut reader);
-        assert_eq!(resp1.status, 200);
-        assert_eq!(resp1.headers["content-type"], "application/json");
-        let mcp_sid = resp1.headers["mcp-session-id"].clone();
-        assert!(mcp_sid.starts_with("mcp_http_"));
-        assert_eq!(resp1.body_json()["result"]["protocolVersion"], "2025-03-26");
-
         let resp2 = read_raw_http_response(&mut reader);
         assert_eq!(resp2.status, 202);
         assert!(resp2.body.is_empty());
-        assert!(resp2.headers.contains_key("mcp-session-id"));
+        assert_eq!(resp2.headers["mcp-session-id"], mcp_sid);
 
         let resp3 = read_raw_http_response(&mut reader);
         assert_eq!(resp3.status, 200);
@@ -1290,20 +1605,6 @@ mod tests {
         let parsed_sse: Value = serde_json::from_str(data_json_str).unwrap();
         assert_eq!(parsed_sse["result"]["tools"].as_array().unwrap().len(), 12);
 
-        // Send one more request on the exact same keep-alive socket echoing `mCp-SeSsIoN-iD`!
-        let b4 = serde_json::to_string(&json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "ping"
-        }))
-        .unwrap();
-        let req4 = format!(
-            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nmCp-SeSsIoN-iD: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            mcp_sid,
-            b4.len(),
-            b4
-        );
-        sock.write_all(req4.as_bytes()).unwrap();
         let resp4 = read_raw_http_response(&mut reader);
         assert_eq!(resp4.status, 200);
         assert_eq!(resp4.headers["mcp-session-id"], mcp_sid);
@@ -1382,16 +1683,23 @@ mod tests {
         let pool = build_test_pool();
         let server = serve_http(pool, cfg).unwrap();
         let addr = server.local_addr();
-        let ping_body =
-            serde_json::to_string(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).unwrap();
+        let init_body = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        }))
+        .unwrap();
 
-        // 1. Missing Authorization header -> 401 Unauthorized
+        // 1. Missing Authorization header with a huge Content-Length and ZERO body sent MUST
+        //    return 401 Unauthorized immediately BEFORE attempting to read the request body!
         let mut s_missing = TcpStream::connect(addr).unwrap();
+        s_missing
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
         write!(
             s_missing,
-            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            ping_body.len(),
-            ping_body
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n"
         )
         .unwrap();
         let mut r_missing = BufReader::new(s_missing);
@@ -1407,27 +1715,30 @@ mod tests {
             write!(
                 s_wrong,
                 "POST /mcp HTTP/1.1\r\nHost: localhost\r\naUtHoRiZaTiOn: Bearer {wrong}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                ping_body.len(),
-                ping_body
+                init_body.len(),
+                init_body
             )
             .unwrap();
             let mut r_wrong = BufReader::new(s_wrong);
             assert_eq!(read_raw_http_response(&mut r_wrong).status, 401);
         }
 
-        // 3. Valid Bearer token -> 200 OK
+        // 3. Valid Bearer token on `initialize` -> 200 OK with `Mcp-Session-Id`.
         let mut s_valid = TcpStream::connect(addr).unwrap();
         write!(
             s_valid,
             "POST /mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {secret}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            ping_body.len(),
-            ping_body
+            init_body.len(),
+            init_body
         )
         .unwrap();
         let mut r_valid = BufReader::new(s_valid);
         let ok_resp = read_raw_http_response(&mut r_valid);
         assert_eq!(ok_resp.status, 200);
-        assert_eq!(ok_resp.body_json()["result"], json!({}));
+        assert_eq!(
+            ok_resp.body_json()["result"]["protocolVersion"],
+            "2025-03-26"
+        );
 
         server.join().unwrap();
     }
@@ -1557,14 +1868,15 @@ mod tests {
         assert_eq!(fork_b.body_json()["result"]["isError"], false);
         assert_eq!(pool.active_sessions(), 1);
 
-        // 3. Bounded `max_connections = 2`: open 2 concurrent `GET /mcp` SSE streams and verify
-        //    both receive `: connected\n\n`, while a 3rd concurrent connection immediately gets
-        //    `503 Service Unavailable`!
-        let open_sse = || -> BufReader<TcpStream> {
+        // 3. Bounded `max_connections = 2`: open 2 concurrent `GET /mcp` SSE streams with valid
+        //    `Mcp-Session-Id` and verify both receive `: connected\n\n`, while a 3rd concurrent
+        //    connection immediately gets `503 Service Unavailable`!
+        let open_sse = |sid: &str| -> BufReader<TcpStream> {
             let mut s = TcpStream::connect(addr).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            s.write_all(
-                b"GET /mcp HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n",
+            write!(
+                s,
+                "GET /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: {sid}\r\nAccept: text/event-stream\r\n\r\n"
             )
             .unwrap();
             let mut r = BufReader::new(s);
@@ -1587,8 +1899,8 @@ mod tests {
             r
         };
 
-        let sse_1 = open_sse();
-        let sse_2 = open_sse();
+        let sse_1 = open_sse(&sid_b);
+        let sse_2 = open_sse(&sid_b);
 
         // With 2 SSE connections held open (`max_connections == 2`), a 3rd connection MUST
         // immediately receive `503 Service Unavailable`!
@@ -1604,5 +1916,366 @@ mod tests {
         // Server shutdown also reclaims Client B's remaining unclosed SimSession!
         server.join().unwrap();
         assert_eq!(pool.active_sessions(), 0);
+    }
+
+    #[test]
+    fn http_delete_ignores_stdio_and_unknown_sessions_without_reclaiming_stdio() {
+        let pool = build_test_pool();
+        let stdio_tid = pool.allocate_transport_id("stdio");
+        let (stdio_sim_id, _, _) = pool
+            .fork_session(None, None, Some(stdio_tid.clone()))
+            .unwrap();
+        let stdio_cancel = pool
+            .with_session(&stdio_sim_id, Some(&stdio_tid), |s, _| {
+                Ok(Arc::clone(s.cancel_flag()))
+            })
+            .unwrap();
+
+        let server = serve_http(
+            Arc::clone(&pool),
+            HttpServerConfig {
+                bind: "127.0.0.1:0".to_owned(),
+                ..HttpServerConfig::default()
+            },
+        )
+        .unwrap();
+        let addr = server.local_addr();
+
+        // Attempting `DELETE /mcp` with the stdio transport ID OR an unknown ID MUST return 404
+        // and MUST NOT cancel or reclaim the stdio client's `SimSession`!
+        for target_tid in [stdio_tid.as_str(), "mcp_http_9999"] {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            write!(
+                s,
+                "DELETE /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: {target_tid}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut r = BufReader::new(s);
+            let resp = read_raw_http_response(&mut r);
+            assert_eq!(
+                resp.status, 404,
+                "DELETE /mcp for non-HTTP session '{target_tid}' must return 404"
+            );
+        }
+
+        // Stdio SimSession MUST still be active, uncancelled, and accessible by its stdio transport!
+        assert_eq!(pool.active_sessions(), 1);
+        assert!(!stdio_cancel.load(Ordering::SeqCst));
+        let inspected = crate::tools::call_tool(
+            &pool,
+            Some(&stdio_tid),
+            "scene.inspect",
+            json!({ "session_id": stdio_sim_id.as_str(), "entity": "hero" }),
+        )
+        .unwrap();
+        assert_eq!(inspected["entity"], "hero");
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn http_rejects_headerless_non_initialize_post_and_get_without_leaking_sessions() {
+        let pool = build_test_pool();
+        let server = serve_http(
+            Arc::clone(&pool),
+            HttpServerConfig {
+                bind: "127.0.0.1:0".to_owned(),
+                ..HttpServerConfig::default()
+            },
+        )
+        .unwrap();
+        let addr = server.local_addr();
+
+        // 1. Headerless non-`initialize` POST /mcp -> 400 Bad Request, zero leaked sessions!
+        for body in [
+            serde_json::to_string(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).unwrap(),
+            serde_json::to_string(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+                .unwrap(),
+            "{invalid json".to_owned(),
+        ] {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            write!(
+                s,
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut r = BufReader::new(s);
+            assert_eq!(read_raw_http_response(&mut r).status, 400);
+        }
+
+        // 2. Headerless GET /mcp -> 400 Bad Request, zero leaked sessions!
+        {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(
+                b"GET /mcp HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+            let mut r = BufReader::new(s);
+            assert_eq!(read_raw_http_response(&mut r).status, 400);
+        }
+
+        assert_eq!(
+            server.tracked_http_session_count(),
+            0,
+            "headerless non-initialize POST /mcp and GET /mcp must not leak http_sessions entries"
+        );
+
+        // 3. Unknown Mcp-Session-Id on POST /mcp and GET /mcp -> 404 Not Found.
+        let ping_body =
+            serde_json::to_string(&json!({"jsonrpc": "2.0", "id": 3, "method": "ping"})).unwrap();
+        {
+            let mut s = TcpStream::connect(addr).unwrap();
+            write!(
+                s,
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: mcp_http_missing\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ping_body}",
+                ping_body.len()
+            )
+            .unwrap();
+            let mut r = BufReader::new(s);
+            assert_eq!(read_raw_http_response(&mut r).status, 404);
+        }
+        {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.write_all(
+                b"GET /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: mcp_http_missing\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+            let mut r = BufReader::new(s);
+            assert_eq!(read_raw_http_response(&mut r).status, 404);
+        }
+
+        assert_eq!(server.tracked_http_session_count(), 0);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn http_idle_session_expiry_and_max_http_sessions_reclaim_abandoned_sim_sessions() {
+        let pool = build_test_pool();
+        let server = serve_http(
+            Arc::clone(&pool),
+            HttpServerConfig {
+                bind: "127.0.0.1:0".to_owned(),
+                session_idle_timeout_ms: 250,
+                max_http_sessions: 2,
+                ..HttpServerConfig::default()
+            },
+        )
+        .unwrap();
+        let addr = server.local_addr();
+
+        let post_rpc = |sid: Option<&str>, body_val: Value| -> RawHttpResponse {
+            let body = serde_json::to_string(&body_val).unwrap();
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let sid_hdr = sid
+                .map(|id| format!("Mcp-Session-Id: {id}\r\n"))
+                .unwrap_or_default();
+            write!(
+                s,
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\n{sid_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut r = BufReader::new(s);
+            read_raw_http_response(&mut r)
+        };
+
+        // 1. Client A initializes and exhausts all 16 SimSession slots, then abandons its session.
+        let init_a = post_rpc(
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            }),
+        );
+        assert_eq!(init_a.status, 200);
+        let sid_a = init_a.headers["mcp-session-id"].clone();
+
+        for idx in 0..16 {
+            let resp = post_rpc(
+                Some(&sid_a),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 10 + idx,
+                    "method": "tools/call",
+                    "params": { "name": "session.fork", "arguments": {} }
+                }),
+            );
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body_json()["result"]["isError"], false);
+        }
+        assert_eq!(pool.active_sessions(), 16);
+
+        // Wait past `session_idle_timeout_ms` (250 ms).
+        thread::sleep(Duration::from_millis(320));
+
+        // 2. New Client B initializes -> expired Client A is swept automatically and all 16
+        //    abandoned SimSessions are reclaimed so Client B can immediately fork!
+        let init_b = post_rpc(
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            }),
+        );
+        assert_eq!(init_b.status, 200);
+        let sid_b = init_b.headers["mcp-session-id"].clone();
+        assert_eq!(pool.active_sessions(), 0);
+
+        for idx in 0..16 {
+            let resp = post_rpc(
+                Some(&sid_b),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 100 + idx,
+                    "method": "tools/call",
+                    "params": { "name": "session.fork", "arguments": {} }
+                }),
+            );
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body_json()["result"]["isError"], false);
+        }
+        assert_eq!(pool.active_sessions(), 16);
+
+        // 3. Test sweep triggered by `session.fork` hitting a full pool while Client C stays active!
+        let init_c = post_rpc(
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            }),
+        );
+        assert_eq!(init_c.status, 200);
+        let sid_c = init_c.headers["mcp-session-id"].clone();
+
+        // Keep Client C active with periodic pings while Client B sits idle past 250 ms!
+        for step in 0..4 {
+            thread::sleep(Duration::from_millis(85));
+            let ping_c = post_rpc(
+                Some(&sid_c),
+                json!({ "jsonrpc": "2.0", "id": 200 + step, "method": "ping" }),
+            );
+            assert_eq!(ping_c.status, 200);
+        }
+
+        // Now Client C calls `session.fork` directly (without `initialize`) -> pool-full sweep
+        // reclaims expired Client B's 16 SimSessions and Client C's fork succeeds immediately!
+        let fork_c = post_rpc(
+            Some(&sid_c),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 210,
+                "method": "tools/call",
+                "params": { "name": "session.fork", "arguments": {} }
+            }),
+        );
+        assert_eq!(fork_c.status, 200);
+        assert_eq!(fork_c.body_json()["result"]["isError"], false);
+        assert_eq!(pool.active_sessions(), 1);
+
+        // 4. `max_http_sessions = 2` evicts the oldest idle entry + reclaims its SimSessions when
+        //    a 3rd concurrent HTTP session initializes!
+        let init_d = post_rpc(
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            }),
+        );
+        assert_eq!(init_d.status, 200);
+        assert_eq!(server.tracked_http_session_count(), 2);
+
+        let init_e = post_rpc(
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26" }
+            }),
+        );
+        assert_eq!(init_e.status, 200);
+        assert_eq!(server.tracked_http_session_count(), 2);
+        // Oldest session (`sid_c`) was evicted and its SimSession was reclaimed!
+        assert_eq!(pool.active_sessions(), 0);
+        assert_eq!(
+            post_rpc(
+                Some(&sid_c),
+                json!({ "jsonrpc": "2.0", "id": 999, "method": "ping" }),
+            )
+            .status,
+            404
+        );
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn http_shutdown_wakes_idle_keepalive_connection_with_zero_read_timeout() {
+        let pool = build_test_pool();
+        let server = serve_http(
+            Arc::clone(&pool),
+            HttpServerConfig {
+                bind: "127.0.0.1:0".to_owned(),
+                read_timeout_ms: 0,
+                write_timeout_ms: 0,
+                ..HttpServerConfig::default()
+            },
+        )
+        .unwrap();
+        let addr = server.local_addr();
+
+        // Open a keep-alive HTTP connection, complete one request, and leave the socket open and
+        // completely idle so the server worker thread is blocked in `reader.fill_buf()` with no
+        // read timeout!
+        let mut sock = TcpStream::connect(addr).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(sock.try_clone().unwrap());
+
+        let init_body = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        }))
+        .unwrap();
+        write!(
+            sock,
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{init_body}",
+            init_body.len()
+        )
+        .unwrap();
+        sock.flush().unwrap();
+
+        let resp = read_raw_http_response(&mut reader);
+        assert_eq!(resp.status, 200);
+
+        // Give the server worker a moment to enter blocking `reader.fill_buf()` on the next request.
+        thread::sleep(Duration::from_millis(25));
+
+        let start_ms = monotonic_now_ms();
+        drop(server);
+        let elapsed_ms = monotonic_now_ms().saturating_sub(start_ms);
+
+        assert!(
+            elapsed_ms < 1_000,
+            "HttpServerHandle drop/shutdown must wake idle keep-alive workers immediately (took {elapsed_ms} ms)"
+        );
+        assert_eq!(pool.active_sessions(), 0);
+
+        drop(reader);
+        drop(sock);
     }
 }

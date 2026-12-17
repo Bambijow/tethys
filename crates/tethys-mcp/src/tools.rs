@@ -318,16 +318,16 @@ pub fn call_tool(
     match name {
         "project.info" => handle_project_info(pool, args_obj),
         "session.fork" => handle_session_fork(pool, transport_id, args_obj),
-        "session.close" => handle_session_close(pool, args_obj),
-        "scene.query" => handle_scene_query(pool, args_obj),
-        "scene.inspect" => handle_scene_inspect(pool, args_obj),
-        "scene.patch" => handle_scene_patch(pool, args_obj),
-        "script.put" => handle_script_put(pool, args_obj),
-        "critic.check" => handle_critic_check(pool, args_obj),
-        "critic.play" => handle_critic_play(pool, args_obj),
-        "argus.diff_entity" => handle_argus_diff_entity(pool, args_obj),
-        "argus.trace_input" => handle_argus_trace_input(pool, args_obj),
-        "argus.diagnose_failure" => handle_argus_diagnose_failure(pool, args_obj),
+        "session.close" => handle_session_close(pool, transport_id, args_obj),
+        "scene.query" => handle_scene_query(pool, transport_id, args_obj),
+        "scene.inspect" => handle_scene_inspect(pool, transport_id, args_obj),
+        "scene.patch" => handle_scene_patch(pool, transport_id, args_obj),
+        "script.put" => handle_script_put(pool, transport_id, args_obj),
+        "critic.check" => handle_critic_check(pool, transport_id, args_obj),
+        "critic.play" => handle_critic_play(pool, transport_id, args_obj),
+        "argus.diff_entity" => handle_argus_diff_entity(pool, transport_id, args_obj),
+        "argus.trace_input" => handle_argus_trace_input(pool, transport_id, args_obj),
+        "argus.diagnose_failure" => handle_argus_diagnose_failure(pool, transport_id, args_obj),
         _ => Err(McpError::UnknownTool {
             tool: name.to_owned(),
         }),
@@ -420,10 +420,14 @@ struct SessionCloseArgs {
     session_id: String,
 }
 
-fn handle_session_close(pool: &Arc<SessionPool>, raw: Value) -> McpResult<Value> {
+fn handle_session_close(
+    pool: &Arc<SessionPool>,
+    transport_id: Option<&TransportSessionId>,
+    raw: Value,
+) -> McpResult<Value> {
     let args: SessionCloseArgs = parse_tool_args("session.close", raw)?;
     let sim_id = SimSessionId(args.session_id);
-    pool.close_session(&sim_id)?;
+    pool.close_session(&sim_id, transport_id)?;
     Ok(json!({
         "session_id": sim_id.as_str(),
         "closed": true,
@@ -697,7 +701,11 @@ fn extract_projected_field(
     }
 }
 
-fn handle_scene_query(pool: &Arc<SessionPool>, raw: Value) -> McpResult<Value> {
+fn handle_scene_query(
+    pool: &Arc<SessionPool>,
+    transport_id: Option<&TransportSessionId>,
+    raw: Value,
+) -> McpResult<Value> {
     let args: SceneQueryArgs = parse_tool_args("scene.query", raw)?;
     let filter = args.filter.unwrap_or_default();
     let validated_bbox = match filter.bbox {
@@ -723,7 +731,7 @@ fn handle_scene_query(pool: &Arc<SessionPool>, raw: Value) -> McpResult<Value> {
     };
 
     let sim_id = SimSessionId(args.session_id);
-    pool.with_session(&sim_id, |session, _cancel| {
+    pool.with_session(&sim_id, transport_id, |session, _cancel| {
         let (scene_dir, loaded_scene) = resolve_target_scene(session, args.scene.as_deref())?;
 
         let mut ordered_entities: Vec<ResolvedEntity> = Vec::new();
@@ -814,11 +822,15 @@ struct SceneInspectArgs {
     entity: String,
 }
 
-fn handle_scene_inspect(pool: &Arc<SessionPool>, raw: Value) -> McpResult<Value> {
+fn handle_scene_inspect(
+    pool: &Arc<SessionPool>,
+    transport_id: Option<&TransportSessionId>,
+    raw: Value,
+) -> McpResult<Value> {
     let args: SceneInspectArgs = parse_tool_args("scene.inspect", raw)?;
     let sim_id = SimSessionId(args.session_id);
 
-    pool.with_session(&sim_id, |session, _cancel| {
+    pool.with_session(&sim_id, transport_id, |session, _cancel| {
         let (_scene_dir, loaded_scene) = resolve_target_scene(session, args.scene.as_deref())?;
 
         for (layer_name, layer_doc) in loaded_scene.ordered_layers() {
@@ -868,11 +880,15 @@ struct ScenePatchArgs {
     scene: Option<String>,
 }
 
-fn handle_scene_patch(pool: &Arc<SessionPool>, raw: Value) -> McpResult<Value> {
+fn handle_scene_patch(
+    pool: &Arc<SessionPool>,
+    transport_id: Option<&TransportSessionId>,
+    raw: Value,
+) -> McpResult<Value> {
     let args: ScenePatchArgs = parse_tool_args("scene.patch", raw)?;
     let sim_id = SimSessionId(args.session_id);
 
-    pool.with_session(&sim_id, |session, _cancel| {
+    pool.with_session(&sim_id, transport_id, |session, _cancel| {
         let effective_scene = args
             .scene
             .or_else(|| (!session.scene.is_empty()).then(|| session.scene.clone()));
@@ -943,12 +959,16 @@ const fn script_phase_str(phase: ScriptPhase) -> &'static str {
     }
 }
 
-fn handle_script_put(pool: &Arc<SessionPool>, raw: Value) -> McpResult<Value> {
+fn handle_script_put(
+    pool: &Arc<SessionPool>,
+    transport_id: Option<&TransportSessionId>,
+    raw: Value,
+) -> McpResult<Value> {
     let args: ScriptPutArgs = parse_tool_args("script.put", raw)?;
     let requested_phase = parse_script_phase(args.phase.as_deref())?;
     let sim_id = SimSessionId(args.session_id);
 
-    pool.with_session(&sim_id, |session, _cancel| {
+    pool.with_session(&sim_id, transport_id, |session, _cancel| {
         let outcome = session.put_script(&args.path, &args.source, requested_phase, |op| {
             measure_wall_time_ms(op)
         })?;
@@ -980,7 +1000,11 @@ struct CriticCheckArgs {
     thin_wall_threshold_m: Option<f32>,
 }
 
-fn handle_critic_check(pool: &Arc<SessionPool>, raw: Value) -> McpResult<Value> {
+fn handle_critic_check(
+    pool: &Arc<SessionPool>,
+    transport_id: Option<&TransportSessionId>,
+    raw: Value,
+) -> McpResult<Value> {
     let args: CriticCheckArgs = parse_tool_args("critic.check", raw)?;
     let sim_id = SimSessionId(args.session_id);
 
@@ -994,7 +1018,7 @@ fn handle_critic_check(pool: &Arc<SessionPool>, raw: Value) -> McpResult<Value> 
             .unwrap_or(DEFAULT_THIN_WALL_THRESHOLD_M),
     };
 
-    pool.with_session(&sim_id, |session, _cancel| {
+    pool.with_session(&sim_id, transport_id, |session, _cancel| {
         let (report, elapsed_ms) =
             measure_wall_time_ms(|| critic_check(&session.workspace, &session.scripts, &options));
 
@@ -1052,11 +1076,15 @@ fn resolve_play_scene_hint(session: &SimSession, args: &CriticPlayArgs) -> Optio
     }
 }
 
-fn handle_critic_play(pool: &Arc<SessionPool>, raw: Value) -> McpResult<Value> {
+fn handle_critic_play(
+    pool: &Arc<SessionPool>,
+    transport_id: Option<&TransportSessionId>,
+    raw: Value,
+) -> McpResult<Value> {
     let args: CriticPlayArgs = parse_tool_args("critic.play", raw)?;
     let sim_id = SimSessionId(args.session_id.clone());
 
-    pool.with_session(&sim_id, |session, cancel_flag| {
+    pool.with_session(&sim_id, transport_id, |session, cancel_flag| {
         let scene_hint = resolve_play_scene_hint(session, &args);
         let shared_static = match scene_hint.as_deref() {
             Some(target) if session.workspace.lookup_scene(target).is_some() => {
@@ -1135,11 +1163,15 @@ struct ArgusDiffEntityArgs {
     max_tokens: Option<usize>,
 }
 
-fn handle_argus_diff_entity(pool: &Arc<SessionPool>, raw: Value) -> McpResult<Value> {
+fn handle_argus_diff_entity(
+    pool: &Arc<SessionPool>,
+    transport_id: Option<&TransportSessionId>,
+    raw: Value,
+) -> McpResult<Value> {
     let args: ArgusDiffEntityArgs = parse_tool_args("argus.diff_entity", raw)?;
     let sim_id = SimSessionId(args.session_id);
 
-    pool.with_session(&sim_id, |session, _cancel| {
+    pool.with_session(&sim_id, transport_id, |session, _cancel| {
         let run = session.get_run(&args.run_id)?;
         let report = diff_entity(run, &args.entity, args.tick_a, args.tick_b, args.max_tokens)?;
         serde_json::to_value(report).map_err(|err| McpError::Internal {
@@ -1161,11 +1193,15 @@ struct ArgusTraceInputArgs {
     action: String,
 }
 
-fn handle_argus_trace_input(pool: &Arc<SessionPool>, raw: Value) -> McpResult<Value> {
+fn handle_argus_trace_input(
+    pool: &Arc<SessionPool>,
+    transport_id: Option<&TransportSessionId>,
+    raw: Value,
+) -> McpResult<Value> {
     let args: ArgusTraceInputArgs = parse_tool_args("argus.trace_input", raw)?;
     let sim_id = SimSessionId(args.session_id);
 
-    pool.with_session(&sim_id, |session, _cancel| {
+    pool.with_session(&sim_id, transport_id, |session, _cancel| {
         let run = session.get_run(&args.run_id)?;
         let report = trace_input(run, args.tick, &args.action)?;
         serde_json::to_value(report).map_err(|err| McpError::Internal {
@@ -1188,11 +1224,15 @@ struct ArgusDiagnoseFailureArgs {
     max_tokens: Option<usize>,
 }
 
-fn handle_argus_diagnose_failure(pool: &Arc<SessionPool>, raw: Value) -> McpResult<Value> {
+fn handle_argus_diagnose_failure(
+    pool: &Arc<SessionPool>,
+    transport_id: Option<&TransportSessionId>,
+    raw: Value,
+) -> McpResult<Value> {
     let args: ArgusDiagnoseFailureArgs = parse_tool_args("argus.diagnose_failure", raw)?;
     let sim_id = SimSessionId(args.session_id);
 
-    pool.with_session(&sim_id, |session, _cancel| {
+    pool.with_session(&sim_id, transport_id, |session, _cancel| {
         let run = session.get_run(&args.run_id)?;
         let diagnosis = diagnose_failure(run, &args.assertion_id, args.max_tokens)?;
         serde_json::to_value(diagnosis).map_err(|err| McpError::Internal {

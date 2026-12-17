@@ -33,8 +33,9 @@ pub use tools::{
 };
 pub use transport_http::{
     DEFAULT_HTTP_BIND, DEFAULT_HTTP_MAX_BODY_BYTES, DEFAULT_HTTP_MAX_CONNECTIONS,
-    DEFAULT_HTTP_READ_TIMEOUT_MS, DEFAULT_HTTP_WRITE_TIMEOUT_MS, HttpServerConfig,
-    HttpServerHandle, constant_time_bytes_eq, prefers_sse_response, serve_http, verify_bearer_auth,
+    DEFAULT_HTTP_MAX_SESSIONS, DEFAULT_HTTP_READ_TIMEOUT_MS, DEFAULT_HTTP_SESSION_IDLE_TIMEOUT_MS,
+    DEFAULT_HTTP_WRITE_TIMEOUT_MS, HttpServerConfig, HttpServerHandle, constant_time_bytes_eq,
+    prefers_sse_response, serve_http, verify_bearer_auth,
 };
 pub use transport_stdio::{DEFAULT_MAX_STDIO_LINE_BYTES, serve_stdio, serve_stdio_with_max_line};
 
@@ -50,4 +51,14 @@ pub(crate) fn measure_wall_time_ms<T, F: FnOnce() -> T>(f: F) -> (T, f64) {
     let out = f();
     let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
     (out, elapsed_ms)
+}
+
+/// Scoped Tooling-Plane monotonic millisecond timestamp relative to a process-local epoch,
+/// isolated behind a single private helper so transport idle-timeout tracking remains free of
+/// `clippy.toml` disallowed types.
+#[allow(clippy::disallowed_types)]
+pub(crate) fn monotonic_now_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let epoch = EPOCH.get_or_init(std::time::Instant::now);
+    u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
