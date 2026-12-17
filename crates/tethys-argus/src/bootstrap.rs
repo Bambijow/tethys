@@ -1,29 +1,34 @@
 //! Deterministic scene-to-[`SimWorld`] bootstrap, shared `Arc<StaticColliders>` builder/cache,
 //! and static + dynamic [`SceneGeometrySummary`] extraction for Open-Argus.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use rapier3d::geometry::SharedShape as SharedShape3D;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tethys_assets::AssetCatalog;
 use tethys_core::math::{
     Quat, Vec2, Vec3, canonicalize_zero_f32, ensure_finite_f32, ensure_finite_vec3,
     ensure_unit_quat,
 };
 use tethys_ecs::{EntityId, SimComponent, World};
 use tethys_scene::{
-    ComponentTypeRegistry, EntitySpec, HydratedScene, LAYER_SCHEMA_VERSION, LoadedScene,
-    MAX_HIERARCHY_DEPTH, ProjectWorkspace, ResolvedPrefab, is_valid_semantic_id,
+    ComponentTypeRegistry, EntityAssetBindings, EntitySpec, HydratedScene, LAYER_SCHEMA_VERSION,
+    LoadedScene, MAX_HIERARCHY_DEPTH, ProjectWorkspace, ResolvedPrefab, is_valid_semantic_id,
+    resolve_entity,
 };
 use tethys_script::{
     ComponentCatalog, PodFieldType, ScriptPhase, ScriptRuntime, ScriptVmConfig,
     register_script_events,
 };
 use tethys_sim::{
-    Collider, ColliderFlags, ColliderShapeKind, GlobalTransform3D, Parent, PhysicsPlane,
-    Rotation2D, SimClock, SimError, SimResult, SimWorld, SimWorldBuilder, StaticColliderSet2D,
-    StaticColliderSet3D, StaticColliderSpec2D, StaticColliderSpec3D, StaticColliders, Transform3D,
-    WorldProfile, WorldProfileConfig, decompose_quat_2d, register_sim_defaults,
+    Collider, ColliderFlags, ColliderShapeKind, GlobalTransform3D, Parent, PhysicsPlane, RigidBody,
+    RigidBodyType, Rotation2D, SimClock, SimError, SimResult, SimWorld, SimWorldBuilder,
+    StaticColliderSet2D, StaticColliderSet3D, StaticColliderSpec2D, StaticColliderSpec3D,
+    StaticColliders, Transform3D, WorldProfile, WorldProfileConfig, decompose_quat_2d,
+    register_sim_defaults,
 };
 
 use crate::error::{ArgusError, ArgusResult};
@@ -111,11 +116,14 @@ pub struct SceneGeometrySummary {
     pub dynamic_colliders: Vec<SceneColliderSummary>,
 }
 
-type StaticCacheMap = BTreeMap<(String, String), (Arc<StaticColliders>, SceneGeometrySummary)>;
+type StaticCacheKey = (String, u64, String);
+type StaticCacheMap = BTreeMap<StaticCacheKey, (Arc<StaticColliders>, SceneGeometrySummary)>;
 
 /// Thread-safe cache of `Arc<StaticColliders>` and [`SceneGeometrySummary`] keyed by
-/// `(workspace_revision_hex, canonical_scene_dir)` so parallel `rayon` simulation sweeps share
-/// static terrain geometry without rebuilding Rapier `SharedShape`s.
+/// `(workspace_revision_hex, catalog_rev, canonical_scene_dir)` so parallel `rayon` simulation
+/// sweeps share static terrain geometry while asset re-ingestion (`catalog_rev` bump) cleanly
+/// invalidates stale static sets and unrelated `scene.patch` edits reuse memoized [`AssetCatalog`]
+/// `SharedShape`s.
 #[derive(Clone, Debug, Default)]
 pub struct StaticCollidersCache {
     entries: Arc<Mutex<StaticCacheMap>>,
@@ -133,7 +141,20 @@ impl StaticCollidersCache {
         workspace: &ProjectWorkspace,
         scene_path: &str,
     ) -> ArgusResult<Arc<StaticColliders>> {
-        Ok(self.get_or_build_with_geometry(workspace, scene_path)?.0)
+        self.get_or_build_with_assets(workspace, scene_path, None)
+    }
+
+    /// Looks up or builds the shared `Arc<StaticColliders>` for `(workspace, scene_path)` with an
+    /// optional [`AssetCatalog`] for memoized scale-aware `.tcol` hydration.
+    pub fn get_or_build_with_assets(
+        &self,
+        workspace: &ProjectWorkspace,
+        scene_path: &str,
+        assets: Option<&AssetCatalog>,
+    ) -> ArgusResult<Arc<StaticColliders>> {
+        Ok(self
+            .get_or_build_with_geometry_and_assets(workspace, scene_path, assets)?
+            .0)
     }
 
     /// Looks up or builds both the shared `Arc<StaticColliders>` and [`SceneGeometrySummary`]
@@ -143,13 +164,30 @@ impl StaticCollidersCache {
         workspace: &ProjectWorkspace,
         scene_path: &str,
     ) -> ArgusResult<(Arc<StaticColliders>, SceneGeometrySummary)> {
+        self.get_or_build_with_geometry_and_assets(workspace, scene_path, None)
+    }
+
+    /// Looks up or builds both the shared `Arc<StaticColliders>` and [`SceneGeometrySummary`]
+    /// for `(workspace, scene_path)` keyed by `(workspace_revision_hex, catalog_rev,
+    /// canonical_scene_dir)`.
+    pub fn get_or_build_with_geometry_and_assets(
+        &self,
+        workspace: &ProjectWorkspace,
+        scene_path: &str,
+        assets: Option<&AssetCatalog>,
+    ) -> ArgusResult<(Arc<StaticColliders>, SceneGeometrySummary)> {
         let (scene_dir, _) =
             workspace
                 .lookup_scene(scene_path)
                 .ok_or_else(|| ArgusError::SceneNotFound {
                     scene: scene_path.to_owned(),
                 })?;
-        let key = (workspace.revision_hash()?, scene_dir.to_owned());
+        let catalog_rev = assets.map_or(0, AssetCatalog::catalog_rev);
+        let key = (
+            workspace.revision_hash()?,
+            catalog_rev,
+            scene_dir.to_owned(),
+        );
         {
             let guard = self
                 .entries
@@ -159,7 +197,7 @@ impl StaticCollidersCache {
                 return Ok(found.clone());
             }
         }
-        let built = build_static_colliders_and_geometry(workspace, scene_dir)?;
+        let built = build_static_colliders_and_geometry_with_assets(workspace, scene_dir, assets)?;
         let mut guard = self
             .entries
             .lock()
@@ -184,7 +222,18 @@ pub fn build_static_colliders(
     workspace: &ProjectWorkspace,
     scene_path: &str,
 ) -> ArgusResult<Arc<StaticColliders>> {
-    Ok(build_static_colliders_and_geometry(workspace, scene_path)?.0)
+    build_static_colliders_with_assets(workspace, scene_path, None)
+}
+
+/// Resolves all entities in `scene_path` and builds an immutable, `Arc`-shareable
+/// [`StaticColliders`], hydrating any bound cooked `.tcol` colliders from `assets` in `Full3D`
+/// mode with `(content_hash, quantized_world_scale)` memoization.
+pub fn build_static_colliders_with_assets(
+    workspace: &ProjectWorkspace,
+    scene_path: &str,
+    assets: Option<&AssetCatalog>,
+) -> ArgusResult<Arc<StaticColliders>> {
+    Ok(build_static_colliders_and_geometry_with_assets(workspace, scene_path, assets)?.0)
 }
 
 /// Extracts a deterministic [`SceneGeometrySummary`] (all static and dynamic colliders with
@@ -193,12 +242,22 @@ pub fn extract_scene_geometry(
     workspace: &ProjectWorkspace,
     scene_path: &str,
 ) -> ArgusResult<SceneGeometrySummary> {
+    extract_scene_geometry_with_assets(workspace, scene_path, None)
+}
+
+/// Extracts a deterministic [`SceneGeometrySummary`] for `scene_path`, including any bound cooked
+/// `.tcol` colliders hydrated from `assets` in `Full3D` mode.
+pub fn extract_scene_geometry_with_assets(
+    workspace: &ProjectWorkspace,
+    scene_path: &str,
+    assets: Option<&AssetCatalog>,
+) -> ArgusResult<SceneGeometrySummary> {
     if let Some((_, summary)) =
-        try_build_static_colliders_and_geometry_fast(workspace, scene_path, false)?
+        try_build_static_colliders_and_geometry_fast(workspace, scene_path, false, assets)?
     {
         return Ok(summary);
     }
-    Ok(build_static_colliders_and_geometry_slow(workspace, scene_path)?.1)
+    Ok(build_static_colliders_and_geometry_slow(workspace, scene_path, assets)?.1)
 }
 
 /// Builds both the shared `Arc<StaticColliders>` and the deterministic [`SceneGeometrySummary`]
@@ -207,12 +266,23 @@ pub fn build_static_colliders_and_geometry(
     workspace: &ProjectWorkspace,
     scene_path: &str,
 ) -> ArgusResult<(Arc<StaticColliders>, SceneGeometrySummary)> {
+    build_static_colliders_and_geometry_with_assets(workspace, scene_path, None)
+}
+
+/// Builds both the shared `Arc<StaticColliders>` and the deterministic [`SceneGeometrySummary`]
+/// from a single Frame-0 pass over `scene_path`, hydrating bound cooked `.tcol` colliders from
+/// `assets` in `Full3D` mode.
+pub fn build_static_colliders_and_geometry_with_assets(
+    workspace: &ProjectWorkspace,
+    scene_path: &str,
+    assets: Option<&AssetCatalog>,
+) -> ArgusResult<(Arc<StaticColliders>, SceneGeometrySummary)> {
     if let Some((Some(statics), summary)) =
-        try_build_static_colliders_and_geometry_fast(workspace, scene_path, true)?
+        try_build_static_colliders_and_geometry_fast(workspace, scene_path, true, assets)?
     {
         return Ok((statics, summary));
     }
-    build_static_colliders_and_geometry_slow(workspace, scene_path)
+    build_static_colliders_and_geometry_slow(workspace, scene_path, assets)
 }
 
 const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
@@ -261,16 +331,49 @@ pub(crate) struct ExtractedEntityGeometry {
     pub(crate) local_transform: Option<Transform3D>,
     pub(crate) explicit_global: Option<GlobalTransform3D>,
     pub(crate) collider: Option<Collider>,
+    pub(crate) rigid_body_type: Option<u8>,
 }
 
 /// Single validated entity slot ready for topological Frame-0 pose propagation and geometry checks.
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ValidatedEntitySlot<'a> {
     pub(crate) id: &'a str,
     pub(crate) layer_idx: usize,
     pub(crate) parent_slot: Option<usize>,
     pub(crate) depth: usize,
     pub(crate) geom: ExtractedEntityGeometry,
+    pub(crate) assets: Option<Cow<'a, EntityAssetBindings>>,
+}
+
+/// Resolves the effective cooked collider asset path bound by `assets` according to Rev 1
+/// precedence:
+/// 1. `assets.collider_mesh` when `Some(path)`.
+/// 2. Else `assets.mesh` when `assets.uses_mesh_collider()` is `true`.
+/// 3. Else `None`.
+#[inline]
+pub(crate) fn effective_collider_asset(assets: &EntityAssetBindings) -> Option<&str> {
+    if let Some(ref path) = assets.collider_mesh {
+        Some(path.as_str())
+    } else if assets.uses_mesh_collider() {
+        assets.mesh.as_deref()
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if a bound cooked collider on an entity with `rigid_body_type` and `assets`
+/// participates in the static scene collider set (`StaticColliderSet3D`) rather than belonging to
+/// a dynamic/kinematic body.
+#[inline]
+pub(crate) fn is_effective_asset_collider_static(
+    rigid_body_type: Option<u8>,
+    assets: &EntityAssetBindings,
+) -> bool {
+    let has_non_fixed_rb = rigid_body_type.is_some_and(|bt| bt != RigidBodyType::Fixed as u8);
+    let explicit_static = assets
+        .collider_flags
+        .is_some_and(|f| (f & ColliderFlags::STATIC) != 0);
+    !has_non_fixed_rb || explicit_static
 }
 
 #[inline]
@@ -522,7 +625,13 @@ pub(crate) fn validate_and_extract_entity_fast<'a>(
     entity: &'a EntitySpec,
     registry: &ComponentTypeRegistry,
     prefab_index: &FastPrefabIndex<'a>,
-) -> Result<ExtractedEntityGeometry, ()> {
+) -> Result<
+    (
+        ExtractedEntityGeometry,
+        Option<Cow<'a, EntityAssetBindings>>,
+    ),
+    (),
+> {
     if !is_entity_invariants_fast_valid(entity) {
         return Err(());
     }
@@ -547,6 +656,22 @@ pub(crate) fn validate_and_extract_entity_fast<'a>(
         Some(resolved)
     } else {
         None
+    };
+
+    let resolved_assets = if entity.assets.is_empty() {
+        parent_prefab
+            .filter(|p| !p.assets.is_empty())
+            .map(|p| Cow::Borrowed(&p.assets))
+    } else {
+        let clean = entity
+            .assets
+            .validate_and_canonicalize("")
+            .map_err(|_| ())?;
+        let merged = match parent_prefab {
+            Some(p) if !p.assets.is_empty() => EntityAssetBindings::inherit_from(&p.assets, &clean),
+            _ => EntityAssetBindings::inherit_from(&EntityAssetBindings::default(), &clean),
+        };
+        (!merged.is_empty()).then_some(Cow::Owned(merged))
     };
 
     let active_map = if entity.prefab.is_some() {
@@ -645,11 +770,26 @@ pub(crate) fn validate_and_extract_entity_fast<'a>(
             None
         };
 
-    Ok(ExtractedEntityGeometry {
-        local_transform,
-        explicit_global,
-        collider,
-    })
+    let rigid_body_type =
+        if let Some(src) = resolve_component_sources(RigidBody::NAME, entity, parent_prefab) {
+            if let Some(v) = lookup_source_field(src, "body_type") {
+                Some(decode_u8_json(v).ok_or(())?)
+            } else {
+                Some(RigidBodyType::Dynamic as u8)
+            }
+        } else {
+            None
+        };
+
+    Ok((
+        ExtractedEntityGeometry {
+            local_transform,
+            explicit_global,
+            collider,
+            rigid_body_type,
+        },
+        resolved_assets,
+    ))
 }
 
 fn validate_static_material_and_flags(collider: &Collider) -> SimResult<()> {
@@ -809,13 +949,23 @@ pub(crate) fn resolve_slot_world_pose_3d(
     slots: &[ValidatedEntitySlot<'_>],
     globals: &[Option<GlobalTransform3D>],
 ) -> ([f32; 3], Quat) {
+    let (pos, rot, _) = resolve_slot_world_pose_and_scale_3d(slot_idx, slots, globals);
+    (pos, rot)
+}
+
+#[inline]
+pub(crate) fn resolve_slot_world_pose_and_scale_3d(
+    slot_idx: usize,
+    slots: &[ValidatedEntitySlot<'_>],
+    globals: &[Option<GlobalTransform3D>],
+) -> ([f32; 3], Quat, Vec3) {
     let slot = &slots[slot_idx];
     let has_parent_transform = slot
         .parent_slot
         .is_some_and(|p_idx| slots[p_idx].geom.local_transform.is_some());
 
     if has_parent_transform && let Some(Some(gt)) = globals.get(slot_idx) {
-        return extract_pose_from_global_matrix(&gt.cols);
+        return extract_pose_and_scale_from_global_matrix(&gt.cols);
     }
 
     if let Some(tf) = slot.geom.local_transform {
@@ -824,14 +974,148 @@ pub(crate) fn resolve_slot_world_pose_3d(
             canonicalize_zero_f32(tf.pos[1]),
             canonicalize_zero_f32(tf.pos[2]),
         ];
-        return (pos, quat_normalize_algebraic(tf.rotation()));
+        let scale = Vec3::new(
+            canonicalize_zero_f32(tf.scale[0]),
+            canonicalize_zero_f32(tf.scale[1]),
+            canonicalize_zero_f32(tf.scale[2]),
+        );
+        return (pos, quat_normalize_algebraic(tf.rotation()), scale);
     }
 
     if let Some(gt) = slot.geom.explicit_global {
-        return extract_pose_from_global_matrix(&gt.cols);
+        return extract_pose_and_scale_from_global_matrix(&gt.cols);
     }
 
-    ([0.0, 0.0, 0.0], Quat::IDENTITY)
+    ([0.0, 0.0, 0.0], Quat::IDENTITY, Vec3::ONE)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_cooked_asset_collider_3d(
+    entity_name: &str,
+    entity_id: EntityId,
+    entity_pos3: [f32; 3],
+    entity_rot3: Quat,
+    entity_scale3: Vec3,
+    rigid_body_type: Option<u8>,
+    fallback_collider: Option<&Collider>,
+    bindings: &EntityAssetBindings,
+    target_asset: &str,
+    catalog: &AssetCatalog,
+    build_static_spec: bool,
+) -> ArgusResult<(
+    SceneColliderSummary,
+    SharedShape3D,
+    Option<StaticColliderSpec3D>,
+)> {
+    let pos_vec = ensure_finite_vec3(Vec3::from_array(entity_pos3), "StaticColliderSpec3D::pos")
+        .map_err(SimError::from)?;
+    let _ = ensure_unit_quat(entity_rot3).map_err(SimError::from)?;
+    let shared_shape = catalog
+        .get_or_hydrate_collider(target_asset, entity_scale3)
+        .map_err(|err| ArgusError::InvalidConfig {
+            reason: err.to_string(),
+        })?;
+
+    let is_static = is_effective_asset_collider_static(rigid_body_type, bindings);
+    let raw_flags = if is_static {
+        bindings.collider_flags.unwrap_or(ColliderFlags::STATIC) | ColliderFlags::STATIC
+    } else {
+        bindings.collider_flags.unwrap_or(0)
+    };
+    if is_static && (raw_flags & !ALLOWED_STATIC_FLAGS_MASK) != 0 {
+        return Err(ArgusError::Sim(SimError::InvalidPhysicsConfig {
+            reason: "unknown flag bits in static collider specification",
+        }));
+    }
+
+    let groups = bindings
+        .collision_groups
+        .or_else(|| fallback_collider.map(|c| c.collision_groups))
+        .unwrap_or(u32::MAX);
+    let mask = bindings
+        .collision_mask
+        .or_else(|| fallback_collider.map(|c| c.collision_mask))
+        .unwrap_or(u32::MAX);
+
+    let canonical_pos = [
+        canonicalize_zero_f32(pos_vec.x),
+        canonicalize_zero_f32(pos_vec.y),
+        canonicalize_zero_f32(pos_vec.z),
+    ];
+    let canonical_rot = [
+        canonicalize_zero_f32(entity_rot3.x),
+        canonicalize_zero_f32(entity_rot3.y),
+        canonicalize_zero_f32(entity_rot3.z),
+        canonicalize_zero_f32(entity_rot3.w),
+    ];
+
+    let unit_quat = rapier3d::na::UnitQuaternion::new_unchecked(rapier3d::na::Quaternion::new(
+        canonical_rot[3],
+        canonical_rot[0],
+        canonical_rot[1],
+        canonical_rot[2],
+    ));
+    let iso = rapier3d::math::Isometry::from_parts(
+        rapier3d::na::Translation3::new(canonical_pos[0], canonical_pos[1], canonical_pos[2]),
+        unit_quat,
+    );
+    let aabb = shared_shape.compute_aabb(&iso);
+    let aabb_center = [
+        canonicalize_zero_f32((aabb.mins.x + aabb.maxs.x) * 0.5),
+        canonicalize_zero_f32((aabb.mins.y + aabb.maxs.y) * 0.5),
+        canonicalize_zero_f32((aabb.mins.z + aabb.maxs.z) * 0.5),
+    ];
+    let aabb_half_extents = [
+        canonicalize_zero_f32(((aabb.maxs.x - aabb.mins.x) * 0.5).max(1.0e-4)),
+        canonicalize_zero_f32(((aabb.maxs.y - aabb.mins.y) * 0.5).max(1.0e-4)),
+        canonicalize_zero_f32(((aabb.maxs.z - aabb.mins.z) * 0.5).max(1.0e-4)),
+    ];
+
+    let summary = SceneColliderSummary {
+        entity_name: entity_name.to_owned(),
+        entity_index: entity_id.index,
+        entity_generation: entity_id.generation,
+        shape: ColliderShapeSummary::Cuboid,
+        half_extents: aabb_half_extents,
+        local_offset: [
+            canonicalize_zero_f32(aabb_center[0] - canonical_pos[0]),
+            canonicalize_zero_f32(aabb_center[1] - canonical_pos[1]),
+            canonicalize_zero_f32(aabb_center[2] - canonical_pos[2]),
+        ],
+        world_position: aabb_center,
+        world_rotation: canonical_rot,
+        flags: raw_flags,
+        is_static,
+        is_sensor: (raw_flags & ColliderFlags::SENSOR) != 0,
+        is_one_way: (raw_flags & ColliderFlags::ONE_WAY) != 0,
+        collision_groups: groups,
+        collision_mask: mask,
+    };
+
+    let spec_opt = if is_static && build_static_spec {
+        let mut spec = StaticColliderSpec3D::custom_shape(
+            Vec3::from_array(canonical_pos),
+            shared_shape.clone(),
+        )
+        .with_entity(Some(entity_id))
+        .with_rotation(entity_rot3)
+        .with_groups(groups, mask)
+        .with_flags(raw_flags);
+        if let Some(col) = fallback_collider {
+            validate_static_material_and_flags(col)?;
+            spec = spec
+                .with_friction(col.friction)
+                .with_restitution(col.restitution);
+        }
+        Some(spec)
+    } else {
+        if is_static && let Some(col) = fallback_collider {
+            validate_static_material_and_flags(col)?;
+        }
+        None
+    };
+
+    Ok((summary, shared_shape, spec_opt))
 }
 
 /// Propagates world transforms across pre-validated `slots` in deterministic `(depth, layer_idx, id)`
@@ -843,6 +1127,7 @@ pub(crate) fn build_geometry_and_optional_statics(
     slots: &[ValidatedEntitySlot<'_>],
     has_any_parent: bool,
     build_static_arc: bool,
+    assets: Option<&AssetCatalog>,
 ) -> ArgusResult<(Option<Arc<StaticColliders>>, SceneGeometrySummary)> {
     let mut spawn_order_slots: Vec<usize> = (0..slots.len()).collect();
     spawn_order_slots.sort_by(|&a, &b| {
@@ -979,12 +1264,42 @@ pub(crate) fn build_geometry_and_optional_statics(
 
             for (rank, &slot_idx) in spawn_order_slots.iter().enumerate() {
                 let slot = &slots[slot_idx];
-                let Some(collider) = slot.geom.collider else {
-                    continue;
-                };
                 let entity_id = EntityId {
                     index: u32::try_from(rank).unwrap_or(u32::MAX),
                     generation: 1,
+                };
+
+                if let (Some(catalog), Some(bindings)) = (assets, slot.assets.as_deref())
+                    && let Some(target_asset) = effective_collider_asset(bindings)
+                {
+                    let (entity_pos3, entity_rot3, entity_scale3) =
+                        resolve_slot_world_pose_and_scale_3d(slot_idx, slots, &globals);
+                    let (summary, _shape, spec_opt) = build_cooked_asset_collider_3d(
+                        slot.id,
+                        entity_id,
+                        entity_pos3,
+                        entity_rot3,
+                        entity_scale3,
+                        slot.geom.rigid_body_type,
+                        slot.geom.collider.as_ref(),
+                        bindings,
+                        target_asset,
+                        catalog,
+                        builder_3d.is_some(),
+                    )?;
+                    if summary.is_static {
+                        if let (Some(b3d), Some(spec_3d)) = (builder_3d.as_mut(), spec_opt) {
+                            b3d.add_collider(spec_3d);
+                        }
+                        static_summaries.push(summary);
+                    } else {
+                        dynamic_summaries.push(summary);
+                    }
+                    continue;
+                }
+
+                let Some(collider) = slot.geom.collider else {
+                    continue;
                 };
                 let shape_kind = collider.kind()?;
                 let (entity_pos3, entity_rot3) =
@@ -1103,7 +1418,7 @@ fn collect_validated_scene_slots<'a>(
 
     for (layer_idx, doc) in ordered_docs.iter().enumerate() {
         for entity_spec in &doc.entities {
-            let geom =
+            let (geom, resolved_assets) =
                 validate_and_extract_entity_fast(entity_spec, registry, prefab_index).ok()?;
             let slot_idx = slots.len();
             if id_to_slot
@@ -1122,6 +1437,7 @@ fn collect_validated_scene_slots<'a>(
                 parent_slot: None,
                 depth: 0,
                 geom,
+                assets: resolved_assets,
             });
         }
     }
@@ -1178,6 +1494,7 @@ fn try_build_static_colliders_and_geometry_fast(
     workspace: &ProjectWorkspace,
     scene_path: &str,
     build_static_arc: bool,
+    assets: Option<&AssetCatalog>,
 ) -> ArgusResult<Option<(Option<Arc<StaticColliders>>, SceneGeometrySummary)>> {
     let (scene_dir, loaded_scene) =
         workspace
@@ -1209,6 +1526,7 @@ fn try_build_static_colliders_and_geometry_fast(
         &slots,
         has_any_parent,
         build_static_arc,
+        assets,
     )?;
     Ok(Some(built))
 }
@@ -1216,6 +1534,7 @@ fn try_build_static_colliders_and_geometry_fast(
 fn build_static_colliders_and_geometry_slow(
     workspace: &ProjectWorkspace,
     scene_path: &str,
+    assets: Option<&AssetCatalog>,
 ) -> ArgusResult<(Arc<StaticColliders>, SceneGeometrySummary)> {
     let (scene_dir_ref, loaded_scene) =
         workspace
@@ -1319,10 +1638,62 @@ fn build_static_colliders_and_geometry_slow(
             ))
         }
         WorldProfile::Full3D => {
+            let mut resolved_assets_by_id: BTreeMap<String, EntityAssetBindings> = BTreeMap::new();
+            if assets.is_some() {
+                for (layer_name, layer_doc) in loaded_scene.ordered_layers() {
+                    for entity_spec in &layer_doc.entities {
+                        let resolved = resolve_entity(
+                            entity_spec,
+                            layer_name,
+                            &workspace.resolved_prefabs,
+                            &workspace.registry,
+                        )?;
+                        if !resolved.assets.is_empty() {
+                            resolved_assets_by_id.insert(resolved.id, resolved.assets);
+                        }
+                    }
+                }
+            }
+
             let mut builder_3d = StaticColliderSet3D::builder();
 
             for semantic_id in &hydrated.spawn_order {
                 let entity_id = hydrated.entity_ids[semantic_id];
+
+                if let (Some(asset_cat), Some(bindings)) =
+                    (assets, resolved_assets_by_id.get(semantic_id))
+                    && let Some(target_asset) = effective_collider_asset(bindings)
+                {
+                    let (entity_pos3, entity_rot3, entity_scale3) =
+                        resolve_world_pose_and_scale_3d(&probe_world, entity_id)?;
+                    let rb_type = probe_world
+                        .get::<RigidBody>(entity_id)?
+                        .map(|rb| rb.body_type);
+                    let fallback_col = probe_world.get::<Collider>(entity_id)?;
+                    let (summary, _shape, spec_opt) = build_cooked_asset_collider_3d(
+                        semantic_id,
+                        entity_id,
+                        entity_pos3,
+                        entity_rot3,
+                        entity_scale3,
+                        rb_type,
+                        fallback_col,
+                        bindings,
+                        target_asset,
+                        asset_cat,
+                        true,
+                    )?;
+                    if summary.is_static {
+                        if let Some(spec_3d) = spec_opt {
+                            builder_3d.add_collider(spec_3d);
+                        }
+                        static_summaries.push(summary);
+                    } else {
+                        dynamic_summaries.push(summary);
+                    }
+                    continue;
+                }
+
                 let Some(&collider) = probe_world.get::<Collider>(entity_id)? else {
                     continue;
                 };
@@ -1451,6 +1822,32 @@ pub fn build_scene_sim(
     checkpoint_slots: usize,
     vm_config: Option<ScriptVmConfig>,
 ) -> ArgusResult<BootstrappedSim> {
+    build_scene_sim_with_assets(
+        workspace,
+        scripts_map,
+        scene_path,
+        seed,
+        shared_static,
+        None,
+        checkpoint_slots,
+        vm_config,
+    )
+}
+
+/// Bootstraps a complete Frame-0 [`BootstrappedSim`] from `workspace`, `scripts_map`, and
+/// `scene_path`, hydrating bound cooked `.tcol` static colliders from `assets` when
+/// `shared_static` is `None`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_scene_sim_with_assets(
+    workspace: &ProjectWorkspace,
+    scripts_map: &BTreeMap<String, String>,
+    scene_path: &str,
+    seed: u64,
+    shared_static: Option<Arc<StaticColliders>>,
+    assets: Option<&AssetCatalog>,
+    checkpoint_slots: usize,
+    vm_config: Option<ScriptVmConfig>,
+) -> ArgusResult<BootstrappedSim> {
     let (scene_dir_ref, loaded_scene) =
         workspace
             .lookup_scene(scene_path)
@@ -1461,7 +1858,7 @@ pub fn build_scene_sim(
 
     let static_colliders = match shared_static {
         Some(shared) => shared,
-        None => build_static_colliders(workspace, &scene_dir)?,
+        None => build_static_colliders_with_assets(workspace, &scene_dir, assets)?,
     };
 
     let fixed_tick = workspace.config.to_fixed_tick()?;
@@ -1644,6 +2041,14 @@ pub(crate) fn resolve_world_pose_3d(
     world: &World,
     entity: EntityId,
 ) -> ArgusResult<([f32; 3], Quat)> {
+    let (pos, rot, _) = resolve_world_pose_and_scale_3d(world, entity)?;
+    Ok((pos, rot))
+}
+
+pub(crate) fn resolve_world_pose_and_scale_3d(
+    world: &World,
+    entity: EntityId,
+) -> ArgusResult<([f32; 3], Quat, Vec3)> {
     let has_parent_transform = if let Some(parent) = world.get::<Parent>(entity)? {
         world.is_alive(parent.entity) && world.get::<Transform3D>(parent.entity)?.is_some()
     } else {
@@ -1651,7 +2056,7 @@ pub(crate) fn resolve_world_pose_3d(
     };
 
     if has_parent_transform && let Some(gt) = world.get::<GlobalTransform3D>(entity)? {
-        return Ok(extract_pose_from_global_matrix(&gt.cols));
+        return Ok(extract_pose_and_scale_from_global_matrix(&gt.cols));
     }
 
     if let Some(tf) = world.get::<Transform3D>(entity)? {
@@ -1660,14 +2065,19 @@ pub(crate) fn resolve_world_pose_3d(
             canonicalize_zero_f32(tf.pos[1]),
             canonicalize_zero_f32(tf.pos[2]),
         ];
-        return Ok((pos, quat_normalize_algebraic(tf.rotation())));
+        let scale = Vec3::new(
+            canonicalize_zero_f32(tf.scale[0]),
+            canonicalize_zero_f32(tf.scale[1]),
+            canonicalize_zero_f32(tf.scale[2]),
+        );
+        return Ok((pos, quat_normalize_algebraic(tf.rotation()), scale));
     }
 
     if let Some(gt) = world.get::<GlobalTransform3D>(entity)? {
-        return Ok(extract_pose_from_global_matrix(&gt.cols));
+        return Ok(extract_pose_and_scale_from_global_matrix(&gt.cols));
     }
 
-    Ok(([0.0, 0.0, 0.0], Quat::IDENTITY))
+    Ok(([0.0, 0.0, 0.0], Quat::IDENTITY, Vec3::ONE))
 }
 
 #[inline]
@@ -1685,10 +2095,12 @@ pub(crate) fn quat_normalize_algebraic(q: Quat) -> Quat {
     )
 }
 
-/// Extracts world-space `(translation, unit_rotation)` from a column-major 4x4 transform matrix
-/// using strictly algebraic IEEE-754 operations (`+`, `-`, `*`, `/`, `sqrt` via Shepperd's method),
-/// matching `tethys-sim`'s internal parented-collider pose extraction.
-fn extract_pose_from_global_matrix(cols: &[[f32; 4]; 4]) -> ([f32; 3], Quat) {
+/// Extracts world-space `(translation, proper_unit_rotation, signed_scale)` from a column-major
+/// 4x4 transform matrix using strictly algebraic IEEE-754 operations (`+`, `-`, `*`, `/`, `sqrt`
+/// via Shepperd's method), preserving negative determinant reflection sign on `scale.x` so
+/// `T * R * S` reproduces the exact upper-3x3 matrix and triggers mirrored triangle winding
+/// inversion when `det < 0`.
+fn extract_pose_and_scale_from_global_matrix(cols: &[[f32; 4]; 4]) -> ([f32; 3], Quat, Vec3) {
     let pos = [
         canonicalize_zero_f32(cols[3][0]),
         canonicalize_zero_f32(cols[3][1]),
@@ -1703,8 +2115,22 @@ fn extract_pose_from_global_matrix(cols: &[[f32; 4]; 4]) -> ([f32; 3], Quat) {
     let len1 = (c1[0] * c1[0] + c1[1] * c1[1] + c1[2] * c1[2]).sqrt();
     let len2 = (c2[0] * c2[0] + c2[1] * c2[1] + c2[2] * c2[2]).sqrt();
 
-    if len0 <= 1e-6 || len1 <= 1e-6 || len2 <= 1e-6 {
-        return (pos, Quat::IDENTITY);
+    if !len0.is_finite()
+        || !len1.is_finite()
+        || !len2.is_finite()
+        || len0 <= 1e-6
+        || len1 <= 1e-6
+        || len2 <= 1e-6
+    {
+        return (
+            pos,
+            Quat::IDENTITY,
+            Vec3::new(
+                canonicalize_zero_f32(len0),
+                canonicalize_zero_f32(len1),
+                canonicalize_zero_f32(len2),
+            ),
+        );
     }
 
     let mut m00 = c0[0] / len0;
@@ -1723,11 +2149,14 @@ fn extract_pose_from_global_matrix(cols: &[[f32; 4]; 4]) -> ([f32; 3], Quat) {
     let cross_y = m21 * m02 - m01 * m22;
     let cross_z = m01 * m12 - m11 * m02;
     let det = m00 * cross_x + m10 * cross_y + m20 * cross_z;
-    if det < 0.0 {
+    let sx = if det < 0.0 {
         m00 = -m00;
         m10 = -m10;
         m20 = -m20;
-    }
+        -len0
+    } else {
+        len0
+    };
 
     let trace = m00 + m11 + m22;
     let raw_quat = if trace > 0.0 {
@@ -1744,7 +2173,12 @@ fn extract_pose_from_global_matrix(cols: &[[f32; 4]; 4]) -> ([f32; 3], Quat) {
         Quat::from_xyzw((m02 + m20) / s, (m21 + m12) / s, 0.25 * s, (m10 - m01) / s)
     };
 
-    (pos, quat_normalize_algebraic(raw_quat))
+    let scale = Vec3::new(
+        canonicalize_zero_f32(sx),
+        canonicalize_zero_f32(len1),
+        canonicalize_zero_f32(len2),
+    );
+    (pos, quat_normalize_algebraic(raw_quat), scale)
 }
 
 #[cfg(test)]
@@ -1873,17 +2307,17 @@ den = 60
             let ws = ProjectWorkspace::load_from_files(&files).unwrap();
 
             let (fast_statics, fast_geom) =
-                try_build_static_colliders_and_geometry_fast(&ws, "scenes/arena", true)
+                try_build_static_colliders_and_geometry_fast(&ws, "scenes/arena", true, None)
                     .unwrap()
                     .expect("fast path must handle valid hierarchical scene");
             let fast_statics = fast_statics.expect("requested static colliders arc");
             let (_, fast_geom_only) =
-                try_build_static_colliders_and_geometry_fast(&ws, "scenes/arena", false)
+                try_build_static_colliders_and_geometry_fast(&ws, "scenes/arena", false, None)
                     .unwrap()
                     .expect("fast geometry-only path must succeed");
 
             let (slow_statics, slow_geom) =
-                build_static_colliders_and_geometry_slow(&ws, "scenes/arena").unwrap();
+                build_static_colliders_and_geometry_slow(&ws, "scenes/arena", None).unwrap();
 
             assert_eq!(
                 fast_geom, slow_geom,
@@ -1908,5 +2342,403 @@ den = 60
                 other => panic!("unexpected StaticColliders pair: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn cooked_trimesh_static_hydration_unit_scaled_mirrored_memoization_and_critic_play() {
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tethys_assets::{
+            AssetKind, AssetManifest, Bounds3M, ColliderManifest, ColliderMode, CookQuality,
+            CookedCollider, CookedColliderShape, LodSummary,
+        };
+        use tethys_scene::ScenePatch;
+
+        use crate::play::{PlayInvariant, PlayRequest, PlayScenario, critic_play_with_assets};
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        struct TempDir(PathBuf);
+        impl TempDir {
+            fn new(prefix: &str) -> Self {
+                let n = NONCE.fetch_add(1, Ordering::Relaxed);
+                let p = std::env::temp_dir().join(format!(
+                    "tethys_argus_bootstrap_{prefix}_{}_{n}",
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_dir_all(&p);
+                std::fs::create_dir_all(&p).unwrap();
+                Self(p)
+            }
+        }
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let tmp = TempDir::new("trimesh_memo");
+        let root = &tmp.0;
+
+        // Write a cooked 2-triangle XZ floor quad `[-5, 5] x [-5, 5]` at `y = 0` with +Y normal:
+        // v0=(-5,0,-5), v1=(-5,0,5), v2=(5,0,5), v3=(5,0,-5)
+        // tri0=[0,1,2]: (0,0,10) x (10,0,10) = (0, +100, 0) -> +Y!
+        // tri1=[0,2,3]: (10,0,10) x (10,0,0) = (0, +100, 0) -> +Y!
+        let floor_tcol_rel = ".tethys/cooked/floor/collider.tcol";
+        let floor_tmesh_rel = ".tethys/cooked/floor/mesh.tmesh";
+        std::fs::create_dir_all(root.join(".tethys/cooked/floor")).unwrap();
+        std::fs::write(root.join(floor_tmesh_rel), b"tmesh_stub").unwrap();
+        let floor_col = CookedCollider {
+            shape: CookedColliderShape::TriMeshStatic {
+                vertices: vec![
+                    [-5.0, 0.0, -5.0],
+                    [-5.0, 0.0, 5.0],
+                    [5.0, 0.0, 5.0],
+                    [5.0, 0.0, -5.0],
+                ],
+                indices: vec![[0, 1, 2], [0, 2, 3]],
+            },
+        };
+        floor_col.write_to_file(&root.join(floor_tcol_rel)).unwrap();
+
+        // Also register an override collider_mesh (`env/alt_floor.glb`) at half size `[-2, 2]` to
+        // verify `collider_mesh` precedence over `mesh`!
+        let alt_tcol_rel = ".tethys/cooked/alt_floor/collider.tcol";
+        let alt_tmesh_rel = ".tethys/cooked/alt_floor/mesh.tmesh";
+        std::fs::create_dir_all(root.join(".tethys/cooked/alt_floor")).unwrap();
+        std::fs::write(root.join(alt_tmesh_rel), b"tmesh_stub").unwrap();
+        let alt_col = CookedCollider {
+            shape: CookedColliderShape::TriMeshStatic {
+                vertices: vec![
+                    [-2.0, 0.0, -2.0],
+                    [-2.0, 0.0, 2.0],
+                    [2.0, 0.0, 2.0],
+                    [2.0, 0.0, -2.0],
+                ],
+                indices: vec![[0, 1, 2], [0, 2, 3]],
+            },
+        };
+        alt_col.write_to_file(&root.join(alt_tcol_rel)).unwrap();
+
+        let floor_hash = "b3_1111222233334444555566667777888811112222333344445555666677778888";
+        let alt_hash = "b3_9999aaaabbbbccccddddeeeeffff00009999aaaabbbbccccddddeeeeffff0000";
+
+        let make_trimesh_manifest =
+            |id: &str, hash: &str, tmesh: &str, tcol: &str, half: f32| AssetManifest {
+                asset_id: id.to_owned(),
+                content_hash: hash.to_owned(),
+                kind: AssetKind::MeshStatic,
+                cook_quality: CookQuality::Final,
+                bounds_m: Some(Bounds3M::from_min_max(
+                    [-half, 0.0, -half],
+                    [half, 0.0, half],
+                )),
+                pivot: Some("bottom_center".to_owned()),
+                lods: vec![LodSummary {
+                    level: 0,
+                    triangles: 2,
+                }],
+                collider: Some(ColliderManifest {
+                    mode: ColliderMode::TrimeshStatic,
+                    shape: Some("trimesh".to_owned()),
+                    triangles: Some(2),
+                    vertices: Some(4),
+                    hull_count: None,
+                    volumetric_error_ratio: None,
+                    half_extents_m: None,
+                    radius_m: None,
+                    half_height_m: None,
+                    center_m: None,
+                }),
+                materials: vec!["stone".to_owned()],
+                skeleton: None,
+                animations: Vec::new(),
+                sprite: None,
+                texture: None,
+                audio: None,
+                cooked_artifacts: BTreeMap::from([
+                    ("mesh".to_owned(), tmesh.to_owned()),
+                    ("collider".to_owned(), tcol.to_owned()),
+                ]),
+                warnings: Vec::new(),
+            };
+
+        let mut catalog = AssetCatalog::new(Some(root.clone()));
+        catalog
+            .upsert(make_trimesh_manifest(
+                "env/floor.glb",
+                floor_hash,
+                floor_tmesh_rel,
+                floor_tcol_rel,
+                5.0,
+            ))
+            .unwrap();
+        catalog
+            .upsert(make_trimesh_manifest(
+                "env/alt_floor.glb",
+                alt_hash,
+                alt_tmesh_rel,
+                alt_tcol_rel,
+                2.0,
+            ))
+            .unwrap();
+
+        let project_toml = r#"
+schema_version = 1
+name = "argus_tcol_hydration"
+profile = "Full3D"
+physics_plane = "XY"
+gravity = [0.0, -9.81, 0.0]
+entry_scene = "scenes/arena/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+"#;
+        let scene_json = r#"{
+            "schema_version": 1,
+            "id": "arena",
+            "camera": {
+                "projection": "perspective",
+                "pos": [0.0, 5.0, 15.0],
+                "target": [0.0, 0.0, 0.0],
+                "fov_deg": 60.0
+            },
+            "layers": ["terrain", "actors"],
+            "ui": []
+        }"#;
+
+        // 4 static cooked-collider entities:
+        // - `floor_unit`: unit scale `[1, 1, 1]` at `[0, 0, 0]` (supports hero in `critic.play`!)
+        // - `floor_scaled`: `[2, 1, 1]` at `[30, 0, 0]` -> X extents `[-10, 10]` around `30`
+        // - `floor_mirrored`: `[-1, 1, 1]` at `[-30, 0, 0]` -> winding inverted to `[0, 2, 1]`!
+        // - `parent_scale_root` (`[2, 1, 1]`) -> `child_override` (both `mesh` & `collider_mesh`,
+        //   verifying `collider_mesh` precedence AND parent-child scale composition `[2, 1, 1]`)!
+        let terrain_layer = r#"{
+            "schema_version": 1,
+            "name": "terrain",
+            "entities": [
+                {
+                    "id": "floor_unit",
+                    "components": {
+                        "Transform3D": { "pos": [0.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0] }
+                    },
+                    "assets": {
+                        "mesh": "env/floor.glb",
+                        "use_mesh_collider": true
+                    }
+                },
+                {
+                    "id": "floor_scaled",
+                    "components": {
+                        "Transform3D": { "pos": [30.0, 0.0, 0.0], "scale": [2.0, 1.0, 1.0] }
+                    },
+                    "assets": {
+                        "mesh": "env/floor.glb",
+                        "use_mesh_collider": true
+                    }
+                },
+                {
+                    "id": "floor_mirrored",
+                    "components": {
+                        "Transform3D": { "pos": [-30.0, 0.0, 0.0], "scale": [-1.0, 1.0, 1.0] }
+                    },
+                    "assets": {
+                        "mesh": "env/floor.glb",
+                        "use_mesh_collider": true,
+                        "collider_flags": 3,
+                        "collision_groups": 7,
+                        "collision_mask": 15
+                    }
+                },
+                {
+                    "id": "parent_scale_root",
+                    "components": {
+                        "Transform3D": { "pos": [60.0, 0.0, 0.0], "scale": [2.0, 1.0, 1.0] }
+                    }
+                },
+                {
+                    "id": "child_override",
+                    "parent": "parent_scale_root",
+                    "components": {
+                        "Transform3D": { "pos": [0.0, 0.0, 0.0], "scale": [1.5, 1.0, 1.0] }
+                    },
+                    "assets": {
+                        "mesh": "env/floor.glb",
+                        "collider_mesh": "env/alt_floor.glb",
+                        "use_mesh_collider": true
+                    }
+                }
+            ]
+        }"#;
+
+        let actors_layer = r#"{
+            "schema_version": 1,
+            "name": "actors",
+            "entities": [
+                {
+                    "id": "hero",
+                    "components": {
+                        "Transform3D": { "pos": [0.0, 2.0, 0.0] },
+                        "RigidBody": { "body_type": 0 },
+                        "Collider": {
+                            "shape_kind": 1,
+                            "half_extents": [0.5, 0.5, 0.5]
+                        }
+                    }
+                }
+            ]
+        }"#;
+
+        let files = BTreeMap::from([
+            ("project.toml".to_owned(), project_toml.to_owned()),
+            ("scenes/arena/scene.json".to_owned(), scene_json.to_owned()),
+            (
+                "scenes/arena/layers/terrain.layer.json".to_owned(),
+                terrain_layer.to_owned(),
+            ),
+            (
+                "scenes/arena/layers/actors.layer.json".to_owned(),
+                actors_layer.to_owned(),
+            ),
+        ]);
+        let mut ws = ProjectWorkspace::load_from_files(&files).unwrap();
+        let cache = StaticCollidersCache::new();
+
+        // Also verify fast path matches slow ECS probe path bit-for-bit WITH cooked colliders!
+        let (statics_v1, geom_v1) = cache
+            .get_or_build_with_geometry_and_assets(&ws, "scenes/arena", Some(&catalog))
+            .unwrap();
+        let (slow_statics, slow_geom) =
+            build_static_colliders_and_geometry_slow(&ws, "scenes/arena", Some(&catalog)).unwrap();
+        assert_eq!(geom_v1, slow_geom);
+
+        let StaticColliders::Dim3(set_v1) = &*statics_v1 else {
+            panic!("expected Dim3 static colliders");
+        };
+        let StaticColliders::Dim3(set_slow) = &*slow_statics else {
+            panic!("expected Dim3 slow static colliders");
+        };
+        assert_eq!(set_v1.topology_hash(), set_slow.topology_hash());
+        assert_eq!(set_v1.len(), 4);
+        // 4 distinct `(content_hash, quantized_scale)` entries cached in `catalog`.
+        assert_eq!(catalog.cached_shape_count(), 4);
+
+        // Locate entries by X coordinate to verify unit, scaled, mirrored, and parented-override!
+        let unit_entry = set_v1
+            .entries()
+            .iter()
+            .find(|e| (e.position[0] - 0.0).abs() < 1e-4)
+            .unwrap();
+        let scaled_entry = set_v1
+            .entries()
+            .iter()
+            .find(|e| (e.position[0] - 30.0).abs() < 1e-4)
+            .unwrap();
+        let mirrored_entry = set_v1
+            .entries()
+            .iter()
+            .find(|e| (e.position[0] - (-30.0)).abs() < 1e-4)
+            .unwrap();
+        let child_entry = set_v1
+            .entries()
+            .iter()
+            .find(|e| (e.position[0] - 60.0).abs() < 1e-4)
+            .unwrap();
+
+        // 1. Unit `[1,1,1]`: half_extent.x == 5.0, winding `[0, 1, 2]`.
+        assert!((unit_entry.half_extents[0] - 5.0).abs() < 1e-4);
+        let unit_tm = unit_entry.shape.as_trimesh().unwrap();
+        assert_eq!(unit_tm.indices()[0], [0, 1, 2]);
+
+        // 2. Scaled `[2,1,1]`: half_extent.x == 10.0, winding `[0, 1, 2]`.
+        assert!((scaled_entry.half_extents[0] - 10.0).abs() < 1e-4);
+        let scaled_tm = scaled_entry.shape.as_trimesh().unwrap();
+        assert_eq!(scaled_tm.indices()[0], [0, 1, 2]);
+
+        // 3. Mirrored `[-1,1,1]`: winding inverted to `[0, 2, 1]` preserving +Y normal, plus flags & groups!
+        let mir_tm = mirrored_entry.shape.as_trimesh().unwrap();
+        assert_eq!(mir_tm.indices()[0], [0, 2, 1]);
+        let idx = mir_tm.indices()[0];
+        let e1 = mir_tm.vertices()[idx[1] as usize] - mir_tm.vertices()[idx[0] as usize];
+        let e2 = mir_tm.vertices()[idx[2] as usize] - mir_tm.vertices()[idx[0] as usize];
+        assert!(e1.cross(&e2).y > 0.0);
+        assert!(mirrored_entry.is_sensor());
+        assert_eq!(mirrored_entry.collision_groups, 7);
+        assert_eq!(mirrored_entry.collision_mask, 15);
+
+        // 4. Parent `[2,1,1]` * Child `[1.5,1,1]` = `[3,1,1]` applied to `alt_floor.glb` (base half=2.0 -> 6.0)!
+        assert!(
+            (child_entry.half_extents[0] - 6.0).abs() < 1e-4,
+            "collider_mesh (half=2.0) * composed world scale 3.0 must equal 6.0, got {}",
+            child_entry.half_extents[0]
+        );
+
+        // 5. Delete `.tcol` files from disk, then apply an unrelated `scene.patch` bumping
+        //    `workspace_rev`: rebuilding `StaticColliders` MUST reuse memoized `Arc<SharedShape>`
+        //    from `catalog` with ZERO disk re-reads!
+        std::fs::remove_file(root.join(floor_tcol_rel)).unwrap();
+        std::fs::remove_file(root.join(alt_tcol_rel)).unwrap();
+
+        let rev_before = ws.revision_hash().unwrap();
+        let patch: ScenePatch = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "scene": "scenes/arena",
+            "ops": [
+                {
+                    "op": "update_component",
+                    "entity": "hero",
+                    "component": "Transform3D",
+                    "fields": {
+                        "pos": [0.5, 2.5, 0.0]
+                    }
+                }
+            ]
+        }))
+        .unwrap();
+        ws.apply_patch(&patch).unwrap();
+        assert_ne!(ws.revision_hash().unwrap(), rev_before);
+
+        let statics_v2 = cache
+            .get_or_build_with_assets(&ws, "scenes/arena", Some(&catalog))
+            .unwrap();
+        let StaticColliders::Dim3(set_v2) = &*statics_v2 else {
+            panic!("expected Dim3 static colliders after patch");
+        };
+        let unit_v2 = set_v2
+            .entries()
+            .iter()
+            .find(|e| (e.position[0] - 0.0).abs() < 1e-4)
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&unit_entry.shape.0, &unit_v2.shape.0),
+            "memoized SharedShape must share exact Arc pointer across workspace_rev bumps with zero disk reads"
+        );
+
+        // 6. Verify `critic_play_with_assets` hydrates `trimesh_static` into Rapier3D so `hero`
+        //    lands on top of `floor_unit` (`y ~= 0.5`) instead of falling into the abyss!
+        let play_req = PlayRequest {
+            scene: Some("scenes/arena".to_owned()),
+            scenario: PlayScenario::Timeline {
+                entries: Vec::new(),
+            },
+            seeds: vec![1],
+            max_ticks: 90,
+            invariants: vec![PlayInvariant::StayWithinBounds {
+                id: "supported_by_cooked_trimesh".to_owned(),
+                entity: "hero".to_owned(),
+                aabb: crate::play::Aabb3::new([-2.0, 0.2, -2.0], [2.0, 4.0, 2.0]),
+            }],
+            budgets: Default::default(),
+            recorder_config: None,
+            limits: None,
+        };
+        let outcome =
+            critic_play_with_assets(&ws, &BTreeMap::new(), &play_req, None, Some(&catalog), None)
+                .unwrap();
+        assert!(
+            outcome.report.passed,
+            "hero fell through cooked trimesh_static floor: {:?}",
+            outcome.report
+        );
     }
 }

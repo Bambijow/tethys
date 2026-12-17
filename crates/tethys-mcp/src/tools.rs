@@ -1,5 +1,5 @@
-//! All 12 M1 Model Context Protocol (MCP) tools, JSON Schema `inputSchema` definitions,
-//! and purely in-memory RAM tool execution handlers for Tethys and Open-Argus.
+//! All 15 Model Context Protocol (MCP) tools, JSON Schema `inputSchema` definitions,
+//! and tool execution handlers for Tethys, Open-Argus, and `tethys-assets`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -9,13 +9,18 @@ use serde_json::{Map, Value, json};
 use tethys_argus::{
     Aabb3, CheckOptions, DEFAULT_RESTING_CONTACT_SLOP_M, DEFAULT_THIN_WALL_THRESHOLD_M,
     FlightRecorderConfig, PlayBudgets, PlayInvariant, PlayLimits, PlayRequest, PlayScenario,
-    ReplayFile, critic_check, critic_play, diagnose_failure, diff_entity, quantize_1e3,
-    trace_input,
+    ReplayFile, critic_check_with_assets, critic_play_with_assets, diagnose_failure, diff_entity,
+    quantize_1e3, trace_input,
+};
+use tethys_assets::{
+    AssetError, AssetKind, AssetProjectProfile, ColliderMode, IngestOptions,
+    MANIFEST_TARGET_MAX_TOKENS, TextureColorSpace, TextureFilter,
+    normalize_and_validate_asset_path,
 };
 use tethys_core::math::{Mat4, Quat, Vec3, canonicalize_zero_f32};
 use tethys_scene::{
-    PATCH_SCHEMA_VERSION, ResolvedEntity, SceneError, SceneErrorCode, ScenePatch, SchemaKind,
-    resolve_entity,
+    PATCH_SCHEMA_VERSION, ProjectProfile, ResolvedEntity, SceneError, SceneErrorCode, ScenePatch,
+    SchemaKind, resolve_entity,
 };
 use tethys_script::ScriptPhase;
 
@@ -25,6 +30,9 @@ use crate::session::{SessionPool, SimSession, SimSessionId, TransportSessionId};
 
 /// Default row limit for `scene.query` (`100`).
 pub const DEFAULT_SCENE_QUERY_LIMIT: usize = 100;
+
+/// Default result limit for `asset.search` (`100`).
+pub const DEFAULT_ASSET_SEARCH_LIMIT: usize = 100;
 
 /// Metadata and Draft 2020-12 / MCP JSON Schema definition for a registered MCP tool.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -38,7 +46,7 @@ pub struct ToolDefinition {
     pub input_schema: Value,
 }
 
-/// Returns `true` if `name` is one of the 12 registered M1 MCP tools.
+/// Returns `true` if `name` is one of the 15 registered Tethys MCP tools.
 pub fn is_known_tool(name: &str) -> bool {
     matches!(
         name,
@@ -54,10 +62,13 @@ pub fn is_known_tool(name: &str) -> bool {
             | "argus.diff_entity"
             | "argus.trace_input"
             | "argus.diagnose_failure"
+            | "asset.ingest"
+            | "asset.manifest"
+            | "asset.search"
     )
 }
 
-/// Returns all 12 M1 MCP tool definitions in deterministic catalog order.
+/// Returns all 15 Tethys MCP tool definitions in deterministic catalog order.
 pub fn list_tool_definitions() -> Vec<ToolDefinition> {
     let vec3_schema = json!({
         "type": "array",
@@ -290,6 +301,99 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                 }
             }),
         },
+        ToolDefinition {
+            name: "asset.ingest".to_owned(),
+            description: "Quarantine and cook one or more relative source assets (.glb/.gltf, .aseprite, .png/.ktx2, .wav/.ogg) in parallel on rayon without blocking active SimSessions, atomically publishing updated manifests to AssetCatalog.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["paths"],
+                "properties": {
+                    "paths": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": { "type": "string" }
+                    },
+                    "options": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "collider_mode": {
+                                "type": "string",
+                                "enum": [
+                                    "trimesh_static",
+                                    "convex_hull",
+                                    "compound_vhacd",
+                                    "primitive_fit",
+                                    "none"
+                                ]
+                            },
+                            "scale_override": {
+                                "type": "number",
+                                "exclusiveMinimum": 0.0
+                            },
+                            "color_space": {
+                                "type": "string",
+                                "enum": ["srgb", "linear"]
+                            },
+                            "filter": {
+                                "type": "string",
+                                "enum": ["linear", "nearest"]
+                            },
+                            "fast_preview": { "type": "boolean" },
+                            "vhacd_max_hulls": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 64
+                            },
+                            "project_profile": {
+                                "type": "string",
+                                "enum": ["Pure2D", "Side25D", "Hd2D", "Full3D"]
+                            }
+                        }
+                    }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "asset.manifest".to_owned(),
+            description: "Look up an ingested asset manifest by workspace-relative path or b3_... content hash, returning a Draft 2020-12 schema-valid canonical JSON manifest guaranteed < 250 tokens.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["handle_or_path"],
+                "properties": {
+                    "handle_or_path": { "type": "string" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "asset.search".to_owned(),
+            description: "Search the published in-memory AssetCatalog by optional kind, tag, and substring query (matching asset_id, materials, animations, bones/sockets, and tags).".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": [
+                            "mesh_static",
+                            "mesh_rigged",
+                            "sprite_atlas",
+                            "texture",
+                            "audio"
+                        ]
+                    },
+                    "tag": { "type": "string" },
+                    "query": { "type": "string" },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": DEFAULT_ASSET_SEARCH_LIMIT
+                    }
+                }
+            }),
+        },
     ]
 }
 
@@ -329,6 +433,9 @@ pub fn call_tool(
         "argus.diff_entity" => handle_argus_diff_entity(pool, transport_id, args_obj),
         "argus.trace_input" => handle_argus_trace_input(pool, transport_id, args_obj),
         "argus.diagnose_failure" => handle_argus_diagnose_failure(pool, transport_id, args_obj),
+        "asset.ingest" => handle_asset_ingest(pool, args_obj),
+        "asset.manifest" => handle_asset_manifest(pool, args_obj),
+        "asset.search" => handle_asset_search(pool, args_obj),
         _ => Err(McpError::UnknownTool {
             tool: name.to_owned(),
         }),
@@ -1019,9 +1126,16 @@ fn handle_critic_check(
             .unwrap_or(DEFAULT_THIN_WALL_THRESHOLD_M),
     };
 
+    let catalog = pool.base().asset_catalog_snapshot();
     pool.with_session(&sim_id, transport_id, |session, _cancel| {
-        let (report, elapsed_ms) =
-            measure_wall_time_ms(|| critic_check(&session.workspace, &session.scripts, &options));
+        let (report, elapsed_ms) = measure_wall_time_ms(|| {
+            critic_check_with_assets(
+                &session.workspace,
+                &session.scripts,
+                &options,
+                Some(catalog.as_ref()),
+            )
+        });
 
         Ok(json!({
             "ok": report.ok,
@@ -1085,11 +1199,12 @@ fn handle_critic_play(
     let args: CriticPlayArgs = parse_tool_args("critic.play", raw)?;
     let sim_id = SimSessionId(args.session_id.clone());
 
+    let catalog = pool.base().asset_catalog_snapshot();
     pool.with_session(&sim_id, transport_id, |session, cancel_flag| {
         let scene_hint = resolve_play_scene_hint(session, &args);
         let shared_static = match scene_hint.as_deref() {
             Some(target) if session.workspace.lookup_scene(target).is_some() => {
-                Some(session.get_or_build_static_colliders(target)?)
+                Some(session.get_or_build_static_colliders_with_assets(target, catalog.as_ref())?)
             }
             _ => None,
         };
@@ -1114,11 +1229,12 @@ fn handle_critic_play(
         };
 
         let (outcome_res, elapsed_ms) = measure_wall_time_ms(|| {
-            critic_play(
+            critic_play_with_assets(
                 &session.workspace,
                 &session.scripts,
                 &play_request,
                 shared_static,
+                Some(catalog.as_ref()),
                 Some(cancel_flag.as_ref()),
             )
         });
@@ -1240,4 +1356,998 @@ fn handle_argus_diagnose_failure(
             reason: format!("failed to serialize FailureDiagnosis: {err}"),
         })
     })
+}
+
+// =============================================================================
+// 13. `asset.ingest`
+// =============================================================================
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct AssetIngestOptionsArgs {
+    collider_mode: Option<ColliderMode>,
+    scale_override: Option<f32>,
+    color_space: Option<TextureColorSpace>,
+    filter: Option<TextureFilter>,
+    fast_preview: Option<bool>,
+    vhacd_max_hulls: Option<u32>,
+    project_profile: Option<AssetProjectProfile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssetIngestArgs {
+    paths: Vec<String>,
+    #[serde(default)]
+    options: Option<AssetIngestOptionsArgs>,
+}
+
+const fn map_project_profile(profile: ProjectProfile) -> AssetProjectProfile {
+    match profile {
+        ProjectProfile::Pure2D => AssetProjectProfile::Pure2D,
+        ProjectProfile::Side25D => AssetProjectProfile::Side25D,
+        ProjectProfile::Hd2D => AssetProjectProfile::Hd2D,
+        ProjectProfile::Full3D => AssetProjectProfile::Full3D,
+    }
+}
+
+fn handle_asset_ingest(pool: &Arc<SessionPool>, raw: Value) -> McpResult<Value> {
+    let args: AssetIngestArgs = parse_tool_args("asset.ingest", raw)?;
+    let default_profile = map_project_profile(pool.base().workspace.config.profile);
+    let raw_opts = args.options.unwrap_or_default();
+
+    let ingest_options = IngestOptions {
+        collider_mode: raw_opts.collider_mode,
+        scale_override: raw_opts.scale_override,
+        color_space: raw_opts.color_space,
+        filter: raw_opts.filter,
+        fast_preview: raw_opts.fast_preview.unwrap_or(false),
+        vhacd_max_hulls: raw_opts.vhacd_max_hulls,
+        project_profile: raw_opts.project_profile.unwrap_or(default_profile),
+    };
+
+    // Execute parallel rayon asset ingestion completely outside `SessionPool::state` and outside
+    // every `SimSession` mutex so active playtests and edits are never blocked!
+    let (batch, catalog_rev) = pool
+        .asset_store()
+        .ingest_batch(&args.paths, &ingest_options)?;
+
+    let total = batch.outcomes.len();
+    let ingested: Vec<Value> = batch
+        .outcomes
+        .into_iter()
+        .map(|outcome| {
+            json!({
+                "asset_id": outcome.manifest.asset_id,
+                "content_hash": outcome.manifest.content_hash,
+                "kind": outcome.manifest.kind,
+                "cook_quality": outcome.manifest.cook_quality,
+                "cache_hit": outcome.cache_hit,
+                "background_upgrade_scheduled": outcome.background_upgrade_scheduled,
+                "warnings": outcome.manifest.warnings,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "ingested": ingested,
+        "cache_hits": batch.cache_hits,
+        "total": total,
+        "catalog_rev": catalog_rev,
+    }))
+}
+
+// =============================================================================
+// 14. `asset.manifest`
+// =============================================================================
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssetManifestArgs {
+    handle_or_path: String,
+}
+
+fn handle_asset_manifest(pool: &Arc<SessionPool>, raw: Value) -> McpResult<Value> {
+    let args: AssetManifestArgs = parse_tool_args("asset.manifest", raw)?;
+    if !args.handle_or_path.starts_with("b3_") {
+        let _ = normalize_and_validate_asset_path(&args.handle_or_path)?;
+    }
+
+    let catalog = pool.asset_catalog_snapshot();
+    let Some(manifest) = catalog.get(&args.handle_or_path) else {
+        return Err(McpError::from(AssetError::not_found(&args.handle_or_path)));
+    };
+
+    let pruned = manifest.pruned_for_token_budget(MANIFEST_TARGET_MAX_TOKENS - 1);
+    let canonical = pruned.to_canonical_json_value()?;
+    Ok(canonical)
+}
+
+// =============================================================================
+// 15. `asset.search`
+// =============================================================================
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AssetSearchArgs {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+fn parse_asset_kind_filter(raw: Option<&str>) -> McpResult<Option<AssetKind>> {
+    let Some(kind_str) = raw else {
+        return Ok(None);
+    };
+    let parsed: AssetKind =
+        serde_json::from_value(Value::String(kind_str.to_owned())).map_err(|_| {
+            McpError::InvalidParams {
+                reason: format!(
+                    "invalid asset kind '{kind_str}' (expected 'mesh_static', 'mesh_rigged', 'sprite_atlas', 'texture', or 'audio')"
+                ),
+            }
+        })?;
+    Ok(Some(parsed))
+}
+
+fn handle_asset_search(pool: &Arc<SessionPool>, raw: Value) -> McpResult<Value> {
+    let args: AssetSearchArgs = parse_tool_args("asset.search", raw)?;
+    let kind_filter = parse_asset_kind_filter(args.kind.as_deref())?;
+    let limit = args.limit.unwrap_or(DEFAULT_ASSET_SEARCH_LIMIT);
+
+    let catalog = pool.asset_catalog_snapshot();
+    let matched = catalog.search(kind_filter, args.tag.as_deref(), args.query.as_deref());
+    let total = matched.len();
+    let results: Vec<Value> = matched
+        .into_iter()
+        .take(limit)
+        .map(|manifest| {
+            json!({
+                "asset_id": manifest.asset_id,
+                "content_hash": manifest.content_hash,
+                "kind": manifest.kind,
+                "cook_quality": manifest.cook_quality,
+                "warning_count": manifest.warnings.len(),
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "total": total,
+        "results": results,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use tethys_assets::{
+        AnimationManifest, AssetManifest, Bounds3M, CookQuality, LodSummary,
+        MANIFEST_TARGET_MAX_TOKENS, SkeletonManifest, atomic_write_bytes, estimate_json_tokens,
+        validate_manifest_json,
+    };
+
+    use super::*;
+    use crate::protocol::{DispatchOutcome, dispatch_json_rpc_value};
+    use crate::session::SharedProjectBase;
+
+    static MCP_TOOLS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempWorkspaceDir(PathBuf);
+
+    impl TempWorkspaceDir {
+        fn new(prefix: &str) -> Self {
+            let seq = MCP_TOOLS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "tethys_mcp_tools_{prefix}_{}_{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempWorkspaceDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFF_u32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let crc_start = out.len();
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(data);
+        let crc = crc32_ieee(&out[crc_start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    /// Encodes a valid 8-bit RGBA `.png` using an uncompressed stored zlib/DEFLATE stream with
+    /// zero extra crate dependencies.
+    fn make_stored_rgba_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let row_bytes = 1 + (width as usize) * 4;
+        let raw_len = row_bytes * (height as usize);
+        assert!(raw_len <= 65_535);
+        let mut row = Vec::with_capacity(row_bytes);
+        row.push(0); // Filter type 0 (None)
+        for _ in 0..width {
+            row.extend_from_slice(&rgba);
+        }
+        let mut raw = Vec::with_capacity(raw_len);
+        for _ in 0..height {
+            raw.extend_from_slice(&row);
+        }
+
+        // Compute Adler-32 over `raw`.
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for &b in &raw {
+            s1 = (s1 + u32::from(b)) % 65_521;
+            s2 = (s2 + s1) % 65_521;
+        }
+        let adler = (s2 << 16) | s1;
+
+        let len16 = raw.len() as u16;
+        let nlen16 = !len16;
+        let mut zlib_stream = Vec::with_capacity(2 + 5 + raw.len() + 4);
+        zlib_stream.extend_from_slice(&[0x78, 0x01]);
+        zlib_stream.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+        zlib_stream.extend_from_slice(&len16.to_le_bytes());
+        zlib_stream.extend_from_slice(&nlen16.to_le_bytes());
+        zlib_stream.extend_from_slice(&raw);
+        zlib_stream.extend_from_slice(&adler.to_be_bytes());
+
+        let mut png_bytes = Vec::new();
+        png_bytes.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(8); // bit depth
+        ihdr.push(6); // color type RGBA
+        ihdr.extend_from_slice(&[0, 0, 0]);
+        push_png_chunk(&mut png_bytes, b"IHDR", &ihdr);
+        push_png_chunk(&mut png_bytes, b"IDAT", &zlib_stream);
+        push_png_chunk(&mut png_bytes, b"IEND", &[]);
+        png_bytes
+    }
+
+    /// Encodes a valid 16-bit mono PCM RIFF `.wav` with zero extra crate dependencies.
+    fn make_pcm16_wav(sample_rate: u32, frames: u32) -> Vec<u8> {
+        let data_bytes = frames * 2;
+        let riff_size = 36 + data_bytes;
+        let mut wav = Vec::with_capacity((44 + data_bytes) as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&riff_size.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1_u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let sample: i16 = if (i % 32) < 16 { 4_000 } else { -4_000 };
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        wav
+    }
+
+    struct MiniGlbBuilder {
+        buf: Vec<u8>,
+        views: Vec<Value>,
+        accessors: Vec<Value>,
+    }
+
+    impl MiniGlbBuilder {
+        fn new() -> Self {
+            Self {
+                buf: Vec::new(),
+                views: Vec::new(),
+                accessors: Vec::new(),
+            }
+        }
+
+        fn align4(&mut self) {
+            while !self.buf.len().is_multiple_of(4) {
+                self.buf.push(0);
+            }
+        }
+
+        fn push_view(&mut self, data: &[u8], target: Option<u32>) -> usize {
+            self.align4();
+            let offset = self.buf.len();
+            self.buf.extend_from_slice(data);
+            let idx = self.views.len();
+            let mut v = json!({
+                "buffer": 0,
+                "byteOffset": offset,
+                "byteLength": data.len(),
+            });
+            if let Some(t) = target {
+                v["target"] = json!(t);
+            }
+            self.views.push(v);
+            idx
+        }
+
+        fn push_positions(&mut self, positions: &[[f32; 3]]) -> usize {
+            let mut min = [f32::INFINITY; 3];
+            let mut max = [f32::NEG_INFINITY; 3];
+            let mut bytes = Vec::with_capacity(positions.len() * 12);
+            for p in positions {
+                for a in 0..3 {
+                    min[a] = min[a].min(p[a]);
+                    max[a] = max[a].max(p[a]);
+                    bytes.extend_from_slice(&p[a].to_le_bytes());
+                }
+            }
+            let view = self.push_view(&bytes, Some(34962));
+            let acc = self.accessors.len();
+            self.accessors.push(json!({
+                "bufferView": view,
+                "componentType": 5126,
+                "count": positions.len(),
+                "type": "VEC3",
+                "min": min,
+                "max": max,
+            }));
+            acc
+        }
+
+        fn push_indices_u32(&mut self, indices: &[u32]) -> usize {
+            let mut bytes = Vec::with_capacity(indices.len() * 4);
+            for &i in indices {
+                bytes.extend_from_slice(&i.to_le_bytes());
+            }
+            let view = self.push_view(&bytes, Some(34963));
+            let acc = self.accessors.len();
+            self.accessors.push(json!({
+                "bufferView": view,
+                "componentType": 5125,
+                "count": indices.len(),
+                "type": "SCALAR",
+            }));
+            acc
+        }
+
+        fn push_joints_u16(&mut self, joints: &[[u16; 4]]) -> usize {
+            let mut bytes = Vec::with_capacity(joints.len() * 8);
+            for j in joints {
+                for c in j {
+                    bytes.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+            let view = self.push_view(&bytes, Some(34962));
+            let acc = self.accessors.len();
+            self.accessors.push(json!({
+                "bufferView": view,
+                "componentType": 5123,
+                "count": joints.len(),
+                "type": "VEC4",
+            }));
+            acc
+        }
+
+        fn push_vec4(&mut self, vals: &[[f32; 4]]) -> usize {
+            let mut bytes = Vec::with_capacity(vals.len() * 16);
+            for v in vals {
+                for c in v {
+                    bytes.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+            let view = self.push_view(&bytes, Some(34962));
+            let acc = self.accessors.len();
+            self.accessors.push(json!({
+                "bufferView": view,
+                "componentType": 5126,
+                "count": vals.len(),
+                "type": "VEC4",
+            }));
+            acc
+        }
+
+        fn push_scalars(&mut self, vals: &[f32]) -> usize {
+            let mut min = f32::INFINITY;
+            let mut max = f32::NEG_INFINITY;
+            let mut bytes = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                min = min.min(v);
+                max = max.max(v);
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            let view = self.push_view(&bytes, None);
+            let acc = self.accessors.len();
+            self.accessors.push(json!({
+                "bufferView": view,
+                "componentType": 5126,
+                "count": vals.len(),
+                "type": "SCALAR",
+                "min": [min],
+                "max": [max],
+            }));
+            acc
+        }
+
+        fn push_mat4s(&mut self, mats: &[[f32; 16]]) -> usize {
+            let mut bytes = Vec::with_capacity(mats.len() * 64);
+            for m in mats {
+                for c in m {
+                    bytes.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+            let view = self.push_view(&bytes, None);
+            let acc = self.accessors.len();
+            self.accessors.push(json!({
+                "bufferView": view,
+                "componentType": 5126,
+                "count": mats.len(),
+                "type": "MAT4",
+            }));
+            acc
+        }
+
+        fn finish(mut self, mut doc: Value) -> Vec<u8> {
+            self.align4();
+            doc["asset"] = json!({ "version": "2.0" });
+            doc["buffers"] = json!([{ "byteLength": self.buf.len() }]);
+            doc["bufferViews"] = Value::Array(self.views);
+            doc["accessors"] = Value::Array(self.accessors);
+            let mut json_bytes = serde_json::to_vec(&doc).unwrap();
+            while !json_bytes.len().is_multiple_of(4) {
+                json_bytes.push(b' ');
+            }
+            let total = 12 + 8 + json_bytes.len() + 8 + self.buf.len();
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(b"glTF");
+            out.extend_from_slice(&2_u32.to_le_bytes());
+            out.extend_from_slice(&(total as u32).to_le_bytes());
+            out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(b"JSON");
+            out.extend_from_slice(&json_bytes);
+            out.extend_from_slice(&(self.buf.len() as u32).to_le_bytes());
+            out.extend_from_slice(b"BIN\0");
+            out.extend_from_slice(&self.buf);
+            out
+        }
+    }
+
+    fn make_static_floor_glb() -> Vec<u8> {
+        // Closed 3D slab `[-6, 6] x [-0.5, 0.0] x [-6, 6]`.
+        let positions = [
+            [-6.0, -0.5, -6.0],
+            [6.0, -0.5, -6.0],
+            [6.0, -0.5, 6.0],
+            [-6.0, -0.5, 6.0],
+            [-6.0, 0.0, -6.0],
+            [6.0, 0.0, -6.0],
+            [6.0, 0.0, 6.0],
+            [-6.0, 0.0, 6.0],
+        ];
+        let indices: [u32; 36] = [
+            4, 7, 6, 4, 6, 5, // +Y top
+            0, 1, 2, 0, 2, 3, // -Y bottom
+            0, 4, 5, 0, 5, 1, // -Z
+            3, 2, 6, 3, 6, 7, // +Z
+            0, 3, 7, 0, 7, 4, // -X
+            1, 5, 6, 1, 6, 2, // +X
+        ];
+        let mut b = MiniGlbBuilder::new();
+        let pos_acc = b.push_positions(&positions);
+        let idx_acc = b.push_indices_u32(&indices);
+        b.finish(json!({
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "name": "FloorSlab", "mesh": 0 }],
+            "materials": [{ "name": "stone_floor" }],
+            "meshes": [{
+                "name": "FloorMesh",
+                "primitives": [{
+                    "attributes": { "POSITION": pos_acc },
+                    "indices": idx_acc,
+                    "material": 0
+                }]
+            }]
+        }))
+    }
+
+    fn make_rigged_character_glb() -> Vec<u8> {
+        let mut b = MiniGlbBuilder::new();
+        let id_mat = Mat4::IDENTITY.to_cols_array();
+        let ibm_acc = b.push_mat4s(&[id_mat, id_mat]);
+
+        let positions = [
+            [-0.3, 0.0, -0.3],
+            [0.3, 0.0, -0.3],
+            [0.3, 0.0, 0.3],
+            [-0.3, 0.0, 0.3],
+            [0.0, 1.7, 0.0],
+        ];
+        let indices: [u32; 18] = [0, 1, 2, 0, 2, 3, 0, 4, 1, 1, 4, 2, 2, 4, 3, 3, 4, 0];
+        let joints = [[0_u16, 1, 0, 0]; 5];
+        let weights = [[0.5_f32, 0.5, 0.0, 0.0]; 5];
+
+        let pos_acc = b.push_positions(&positions);
+        let idx_acc = b.push_indices_u32(&indices);
+        let j_acc = b.push_joints_u16(&joints);
+        let w_acc = b.push_vec4(&weights);
+        let t_acc = b.push_scalars(&[0.0, 0.5]);
+        let r_acc = b.push_vec4(&[[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]);
+
+        b.finish(json!({
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 2] }],
+            "nodes": [
+                { "name": "root", "children": [1] },
+                { "name": "mixamorig:RightHand", "translation": [0.4, 1.0, 0.0] },
+                { "name": "KnightMeshNode", "mesh": 0, "skin": 0 }
+            ],
+            "skins": [{
+                "inverseBindMatrices": ibm_acc,
+                "joints": [0, 1],
+                "skeleton": 0
+            }],
+            "materials": [{ "name": "armor_steel" }],
+            "meshes": [{
+                "name": "KnightMesh",
+                "primitives": [{
+                    "attributes": {
+                        "POSITION": pos_acc,
+                        "JOINTS_0": j_acc,
+                        "WEIGHTS_0": w_acc
+                    },
+                    "indices": idx_acc,
+                    "material": 0
+                }]
+            }],
+            "animations": [{
+                "name": "Armature|Idle",
+                "samplers": [{
+                    "input": t_acc,
+                    "output": r_acc,
+                    "interpolation": "LINEAR"
+                }],
+                "channels": [{
+                    "sampler": 0,
+                    "target": { "node": 1, "path": "rotation" }
+                }]
+            }]
+        }))
+    }
+
+    fn write_test_project_on_disk(root: &std::path::Path) {
+        let project_toml = r#"
+schema_version = 1
+name = "mcp_assets_e2e"
+profile = "Full3D"
+physics_plane = "XY"
+gravity = [0.0, -9.81, 0.0]
+entry_scene = "scenes/arena/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+"#;
+        let scene_json = r#"{
+            "schema_version": 1,
+            "id": "arena",
+            "camera": {
+                "projection": "perspective",
+                "pos": [0.0, 5.0, 12.0],
+                "target": [0.0, 0.0, 0.0],
+                "fov_deg": 60.0
+            },
+            "layers": ["world"],
+            "ui": []
+        }"#;
+        let world_layer = r#"{
+            "schema_version": 1,
+            "name": "world",
+            "entities": [
+                {
+                    "id": "floor",
+                    "components": {
+                        "Transform3D": { "pos": [0.0, 0.0, 0.0] }
+                    }
+                },
+                {
+                    "id": "knight",
+                    "components": {
+                        "Transform3D": { "pos": [0.0, 2.0, 0.0] },
+                        "RigidBody": { "body_type": 0 },
+                        "Collider": {
+                            "shape_kind": 1,
+                            "half_extents": [0.5, 0.5, 0.5]
+                        }
+                    }
+                }
+            ]
+        }"#;
+
+        atomic_write_bytes(&root.join("project.toml"), project_toml.as_bytes()).unwrap();
+        atomic_write_bytes(&root.join("scenes/arena/scene.json"), scene_json.as_bytes()).unwrap();
+        atomic_write_bytes(
+            &root.join("scenes/arena/layers/world.layer.json"),
+            world_layer.as_bytes(),
+        )
+        .unwrap();
+
+        atomic_write_bytes(&root.join("env/floor.glb"), &make_static_floor_glb()).unwrap();
+        atomic_write_bytes(
+            &root.join("characters/knight.glb"),
+            &make_rigged_character_glb(),
+        )
+        .unwrap();
+        atomic_write_bytes(
+            &root.join("textures/gold.png"),
+            &make_stored_rgba_png(16, 16, [240, 200, 60, 255]),
+        )
+        .unwrap();
+        atomic_write_bytes(&root.join("audio/hit.wav"), &make_pcm16_wav(48_000, 2_400)).unwrap();
+    }
+
+    #[test]
+    fn tools_list_exposes_all_15_mcp_tools_with_valid_schemas() {
+        let defs = list_tool_definitions();
+        assert_eq!(defs.len(), 15);
+        let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "project.info",
+                "session.fork",
+                "session.close",
+                "scene.query",
+                "scene.inspect",
+                "scene.patch",
+                "script.put",
+                "critic.check",
+                "critic.play",
+                "argus.diff_entity",
+                "argus.trace_input",
+                "argus.diagnose_failure",
+                "asset.ingest",
+                "asset.manifest",
+                "asset.search",
+            ]
+        );
+        for d in &defs {
+            assert!(is_known_tool(&d.name));
+            assert!(!d.description.is_empty());
+            assert_eq!(d.input_schema["type"], "object");
+            assert_eq!(d.input_schema["additionalProperties"], false);
+            assert!(d.input_schema["properties"].is_object());
+        }
+    }
+
+    #[test]
+    fn asset_ingest_manifest_token_budget_search_patch_check_play_and_fast_preview_upgrade() {
+        let tmp = TempWorkspaceDir::new("asset_e2e");
+        write_test_project_on_disk(&tmp.0);
+
+        let base = SharedProjectBase::load_from_dir(&tmp.0).unwrap();
+        assert!(base.project_root.is_some());
+        let pool = SessionPool::new(base);
+
+        // 0. Verify JSON-RPC `tools/list` returns 15 tools.
+        let DispatchOutcome::Response(list_rpc) = dispatch_json_rpc_value(
+            &pool,
+            None,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+        ) else {
+            panic!("expected tools/list response");
+        };
+        assert_eq!(list_rpc["result"]["tools"].as_array().unwrap().len(), 15);
+
+        // 1. Path traversal in `asset.ingest` maps cleanly to `ERR_ASSET_INVALID_PATH` (`-32015`).
+        let bad_err = call_tool(
+            &pool,
+            None,
+            "asset.ingest",
+            json!({ "paths": ["../escape.glb"] }),
+        )
+        .unwrap_err();
+        assert_eq!(bad_err.code(), "ERR_ASSET_INVALID_PATH");
+        assert_eq!(bad_err.json_rpc_code(), -32015);
+
+        // 2. Ingest `env/floor.glb` (as `trimesh_static`), `characters/knight.glb`, and `audio/hit.wav`.
+        let floor_ing = call_tool(
+            &pool,
+            None,
+            "asset.ingest",
+            json!({
+                "paths": ["env/floor.glb"],
+                "options": { "collider_mode": "trimesh_static" }
+            }),
+        )
+        .unwrap();
+        assert_eq!(floor_ing["total"], 1);
+        assert_eq!(floor_ing["cache_hits"], 0);
+        assert_eq!(floor_ing["ingested"][0]["asset_id"], "env/floor.glb");
+
+        let batch_ing = call_tool(
+            &pool,
+            None,
+            "asset.ingest",
+            json!({
+                "paths": ["characters/knight.glb", "audio/hit.wav"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(batch_ing["total"], 2);
+        assert_eq!(batch_ing["cache_hits"], 0);
+        let knight_hash = batch_ing["ingested"][0]["content_hash"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let rev_after_batch = batch_ing["catalog_rev"].as_u64().unwrap();
+        assert!(rev_after_batch >= 3);
+
+        // Re-ingesting the same assets hits cache immediately!
+        let cached_ing = call_tool(
+            &pool,
+            None,
+            "asset.ingest",
+            json!({
+                "paths": ["characters/knight.glb", "audio/hit.wav"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(cached_ing["cache_hits"], 2);
+
+        // 3. `asset.manifest` (by path AND by `b3_...` hash): guaranteed `< 250` tokens & schema valid!
+        for handle in ["characters/knight.glb", knight_hash.as_str()] {
+            let m_val = call_tool(
+                &pool,
+                None,
+                "asset.manifest",
+                json!({ "handle_or_path": handle }),
+            )
+            .unwrap();
+            validate_manifest_json(&m_val)
+                .expect("asset.manifest output must pass Draft 2020-12 schema");
+            let compact = serde_json::to_string(&m_val).unwrap();
+            let tokens = estimate_json_tokens(&compact);
+            assert!(
+                tokens < MANIFEST_TARGET_MAX_TOKENS,
+                "asset.manifest exceeded 250 token budget: {tokens} tokens"
+            );
+            assert_eq!(m_val["asset_id"], "characters/knight.glb");
+        }
+
+        // Also stress-test `asset.manifest` pruning on a huge manifest (40 clips + 30 materials)
+        // to prove `< 250` token ceiling & Draft 2020-12 schema compliance under worst-case bloat!
+        let bloated = AssetManifest {
+            asset_id: "characters/boss_bloated.glb".to_owned(),
+            content_hash: "b3_abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
+                .to_owned(),
+            kind: AssetKind::MeshRigged,
+            cook_quality: CookQuality::Final,
+            bounds_m: Some(Bounds3M::from_min_max([-2.0, 0.0, -2.0], [2.0, 4.0, 2.0])),
+            pivot: Some("bottom_center".to_owned()),
+            lods: (0..4)
+                .map(|l| LodSummary {
+                    level: l,
+                    triangles: 4000 >> l,
+                })
+                .collect(),
+            collider: None,
+            materials: (0..30)
+                .map(|i| format!("boss_material_slot_{i:02}"))
+                .collect(),
+            skeleton: Some(SkeletonManifest {
+                bone_count: 10,
+                bones: (0..10).map(|i| format!("mixamorig:Spine_{i:02}")).collect(),
+                sockets: vec!["weapon_r".to_owned(), "shield_l".to_owned()],
+                hierarchy_compact: "root>mixamorig:Spine_00>mixamorig:Spine_01".to_owned(),
+            }),
+            animations: (0..40)
+                .map(|i| AnimationManifest {
+                    name: format!("Armature|BossAttackCombo_{i:02}"),
+                    duration_s: 1.25,
+                    ticks_60hz: 75,
+                    looping: false,
+                    markers: Vec::new(),
+                })
+                .collect(),
+            sprite: None,
+            texture: None,
+            audio: None,
+            cooked_artifacts: BTreeMap::from([(
+                "mesh".to_owned(),
+                ".tethys/cooked/boss/mesh.tmesh".to_owned(),
+            )]),
+            warnings: Vec::new(),
+        };
+        pool.asset_store().upsert_manifest(bloated).unwrap();
+        let bloated_out = call_tool(
+            &pool,
+            None,
+            "asset.manifest",
+            json!({ "handle_or_path": "characters/boss_bloated.glb" }),
+        )
+        .unwrap();
+        validate_manifest_json(&bloated_out).unwrap();
+        let bloated_tokens = estimate_json_tokens(&serde_json::to_string(&bloated_out).unwrap());
+        assert!(
+            bloated_tokens < MANIFEST_TARGET_MAX_TOKENS,
+            "pruned bloated manifest must stay strictly < 250 tokens, got {bloated_tokens}"
+        );
+
+        // 4. `asset.search` by `kind`, `tag`, and `query`.
+        let search_rigged = call_tool(
+            &pool,
+            None,
+            "asset.search",
+            json!({ "kind": "mesh_rigged", "query": "RightHand" }),
+        )
+        .unwrap();
+        assert_eq!(search_rigged["total"], 1);
+        assert_eq!(
+            search_rigged["results"][0]["asset_id"],
+            "characters/knight.glb"
+        );
+
+        // 5. `session.fork` -> `scene.patch` (`update_assets`) -> `critic.check` -> `critic.play`:
+        let fork = call_tool(&pool, None, "session.fork", json!({})).unwrap();
+        let sid = fork["session_id"].as_str().unwrap().to_owned();
+
+        // Patch with typo bone & typo clip -> `critic.check` MUST fail!
+        call_tool(
+            &pool,
+            None,
+            "scene.patch",
+            json!({
+                "session_id": sid,
+                "ops": [
+                    {
+                        "op": "update_assets",
+                        "entity": "knight",
+                        "assets": {
+                            "mesh": "characters/knight.glb",
+                            "bone_socket": "mixamorig:TypoBone",
+                            "anim_clip": "Armature|TypoClip"
+                        }
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+
+        let check_bad =
+            call_tool(&pool, None, "critic.check", json!({ "session_id": sid })).unwrap();
+        assert_eq!(check_bad["ok"], false);
+        let diag_codes: Vec<&str> = check_bad["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["code"].as_str().unwrap())
+            .collect();
+        assert!(diag_codes.contains(&"ERR_BONE_NOT_FOUND"));
+        assert!(diag_codes.contains(&"ERR_ANIM_CLIP_NOT_FOUND"));
+
+        // Patch valid bindings + `use_mesh_collider: true` on `floor` -> `critic.check` AND `critic.play` PASS!
+        let patch_good = call_tool(
+            &pool,
+            None,
+            "scene.patch",
+            json!({
+                "session_id": sid,
+                "ops": [
+                    {
+                        "op": "update_assets",
+                        "entity": "knight",
+                        "assets": {
+                            "bone_socket": "mixamorig:RightHand",
+                            "anim_clip": "Armature|Idle",
+                            "sound": "audio/hit.wav"
+                        }
+                    },
+                    {
+                        "op": "update_assets",
+                        "entity": "floor",
+                        "assets": {
+                            "mesh": "env/floor.glb",
+                            "use_mesh_collider": true
+                        }
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            patch_good["static_colliders_invalidated_scenes"],
+            json!(["scenes/arena"])
+        );
+
+        let check_good =
+            call_tool(&pool, None, "critic.check", json!({ "session_id": sid })).unwrap();
+        assert_eq!(
+            check_good["ok"], true,
+            "expected clean critic.check, got: {check_good}"
+        );
+
+        let play_good = call_tool(
+            &pool,
+            None,
+            "critic.play",
+            json!({
+                "session_id": sid,
+                "scenario": { "kind": "timeline", "entries": [] },
+                "seeds": [42],
+                "max_ticks": 90,
+                "invariants": [
+                    {
+                        "kind": "stay_within_bounds",
+                        "id": "knight_rests_on_cooked_floor",
+                        "entity": "knight",
+                        "aabb": { "min": [-2.0, 0.2, -2.0], "max": [2.0, 4.0, 2.0] }
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            play_good["passed"], true,
+            "knight fell through cooked trimesh floor in critic.play: {play_good}"
+        );
+
+        // 6. Background `fast_preview` upgrade atomically bumps `catalog_rev` in `AssetStore` so
+        //    subsequent `asset.manifest` reflects `cook_quality: "final"`!
+        let preview_ing = call_tool(
+            &pool,
+            None,
+            "asset.ingest",
+            json!({
+                "paths": ["textures/gold.png"],
+                "options": { "fast_preview": true }
+            }),
+        )
+        .unwrap();
+        assert_eq!(preview_ing["ingested"][0]["cook_quality"], "preview");
+        assert_eq!(
+            preview_ing["ingested"][0]["background_upgrade_scheduled"],
+            true
+        );
+        let rev_during_preview = preview_ing["catalog_rev"].as_u64().unwrap();
+
+        pool.asset_store().wait_background_jobs();
+
+        let rev_after_upgrade = pool.asset_store().catalog_rev();
+        assert!(
+            rev_after_upgrade > rev_during_preview,
+            "background fast_preview upgrade must bump catalog_rev ({rev_during_preview} -> {rev_after_upgrade})"
+        );
+        let upgraded_manifest = call_tool(
+            &pool,
+            None,
+            "asset.manifest",
+            json!({ "handle_or_path": "textures/gold.png" }),
+        )
+        .unwrap();
+        assert_eq!(upgraded_manifest["cook_quality"], "final");
+    }
 }

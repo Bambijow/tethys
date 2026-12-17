@@ -5,17 +5,19 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tethys_argus::{RecordedRun, build_static_colliders};
+use tethys_argus::{RecordedRun, build_static_colliders, build_static_colliders_with_assets};
+use tethys_assets::pipeline::{CatalogPublishHook, IngestBatchOutcome};
+use tethys_assets::{AssetCatalog, AssetError, AssetManifest, AssetPipeline, IngestOptions};
 use tethys_core::StateHasher;
 use tethys_ecs::World;
 use tethys_scene::{
-    ComponentMap, PatchReceipt, ProjectWorkspace, ScenePatch, resolve_entity,
+    ComponentMap, EntityAssetBindings, PatchReceipt, ProjectWorkspace, ScenePatch, resolve_entity,
     validate_relative_path,
 };
 use tethys_script::{
@@ -130,9 +132,180 @@ pub fn validate_script_path(path: &str) -> McpResult<()> {
     Ok(())
 }
 
+/// Non-blocking, generation-fenced asset quarantine and atomic `Arc<AssetCatalog>` publication
+/// coordinator shared across [`SharedProjectBase`] and all forked [`SimSession`]s.
+///
+/// - Foreground `asset.ingest` runs `rayon` parallel cooking completely outside `SessionPool` and
+///   `SimSession` locks.
+/// - Both foreground commits and background `fast_preview -> Final` upgrades atomically publish a
+///   new `Arc<AssetCatalog>` snapshot with an incremented `catalog_rev`.
+/// - Active `SimSession`s read [`AssetStore::catalog_snapshot`] via a nanosecond `RwLock::read`
+///   `Arc::clone` with zero blocking.
+pub struct AssetStore {
+    project_root: Option<PathBuf>,
+    pipeline: Option<Arc<AssetPipeline>>,
+    catalog: Arc<RwLock<Arc<AssetCatalog>>>,
+    publish_lock: Arc<Mutex<()>>,
+}
+
+impl fmt::Debug for AssetStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let snap = self.catalog_snapshot();
+        f.debug_struct("AssetStore")
+            .field("project_root", &self.project_root)
+            .field("has_pipeline", &self.pipeline.is_some())
+            .field("catalog_rev", &snap.catalog_rev())
+            .field("asset_count", &snap.len())
+            .finish()
+    }
+}
+
+fn publish_manifest_atomic(
+    catalog_lock: &RwLock<Arc<AssetCatalog>>,
+    publish_lock: &Mutex<()>,
+    manifest: &AssetManifest,
+) {
+    let _guard = publish_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    let current = catalog_lock
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if current.get(&manifest.asset_id) == Some(manifest) {
+        return;
+    }
+    let mut next = (*current).clone();
+    if next.upsert(manifest.clone()).is_ok() {
+        let mut write_guard = catalog_lock.write().unwrap_or_else(PoisonError::into_inner);
+        *write_guard = Arc::new(next);
+    }
+}
+
+impl AssetStore {
+    /// Opens a disk-backed [`AssetStore`] rooted at `project_root`, loading any pre-existing
+    /// `.tethys/manifests/` entries into [`AssetCatalog`] and wiring a [`CatalogPublishHook`] onto
+    /// [`AssetPipeline`] for atomic foreground + background upgrade publication.
+    pub fn open(project_root: impl Into<PathBuf>) -> McpResult<Arc<Self>> {
+        let root = project_root.into();
+        let initial_catalog = AssetCatalog::load_from_project_root(root.clone())?;
+        let catalog = Arc::new(RwLock::new(Arc::new(initial_catalog)));
+        let publish_lock = Arc::new(Mutex::new(()));
+
+        let hook_catalog = Arc::clone(&catalog);
+        let hook_lock = Arc::clone(&publish_lock);
+        let hook: CatalogPublishHook = Arc::new(move |manifest: &AssetManifest| {
+            publish_manifest_atomic(&hook_catalog, &hook_lock, manifest);
+        });
+
+        let pipeline = AssetPipeline::open(root.clone())?.with_publish_hook(hook);
+
+        Ok(Arc::new(Self {
+            project_root: Some(root),
+            pipeline: Some(Arc::new(pipeline)),
+            catalog,
+            publish_lock,
+        }))
+    }
+
+    /// Creates a pure in-memory [`AssetStore`] with an empty [`AssetCatalog`] and no disk
+    /// ingestion pipeline.
+    pub fn empty_in_memory() -> Arc<Self> {
+        Self::from_catalog(AssetCatalog::new(None))
+    }
+
+    /// Creates an [`AssetStore`] seeded with `initial_catalog` (and no disk ingestion pipeline).
+    pub fn from_catalog(initial_catalog: AssetCatalog) -> Arc<Self> {
+        Arc::new(Self {
+            project_root: initial_catalog.project_root().map(Path::to_path_buf),
+            pipeline: None,
+            catalog: Arc::new(RwLock::new(Arc::new(initial_catalog))),
+            publish_lock: Arc::new(Mutex::new(())),
+        })
+    }
+
+    /// Returns the optional canonical project root directory on disk.
+    #[inline]
+    pub fn project_root(&self) -> Option<&Path> {
+        self.project_root.as_deref()
+    }
+
+    /// Returns the optional disk-backed [`AssetPipeline`].
+    #[inline]
+    pub fn pipeline(&self) -> Option<&Arc<AssetPipeline>> {
+        self.pipeline.as_ref()
+    }
+
+    /// Atomically clones the current immutable `Arc<AssetCatalog>` snapshot without blocking on
+    /// in-flight `rayon` ingestion jobs.
+    #[inline]
+    pub fn catalog_snapshot(&self) -> Arc<AssetCatalog> {
+        self.catalog
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns the current `catalog_rev` of the published [`AssetCatalog`].
+    #[inline]
+    pub fn catalog_rev(&self) -> u64 {
+        self.catalog_snapshot().catalog_rev()
+    }
+
+    /// Atomically inserts or updates a validated [`AssetManifest`] in the published
+    /// [`AssetCatalog`], returning the updated `catalog_rev`.
+    pub fn upsert_manifest(&self, manifest: AssetManifest) -> McpResult<u64> {
+        manifest.validate()?;
+        let _guard = self
+            .publish_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = self.catalog_snapshot();
+        let mut next = (*current).clone();
+        next.upsert(manifest)?;
+        let rev = next.catalog_rev();
+        let mut write_guard = self.catalog.write().unwrap_or_else(PoisonError::into_inner);
+        *write_guard = Arc::new(next);
+        Ok(rev)
+    }
+
+    /// Executes parallel `rayon` ingestion via [`AssetPipeline::ingest_batch_detailed`] completely
+    /// outside any session/pool locks, ensures all committed outcomes (including cache hits) are
+    /// published in [`AssetCatalog`], and returns `(batch_outcome, current_catalog_rev)`.
+    pub fn ingest_batch(
+        &self,
+        rel_asset_paths: &[String],
+        options: &IngestOptions,
+    ) -> McpResult<(IngestBatchOutcome, u64)> {
+        let pipeline = self.pipeline.as_ref().ok_or_else(|| {
+            McpError::from(AssetError::io(
+                "project_root",
+                "asset.ingest requires a disk-backed project workspace (SharedProjectBase::load_from_dir)",
+            ))
+        })?;
+
+        let batch = pipeline.ingest_batch_detailed(rel_asset_paths, options)?;
+        for outcome in &batch.outcomes {
+            if outcome.committed_as_latest {
+                publish_manifest_atomic(&self.catalog, &self.publish_lock, &outcome.manifest);
+            }
+        }
+        Ok((batch, self.catalog_rev()))
+    }
+
+    /// Blocks until any queued or active background `fast_preview -> Final` upgrade jobs complete.
+    pub fn wait_background_jobs(&self) {
+        if let Some(ref pipeline) = self.pipeline {
+            pipeline.wait_background_jobs();
+        }
+    }
+}
+
 /// Immutable startup snapshot shared read-only via `Arc` across all forked [`SimSession`]s.
 #[derive(Debug)]
 pub struct SharedProjectBase {
+    /// Optional canonical project workspace directory on disk (populated by [`Self::load_from_dir`]).
+    pub project_root: Option<PathBuf>,
+    /// Thread-safe asset ingestion pipeline and atomic `Arc<AssetCatalog>` store.
+    pub asset_store: Arc<AssetStore>,
     /// Validated, canonicalized baseline project workspace.
     pub workspace: ProjectWorkspace,
     /// Baseline Luau source map keyed by canonical workspace-relative path (`scripts/**/*.luau`).
@@ -143,14 +316,15 @@ pub struct SharedProjectBase {
     pub scripts_rev: String,
     /// Pre-built per-scene `Arc<StaticColliders>` keyed by canonical scene directory
     /// (e.g. `"scenes/arena"`), shared in `O(1)` across all forked sessions until a static
-    /// collider in that scene is patched.
+    /// collider in that scene is patched or `catalog_rev` advances.
     pub static_colliders: BTreeMap<String, Arc<StaticColliders>>,
+    static_colliders_catalog_rev: u64,
 }
 
 impl SharedProjectBase {
     /// Loads a [`SharedProjectBase`] once from a project directory `root` on disk, discovering
-    /// all `ProjectWorkspace` files plus `scripts/**/*.luau` with strict symlink and root-escape
-    /// rejection.
+    /// all `ProjectWorkspace` files, `scripts/**/*.luau`, and `.tethys/manifests/` with strict
+    /// symlink and root-escape rejection.
     pub fn load_from_dir(root: &Path) -> McpResult<Arc<Self>> {
         let workspace = ProjectWorkspace::load_from_dir(root)?;
         let root_label = root.display().to_string();
@@ -164,15 +338,35 @@ impl SharedProjectBase {
             collect_luau_scripts_recursive(&scripts_dir, "scripts", &canonical_root, &mut scripts)?;
         }
 
-        Self::from_in_memory(workspace, scripts)
+        let asset_store = AssetStore::open(canonical_root.clone())?;
+        Self::build_with_assets(workspace, scripts, Some(canonical_root), asset_store)
     }
 
     /// Constructs a [`SharedProjectBase`] purely in memory from an already validated
     /// [`ProjectWorkspace`] and `scripts` map, precomputing `base_rev` and per-scene
     /// `Arc<StaticColliders>`.
     pub fn from_in_memory(
+        workspace: ProjectWorkspace,
+        scripts: BTreeMap<String, String>,
+    ) -> McpResult<Arc<Self>> {
+        Self::build_with_assets(workspace, scripts, None, AssetStore::empty_in_memory())
+    }
+
+    /// Constructs a [`SharedProjectBase`] in memory seeded with a pre-populated [`AssetCatalog`].
+    pub fn from_in_memory_with_assets(
+        workspace: ProjectWorkspace,
+        scripts: BTreeMap<String, String>,
+        catalog: AssetCatalog,
+    ) -> McpResult<Arc<Self>> {
+        let root = catalog.project_root().map(Path::to_path_buf);
+        Self::build_with_assets(workspace, scripts, root, AssetStore::from_catalog(catalog))
+    }
+
+    fn build_with_assets(
         mut workspace: ProjectWorkspace,
         scripts: BTreeMap<String, String>,
+        project_root: Option<PathBuf>,
+        asset_store: Arc<AssetStore>,
     ) -> McpResult<Arc<Self>> {
         workspace.validate_and_canonicalize()?;
         for path in scripts.keys() {
@@ -182,19 +376,50 @@ impl SharedProjectBase {
         let base_rev = workspace.revision_hash()?;
         let scripts_rev = compute_scripts_hash(&scripts);
 
+        let initial_catalog = asset_store.catalog_snapshot();
+        let static_colliders_catalog_rev = initial_catalog.catalog_rev();
         let mut static_colliders = BTreeMap::new();
         for scene_dir in workspace.scenes.keys() {
-            let built = build_static_colliders(&workspace, scene_dir)?;
-            static_colliders.insert(scene_dir.clone(), built);
+            match build_static_colliders_with_assets(
+                &workspace,
+                scene_dir,
+                Some(initial_catalog.as_ref()),
+            ) {
+                Ok(built) => {
+                    static_colliders.insert(scene_dir.clone(), built);
+                }
+                Err(err) => {
+                    // Verify primitive static colliders still validate cleanly; if a scene binds
+                    // an un-ingested cooked collider asset at startup before `asset.ingest` runs,
+                    // defer caching that scene until `asset.ingest` populates the catalog.
+                    let _ = build_static_colliders(&workspace, scene_dir)?;
+                    let _ = err;
+                }
+            }
         }
 
         Ok(Arc::new(Self {
+            project_root,
+            asset_store,
             workspace,
             scripts,
             base_rev,
             scripts_rev,
             static_colliders,
+            static_colliders_catalog_rev,
         }))
+    }
+
+    /// Returns a shared reference to the backing [`AssetStore`].
+    #[inline]
+    pub fn asset_store(&self) -> &Arc<AssetStore> {
+        &self.asset_store
+    }
+
+    /// Atomically snapshots the current published `Arc<AssetCatalog>`.
+    #[inline]
+    pub fn asset_catalog_snapshot(&self) -> Arc<AssetCatalog> {
+        self.asset_store.catalog_snapshot()
     }
 }
 
@@ -330,6 +555,7 @@ struct StaticEntityEntry {
     layer: String,
     hydration_rank: usize,
     components: ComponentMap,
+    assets: EntityAssetBindings,
     ancestors: Vec<AncestorPoseEntry>,
 }
 
@@ -397,13 +623,27 @@ fn compute_scene_static_signatures(
         let mut static_entities = Vec::new();
         for (hydration_rank, (_, _, id)) in hydration_order.into_iter().enumerate() {
             let (_, resolved) = &resolved_by_id[&id];
-            let is_static = resolved
+            let is_static_collider = resolved
                 .components
                 .get("Collider")
                 .and_then(|c| c.get("flags"))
                 .and_then(Value::as_u64)
                 .is_some_and(|flags| (flags & u64::from(ColliderFlags::STATIC)) != 0);
-            if !is_static {
+            let has_asset_collider = resolved.assets.collider_mesh.is_some()
+                || (resolved.assets.uses_mesh_collider() && resolved.assets.mesh.is_some());
+            let has_non_fixed_rb = resolved
+                .components
+                .get("RigidBody")
+                .and_then(|rb| rb.get("body_type"))
+                .and_then(Value::as_u64)
+                .is_some_and(|bt| bt != 1);
+            let explicit_asset_static = resolved
+                .assets
+                .collider_flags
+                .is_some_and(|f| (f & ColliderFlags::STATIC) != 0);
+            let is_static_asset =
+                has_asset_collider && (!has_non_fixed_rb || explicit_asset_static);
+            if !is_static_collider && !is_static_asset {
                 continue;
             }
 
@@ -431,6 +671,7 @@ fn compute_scene_static_signatures(
                 layer: resolved.layer.clone(),
                 hydration_rank,
                 components: resolved.components.clone(),
+                assets: resolved.assets.clone(),
                 ancestors,
             });
         }
@@ -455,9 +696,11 @@ pub struct SimSession {
     pub scripts: BTreeMap<String, String>,
     /// Active default canonical scene directory (e.g. `"scenes/arena"`).
     pub scene: String,
-    /// Per-scene CoW `Arc<StaticColliders>` handles cloned in `O(1)` from [`SharedProjectBase`]
-    /// and selectively invalidated per scene when static colliders change.
-    static_colliders_cache: BTreeMap<String, Arc<StaticColliders>>,
+    asset_store: Arc<AssetStore>,
+    /// Per-scene `(catalog_rev, Arc<StaticColliders>)` handles cloned in `O(1)` from
+    /// [`SharedProjectBase`] and selectively invalidated per scene on `scene.patch` or
+    /// `catalog_rev` advancement.
+    static_colliders_cache: BTreeMap<String, (u64, Arc<StaticColliders>)>,
     /// Warm sandboxed Luau [`ScriptRuntime`] cached for `<= 5 ms` `script.put` hot-reloads.
     cached_runtime: Option<ScriptRuntime>,
     /// Bounded FIFO/LRU map of retained [`RecordedRun`] artifacts keyed by `run_id`.
@@ -479,7 +722,10 @@ impl SimSession {
         // O(1) per-scene Arc::clone of pre-built StaticColliders handles!
         let mut static_colliders_cache = BTreeMap::new();
         for (scene_dir, arc) in &base.static_colliders {
-            static_colliders_cache.insert(scene_dir.clone(), Arc::clone(arc));
+            static_colliders_cache.insert(
+                scene_dir.clone(),
+                (base.static_colliders_catalog_rev, Arc::clone(arc)),
+            );
         }
 
         Self {
@@ -487,6 +733,7 @@ impl SimSession {
             workspace: base.workspace.clone(),
             scripts: base.scripts.clone(),
             scene: active_scene,
+            asset_store: Arc::clone(&base.asset_store),
             static_colliders_cache,
             cached_runtime: None,
             runs: BTreeMap::new(),
@@ -510,18 +757,30 @@ impl SimSession {
     }
 
     /// Returns a read-only reference to the currently cached `Arc<StaticColliders>` for
-    /// `scene_path` (`None` if invalidated and awaiting lazy rebuild on next `critic.play`).
+    /// `scene_path` (`None` if invalidated by `scene.patch` or `catalog_rev` advancement).
     pub fn cached_static_colliders(&self, scene_path: &str) -> Option<&Arc<StaticColliders>> {
         let (scene_dir, _) = self.workspace.lookup_scene(scene_path)?;
-        self.static_colliders_cache.get(scene_dir)
+        let (cached_rev, arc) = self.static_colliders_cache.get(scene_dir)?;
+        (*cached_rev == self.asset_store.catalog_rev()).then_some(arc)
     }
 
-    /// Looks up the cached `Arc<StaticColliders>` for `scene_path`, lazily rebuilding and caching
-    /// a session-local `Arc<StaticColliders>` if the scene's static colliders were invalidated by
-    /// a committed `scene.patch`.
+    /// Looks up the cached `Arc<StaticColliders>` for `scene_path` against the latest published
+    /// [`AssetCatalog`] snapshot, lazily rebuilding if invalidated.
     pub fn get_or_build_static_colliders(
         &mut self,
         scene_path: &str,
+    ) -> McpResult<Arc<StaticColliders>> {
+        let catalog = self.asset_store.catalog_snapshot();
+        self.get_or_build_static_colliders_with_assets(scene_path, catalog.as_ref())
+    }
+
+    /// Looks up the cached `Arc<StaticColliders>` for `scene_path` at `catalog.catalog_rev()`,
+    /// lazily rebuilding and caching a session-local `Arc<StaticColliders>` when the scene was
+    /// invalidated by `scene.patch` or when `catalog.catalog_rev()` advanced.
+    pub fn get_or_build_static_colliders_with_assets(
+        &mut self,
+        scene_path: &str,
+        catalog: &AssetCatalog,
     ) -> McpResult<Arc<StaticColliders>> {
         let (scene_dir_ref, _) = self.workspace.lookup_scene(scene_path).ok_or_else(|| {
             McpError::Scene(Box::new(tethys_scene::SceneError::new(
@@ -531,14 +790,18 @@ impl SimSession {
             )))
         })?;
         let scene_dir = scene_dir_ref.to_owned();
+        let target_rev = catalog.catalog_rev();
 
-        if let Some(existing) = self.static_colliders_cache.get(&scene_dir) {
+        if let Some((cached_rev, existing)) = self.static_colliders_cache.get(&scene_dir)
+            && *cached_rev == target_rev
+        {
             return Ok(Arc::clone(existing));
         }
 
-        let rebuilt = build_static_colliders(&self.workspace, &scene_dir)?;
+        let rebuilt =
+            build_static_colliders_with_assets(&self.workspace, &scene_dir, Some(catalog))?;
         self.static_colliders_cache
-            .insert(scene_dir, Arc::clone(&rebuilt));
+            .insert(scene_dir, (target_rev, Arc::clone(&rebuilt)));
         Ok(rebuilt)
     }
 
@@ -1023,6 +1286,18 @@ impl SessionPool {
     #[inline]
     pub fn base(&self) -> &Arc<SharedProjectBase> {
         &self.base
+    }
+
+    /// Returns a shared reference to the backing [`AssetStore`].
+    #[inline]
+    pub fn asset_store(&self) -> &Arc<AssetStore> {
+        &self.base.asset_store
+    }
+
+    /// Atomically snapshots the current published `Arc<AssetCatalog>`.
+    #[inline]
+    pub fn asset_catalog_snapshot(&self) -> Arc<AssetCatalog> {
+        self.base.asset_catalog_snapshot()
     }
 
     /// Returns the configured maximum concurrent [`SimSession`] capacity.

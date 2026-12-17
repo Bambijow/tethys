@@ -17,19 +17,19 @@ pub mod tools;
 pub mod transport_http;
 pub mod transport_stdio;
 
-pub use error::{McpError, McpResult};
+pub use error::{JSONRPC_ASSET_ERROR, McpError, McpResult};
 pub use protocol::{
     CallToolResult, DispatchOutcome, MCP_PROTOCOL_VERSION, ToolTextContent, build_error_response,
     build_success_response, dispatch_json_rpc_str, dispatch_json_rpc_value,
 };
 pub use session::{
-    DEFAULT_MAX_RUNS_PER_SESSION, DEFAULT_MAX_SESSIONS, ScriptPutOutcome, SessionPool,
+    AssetStore, DEFAULT_MAX_RUNS_PER_SESSION, DEFAULT_MAX_SESSIONS, ScriptPutOutcome, SessionPool,
     SharedProjectBase, SimSession, SimSessionId, TransportLeaseGuard, TransportSessionId,
     validate_script_path,
 };
 pub use tools::{
-    DEFAULT_SCENE_QUERY_LIMIT, ToolDefinition, call_tool, glob_matches, is_known_tool,
-    list_tool_definitions,
+    DEFAULT_ASSET_SEARCH_LIMIT, DEFAULT_SCENE_QUERY_LIMIT, ToolDefinition, call_tool, glob_matches,
+    is_known_tool, list_tool_definitions,
 };
 pub use transport_http::{
     DEFAULT_HTTP_BIND, DEFAULT_HTTP_MAX_BODY_BYTES, DEFAULT_HTTP_MAX_CONNECTIONS,

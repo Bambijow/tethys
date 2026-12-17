@@ -22,6 +22,7 @@ use rapier3d::geometry::SharedShape as SharedShape3D;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tethys_assets::AssetCatalog;
 use tethys_core::math::{Quat, Vec3, canonicalize_zero_f32};
 use tethys_core::{FixedTick, StateHash};
 use tethys_ecs::{ComponentId, EntityId, SimComponent, World};
@@ -38,8 +39,9 @@ use tethys_sim::{
 
 pub(crate) use crate::bootstrap::resolve_world_pose_3d as resolve_live_world_pose_3d;
 use crate::bootstrap::{
-    BootstrappedSim, SceneGeometrySummary, build_scene_sim, build_static_colliders_and_geometry,
-    extract_scene_geometry, quat_normalize_algebraic,
+    BootstrappedSim, SceneGeometrySummary, build_scene_sim_with_assets,
+    build_static_colliders_and_geometry_with_assets, extract_scene_geometry_with_assets,
+    quat_normalize_algebraic,
 };
 use crate::decode::decode_component_field;
 use crate::error::{ArgusError, ArgusResult, validate_and_canonicalize_input_frame};
@@ -607,6 +609,20 @@ pub fn critic_play(
     shared_static: Option<Arc<StaticColliders>>,
     cancel: Option<&AtomicBool>,
 ) -> ArgusResult<PlayOutcome> {
+    critic_play_with_assets(workspace, scripts, request, shared_static, None, cancel)
+}
+
+/// Executes a bounded, cooperatively cancellable headless playtest across one or more seeds in
+/// parallel on `rayon`, hydrating bound cooked `.tcol` static colliders from `assets` when
+/// `shared_static` is `None`.
+pub fn critic_play_with_assets(
+    workspace: &ProjectWorkspace,
+    scripts: &BTreeMap<String, String>,
+    request: &PlayRequest,
+    shared_static: Option<Arc<StaticColliders>>,
+    assets: Option<&AssetCatalog>,
+    cancel: Option<&AtomicBool>,
+) -> ArgusResult<PlayOutcome> {
     check_cancelled(cancel, || "critic.play cancelled before startup".to_owned())?;
 
     let limits = request.limits.unwrap_or_default();
@@ -670,8 +686,11 @@ pub fn critic_play(
 
     // Pre-build shared `Arc<StaticColliders>` and `SceneGeometrySummary` ONCE before `par_iter`!
     let (static_colliders, geometry) = match shared_static {
-        Some(arc) => (arc, extract_scene_geometry(workspace, &scene_dir)?),
-        None => build_static_colliders_and_geometry(workspace, &scene_dir)?,
+        Some(arc) => (
+            arc,
+            extract_scene_geometry_with_assets(workspace, &scene_dir, assets)?,
+        ),
+        None => build_static_colliders_and_geometry_with_assets(workspace, &scene_dir, assets)?,
     };
 
     // Pre-compile sparse input frames ONCE before `par_iter`.
@@ -714,6 +733,7 @@ pub fn critic_play(
                 scripts,
                 scene_dir: &scene_dir,
                 shared_static: &static_colliders,
+                assets,
                 compiled_inputs: &compiled_inputs,
                 compiled_invariants: &compiled_invariants,
                 budgets: &request.budgets,
@@ -739,6 +759,7 @@ pub fn critic_play(
                         scripts,
                         scene_dir: &scene_dir,
                         shared_static: &static_colliders,
+                        assets,
                         compiled_inputs: &compiled_inputs,
                         compiled_invariants: &compiled_invariants,
                         budgets: &request.budgets,
@@ -874,6 +895,7 @@ struct SeedExecContext<'a> {
     scripts: &'a BTreeMap<String, String>,
     scene_dir: &'a str,
     shared_static: &'a Arc<StaticColliders>,
+    assets: Option<&'a AssetCatalog>,
     compiled_inputs: &'a CompiledInputSchedule,
     compiled_invariants: &'a [CompiledInvariant],
     budgets: &'a PlayBudgets,
@@ -923,12 +945,13 @@ fn execute_single_seed(
 
     // Normal recorded pass uses `checkpoint_slots = 0` because `FlightRecorder` captures POD ECS
     // keyframes/deltas directly without allocating Rapier physics snapshot pools.
-    let mut booted = build_scene_sim(
+    let mut booted = build_scene_sim_with_assets(
         ctx.workspace,
         ctx.scripts,
         ctx.scene_dir,
         seed,
         Some(Arc::clone(ctx.shared_static)),
+        ctx.assets,
         0,
         None,
     )?;
@@ -1199,12 +1222,13 @@ fn run_hot_vm_single_slot_rollback_check(
     expected_abort: Option<(u64, &'static str)>,
     ctx: SeedExecContext<'_>,
 ) -> ArgusResult<RollbackCheckOutcome> {
-    let mut rb = build_scene_sim(
+    let mut rb = build_scene_sim_with_assets(
         ctx.workspace,
         ctx.scripts,
         ctx.scene_dir,
         seed,
         Some(Arc::clone(ctx.shared_static)),
+        ctx.assets,
         1,
         None,
     )?;

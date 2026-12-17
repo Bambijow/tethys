@@ -13,6 +13,7 @@ tethys-ecs = { path = "../tethys-ecs" }
 tethys-sim = { path = "../tethys-sim" }
 tethys-script = { path = "../tethys-script" }
 tethys-scene = { path = "../tethys-scene" }
+tethys-assets = { path = "../tethys-assets", default-features = false }
 bincode = "1.3"
 blake3.workspace = true
 bytemuck.workspace = true
