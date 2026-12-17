@@ -11,9 +11,9 @@ use crate::schema::{ComponentCatalog, PodFieldType};
 use crate::validator::LuauAnalyzeMode;
 
 /// Generates deterministic `tethys.d.luau` Luau `--!strict` type definitions for the Tethys
-/// Simulation Plane runtime globals (`tethys.rng`, `tethys.guard`, `tethys.tick`, `tethys.dt`),
-/// core handles (`World`, `CommandBuffer`, `EntityId`, `Handle`, math vectors), and all
-/// components registered in `catalog`.
+/// Simulation Plane runtime globals (`tethys.input`, `tethys.rng`, `tethys.guard`, `tethys.tick`,
+/// `tethys.dt`), core handles (`World`, `CommandBuffer`, `EntityId`, `Handle`, math vectors), and
+/// all components registered in `catalog`.
 pub fn generate_tethys_definitions(catalog: Option<&ComponentCatalog>) -> String {
     let mut out = String::from(
         "-- Generated deterministically by tethys-script validator\n\
@@ -23,6 +23,13 @@ pub fn generate_tethys_definitions(catalog: Option<&ComponentCatalog>) -> String
          export type Vec3 = { x: number, y: number, z: number }\n\
          export type Vec4 = { x: number, y: number, z: number, w: number }\n\
          export type Quat = { x: number, y: number, z: number, w: number }\n\
+         \n\
+         export type InputReader = {\n\
+         \tis_pressed: (action: string) -> boolean,\n\
+         \tjust_pressed: (action: string) -> boolean,\n\
+         \tjust_released: (action: string) -> boolean,\n\
+         \tvalue: (action: string) -> number,\n\
+         }\n\
          \n\
          export type DeterministicRng = {\n\
          \tnext_u32: (self: DeterministicRng) -> number,\n\
@@ -52,6 +59,7 @@ pub fn generate_tethys_definitions(catalog: Option<&ComponentCatalog>) -> String
          }\n\
          \n\
          declare tethys: {\n\
+         \tinput: InputReader,\n\
          \trng: DeterministicRng,\n\
          \tguard: GuardRecorder,\n\
          \ttick: number,\n\

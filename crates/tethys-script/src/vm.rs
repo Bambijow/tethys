@@ -1,5 +1,6 @@
 //! Hardened sandboxed Luau VM, uncatchable `pcall`/`xpcall` instruction-fuel metering,
-//! deterministic `tostring`, and recursive `table.freeze` enforcement.
+//! deterministic `tostring` / `pairs` / `next`, read-only `tethys.input` bridge, and recursive
+//! `table.freeze` enforcement.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -17,6 +18,7 @@ use crate::command_buffer::{
 };
 use crate::error::{ScriptError, ScriptFuelExhausted, ScriptResult};
 use crate::events::GuardEval;
+use crate::runtime::ScriptInputState;
 use crate::validator::ValidatorConfig;
 
 /// Default per-system Luau VM instruction-fuel budget (`500_000` instructions).
@@ -34,7 +36,8 @@ pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const MIN_MODULE_LOAD_FUEL_BUDGET: u64 = 4_096;
 
 /// Luau fastcall builtins disabled so stripped sandbox globals and our deterministic address-free
-/// `tostring` wrapper can never be bypassed by inline `LOP_FASTCALL` bytecode instructions.
+/// `tostring`, `pairs`, and `next` wrappers can never be bypassed by inline `LOP_FASTCALL` or
+/// `LOP_FORGPREP_NEXT` bytecode instructions.
 const DISABLED_FASTCALL_BUILTINS: &[&str] = &[
     "rawset",
     "rawget",
@@ -43,6 +46,8 @@ const DISABLED_FASTCALL_BUILTINS: &[&str] = &[
     "getmetatable",
     "setmetatable",
     "tostring",
+    "pairs",
+    "next",
 ];
 
 /// Top-level Luau / `mlua` globals stripped prior to `lua.sandbox(true)` lockdown.
@@ -380,14 +385,16 @@ impl StagedHostData {
     }
 }
 
-/// Shared host execution context bridging `tethys.rng`, `tethys.guard`, `tethys.tick`,
-/// `tethys.dt`, and `cmd:*` to the active system's transactional staging buffers.
+/// Shared host execution context bridging `tethys.input`, `tethys.rng`, `tethys.guard`,
+/// `tethys.tick`, `tethys.dt`, and `cmd:*` to the active system's transactional staging buffers.
 #[derive(Debug)]
 pub(crate) struct HostContext {
+    pub(crate) phase_active: AtomicBool,
     pub(crate) current_tick: AtomicU64,
     pub(crate) current_dt_bits: AtomicU32,
     pub(crate) guards_enabled: AtomicBool,
     pub(crate) host_dirty: AtomicBool,
+    pub(crate) input_state: Mutex<ScriptInputState>,
     pub(crate) staged: Mutex<StagedHostData>,
 }
 
@@ -396,10 +403,12 @@ impl HostContext {
         let init_rng = SimRng::from_seed_u64(0);
         let base_rng_state = init_rng.snapshot();
         Self {
+            phase_active: AtomicBool::new(false),
             current_tick: AtomicU64::new(0),
             current_dt_bits: AtomicU32::new(0.0_f32.to_bits()),
             guards_enabled: AtomicBool::new(guards_enabled),
             host_dirty: AtomicBool::new(false),
+            input_state: Mutex::new(ScriptInputState::new()),
             staged: Mutex::new(StagedHostData {
                 active: false,
                 active_script: String::new(),
@@ -418,6 +427,7 @@ impl HostContext {
         self.current_dt_bits
             .store(canonical_dt.to_bits(), Ordering::Relaxed);
         self.host_dirty.store(false, Ordering::Relaxed);
+        self.phase_active.store(true, Ordering::Relaxed);
 
         let mut staged = self
             .staged
@@ -455,6 +465,7 @@ impl HostContext {
     }
 
     pub(crate) fn end_phase(&self) {
+        self.phase_active.store(false, Ordering::Relaxed);
         self.host_dirty.store(false, Ordering::Relaxed);
         let mut staged = self
             .staged
@@ -536,6 +547,17 @@ impl core::fmt::Debug for ScriptVm {
 
 impl ScriptVm {
     /// Constructs and locks down a new sandboxed Luau [`ScriptVm`].
+    ///
+    /// # Cross-Thread & Multi-Run Determinism Guarantees
+    /// - Luau `0.709` string (`luaS_hash`), numeric (`hashnum`, `-0.0` normalized to `+0.0`),
+    ///   boolean (`hashboolean`), and vector (`hashvec`, `-0.0` normalized to `0`) table hashing is
+    ///   100% seedless and independent of OS entropy or thread addresses.
+    /// - Heap-pointer addresses cannot leak via `tostring` / `string.format` (wrapped with
+    ///   deterministic type placeholders) or via `pairs` / `next` table iteration (`pairs` and
+    ///   `next` fastcalls are disabled and wrapped to reject reference-typed keys whose bucket
+    ///   placement uses `hashpointer`).
+    /// - All host tables (`tethys`, `tethys.input`, `tethys.rng`, `world`, `cmd`) are populated in
+    ///   fixed lexicographic key order and frozen read-only prior to `lua.sandbox(true)`.
     pub fn new(config: ScriptVmConfig) -> ScriptResult<Self> {
         let lua = mlua::Lua::new();
         let fuel_state = Arc::new(FuelState::new(
@@ -629,6 +651,42 @@ impl ScriptVm {
             raw_tostring.call::<mlua::String>(first.clone())
         })?;
         globals.set("tostring", det_tostring)?;
+
+        // 3b. Deterministic `next` and `pairs`: Luau hashes primitive keys (strings, numbers,
+        //     booleans, vectors) deterministically without per-VM random seeds, whereas reference
+        //     keys (tables, functions, userdata, buffers, threads) hash by raw heap pointer
+        //     (`hashpointer`). Wrapping `next` and `pairs` (with fastcalls disabled) rejects
+        //     reference-typed table keys during iteration so heap layout can never influence
+        //     execution order across parallel `rayon` worker threads.
+        let raw_next: mlua::Function = globals.get("next")?;
+        let det_next = lua.create_function(
+            move |_lua, (tbl, key): (mlua::Table, Option<mlua::Value>)| {
+                if let Some(ref k) = key
+                    && deterministic_placeholder(k).is_some()
+                {
+                    return Err(mlua::Error::RuntimeError(
+                        "iterating table with non-primitive key is forbidden for determinism"
+                            .to_owned(),
+                    ));
+                }
+                let out = raw_next.call::<mlua::MultiValue>((tbl, key))?;
+                if let Some(next_key) = out.front()
+                    && deterministic_placeholder(next_key).is_some()
+                {
+                    return Err(mlua::Error::RuntimeError(
+                        "iterating table with non-primitive key is forbidden for determinism"
+                            .to_owned(),
+                    ));
+                }
+                Ok(out)
+            },
+        )?;
+        let det_next_for_pairs = det_next.clone();
+        let det_pairs = lua.create_function(move |_lua, tbl: mlua::Table| {
+            Ok((det_next_for_pairs.clone(), tbl, mlua::Value::Nil))
+        })?;
+        globals.set("next", det_next)?;
+        globals.set("pairs", det_pairs)?;
 
         if let mlua::Value::Table(string_tbl) = globals.get::<mlua::Value>("string")? {
             let raw_format: mlua::Function = string_tbl.get("format")?;
@@ -792,6 +850,7 @@ impl ScriptVm {
             .set_debug_level(config.debug_level)
             .set_type_info_level(1)
             .set_disabled_builtins(DISABLED_FASTCALL_BUILTINS.iter().copied())
+            .set_mutable_globals(["pairs", "next"])
     }
 
     fn build_tethys_global(
@@ -989,9 +1048,18 @@ impl ScriptVm {
         }
         rng_tbl.set_readonly(true);
 
-        let tethys_tbl = lua.create_table_with_capacity(0, 4)?;
-        tethys_tbl.set("rng", rng_tbl)?;
+        let input_tbl = Self::build_tethys_input_table(lua, host_ctx)?;
 
+        let tethys_tbl = lua.create_table_with_capacity(0, 5)?;
+        {
+            let ctx = Arc::clone(host_ctx);
+            tethys_tbl.set(
+                "dt",
+                lua.create_function(move |_lua, ()| {
+                    Ok(f32::from_bits(ctx.current_dt_bits.load(Ordering::Relaxed)))
+                })?,
+            )?;
+        }
         {
             let ctx = Arc::clone(host_ctx);
             tethys_tbl.set(
@@ -1032,6 +1100,8 @@ impl ScriptVm {
                 )?,
             )?;
         }
+        tethys_tbl.set("input", input_tbl)?;
+        tethys_tbl.set("rng", rng_tbl)?;
         {
             let ctx = Arc::clone(host_ctx);
             tethys_tbl.set(
@@ -1039,17 +1109,102 @@ impl ScriptVm {
                 lua.create_function(move |_lua, ()| Ok(ctx.current_tick.load(Ordering::Relaxed)))?,
             )?;
         }
+        tethys_tbl.set_readonly(true);
+        Ok(tethys_tbl)
+    }
+
+    fn build_tethys_input_table(
+        lua: &mlua::Lua,
+        host_ctx: &Arc<HostContext>,
+    ) -> mlua::Result<mlua::Table> {
+        let input_tbl = lua.create_table_with_capacity(0, 4)?;
         {
             let ctx = Arc::clone(host_ctx);
-            tethys_tbl.set(
-                "dt",
-                lua.create_function(move |_lua, ()| {
-                    Ok(f32::from_bits(ctx.current_dt_bits.load(Ordering::Relaxed)))
+            input_tbl.set(
+                "is_pressed",
+                lua.create_function(move |_lua, args: mlua::MultiValue| {
+                    if !ctx.phase_active.load(Ordering::Relaxed) {
+                        return Err(mlua::Error::RuntimeError(
+                            "tethys.input.is_pressed cannot be called outside system execution"
+                                .to_owned(),
+                        ));
+                    }
+                    let action = parse_input_action_arg(&args, "tethys.input.is_pressed")?;
+                    let action_str = action.to_str()?;
+                    let state = ctx
+                        .input_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    Ok(state.is_pressed(&action_str))
                 })?,
             )?;
         }
-        tethys_tbl.set_readonly(true);
-        Ok(tethys_tbl)
+        {
+            let ctx = Arc::clone(host_ctx);
+            input_tbl.set(
+                "just_pressed",
+                lua.create_function(move |_lua, args: mlua::MultiValue| {
+                    if !ctx.phase_active.load(Ordering::Relaxed) {
+                        return Err(mlua::Error::RuntimeError(
+                            "tethys.input.just_pressed cannot be called outside system execution"
+                                .to_owned(),
+                        ));
+                    }
+                    let action = parse_input_action_arg(&args, "tethys.input.just_pressed")?;
+                    let action_str = action.to_str()?;
+                    let state = ctx
+                        .input_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    Ok(state.just_pressed(&action_str))
+                })?,
+            )?;
+        }
+        {
+            let ctx = Arc::clone(host_ctx);
+            input_tbl.set(
+                "just_released",
+                lua.create_function(move |_lua, args: mlua::MultiValue| {
+                    if !ctx.phase_active.load(Ordering::Relaxed) {
+                        return Err(mlua::Error::RuntimeError(
+                            "tethys.input.just_released cannot be called outside system execution"
+                                .to_owned(),
+                        ));
+                    }
+                    let action = parse_input_action_arg(&args, "tethys.input.just_released")?;
+                    let action_str = action.to_str()?;
+                    let state = ctx
+                        .input_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    Ok(state.just_released(&action_str))
+                })?,
+            )?;
+        }
+        {
+            let ctx = Arc::clone(host_ctx);
+            input_tbl.set(
+                "value",
+                lua.create_function(move |_lua, args: mlua::MultiValue| {
+                    if !ctx.phase_active.load(Ordering::Relaxed) {
+                        return Err(mlua::Error::RuntimeError(
+                            "tethys.input.value cannot be called outside system execution"
+                                .to_owned(),
+                        ));
+                    }
+                    let action = parse_input_action_arg(&args, "tethys.input.value")?;
+                    let action_str = action.to_str()?;
+                    let state = ctx
+                        .input_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let v = state.value(&action_str);
+                    Ok(if v == 0.0 { 0.0 } else { v })
+                })?,
+            )?;
+        }
+        input_tbl.set_readonly(true);
+        Ok(input_tbl)
     }
 
     fn install_world_proxy(
@@ -1289,6 +1444,11 @@ impl ScriptVm {
             .expect("BatchBufferCache is always present outside active phase execution")
     }
 
+    #[inline]
+    pub(crate) fn host_ctx(&self) -> &Arc<HostContext> {
+        &self.host_ctx
+    }
+
     #[allow(clippy::type_complexity)]
     pub(crate) fn split_execution_parts(
         &mut self,
@@ -1445,6 +1605,27 @@ impl Drop for XpcallHandlerStackGuard<'_> {
         if let Some(key) = popped {
             let _ = self.lua.remove_registry_value(key);
         }
+    }
+}
+
+#[inline]
+fn parse_input_action_arg(args: &mlua::MultiValue, fn_name: &str) -> mlua::Result<mlua::String> {
+    match args.len() {
+        1 => match args.front() {
+            Some(mlua::Value::String(s)) => Ok(s.clone()),
+            _ => Err(mlua::Error::RuntimeError(format!(
+                "{fn_name} expects (action: string)"
+            ))),
+        },
+        2 if matches!(args.front(), Some(mlua::Value::Table(_))) => match args.get(1) {
+            Some(mlua::Value::String(s)) => Ok(s.clone()),
+            _ => Err(mlua::Error::RuntimeError(format!(
+                "{fn_name} expects (action: string)"
+            ))),
+        },
+        _ => Err(mlua::Error::RuntimeError(format!(
+            "{fn_name} expects (action: string)"
+        ))),
     }
 }
 
@@ -1962,5 +2143,52 @@ mod tests {
             .eval()
             .unwrap();
         assert_eq!(result, "outer_after_handled_inner(inner:35)+h2(in_handler)");
+    }
+
+    #[test]
+    fn tethys_input_is_frozen_and_pairs_rejects_pointer_hashed_reference_keys() {
+        let vm = ScriptVm::new(ScriptVmConfig::default()).unwrap();
+        let lua = vm.lua();
+
+        // `tethys.input` is read-only and rejects writes or calls outside system execution.
+        assert!(lua.load("tethys.input.extra = 1").exec().is_err());
+        assert!(
+            lua.load("return tethys.input.is_pressed('jump')")
+                .exec()
+                .is_err()
+        );
+
+        // Primitive-keyed `pairs` iteration is deterministic across distinct VM instances.
+        let vm_b = ScriptVm::new(ScriptVmConfig::default()).unwrap();
+        let iter_src = r#"
+            local t = { alpha = 1, beta = 2, gamma = 3, [10] = 4, [true] = 5 }
+            local out = {}
+            for k, v in pairs(t) do
+                table.insert(out, tostring(k) .. "=" .. tostring(v))
+            end
+            return table.concat(out, ",")
+        "#;
+        let out_a: String = lua.load(iter_src).eval().unwrap();
+        let out_b: String = vm_b.lua().load(iter_src).eval().unwrap();
+        assert_eq!(out_a, out_b);
+
+        // Reference-keyed `pairs` / `next` iteration is deterministically rejected so heap
+        // addresses (`hashpointer`) can never leak into script execution order.
+        let ref_key_err = lua
+            .load(
+                r#"
+                local k = {}
+                local t = { [k] = 123 }
+                for _key, _val in pairs(t) do end
+                "#,
+            )
+            .exec()
+            .unwrap_err();
+        assert!(
+            ref_key_err
+                .to_string()
+                .contains("non-primitive key is forbidden for determinism"),
+            "unexpected error: {ref_key_err}"
+        );
     }
 }

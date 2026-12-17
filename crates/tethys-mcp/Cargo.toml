@@ -1,0 +1,22 @@
+[package]
+name = "tethys-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+tethys-core = { path = "../tethys-core" }
+tethys-ecs = { path = "../tethys-ecs" }
+tethys-sim = { path = "../tethys-sim" }
+tethys-script = { path = "../tethys-script" }
+tethys-scene = { path = "../tethys-scene" }
+tethys-argus = { path = "../tethys-argus" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["unbounded_depth"] }
+thiserror.workspace = true
+
+[lints]
+workspace = true

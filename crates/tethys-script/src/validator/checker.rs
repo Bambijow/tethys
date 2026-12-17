@@ -459,8 +459,29 @@ impl<'a> Checker<'a> {
                 iterators,
                 body,
             } => {
+                let mut iter_types = Vec::with_capacity(iterators.len());
                 for iter in iterators {
-                    let _ = self.check_expr(iter);
+                    iter_types.push(self.check_expr(iter));
+                }
+                if iterators.len() == 1 {
+                    let first_expr = &iterators[0];
+                    let first_ty = &iter_types[0];
+                    let is_raw_table_iter = matches!(first_expr.kind, ExprKind::Table(_))
+                        || (*first_ty == InferredType::Table
+                            && !matches!(
+                                first_expr.kind,
+                                ExprKind::Call { .. } | ExprKind::MethodCall { .. }
+                            ));
+                    if is_raw_table_iter {
+                        self.push_diag(
+                            "FORBIDDEN_API",
+                            first_expr.line,
+                            "bare generalized table iteration ('for k, v in tbl do') is forbidden; wrap the table in pairs(...) or ipairs(...)",
+                            Some(
+                                "use 'for k, v in pairs(tbl) do' or 'for i, v in ipairs(tbl) do' for deterministic sandboxed iteration",
+                            ),
+                        );
+                    }
                 }
                 self.push_scope();
                 for var in vars {
@@ -2015,6 +2036,25 @@ impl<'a> Checker<'a> {
         // Check `base` expression normally if it wasn't a direct stdlib global alias.
         let base_ty = self.check_expr(base);
 
+        if let InferredType::Named(ref named) = base_ty
+            && named == "InputReader"
+        {
+            if let Some(sig) = input_reader_func_sig(field) {
+                return InferredType::Function(Some(Box::new(sig)));
+            }
+            self.push_diag(
+                "FORBIDDEN_API",
+                line,
+                format!(
+                    "unknown member 'tethys.input.{field}'; expected is_pressed, just_pressed, just_released, or value"
+                ),
+                Some(
+                    "use tethys.input.is_pressed, tethys.input.just_pressed, tethys.input.just_released, or tethys.input.value",
+                ),
+            );
+            return InferredType::Unknown;
+        }
+
         if matches!(field, "random" | "randomseed") && matches!(base_ty, InferredType::Unknown) {
             self.push_diag(
                 "FORBIDDEN_API",
@@ -2089,6 +2129,36 @@ impl<'a> Checker<'a> {
         }
 
         let base_ty = self.check_expr(base);
+        if let InferredType::Named(ref named) = base_ty
+            && named == "InputReader"
+        {
+            match &index.kind {
+                ExprKind::StringLit(s) => {
+                    if let Some(sig) = input_reader_func_sig(s) {
+                        return InferredType::Function(Some(Box::new(sig)));
+                    }
+                    self.push_diag(
+                        "FORBIDDEN_API",
+                        line,
+                        format!(
+                            "unknown member 'tethys.input[\"{s}\"]'; expected is_pressed, just_pressed, just_released, or value"
+                        ),
+                        Some(
+                            "use tethys.input.is_pressed, tethys.input.just_pressed, tethys.input.just_released, or tethys.input.value",
+                        ),
+                    );
+                }
+                _ => {
+                    self.push_diag(
+                        "FORBIDDEN_API",
+                        line,
+                        "dynamic indexing of 'tethys.input' is forbidden",
+                        Some("use static member access such as tethys.input.is_pressed(...)"),
+                    );
+                }
+            }
+            return InferredType::Unknown;
+        }
         if let ExprKind::StringLit(s) = &index.kind {
             if matches!(s.as_str(), "random" | "randomseed")
                 && matches!(base_ty, InferredType::Unknown)
@@ -2164,6 +2234,8 @@ impl<'a> Checker<'a> {
                         allowed_at_module_scope = true;
                     }
                 }
+            } else if self.resolve_root_global_name(callee).as_deref() == Some("tethys") {
+                already_reported_forbidden = true;
             }
 
             if !allowed_at_module_scope && !already_reported_forbidden {
@@ -2368,6 +2440,7 @@ impl<'a> Checker<'a> {
         self.in_table_freeze_arg = false;
 
         let mut base_already_reported_forbidden = false;
+        let mut resolved_base_ty = InferredType::Unknown;
 
         // Check forbidden global method calls such as `os:clock()`, `coroutine:create()`, `math:random()`, or module-scope `tethys:...`.
         if let Some(global_name) = self.resolve_global_alias(base) {
@@ -2406,8 +2479,9 @@ impl<'a> Checker<'a> {
             {
                 base_already_reported_forbidden = true;
             }
-            let base_ty = self.check_expr(base);
-            if matches!(method, "random" | "randomseed") && matches!(base_ty, InferredType::Unknown)
+            resolved_base_ty = self.check_expr(base);
+            if matches!(method, "random" | "randomseed")
+                && matches!(resolved_base_ty, InferredType::Unknown)
             {
                 self.push_diag(
                     "FORBIDDEN_API",
@@ -2438,8 +2512,9 @@ impl<'a> Checker<'a> {
             }
         }
 
+        let mut arg_types = Vec::with_capacity(args.len());
         for arg in args {
-            let _ = self.check_expr(arg);
+            arg_types.push(self.check_expr(arg));
             if self.is_math_value(arg) {
                 self.push_diag(
                     "FORBIDDEN_API",
@@ -2473,6 +2548,29 @@ impl<'a> Checker<'a> {
         }
 
         self.in_table_freeze_arg = was_in_freeze_arg;
+
+        if let InferredType::Named(ref named) = resolved_base_ty
+            && named == "InputReader"
+        {
+            if let Some(sig) = input_reader_func_sig(method) {
+                self.check_call_against_sig(line, &sig, args, &arg_types);
+                return match sig.ret {
+                    Some(InferredReturn::Single(ty)) => ty,
+                    _ => InferredType::Unknown,
+                };
+            }
+            self.push_diag(
+                "FORBIDDEN_API",
+                line,
+                format!(
+                    "unknown method 'tethys.input:{method}'; expected is_pressed, just_pressed, just_released, or value"
+                ),
+                Some(
+                    "use tethys.input.is_pressed, tethys.input.just_pressed, tethys.input.just_released, or tethys.input.value",
+                ),
+            );
+            return InferredType::Unknown;
+        }
 
         // Detect `world:query({ "CompA", "CompB" }, ...)` and validate against ComponentCatalog.
         if method == "query" {
@@ -2933,10 +3031,27 @@ fn is_assignable(actual: &InferredType, expected: &InferredType) -> bool {
     }
 }
 
+fn input_reader_func_sig(field: &str) -> Option<FuncSig> {
+    match field {
+        "is_pressed" | "just_pressed" | "just_released" => Some(FuncSig {
+            params: vec![InferredType::String],
+            has_varargs: false,
+            ret: Some(InferredReturn::Single(InferredType::Boolean)),
+        }),
+        "value" => Some(FuncSig {
+            params: vec![InferredType::String],
+            has_varargs: false,
+            ret: Some(InferredReturn::Single(InferredType::Number)),
+        }),
+        _ => None,
+    }
+}
+
 fn infer_stdlib_field_type(lib: &str, field: &str) -> InferredType {
     match (lib, field) {
         ("math", "pi" | "huge") => InferredType::Number,
         ("tethys", "tick" | "dt") => InferredType::Number,
+        ("tethys", "input") => InferredType::Named("InputReader".to_owned()),
         _ => InferredType::Unknown,
     }
 }

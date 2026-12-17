@@ -1163,6 +1163,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "tethys-argus"
+version = "0.1.0"
+dependencies = [
+ "bincode",
+ "blake3",
+ "bytemuck",
+ "criterion",
+ "glam",
+ "rapier2d",
+ "rapier3d",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tethys-core",
+ "tethys-ecs",
+ "tethys-scene",
+ "tethys-script",
+ "tethys-sim",
+ "thiserror",
+]
+
+[[package]]
+name = "tethys-cli"
+version = "0.1.0"
+dependencies = [
+ "tethys-mcp",
+]
+
+[[package]]
 name = "tethys-core"
 version = "0.1.0"
 dependencies = [
@@ -1183,6 +1212,21 @@ dependencies = [
  "criterion",
  "rayon",
  "tethys-core",
+]
+
+[[package]]
+name = "tethys-mcp"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tethys-argus",
+ "tethys-core",
+ "tethys-ecs",
+ "tethys-scene",
+ "tethys-script",
+ "tethys-sim",
+ "thiserror",
 ]
 
 [[package]]

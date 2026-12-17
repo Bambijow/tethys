@@ -1,0 +1,1548 @@
+//! Rev 1 POD-only, memory-bounded [`FlightRecorder`] with generational entity lifecycle tracking,
+//! atomic keyframe + delta/input/causal/lifecycle eviction, and zero-resim ECS reconstruction.
+//!
+//! # Architectural Invariants
+//! - Stores **POD ECS [`WorldKeyframe`]s and [`DeltaRingBuffer`] dirty-page deltas ONLY** — never
+//!   Rapier physics snapshot pools or UI rollback trees.
+//! - Tracks exact generational [`EntityLifecycleEvent`]s (`EntitySpawned`, `EntityDespawned`) by
+//!   diffing [`tethys_ecs::EntityAllocator`] slot generations and liveness flags whenever the
+//!   allocator is dirty (`O(1)` zero-allocation skip on ticks without spawns or despawns).
+//! - Enforces `<= max_ticks` and `<= max_bytes` via **atomic keyframe-epoch eviction**: whenever
+//!   adding a tick would exceed `max_ticks` or `max_bytes` (or when the circular `DeltaRingBuffer`
+//!   wraps past the oldest keyframe's first delta), the oldest [`WorldKeyframe`] and all dependent
+//!   deltas, input frames, causal records, and lifecycle events strictly older than the next
+//!   surviving keyframe are evicted together so [`FlightRecorder::oldest_reconstructible_tick`] is
+//!   always backed by an intact keyframe and contiguous delta chain.
+
+use core::mem::size_of;
+use std::collections::VecDeque;
+
+use serde::{Deserialize, Serialize};
+use tethys_core::StateHash;
+use tethys_ecs::{DeltaRingBuffer, EntityId, World, WorldKeyframe};
+use tethys_script::{GuardEval, ScriptError, ScriptFuelExhausted, ScriptRuntime};
+use tethys_sim::{
+    CharacterCollisionEvent, CollisionEvent, InputEvent, InputTrace, SimError, SimPhase, SimWorld,
+    TickInputFrame,
+};
+
+use crate::error::{ArgusError, ArgusResult, validate_and_canonicalize_input_frame};
+use crate::replay::ReplayFile;
+
+/// Default maximum tick window retained by [`FlightRecorder`] (`18_000` ticks = 5 min @ 60 Hz).
+pub const DEFAULT_MAX_TICKS: usize = 18_000;
+
+/// Default POD ECS keyframe capture interval in ticks (`60` ticks = 1 s @ 60 Hz).
+pub const DEFAULT_KEYFRAME_INTERVAL: u64 = 60;
+
+/// Default hard memory ceiling for [`FlightRecorder`] (`64 MiB`).
+pub const DEFAULT_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Approximate fixed byte size of one internal `DeltaSlot` entry inside [`DeltaRingBuffer`].
+const DELTA_RING_SLOT_BYTES: usize = 24;
+
+/// Minimum encoded `THDL` delta header size in bytes (`48`).
+const MIN_THDL_HEADER_BYTES: usize = 48;
+
+/// Configuration for [`FlightRecorder`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FlightRecorderConfig {
+    /// Maximum span of simulation ticks retained before evicting the oldest keyframe epoch
+    /// (default [`DEFAULT_MAX_TICKS`] = `18_000`, must be `>= 1`).
+    pub max_ticks: usize,
+    /// Interval in ticks between full POD [`WorldKeyframe`] captures
+    /// (default [`DEFAULT_KEYFRAME_INTERVAL`] = `60`, must be `>= 1`).
+    pub keyframe_interval: u64,
+    /// Hard resident byte budget across keyframes, `DeltaRingBuffer`, input frames, causal records,
+    /// and generational lifecycle records (default [`DEFAULT_MAX_BYTES`] = `64 MiB`).
+    pub max_bytes: usize,
+    /// Target byte budget for the pre-allocated [`DeltaRingBuffer`] slab (derived from `max_bytes`;
+    /// automatically clamped to `<= max_bytes / 3` including slot table overhead when `0` or when
+    /// `max_bytes` is overridden to a smaller custom limit).
+    pub delta_ring_bytes: usize,
+}
+
+impl Default for FlightRecorderConfig {
+    fn default() -> Self {
+        Self {
+            max_ticks: DEFAULT_MAX_TICKS,
+            keyframe_interval: DEFAULT_KEYFRAME_INTERVAL,
+            max_bytes: DEFAULT_MAX_BYTES,
+            delta_ring_bytes: DEFAULT_MAX_BYTES / 3,
+        }
+    }
+}
+
+impl FlightRecorderConfig {
+    /// Validates configuration invariants and computes `(slab_bytes, max_entries)` for
+    /// [`DeltaRingBuffer::new`] guaranteed to fit within `max_bytes / 2`.
+    pub fn resolve_delta_ring_layout(&self) -> ArgusResult<(usize, usize)> {
+        if self.max_ticks == 0 {
+            return Err(ArgusError::InvalidConfig {
+                reason: "FlightRecorderConfig::max_ticks must be >= 1".to_owned(),
+            });
+        }
+        if self.keyframe_interval == 0 {
+            return Err(ArgusError::InvalidConfig {
+                reason: "FlightRecorderConfig::keyframe_interval must be >= 1".to_owned(),
+            });
+        }
+        if self.max_bytes < 256 {
+            return Err(ArgusError::InvalidConfig {
+                reason: "FlightRecorderConfig::max_bytes must be >= 256".to_owned(),
+            });
+        }
+
+        let max_allowed_ring_total = (self.max_bytes / 2).max(128);
+        let target_total =
+            if self.delta_ring_bytes == 0 || self.delta_ring_bytes > max_allowed_ring_total {
+                (self.max_bytes / 3).max(96)
+            } else {
+                self.delta_ring_bytes.max(96)
+            };
+
+        let max_entries = self
+            .max_ticks
+            .min((target_total / (MIN_THDL_HEADER_BYTES + DELTA_RING_SLOT_BYTES)).max(1));
+        let slot_bytes = max_entries.saturating_mul(DELTA_RING_SLOT_BYTES);
+        let slab_bytes = target_total.saturating_sub(slot_bytes).max(64);
+        Ok((slab_bytes, max_entries))
+    }
+}
+
+/// Compact per-tick Luau script failure record stored inside [`CausalRing`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ScriptErrorRecord {
+    /// Simulation tick at which the script error occurred.
+    pub tick: u64,
+    /// Workspace-relative script identifier.
+    pub script: String,
+    /// 1-based source line number (`0` when unavailable).
+    pub line: u32,
+    /// Stable uppercase `SCRIPT_*` machine code from [`ScriptError::code`].
+    pub code: String,
+    /// Human-readable error message.
+    pub message: String,
+}
+
+impl ScriptErrorRecord {
+    /// Projects a [`ScriptError`] encountered at `tick` into a compact [`ScriptErrorRecord`].
+    pub fn from_script_error(tick: u64, err: &ScriptError) -> Self {
+        let code = err.code().to_owned();
+        match err {
+            ScriptError::FuelExhausted(ScriptFuelExhausted {
+                script,
+                line,
+                budget,
+            }) => Self {
+                tick,
+                script: script.clone(),
+                line: *line,
+                code,
+                message: format!(
+                    "script '{script}' exhausted instruction fuel budget ({budget}) at line {line}"
+                ),
+            },
+            ScriptError::RuntimeError { script, message } => Self {
+                tick,
+                script: script.clone(),
+                line: extract_line_from_message(message).unwrap_or(0),
+                code,
+                message: message.clone(),
+            },
+            ScriptError::ReentrantQuery { script } => Self {
+                tick,
+                script: script.clone(),
+                line: 0,
+                code,
+                message: err.to_string(),
+            },
+            ScriptError::HotReloadFailed { script, reason } => Self {
+                tick,
+                script: script.clone(),
+                line: extract_line_from_message(reason).unwrap_or(0),
+                code,
+                message: reason.clone(),
+            },
+            ScriptError::StaticValidationFailed { diagnostics } => {
+                let first = diagnostics.first();
+                Self {
+                    tick,
+                    script: first.map_or_else(String::new, |d| d.file.clone()),
+                    line: first.and_then(|d| d.line).unwrap_or(0),
+                    code,
+                    message: err.to_string(),
+                }
+            }
+            _ => Self {
+                tick,
+                script: String::new(),
+                line: 0,
+                code,
+                message: err.to_string(),
+            },
+        }
+    }
+
+    fn approx_bytes(&self) -> usize {
+        size_of::<Self>()
+            .saturating_add(self.script.capacity())
+            .saturating_add(self.code.capacity())
+            .saturating_add(self.message.capacity())
+    }
+}
+
+fn extract_line_from_message(msg: &str) -> Option<u32> {
+    let bytes = msg.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start
+                && end < bytes.len()
+                && bytes[end] == b':'
+                && let Ok(line) = msg[start..end].parse::<u32>()
+            {
+                return Some(line);
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+mod serde_entity_id {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use tethys_ecs::EntityId;
+
+    #[derive(Serialize, Deserialize)]
+    struct EntityIdWire {
+        index: u32,
+        generation: u32,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        id: &EntityId,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        EntityIdWire {
+            index: id.index,
+            generation: id.generation,
+        }
+        .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<EntityId, D::Error> {
+        let wire = EntityIdWire::deserialize(deserializer)?;
+        Ok(EntityId {
+            index: wire.index,
+            generation: wire.generation,
+        })
+    }
+}
+
+mod serde_opt_entity_id {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use tethys_ecs::EntityId;
+
+    #[derive(Serialize, Deserialize)]
+    struct EntityIdWire {
+        index: u32,
+        generation: u32,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        opt: &Option<EntityId>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        opt.map(|id| EntityIdWire {
+            index: id.index,
+            generation: id.generation,
+        })
+        .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<EntityId>, D::Error> {
+        let opt = Option::<EntityIdWire>::deserialize(deserializer)?;
+        Ok(opt.map(|w| EntityId {
+            index: w.index,
+            generation: w.generation,
+        }))
+    }
+}
+
+/// Generational entity spawn/despawn lifecycle event recorded by [`FlightRecorder`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EntityLifecycleEvent {
+    /// A new or slot-recycled entity became alive at `tick`.
+    EntitySpawned {
+        /// Post-step simulation tick at which the entity existed.
+        tick: u64,
+        /// Exact generational [`EntityId`] (`index` + `generation`).
+        #[serde(with = "serde_entity_id")]
+        entity: EntityId,
+        /// Optional stable name bound to `entity` at capture time.
+        stable_name: Option<String>,
+    },
+    /// A previously live entity was despawned at `tick`.
+    EntityDespawned {
+        /// Post-step simulation tick at which the despawn was observed.
+        tick: u64,
+        /// Exact generational [`EntityId`] that was despawned.
+        #[serde(with = "serde_entity_id")]
+        entity: EntityId,
+    },
+}
+
+impl EntityLifecycleEvent {
+    /// Returns the simulation tick on which this lifecycle transition occurred.
+    #[inline]
+    pub const fn tick(&self) -> u64 {
+        match self {
+            Self::EntitySpawned { tick, .. } | Self::EntityDespawned { tick, .. } => *tick,
+        }
+    }
+
+    /// Returns the generational [`EntityId`] affected by this lifecycle event.
+    #[inline]
+    pub const fn entity(&self) -> EntityId {
+        match self {
+            Self::EntitySpawned { entity, .. } | Self::EntityDespawned { entity, .. } => *entity,
+        }
+    }
+
+    fn approx_bytes(&self) -> usize {
+        let extra = match self {
+            Self::EntitySpawned {
+                stable_name: Some(name),
+                ..
+            } => name.capacity(),
+            _ => 0,
+        };
+        size_of::<Self>().saturating_add(extra)
+    }
+}
+
+/// Query selector accepted by [`FlightRecorder::entity_lifecycle_between`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum EntityLookup<'a> {
+    /// Lookup by exact generational [`EntityId`].
+    Id(EntityId),
+    /// Lookup by stable entity name (or `"index:generation"` fallback).
+    Name(&'a str),
+}
+
+impl From<EntityId> for EntityLookup<'_> {
+    fn from(id: EntityId) -> Self {
+        Self::Id(id)
+    }
+}
+
+impl<'a> From<&'a str> for EntityLookup<'a> {
+    fn from(name: &'a str) -> Self {
+        Self::Name(name)
+    }
+}
+
+impl<'a> From<&'a String> for EntityLookup<'a> {
+    fn from(name: &'a String) -> Self {
+        Self::Name(name.as_str())
+    }
+}
+
+/// Generational lifecycle status across `[tick_a, tick_b]` computed without recycled-slot aliasing.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EntityLifecycleSummary {
+    /// Primary generational [`EntityId`] resolved for the query (`entity_at_tick_a`, or the first
+    /// matching entity spawned during `(tick_a..=tick_b]`), if any.
+    #[serde(with = "serde_opt_entity_id")]
+    pub resolved_entity: Option<EntityId>,
+    /// Matching generational [`EntityId`] alive at `tick_a`, if any.
+    #[serde(with = "serde_opt_entity_id")]
+    pub entity_at_tick_a: Option<EntityId>,
+    /// Matching generational [`EntityId`] alive at `tick_b`, if any.
+    #[serde(with = "serde_opt_entity_id")]
+    pub entity_at_tick_b: Option<EntityId>,
+    /// `true` when the queried entity was not alive at `tick_a`.
+    pub absent_at_tick_a: bool,
+    /// `true` when the entity alive at `tick_a` (or first spawned after `tick_a`) was despawned
+    /// at or before `tick_b`.
+    pub despawned_before_tick_b: bool,
+    /// `true` when the entity's allocator slot index (or stable name) was recycled by a newer
+    /// generation at or before `tick_b`.
+    pub slot_or_name_recycled: bool,
+    /// Ordered lifecycle events affecting the target entity (or its slot/stable name) in
+    /// `tick_a..=tick_b`.
+    pub events: Vec<EntityLifecycleEvent>,
+}
+
+/// Per-tick compact causal telemetry record stored inside [`CausalRing`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TickCausalRecord {
+    /// Post-step simulation tick (`1..=N`) associated with this causal record.
+    pub tick: u64,
+    /// UI focus/modal input routing traces emitted during Phase 1 (`InputIngest`).
+    pub input_traces: Vec<InputTrace>,
+    /// `tethys.guard` / `cmd:guard` evaluations committed during Phases 2 and 6.
+    pub guards: Vec<GuardEval>,
+    /// Pairwise rigid-body / sensor collision events emitted during Phase 5 (`PhysicsStep`).
+    pub collisions: Vec<CollisionEvent>,
+    /// Kinematic character-controller contact events emitted during Phase 5 (`PhysicsStep`).
+    pub character_collisions: Vec<CharacterCollisionEvent>,
+    /// Any Luau script errors encountered during this tick.
+    pub script_errors: Vec<ScriptErrorRecord>,
+    cached_bytes: usize,
+}
+
+impl TickCausalRecord {
+    /// Returns `true` if no traces, guards, collisions, or script errors occurred on this tick.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.input_traces.is_empty()
+            && self.guards.is_empty()
+            && self.collisions.is_empty()
+            && self.character_collisions.is_empty()
+            && self.script_errors.is_empty()
+    }
+
+    fn compute_bytes(&self) -> usize {
+        let mut total = size_of::<Self>();
+        total = total.saturating_add(self.input_traces.capacity() * size_of::<InputTrace>());
+        for trace in &self.input_traces {
+            total = total.saturating_add(trace.action.capacity());
+            if let Some(ref f) = trace.focused_node {
+                total = total.saturating_add(f.capacity());
+            }
+            if let Some(ref hit) = trace.top_hit {
+                total = total.saturating_add(hit.node_id.capacity());
+            }
+        }
+        total = total.saturating_add(self.guards.capacity() * size_of::<GuardEval>());
+        for g in &self.guards {
+            total = total
+                .saturating_add(g.script.capacity())
+                .saturating_add(g.guard.capacity())
+                .saturating_add(g.metrics.len() * (size_of::<String>() + size_of::<f64>() + 24));
+            for k in g.metrics.keys() {
+                total = total.saturating_add(k.capacity());
+            }
+        }
+        total = total.saturating_add(self.collisions.capacity() * size_of::<CollisionEvent>());
+        total = total.saturating_add(
+            self.character_collisions.capacity() * size_of::<CharacterCollisionEvent>(),
+        );
+        total =
+            total.saturating_add(self.script_errors.capacity() * size_of::<ScriptErrorRecord>());
+        for e in &self.script_errors {
+            total = total.saturating_add(e.approx_bytes());
+        }
+        total
+    }
+}
+
+/// Sparse, strictly ascending per-tick ring of [`TickCausalRecord`]s.
+///
+/// Only ticks with at least one causal event allocate an entry in `records`, keeping idle ticks
+/// completely allocation-free.
+#[derive(Clone, Debug, Default)]
+pub struct CausalRing {
+    records: VecDeque<TickCausalRecord>,
+    total_bytes: usize,
+}
+
+impl CausalRing {
+    /// Creates an empty [`CausalRing`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the number of non-empty tick records currently retained.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    /// Returns `true` if zero causal records are retained.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// Returns the tracked resident byte footprint of all retained causal records.
+    #[inline]
+    pub const fn byte_footprint(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Returns all retained non-empty [`TickCausalRecord`]s in ascending tick order.
+    #[inline]
+    pub fn records(&self) -> &VecDeque<TickCausalRecord> {
+        &self.records
+    }
+
+    /// Looks up the [`TickCausalRecord`] for `tick` in `O(log len)` time via binary search.
+    pub fn get(&self, tick: u64) -> Option<&TickCausalRecord> {
+        let idx = self
+            .records
+            .binary_search_by_key(&tick, |rec| rec.tick)
+            .ok()?;
+        self.records.get(idx)
+    }
+
+    /// Iterates over all non-empty [`TickCausalRecord`]s with `tick` in `start_tick..=end_tick`.
+    pub fn range(&self, start_tick: u64, end_tick: u64) -> impl Iterator<Item = &TickCausalRecord> {
+        let start_idx = match self
+            .records
+            .binary_search_by_key(&start_tick, |rec| rec.tick)
+        {
+            Ok(i) | Err(i) => i,
+        };
+        self.records
+            .iter()
+            .skip(start_idx)
+            .take_while(move |rec| rec.tick <= end_tick)
+    }
+
+    fn push(&mut self, mut record: TickCausalRecord) {
+        if record.is_empty() {
+            return;
+        }
+        while let Some(back) = self.records.back() {
+            if back.tick >= record.tick {
+                if let Some(removed) = self.records.pop_back() {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.cached_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+        record.cached_bytes = record.compute_bytes();
+        self.total_bytes = self.total_bytes.saturating_add(record.cached_bytes);
+        self.records.push_back(record);
+    }
+
+    fn evict_before(&mut self, cutoff_tick: u64) {
+        while let Some(front) = self.records.front() {
+            if front.tick < cutoff_tick {
+                if let Some(removed) = self.records.pop_front() {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.cached_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.records.clear();
+        self.total_bytes = 0;
+    }
+}
+
+#[derive(Clone, Debug)]
+struct KeyframeRecord {
+    keyframe: WorldKeyframe,
+    live_entities: Vec<(EntityId, Option<String>)>,
+    cached_bytes: usize,
+}
+
+impl KeyframeRecord {
+    fn from_world(world: &World, tick: u64) -> ArgusResult<Self> {
+        let keyframe = world.capture_keyframe(tick)?;
+        let mut live_entities = Vec::with_capacity(world.entity_count() as usize);
+        let mut names_bytes = 0usize;
+        for entity in world.iter_entities() {
+            let name = world.stable_name(entity).map(str::to_owned);
+            if let Some(ref s) = name {
+                names_bytes = names_bytes.saturating_add(s.capacity());
+            }
+            live_entities.push((entity, name));
+        }
+        let kf_bytes = keyframe.byte_len().max(keyframe.capacity());
+        let live_vec_bytes =
+            live_entities.capacity() * size_of::<(EntityId, Option<String>)>() + names_bytes;
+        let cached_bytes = size_of::<Self>()
+            .saturating_add(kf_bytes)
+            .saturating_add(live_vec_bytes);
+        Ok(Self {
+            keyframe,
+            live_entities,
+            cached_bytes,
+        })
+    }
+
+    #[inline]
+    fn tick(&self) -> u64 {
+        self.keyframe.tick()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RecordedInputEntry {
+    /// Post-step state tick produced by this input frame (`frame.tick + 1`).
+    post_tick: u64,
+    frame: TickInputFrame,
+    cached_bytes: usize,
+}
+
+impl RecordedInputEntry {
+    fn new(post_tick: u64, frame: TickInputFrame) -> Self {
+        let mut extra = frame.events.capacity() * size_of::<InputEvent>();
+        for ev in &frame.events {
+            if let InputEvent::Action { name, .. } = ev {
+                extra = extra.saturating_add(name.capacity());
+            }
+        }
+        let cached_bytes = size_of::<Self>().saturating_add(extra);
+        Self {
+            post_tick,
+            frame,
+            cached_bytes,
+        }
+    }
+}
+
+/// POD-only, memory-bounded Open-Argus flight recorder storing periodic [`WorldKeyframe`]s,
+/// dirty-page [`DeltaRingBuffer`] deltas, sparse canonicalized [`TickInputFrame`]s, per-tick
+/// [`CausalRing`] telemetry, and generational [`EntityLifecycleEvent`]s.
+#[derive(Clone, Debug)]
+pub struct FlightRecorder {
+    config: FlightRecorderConfig,
+    keyframes: VecDeque<KeyframeRecord>,
+    keyframes_bytes: usize,
+    delta_ring: DeltaRingBuffer,
+    delta_ring_fixed_bytes: usize,
+    delta_sizes: VecDeque<(u64, usize)>,
+    active_delta_bytes: usize,
+    input_ring: VecDeque<RecordedInputEntry>,
+    input_ring_bytes: usize,
+    causal_ring: CausalRing,
+    lifecycle_ring: VecDeque<EntityLifecycleEvent>,
+    lifecycle_ring_bytes: usize,
+    prev_slot_generations: Vec<u32>,
+    prev_slot_alive: Vec<bool>,
+    latest_tick: Option<u64>,
+}
+
+impl FlightRecorder {
+    /// Constructs a new [`FlightRecorder`] from `config`, pre-allocating its [`DeltaRingBuffer`].
+    pub fn new(config: FlightRecorderConfig) -> ArgusResult<Self> {
+        let (slab_bytes, max_entries) = config.resolve_delta_ring_layout()?;
+        let delta_ring = DeltaRingBuffer::new(slab_bytes, max_entries)?;
+        let delta_ring_fixed_bytes =
+            slab_bytes.saturating_add(max_entries.saturating_mul(DELTA_RING_SLOT_BYTES));
+
+        Ok(Self {
+            config,
+            keyframes: VecDeque::new(),
+            keyframes_bytes: 0,
+            delta_ring,
+            delta_ring_fixed_bytes,
+            delta_sizes: VecDeque::new(),
+            active_delta_bytes: 0,
+            input_ring: VecDeque::new(),
+            input_ring_bytes: 0,
+            causal_ring: CausalRing::new(),
+            lifecycle_ring: VecDeque::new(),
+            lifecycle_ring_bytes: 0,
+            prev_slot_generations: Vec::new(),
+            prev_slot_alive: Vec::new(),
+            latest_tick: None,
+        })
+    }
+
+    /// Constructs a [`FlightRecorder`] with [`FlightRecorderConfig::default`].
+    pub fn with_defaults() -> ArgusResult<Self> {
+        Self::new(FlightRecorderConfig::default())
+    }
+
+    /// Returns the active [`FlightRecorderConfig`].
+    #[inline]
+    pub const fn config(&self) -> &FlightRecorderConfig {
+        &self.config
+    }
+
+    /// Returns the oldest simulation tick currently reconstructible via [`Self::reconstruct_ecs_at`].
+    ///
+    /// Always equals the tick of the oldest retained POD [`WorldKeyframe`], guaranteeing zero
+    /// orphaned deltas.
+    #[inline]
+    pub fn oldest_reconstructible_tick(&self) -> Option<u64> {
+        self.keyframes.front().map(KeyframeRecord::tick)
+    }
+
+    /// Returns the most recently recorded simulation tick, if any.
+    #[inline]
+    pub const fn latest_tick(&self) -> Option<u64> {
+        self.latest_tick
+    }
+
+    /// Returns the number of POD [`WorldKeyframe`]s currently retained.
+    #[inline]
+    pub fn keyframe_count(&self) -> usize {
+        self.keyframes.len()
+    }
+
+    /// Iterates over the simulation ticks of all currently retained POD [`WorldKeyframe`]s.
+    pub fn keyframe_ticks(&self) -> impl Iterator<Item = u64> + '_ {
+        self.keyframes.iter().map(KeyframeRecord::tick)
+    }
+
+    /// Returns a shared reference to the underlying [`DeltaRingBuffer`].
+    #[inline]
+    pub const fn delta_ring(&self) -> &DeltaRingBuffer {
+        &self.delta_ring
+    }
+
+    /// Returns a shared reference to the retained [`CausalRing`].
+    #[inline]
+    pub const fn causal_ring(&self) -> &CausalRing {
+        &self.causal_ring
+    }
+
+    /// Returns all retained generational [`EntityLifecycleEvent`]s in ascending tick order.
+    #[inline]
+    pub const fn lifecycle_events(&self) -> &VecDeque<EntityLifecycleEvent> {
+        &self.lifecycle_ring
+    }
+
+    /// Returns the sum of active `THDL` delta byte payloads retained after
+    /// [`Self::oldest_reconstructible_tick`].
+    #[inline]
+    pub const fn active_delta_bytes(&self) -> usize {
+        self.active_delta_bytes
+    }
+
+    /// Returns the combined resident byte footprint across `keyframes + delta_ring + input_ring +
+    /// causal_ring + lifecycle_ring` (always `<= config.max_bytes`).
+    #[inline]
+    pub const fn total_bytes(&self) -> usize {
+        self.keyframes_bytes
+            .saturating_add(self.delta_ring_fixed_bytes)
+            .saturating_add(self.input_ring_bytes)
+            .saturating_add(self.causal_ring.byte_footprint())
+            .saturating_add(self.lifecycle_ring_bytes)
+    }
+
+    /// Resets the flight recorder while retaining pre-allocated [`DeltaRingBuffer`] capacity.
+    pub fn clear(&mut self) {
+        self.keyframes.clear();
+        self.keyframes_bytes = 0;
+        self.delta_ring.clear();
+        self.delta_sizes.clear();
+        self.active_delta_bytes = 0;
+        self.input_ring.clear();
+        self.input_ring_bytes = 0;
+        self.causal_ring.clear();
+        self.lifecycle_ring.clear();
+        self.lifecycle_ring_bytes = 0;
+        self.prev_slot_generations.clear();
+        self.prev_slot_alive.clear();
+        self.latest_tick = None;
+    }
+
+    /// Captures the Frame-0 (or initial baseline `tick`) POD [`WorldKeyframe`], seeds the
+    /// generational allocator baseline, and clears `world` dirty bits so subsequent ticks record
+    /// minimal dirty-page deltas.
+    pub fn record_initial(&mut self, world: &mut World) -> ArgusResult<u64> {
+        self.record_initial_at_tick(0, world)?;
+        Ok(0)
+    }
+
+    /// Captures the initial baseline POD [`WorldKeyframe`] at explicit `initial_tick`.
+    pub fn record_initial_at_tick(
+        &mut self,
+        initial_tick: u64,
+        world: &mut World,
+    ) -> ArgusResult<()> {
+        world.seal()?;
+        self.clear();
+
+        self.push_keyframe_from_world(world, initial_tick)?;
+        self.sync_allocator_baseline(world);
+        world.clear_all_dirty_bits();
+        self.latest_tick = Some(initial_tick);
+
+        if self.total_bytes() > self.config.max_bytes {
+            let used = self.total_bytes();
+            self.clear();
+            return Err(ArgusError::BudgetExceeded {
+                reason: format!(
+                    "initial WorldKeyframe + DeltaRingBuffer footprint ({used} bytes) exceeds FlightRecorderConfig::max_bytes ({} bytes)",
+                    self.config.max_bytes
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Records a single completed simulation `tick` (`== prev_tick + 1`) directly from `world` and
+    /// explicit input / causal slices, performing generational lifecycle diffing, POD delta/keyframe
+    /// capture, and atomic eviction.
+    pub fn record_tick(
+        &mut self,
+        tick: u64,
+        world: &mut World,
+        raw_input: Option<TickInputFrame>,
+        input_traces: &[InputTrace],
+        guards: &[GuardEval],
+        script_errors: &[ScriptErrorRecord],
+    ) -> ArgusResult<()> {
+        world.seal()?;
+
+        if self.keyframes.is_empty() {
+            // If `record_initial` was not called explicitly, treat `tick` as the initial keyframe.
+            self.record_initial_at_tick(tick, world)?;
+            if let Some(mut frame) = raw_input {
+                validate_and_canonicalize_input_frame(&mut frame)?;
+                if !frame.is_empty() {
+                    self.push_input_entry(tick, frame);
+                }
+            }
+            self.capture_causal_record(tick, world, input_traces, guards, script_errors)?;
+            self.enforce_atomic_budgets(world, tick)?;
+            return Ok(());
+        }
+
+        let prev_tick = self
+            .latest_tick
+            .expect("non-empty keyframes implies latest_tick");
+        if tick != prev_tick.saturating_add(1) {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "FlightRecorder::record_tick requires contiguous ascending ticks (expected {}, got {tick})",
+                    prev_tick.saturating_add(1)
+                ),
+            });
+        }
+
+        // 1. Validate and store sparse pre-UI input frame before mutating recorder rings.
+        let clean_input = match raw_input {
+            Some(mut frame) => {
+                validate_and_canonicalize_input_frame(&mut frame)?;
+                if frame.is_empty() { None } else { Some(frame) }
+            }
+            None => None,
+        };
+
+        // 2. Generational entity lifecycle diff BEFORE `capture_delta` clears allocator dirty bits.
+        //    Fast path: `O(1)` zero-allocation skip when `!world.allocator().is_dirty()`.
+        if world.allocator().is_dirty() {
+            self.capture_lifecycle_diff(tick, world);
+        }
+
+        // 3. Capture POD dirty-page delta into pre-allocated `DeltaRingBuffer` (or promote directly
+        //    to a `WorldKeyframe` if a single huge delta exceeds `delta_ring.byte_capacity()`).
+        let scheduled_kf = tick % self.config.keyframe_interval == 0;
+        match world.capture_delta(tick, &mut self.delta_ring) {
+            Ok(written) => {
+                self.delta_sizes.push_back((tick, written));
+                self.active_delta_bytes = self.active_delta_bytes.saturating_add(written);
+                if scheduled_kf {
+                    self.push_keyframe_from_world(world, tick)?;
+                }
+            }
+            Err(tethys_ecs::EcsError::SnapshotCorrupt { .. }) => {
+                // Single delta exceeded `delta_ring.byte_capacity()`: promote `tick` to a full
+                // keyframe and clear dirty bits so no state is lost.
+                self.delta_ring.clear();
+                self.delta_sizes.clear();
+                self.active_delta_bytes = 0;
+                self.push_keyframe_from_world(world, tick)?;
+                world.clear_all_dirty_bits();
+                while self.keyframes.len() >= 2 {
+                    self.evict_oldest_keyframe_epoch();
+                }
+            }
+            Err(other_ecs_err) => return Err(ArgusError::Ecs(other_ecs_err)),
+        }
+
+        // 4. Append sparse input frame and compact causal events.
+        if let Some(frame) = clean_input {
+            self.push_input_entry(tick, frame);
+        }
+        self.capture_causal_record(tick, world, input_traces, guards, script_errors)?;
+        self.latest_tick = Some(tick);
+
+        // 5. Enforce intact delta chains, `<= max_ticks`, and `<= max_bytes` atomically.
+        self.enforce_atomic_budgets(world, tick)?;
+        Ok(())
+    }
+
+    /// Drives one deterministic 9-phase tick on `(sim, scripts)` with optional pre-UI `input_frame`
+    /// and records the resulting POD delta/keyframe, input frame, causal events, and lifecycle
+    /// transitions into `self`.
+    ///
+    /// Automatically captures the Tick-0 baseline keyframe if `self` is empty. If a Luau script
+    /// raises a [`ScriptError`] mid-tick, records the [`ScriptErrorRecord`] on the attempted tick
+    /// before returning `Err(ArgusError::Script(...))`.
+    pub fn step_and_record(
+        &mut self,
+        sim: &mut SimWorld,
+        scripts: &mut ScriptRuntime,
+        input_frame: Option<TickInputFrame>,
+    ) -> ArgusResult<u64> {
+        let pre_tick = sim.tick()?;
+        if self.keyframes.is_empty() {
+            self.record_initial_at_tick(pre_tick, sim.world_mut())?;
+        }
+
+        let clean_input = match input_frame {
+            Some(mut frame) => {
+                frame.tick = pre_tick;
+                validate_and_canonicalize_input_frame(&mut frame)?;
+                if !frame.is_empty() {
+                    sim.stage_input_frame(frame.clone());
+                }
+                Some(frame)
+            }
+            None => None,
+        };
+
+        let guards_before = scripts.guards().entries().len();
+        let mut captured_script_err: Option<ScriptError> = None;
+
+        let step_res = sim.step_with_phase_hook(|phase, world, _ui_tree, ui_router| {
+            let phase_res = match phase {
+                SimPhase::InputIngest => {
+                    scripts.sync_inputs_from_router(ui_router);
+                    Ok(())
+                }
+                SimPhase::ScriptPrePhysics => scripts.run_pre_physics(world),
+                SimPhase::ScriptPostPhysics => scripts.run_post_physics(world),
+                _ => Ok(()),
+            };
+            if let Err(err) = phase_res {
+                let code = err.code();
+                captured_script_err = Some(err);
+                return Err(SimError::InvalidInputConfig { reason: code });
+            }
+            Ok(())
+        });
+
+        let post_tick = pre_tick.saturating_add(1);
+        let new_guards = if scripts.guards().entries().len() >= guards_before {
+            &scripts.guards().entries()[guards_before..]
+        } else {
+            &[]
+        };
+
+        if let Some(script_err) = captured_script_err {
+            let err_rec = [ScriptErrorRecord::from_script_error(post_tick, &script_err)];
+            let traces = sim.ui_traces().to_vec();
+            let _ = self.record_tick(
+                post_tick,
+                sim.world_mut(),
+                clean_input,
+                &traces,
+                new_guards,
+                &err_rec,
+            );
+            return Err(ArgusError::Script(script_err));
+        }
+
+        let new_tick = step_res?;
+        let traces = sim.ui_traces().to_vec();
+        self.record_tick(
+            new_tick,
+            sim.world_mut(),
+            clean_input,
+            &traces,
+            new_guards,
+            &[],
+        )?;
+        Ok(new_tick)
+    }
+
+    /// Reconstructs the exact POD ECS [`World`] state at `target_tick` into `scratch_world` with
+    /// **zero physics re-simulation** (`World::restore_keyframe` + `World::replay_deltas_from`).
+    ///
+    /// Returns [`ArgusError::TickOutOfRange`] if `target_tick` lies outside
+    /// `[oldest_reconstructible_tick()..=latest_tick()]`.
+    pub fn reconstruct_ecs_at(
+        &self,
+        target_tick: u64,
+        scratch_world: &mut World,
+    ) -> ArgusResult<()> {
+        let (Some(oldest), Some(latest)) = (self.oldest_reconstructible_tick(), self.latest_tick)
+        else {
+            return Err(ArgusError::TickOutOfRange {
+                requested: target_tick,
+                oldest: None,
+                latest: None,
+            });
+        };
+        if target_tick < oldest || target_tick > latest {
+            return Err(ArgusError::TickOutOfRange {
+                requested: target_tick,
+                oldest: Some(oldest),
+                latest: Some(latest),
+            });
+        }
+
+        scratch_world.seal()?;
+
+        // Binary-search the nearest POD `WorldKeyframe` with `kf.tick() <= target_tick`.
+        let kf_idx = match self
+            .keyframes
+            .binary_search_by_key(&target_tick, KeyframeRecord::tick)
+        {
+            Ok(exact) => exact,
+            Err(insert_pos) => insert_pos.saturating_sub(1),
+        };
+        let kf_rec = &self.keyframes[kf_idx];
+        scratch_world.restore_keyframe(&kf_rec.keyframe)?;
+
+        if target_tick > kf_rec.tick() {
+            let _ = scratch_world.replay_deltas_from(&self.delta_ring, target_tick)?;
+        }
+
+        // Verify generational liveness consistency against the recorded lifecycle chain!
+        let expected_live = self.reconstruct_live_entities_at(target_tick)?;
+        if scratch_world.entity_count() as usize != expected_live.len() {
+            return Err(ArgusError::DecodeError {
+                reason: format!(
+                    "generational liveness count mismatch at tick {target_tick}: world has {}, lifecycle tracked {}",
+                    scratch_world.entity_count(),
+                    expected_live.len()
+                ),
+            });
+        }
+        for (entity, _) in &expected_live {
+            if !scratch_world.is_alive(*entity) {
+                return Err(ArgusError::DecodeError {
+                    reason: format!(
+                        "generational liveness mismatch at tick {target_tick}: expected {:?} alive",
+                        entity
+                    ),
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Evaluates generational entity presence, despawn, and slot-recycling status between `tick_a`
+    /// and `tick_b` (`tick_a <= tick_b`) without recycled-slot aliasing or `World` allocation.
+    pub fn entity_lifecycle_between<'a>(
+        &self,
+        target: impl Into<EntityLookup<'a>>,
+        tick_a: u64,
+        tick_b: u64,
+    ) -> ArgusResult<EntityLifecycleSummary> {
+        if tick_a > tick_b {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "entity_lifecycle_between requires tick_a ({tick_a}) <= tick_b ({tick_b})"
+                ),
+            });
+        }
+        let (Some(oldest), Some(latest)) = (self.oldest_reconstructible_tick(), self.latest_tick)
+        else {
+            return Err(ArgusError::TickOutOfRange {
+                requested: tick_a,
+                oldest: None,
+                latest: None,
+            });
+        };
+        if tick_a < oldest || tick_a > latest {
+            return Err(ArgusError::TickOutOfRange {
+                requested: tick_a,
+                oldest: Some(oldest),
+                latest: Some(latest),
+            });
+        }
+        if tick_b < oldest || tick_b > latest {
+            return Err(ArgusError::TickOutOfRange {
+                requested: tick_b,
+                oldest: Some(oldest),
+                latest: Some(latest),
+            });
+        }
+
+        let lookup = normalize_entity_lookup(target.into());
+        let live_a = self.reconstruct_live_entities_at(tick_a)?;
+        let live_b = self.reconstruct_live_entities_at(tick_b)?;
+
+        match lookup {
+            EntityLookup::Id(target_id) => {
+                let present_a = live_a.iter().any(|(e, _)| *e == target_id);
+                let present_b = live_b.iter().any(|(e, _)| *e == target_id);
+
+                let mut events = Vec::new();
+                let mut spawned_in_window = false;
+                let mut despawned_in_window = false;
+                let mut slot_recycled_in_window = false;
+
+                for ev in self.iter_lifecycle_range(tick_a, tick_b) {
+                    if ev.entity().index == target_id.index {
+                        if ev.entity() == target_id {
+                            if ev.tick() > tick_a {
+                                match ev {
+                                    EntityLifecycleEvent::EntitySpawned { .. } => {
+                                        spawned_in_window = true;
+                                    }
+                                    EntityLifecycleEvent::EntityDespawned { .. } => {
+                                        despawned_in_window = true;
+                                    }
+                                }
+                            }
+                            events.push(ev.clone());
+                        } else if ev.tick() > tick_a
+                            && matches!(ev, EntityLifecycleEvent::EntitySpawned { .. })
+                        {
+                            slot_recycled_in_window = true;
+                            events.push(ev.clone());
+                        }
+                    }
+                }
+
+                let diff_gen_at_b = live_b.iter().any(|(e, _)| {
+                    e.index == target_id.index && e.generation != target_id.generation
+                });
+
+                let entity_at_tick_a = present_a.then_some(target_id);
+                let entity_at_tick_b = present_b.then_some(target_id);
+                let existed = present_a || spawned_in_window || present_b;
+                let despawned_before_tick_b =
+                    (present_a || spawned_in_window) && (!present_b || despawned_in_window);
+
+                Ok(EntityLifecycleSummary {
+                    resolved_entity: existed.then_some(target_id),
+                    entity_at_tick_a,
+                    entity_at_tick_b,
+                    absent_at_tick_a: !present_a,
+                    despawned_before_tick_b,
+                    slot_or_name_recycled: slot_recycled_in_window
+                        || (despawned_before_tick_b && diff_gen_at_b),
+                    events,
+                })
+            }
+            EntityLookup::Name(target_name) => {
+                let entity_at_tick_a = live_a
+                    .iter()
+                    .find(|(_, n)| n.as_deref() == Some(target_name))
+                    .map(|(e, _)| *e);
+                let name_holder_at_b = live_b
+                    .iter()
+                    .find(|(_, n)| n.as_deref() == Some(target_name))
+                    .map(|(e, _)| *e);
+
+                // Determine the primary generational entity to track across `(tick_a..=tick_b]`.
+                let mut primary = entity_at_tick_a;
+                if primary.is_none() {
+                    for ev in self.iter_lifecycle_range(tick_a.saturating_add(1), tick_b) {
+                        if let EntityLifecycleEvent::EntitySpawned {
+                            entity,
+                            stable_name: Some(name),
+                            ..
+                        } = ev
+                            && name == target_name
+                        {
+                            primary = Some(*entity);
+                            break;
+                        }
+                    }
+                }
+                if primary.is_none() {
+                    primary = name_holder_at_b;
+                }
+
+                let mut events = Vec::new();
+                let mut primary_despawned = false;
+                let mut recycled = false;
+
+                for ev in self.iter_lifecycle_range(tick_a, tick_b) {
+                    let matches_primary = primary.is_some_and(|p| ev.entity() == p);
+                    let matches_slot = primary.is_some_and(|p| ev.entity().index == p.index);
+                    let matches_name = matches!(
+                        ev,
+                        EntityLifecycleEvent::EntitySpawned {
+                            stable_name: Some(n),
+                            ..
+                        } if n == target_name
+                    );
+                    if matches_primary {
+                        if ev.tick() > tick_a
+                            && matches!(ev, EntityLifecycleEvent::EntityDespawned { .. })
+                        {
+                            primary_despawned = true;
+                        }
+                        events.push(ev.clone());
+                    } else if ev.tick() > tick_a && (matches_slot || matches_name) {
+                        if matches!(ev, EntityLifecycleEvent::EntitySpawned { .. }) {
+                            recycled = true;
+                        }
+                        events.push(ev.clone());
+                    }
+                }
+
+                let primary_alive_at_b =
+                    primary.is_some_and(|p| live_b.iter().any(|(e, _)| *e == p));
+                let entity_at_tick_b = if primary_alive_at_b { primary } else { None };
+                let despawned_before_tick_b =
+                    primary.is_some() && (!primary_alive_at_b || primary_despawned);
+                let diff_holder_at_b = match (primary, name_holder_at_b) {
+                    (Some(p), Some(b)) => p != b,
+                    _ => false,
+                };
+                let diff_slot_at_b = primary.is_some_and(|p| {
+                    live_b
+                        .iter()
+                        .any(|(e, _)| e.index == p.index && e.generation != p.generation)
+                });
+
+                Ok(EntityLifecycleSummary {
+                    resolved_entity: primary,
+                    entity_at_tick_a,
+                    entity_at_tick_b,
+                    absent_at_tick_a: entity_at_tick_a.is_none(),
+                    despawned_before_tick_b,
+                    slot_or_name_recycled: recycled
+                        || diff_holder_at_b
+                        || (despawned_before_tick_b && diff_slot_at_b),
+                    events,
+                })
+            }
+        }
+    }
+
+    /// Exports the retained sparse non-empty [`TickInputFrame`]s into a deterministic
+    /// [`ReplayFile`].
+    pub fn export_replay(
+        &self,
+        base_rev: impl Into<String>,
+        scene: impl Into<String>,
+        seed: u64,
+        final_state_hash: Option<StateHash>,
+    ) -> ArgusResult<ReplayFile> {
+        let tick_count = self.latest_tick.unwrap_or(0);
+        let mut frames = Vec::with_capacity(self.input_ring.len());
+        for entry in &self.input_ring {
+            if !entry.frame.is_empty() && entry.frame.tick < tick_count {
+                let mut f = entry.frame.clone();
+                validate_and_canonicalize_input_frame(&mut f)?;
+                frames.push(f);
+            }
+        }
+        let replay = ReplayFile::new(base_rev, scene, seed, tick_count, final_state_hash, frames)?;
+        Ok(replay)
+    }
+
+    fn push_keyframe_from_world(&mut self, world: &World, tick: u64) -> ArgusResult<()> {
+        if self.keyframes.back().is_some_and(|kf| kf.tick() == tick) {
+            return Ok(());
+        }
+        let rec = KeyframeRecord::from_world(world, tick)?;
+        self.keyframes_bytes = self.keyframes_bytes.saturating_add(rec.cached_bytes);
+        self.keyframes.push_back(rec);
+        Ok(())
+    }
+
+    fn push_input_entry(&mut self, post_tick: u64, frame: TickInputFrame) {
+        let entry = RecordedInputEntry::new(post_tick, frame);
+        self.input_ring_bytes = self.input_ring_bytes.saturating_add(entry.cached_bytes);
+        self.input_ring.push_back(entry);
+    }
+
+    fn sync_allocator_baseline(&mut self, world: &World) {
+        let alloc = world.allocator();
+        self.prev_slot_generations.clear();
+        self.prev_slot_generations
+            .extend_from_slice(alloc.generations());
+        self.prev_slot_alive.clear();
+        self.prev_slot_alive.extend_from_slice(alloc.alive_flags());
+    }
+
+    fn capture_lifecycle_diff(&mut self, tick: u64, world: &World) {
+        let alloc = world.allocator();
+        let curr_gens = alloc.generations();
+        let curr_alive = alloc.alive_flags();
+        let prev_len = self.prev_slot_generations.len();
+
+        for idx in 0..prev_len.min(curr_gens.len()) {
+            let p_gen = self.prev_slot_generations[idx];
+            let p_alive = self.prev_slot_alive[idx];
+            let c_gen = curr_gens[idx];
+            let c_alive = curr_alive[idx];
+
+            if p_gen == c_gen && p_alive == c_alive {
+                continue;
+            }
+
+            let slot_u32 = idx as u32;
+            if p_alive && (!c_alive || c_gen != p_gen) {
+                self.push_lifecycle_event(EntityLifecycleEvent::EntityDespawned {
+                    tick,
+                    entity: EntityId {
+                        index: slot_u32,
+                        generation: p_gen,
+                    },
+                });
+            }
+            if c_alive && (!p_alive || c_gen != p_gen) {
+                let entity = EntityId {
+                    index: slot_u32,
+                    generation: c_gen,
+                };
+                let stable_name = world.stable_name(entity).map(str::to_owned);
+                self.push_lifecycle_event(EntityLifecycleEvent::EntitySpawned {
+                    tick,
+                    entity,
+                    stable_name,
+                });
+            }
+        }
+
+        for idx in prev_len..curr_gens.len() {
+            let c_gen = curr_gens[idx];
+            let c_alive = curr_alive[idx];
+            if c_alive {
+                let entity = EntityId {
+                    index: idx as u32,
+                    generation: c_gen,
+                };
+                let stable_name = world.stable_name(entity).map(str::to_owned);
+                self.push_lifecycle_event(EntityLifecycleEvent::EntitySpawned {
+                    tick,
+                    entity,
+                    stable_name,
+                });
+            }
+        }
+
+        self.sync_allocator_baseline(world);
+    }
+
+    fn push_lifecycle_event(&mut self, ev: EntityLifecycleEvent) {
+        self.lifecycle_ring_bytes = self.lifecycle_ring_bytes.saturating_add(ev.approx_bytes());
+        self.lifecycle_ring.push_back(ev);
+    }
+
+    fn capture_causal_record(
+        &mut self,
+        tick: u64,
+        world: &World,
+        input_traces: &[InputTrace],
+        guards: &[GuardEval],
+        script_errors: &[ScriptErrorRecord],
+    ) -> ArgusResult<()> {
+        let collisions: Vec<CollisionEvent> = match world.events::<CollisionEvent>() {
+            Ok(reader) => reader.iter_current().copied().collect(),
+            Err(_) => Vec::new(),
+        };
+        let character_collisions: Vec<CharacterCollisionEvent> =
+            match world.events::<CharacterCollisionEvent>() {
+                Ok(reader) => reader.iter_current().copied().collect(),
+                Err(_) => Vec::new(),
+            };
+
+        if input_traces.is_empty()
+            && guards.is_empty()
+            && collisions.is_empty()
+            && character_collisions.is_empty()
+            && script_errors.is_empty()
+        {
+            return Ok(());
+        }
+
+        let record = TickCausalRecord {
+            tick,
+            input_traces: input_traces.to_vec(),
+            guards: guards.to_vec(),
+            collisions,
+            character_collisions,
+            script_errors: script_errors.to_vec(),
+            cached_bytes: 0,
+        };
+        self.causal_ring.push(record);
+        Ok(())
+    }
+
+    fn oldest_kf_has_intact_deltas(&self) -> bool {
+        let Some(oldest_kf) = self.keyframes.front() else {
+            return true;
+        };
+        let oldest_tick = oldest_kf.tick();
+        let last_dependent_tick = if self.keyframes.len() >= 2 {
+            self.keyframes[1].tick().saturating_sub(1)
+        } else {
+            self.latest_tick.unwrap_or(oldest_tick)
+        };
+        if last_dependent_tick <= oldest_tick {
+            return true;
+        }
+        self.delta_ring.get_by_tick(oldest_tick + 1).is_some()
+    }
+
+    fn exceeds_max_ticks(&self) -> bool {
+        let (Some(oldest), Some(latest)) = (self.oldest_reconstructible_tick(), self.latest_tick)
+        else {
+            return false;
+        };
+        latest.saturating_sub(oldest) > (self.config.max_ticks as u64)
+    }
+
+    fn enforce_atomic_budgets(&mut self, world: &World, current_tick: u64) -> ArgusResult<()> {
+        // 1. If the circular `DeltaRingBuffer` wrapped past `oldest_kf.tick() + 1`, evict
+        //    `oldest_kf` atomically so `oldest_reconstructible_tick()` has zero gaps.
+        while !self.oldest_kf_has_intact_deltas() {
+            if self.keyframes.len() == 1 && self.keyframes[0].tick() < current_tick {
+                self.push_keyframe_from_world(world, current_tick)?;
+            }
+            if self.keyframes.len() >= 2 {
+                self.evict_oldest_keyframe_epoch();
+            } else {
+                break;
+            }
+        }
+
+        // 2. Enforce `<= max_ticks` and `<= max_bytes` via atomic keyframe-epoch eviction.
+        while self.exceeds_max_ticks() || self.total_bytes() > self.config.max_bytes {
+            if self.keyframes.len() >= 2 {
+                self.evict_oldest_keyframe_epoch();
+            } else if self.keyframes.len() == 1 && self.keyframes[0].tick() < current_tick {
+                self.push_keyframe_from_world(world, current_tick)?;
+                self.evict_oldest_keyframe_epoch();
+            } else {
+                break;
+            }
+        }
+
+        if self.total_bytes() > self.config.max_bytes {
+            return Err(ArgusError::BudgetExceeded {
+                reason: format!(
+                    "single-keyframe flight recorder footprint ({} bytes) exceeds FlightRecorderConfig::max_bytes ({} bytes)",
+                    self.total_bytes(),
+                    self.config.max_bytes
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Atomically evicts the oldest [`WorldKeyframe`] AND all dependent deltas, input frames,
+    /// causal records, and lifecycle events strictly older than the next surviving keyframe.
+    fn evict_oldest_keyframe_epoch(&mut self) {
+        debug_assert!(self.keyframes.len() >= 2);
+        if let Some(evicted_kf) = self.keyframes.pop_front() {
+            self.keyframes_bytes = self.keyframes_bytes.saturating_sub(evicted_kf.cached_bytes);
+        }
+        let Some(cutoff_tick) = self.keyframes.front().map(KeyframeRecord::tick) else {
+            return;
+        };
+
+        while let Some(&(d_tick, d_bytes)) = self.delta_sizes.front() {
+            if d_tick <= cutoff_tick {
+                self.delta_sizes.pop_front();
+                self.active_delta_bytes = self.active_delta_bytes.saturating_sub(d_bytes);
+            } else {
+                break;
+            }
+        }
+
+        while let Some(front_in) = self.input_ring.front() {
+            if front_in.post_tick <= cutoff_tick {
+                if let Some(removed) = self.input_ring.pop_front() {
+                    self.input_ring_bytes =
+                        self.input_ring_bytes.saturating_sub(removed.cached_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+
+        self.causal_ring.evict_before(cutoff_tick);
+
+        while let Some(front_lc) = self.lifecycle_ring.front() {
+            if front_lc.tick() <= cutoff_tick {
+                if let Some(removed) = self.lifecycle_ring.pop_front() {
+                    self.lifecycle_ring_bytes = self
+                        .lifecycle_ring_bytes
+                        .saturating_sub(removed.approx_bytes());
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn iter_lifecycle_range(
+        &self,
+        start_tick: u64,
+        end_tick: u64,
+    ) -> impl Iterator<Item = &EntityLifecycleEvent> {
+        let start_idx = self
+            .lifecycle_ring
+            .partition_point(|ev| ev.tick() < start_tick);
+        self.lifecycle_ring
+            .iter()
+            .skip(start_idx)
+            .take_while(move |ev| ev.tick() <= end_tick)
+    }
+
+    fn reconstruct_live_entities_at(
+        &self,
+        target_tick: u64,
+    ) -> ArgusResult<Vec<(EntityId, Option<String>)>> {
+        let kf_idx = match self
+            .keyframes
+            .binary_search_by_key(&target_tick, KeyframeRecord::tick)
+        {
+            Ok(exact) => exact,
+            Err(insert_pos) => insert_pos.saturating_sub(1),
+        };
+        let kf_rec = &self.keyframes[kf_idx];
+        let mut live = kf_rec.live_entities.clone();
+
+        if target_tick > kf_rec.tick() {
+            for ev in self.iter_lifecycle_range(kf_rec.tick() + 1, target_tick) {
+                match ev {
+                    EntityLifecycleEvent::EntityDespawned { entity, .. } => {
+                        live.retain(|(e, _)| e != entity);
+                    }
+                    EntityLifecycleEvent::EntitySpawned {
+                        entity,
+                        stable_name,
+                        ..
+                    } => {
+                        if let Some(existing) = live.iter_mut().find(|(e, _)| e == entity) {
+                            existing.1.clone_from(stable_name);
+                        } else {
+                            live.push((*entity, stable_name.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        live.sort_by_key(|(e, _)| e.index);
+        Ok(live)
+    }
+}
+
+fn normalize_entity_lookup<'a>(lookup: EntityLookup<'a>) -> EntityLookup<'a> {
+    match lookup {
+        EntityLookup::Id(id) => EntityLookup::Id(id),
+        EntityLookup::Name(s) => {
+            if let Some((idx_str, gen_str)) = s.split_once(':')
+                && let (Ok(index), Ok(generation)) =
+                    (idx_str.parse::<u32>(), gen_str.parse::<u32>())
+                && generation != 0
+            {
+                return EntityLookup::Id(EntityId { index, generation });
+            }
+            EntityLookup::Name(s)
+        }
+    }
+}
