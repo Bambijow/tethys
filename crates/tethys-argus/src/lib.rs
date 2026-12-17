@@ -1,6 +1,8 @@
 //! Deterministic headless Open-Argus inspection, scene-to-[`tethys_sim::SimWorld`] bootstrap,
-//! POD-to-JSON decoding, memory-bounded POD [`FlightRecorder`], and compact `.tethys-replay`
-//! (`THRP` v1) replay codec for the Tethys Simulation Plane.
+//! POD-to-JSON decoding, memory-bounded POD [`FlightRecorder`], compact `.tethys-replay`
+//! (`THRP` v1) replay codec, pre-flight [`critic_check`] validation, parallel multi-seed
+//! [`critic_play`] execution, and token-disciplined causal diagnostics ([`diff_entity`],
+//! [`trace_input`], [`diagnose_failure`]) for the Tethys Simulation Plane.
 
 #![deny(missing_docs)]
 
@@ -9,8 +11,11 @@ use {
 };
 
 pub mod bootstrap;
+pub mod check;
 pub mod decode;
+pub mod diagnostics;
 pub mod error;
+pub mod play;
 pub mod recorder;
 pub mod replay;
 
@@ -19,10 +24,28 @@ pub use bootstrap::{
     StaticCollidersCache, build_scene_sim, build_static_colliders,
     build_static_colliders_and_geometry, extract_scene_geometry,
 };
+pub use check::{
+    CheckDiagnostic, CheckOptions, CheckReport, CheckSeverity, DEFAULT_RESTING_CONTACT_SLOP_M,
+    DEFAULT_THIN_WALL_THRESHOLD_M, critic_check,
+};
 pub use decode::{
     decode_component_field, decode_component_row, decode_entity_components, decode_pod_field,
 };
+pub use diagnostics::{
+    BoundsFailureMetrics, ClosestApproachSummary, ComponentFieldDiff, ContactNormalRecord,
+    CrossedBoundaryPlane, DEFAULT_DIAGNOSE_FAILURE_MAX_TOKENS, DEFAULT_DIFF_ENTITY_MAX_TOKENS,
+    EntityDiffReport, EntityLifecycleStatus, FailureDiagnosis, FieldDelta, GuardSummary,
+    InputTraceOutcomeKind, InputTraceReport, InputTraceStage, JumpApexSummary,
+    PhysicsContactSummary, PredicateFailureMetrics, ReachFailureMetrics, diagnose_failure,
+    diff_entity, estimate_json_tokens, quantize_1e3, quantize_f32_1e3, trace_input,
+};
 pub use error::{ArgusError, ArgusResult, validate_and_canonicalize_input_frame};
+pub use play::{
+    Aabb3, AssertionResult, CompareOp, DEFAULT_CANCEL_CHECK_INTERVAL, DEFAULT_MAX_SEEDS_LIMIT,
+    DEFAULT_MAX_TICKS_LIMIT, DEFAULT_ROLLBACK_EVERY_N_TICKS, PlayBudgets, PlayInvariant,
+    PlayLimits, PlayOutcome, PlayReport, PlayRequest, PlayScenario, PredicateMode,
+    REACH_CONTACT_TOLERANCE_M, RecordedRun, SeedRunReport, TimelineEntry, critic_play,
+};
 pub use recorder::{
     CausalRing, DEFAULT_KEYFRAME_INTERVAL, DEFAULT_MAX_BYTES, DEFAULT_MAX_TICKS,
     EntityLifecycleEvent, EntityLifecycleSummary, EntityLookup, FlightRecorder,
@@ -858,5 +881,69 @@ return M
             "scripts/controller.luau"
         );
         assert_eq!(err_causal.script_errors[0].code, "SCRIPT_RUNTIME_ERROR");
+    }
+
+    #[test]
+    fn crate_root_public_api_runs_check_play_diff_trace_and_diagnose_end_to_end() {
+        let (files, scripts) = sample_workspace_files("Pure2D");
+        let workspace = ProjectWorkspace::load_from_files(&files).unwrap();
+
+        let check_rep = critic_check(&workspace, &scripts, &CheckOptions::default());
+        assert!(
+            check_rep.ok,
+            "critic_check failed: {:?}",
+            check_rep.diagnostics
+        );
+
+        let play_out = critic_play(
+            &workspace,
+            &scripts,
+            &PlayRequest {
+                scene: Some("scenes/arena".to_owned()),
+                scenario: PlayScenario::Timeline {
+                    entries: vec![TimelineEntry::raw_event(
+                        2,
+                        InputEvent::Key {
+                            code: KeyCode::Space,
+                            state: InputButtonState::Pressed,
+                        },
+                    )],
+                },
+                seeds: vec![1, 2],
+                max_ticks: 20,
+                invariants: vec![
+                    PlayInvariant::NoScriptErrors {
+                        id: "no_err".to_owned(),
+                    },
+                    PlayInvariant::ReachEntityOrZone {
+                        id: "unreachable_high_zone".to_owned(),
+                        entity: "hero".to_owned(),
+                        target_entity: None,
+                        target_zone: Some(Aabb3::new([8.0, 8.0, -1.0], [9.0, 9.0, 1.0])),
+                        before_tick: 20,
+                    },
+                ],
+                budgets: PlayBudgets::default(),
+                recorder_config: None,
+                limits: None,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(!play_out.report.passed);
+        assert_eq!(play_out.report.retained_seed, 1);
+
+        let diff = diff_entity(&play_out.recorded_run, "hero", 0, 5, None).unwrap();
+        assert_eq!(diff.lifecycle_status, EntityLifecycleStatus::Alive);
+        assert!(estimate_json_tokens(&diff.to_json_string().unwrap()) < 300);
+
+        let trace = trace_input(&play_out.recorded_run, 2, "jump").unwrap();
+        assert_eq!(trace.outcome, InputTraceOutcomeKind::Applied);
+
+        let diag = diagnose_failure(&play_out.recorded_run, "unreachable_high_zone", None).unwrap();
+        assert!(diag.reach.is_some());
+        assert!(estimate_json_tokens(&diag.to_json_string().unwrap()) <= 600);
     }
 }

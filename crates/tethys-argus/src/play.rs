@@ -1,0 +1,3793 @@
+//! Bounded, cooperatively cancellable `rayon` multi-seed headless playtest runner (`critic.play`)
+//! with pre-compiled timeline/replay schedules, zero-allocation hot-path invariant evaluation,
+//! deterministic execution budgets, hot-VM single-slot rollback verification, and single-recorder
+//! retention.
+//!
+//! # Tick Convention
+//! - Input frames ([`TimelineEntry::tick_start`]..=[`TimelineEntry::tick_end`] and [`ReplayFile`]
+//!   frames) use **0-based pre-step simulation ticks** (`0..max_ticks`), matching
+//!   [`tethys_sim::TickInputFrame::tick`], [`tethys_sim::InputTrace::tick`], and
+//!   [`tethys_script::GuardEval::tick`].
+//! - Initial hydrated world state is evaluated at **tick `0`**, and stepping `step_idx`
+//!   (`0..max_ticks`) produces **post-step state tick `step_idx + 1`** (`1..=max_ticks`), matching
+//!   [`FlightRecorder::reconstruct_ecs_at`] and [`crate::recorder::CausalRing`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use rapier2d::geometry::SharedShape as SharedShape2D;
+use rapier3d::geometry::SharedShape as SharedShape3D;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tethys_core::math::{Quat, Vec3, canonicalize_zero_f32};
+use tethys_core::{FixedTick, StateHash};
+use tethys_ecs::{ComponentId, EntityId, SimComponent, World};
+use tethys_scene::ProjectWorkspace;
+use tethys_script::{
+    ComponentCatalog, ComponentLayout, ComponentSchemaFile, PodFieldType, ScriptError,
+    register_script_events,
+};
+use tethys_sim::{
+    CharacterController2D, CharacterController3D, Collider, ColliderShapeKind, GlobalTransform3D,
+    InputButtonState, InputEvent, Parent, PhysicsPlane, RigidBody, RigidBodyType, Rotation2D,
+    SimClock, StaticColliders, TickInputFrame, Transform3D, WorldProfile, WorldProfileConfig,
+    decompose_quat_2d, register_sim_defaults,
+};
+
+use crate::bootstrap::{
+    BootstrappedSim, SceneGeometrySummary, build_scene_sim, build_static_colliders_and_geometry,
+    extract_scene_geometry,
+};
+use crate::decode::decode_component_field;
+use crate::error::{ArgusError, ArgusResult, validate_and_canonicalize_input_frame};
+use crate::recorder::{FlightRecorder, FlightRecorderConfig};
+use crate::replay::ReplayFile;
+
+/// Default hard upper bound on `PlayRequest::max_ticks` (`18_000` ticks = 5 min @ 60 Hz).
+pub const DEFAULT_MAX_TICKS_LIMIT: u64 = 18_000;
+
+/// Default hard upper bound on `PlayRequest::seeds.len()` (`64` parallel seeds).
+pub const DEFAULT_MAX_SEEDS_LIMIT: usize = 64;
+
+/// Default cooperative cancellation polling interval in ticks (`64`).
+pub const DEFAULT_CANCEL_CHECK_INTERVAL: u64 = 64;
+
+/// Default rollback injection interval in ticks for [`PlayInvariant::DeterminismCheck`] (`30`).
+pub const DEFAULT_ROLLBACK_EVERY_N_TICKS: u32 = 30;
+
+/// Narrowphase shape-to-shape touching threshold in meters (`1e-3 m` = `1 mm`) for
+/// [`PlayInvariant::ReachEntityOrZone`].
+pub const REACH_CONTACT_TOLERANCE_M: f32 = 1.0e-3;
+
+const fn default_max_ticks_limit() -> u64 {
+    DEFAULT_MAX_TICKS_LIMIT
+}
+
+const fn default_max_seeds_limit() -> usize {
+    DEFAULT_MAX_SEEDS_LIMIT
+}
+
+const fn default_cancel_check_interval() -> u64 {
+    DEFAULT_CANCEL_CHECK_INTERVAL
+}
+
+const fn default_rollback_every_n_ticks() -> Option<u32> {
+    Some(DEFAULT_ROLLBACK_EVERY_N_TICKS)
+}
+
+fn default_seeds() -> Vec<u64> {
+    vec![0]
+}
+
+mod serde_state_hash {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use tethys_core::StateHash;
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StateHashWire {
+        Hex(String),
+        Bytes([u8; 32]),
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        hash: &StateHash,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        hash.to_hex().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<StateHash, D::Error> {
+        match StateHashWire::deserialize(deserializer)? {
+            StateHashWire::Hex(hex) => StateHash::from_hex(&hex).map_err(serde::de::Error::custom),
+            StateHashWire::Bytes(bytes) => Ok(StateHash::from_bytes(bytes)),
+        }
+    }
+}
+
+/// Hard execution safety limits for [`critic_play`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PlayLimits {
+    /// Maximum allowed value for [`PlayRequest::max_ticks`]
+    /// (default [`DEFAULT_MAX_TICKS_LIMIT`] = `18_000`).
+    #[serde(default = "default_max_ticks_limit")]
+    pub max_ticks_limit: u64,
+    /// Maximum allowed seed count in [`PlayRequest::seeds`]
+    /// (default [`DEFAULT_MAX_SEEDS_LIMIT`] = `64`).
+    #[serde(default = "default_max_seeds_limit")]
+    pub max_seeds_limit: usize,
+    /// Interval in ticks between cooperative `AtomicBool` cancellation polls
+    /// (default [`DEFAULT_CANCEL_CHECK_INTERVAL`] = `64`).
+    #[serde(default = "default_cancel_check_interval")]
+    pub cancel_check_interval: u64,
+}
+
+impl Default for PlayLimits {
+    fn default() -> Self {
+        Self {
+            max_ticks_limit: DEFAULT_MAX_TICKS_LIMIT,
+            max_seeds_limit: DEFAULT_MAX_SEEDS_LIMIT,
+            cancel_check_interval: DEFAULT_CANCEL_CHECK_INTERVAL,
+        }
+    }
+}
+
+/// Scripted input entry inside a [`PlayScenario::Timeline`], supporting both logical action hold
+/// intervals (`tick_start..=tick_end`) and explicit single-tick raw [`InputEvent`]s (such as UI
+/// pointer moves/clicks, keys, and gamepad buttons).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TimelineEntry {
+    /// Inclusive 0-based simulation tick (`pre_tick`) at which this entry starts or fires.
+    pub tick_start: u64,
+    /// Inclusive 0-based simulation tick (`pre_tick`) at which an action hold ends (`>= tick_start`;
+    /// ignored for single-tick raw [`Self::event`] entries).
+    #[serde(default)]
+    pub tick_end: u64,
+    /// Logical action name to press across `tick_start..=tick_end` (leave empty when providing an
+    /// explicit [`Self::event`]).
+    #[serde(default)]
+    pub action: String,
+    /// Optional analog action value (defaults to `1.0` when `None`; canonicalized `-0.0 -> +0.0`,
+    /// rejecting `NaN`/`+-Inf`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<f32>,
+    /// Optional explicit single-tick [`InputEvent`] staged on `tick_start`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<InputEvent>,
+}
+
+impl TimelineEntry {
+    /// Constructs a logical action hold across inclusive 0-based ticks `tick_start..=tick_end`.
+    pub fn action(
+        tick_start: u64,
+        tick_end: u64,
+        action: impl Into<String>,
+        value: Option<f32>,
+    ) -> Self {
+        Self {
+            tick_start,
+            tick_end,
+            action: action.into(),
+            value,
+            event: None,
+        }
+    }
+
+    /// Constructs an explicit single-tick raw [`InputEvent`] staged at 0-based `tick`.
+    pub fn raw_event(tick: u64, event: InputEvent) -> Self {
+        Self {
+            tick_start: tick,
+            tick_end: tick,
+            action: String::new(),
+            value: None,
+            event: Some(event),
+        }
+    }
+}
+
+/// Input driving scenario for [`critic_play`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PlayScenario {
+    /// Scripted sequence of [`TimelineEntry`] action intervals and/or raw input events.
+    Timeline {
+        /// Scripted timeline entries.
+        entries: Vec<TimelineEntry>,
+    },
+    /// Decoded deterministic `.tethys-replay` ([`ReplayFile`]) input stream.
+    Replay {
+        /// Parsed replay artifact.
+        replay: ReplayFile,
+    },
+    /// Serialized `.tethys-replay` (`THRP` v1) binary bytes decoded via [`ReplayFile::from_bytes`].
+    ReplayBytes {
+        /// Raw `THRP` v1 binary payload.
+        bytes: Vec<u8>,
+    },
+}
+
+/// Validated finite 3D axis-aligned bounding box (`min[i] <= max[i]`).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Aabb3 {
+    /// Inclusive lower corner `[min_x, min_y, min_z]` in meters.
+    pub min: [f32; 3],
+    /// Inclusive upper corner `[max_x, max_y, max_z]` in meters.
+    pub max: [f32; 3],
+}
+
+impl Aabb3 {
+    /// Creates an [`Aabb3`] from `min` and `max` corners, canonicalizing `-0.0 -> +0.0`.
+    pub fn new(min: [f32; 3], max: [f32; 3]) -> Self {
+        Self {
+            min: [
+                canonicalize_zero_f32(min[0]),
+                canonicalize_zero_f32(min[1]),
+                canonicalize_zero_f32(min[2]),
+            ],
+            max: [
+                canonicalize_zero_f32(max[0]),
+                canonicalize_zero_f32(max[1]),
+                canonicalize_zero_f32(max[2]),
+            ],
+        }
+    }
+
+    /// Validates that all 6 coordinates are finite and `min[i] <= max[i]` on every axis.
+    pub fn validate(&self, context: &str) -> ArgusResult<Self> {
+        for axis in 0..3 {
+            if !self.min[axis].is_finite() || !self.max[axis].is_finite() {
+                return Err(ArgusError::InvalidConfig {
+                    reason: format!(
+                        "{context}: Aabb3 contains non-finite bound on axis {axis} (min={}, max={})",
+                        self.min[axis], self.max[axis]
+                    ),
+                });
+            }
+            if self.min[axis] > self.max[axis] {
+                return Err(ArgusError::InvalidConfig {
+                    reason: format!(
+                        "{context}: Aabb3 min[{axis}] ({}) > max[{axis}] ({})",
+                        self.min[axis], self.max[axis]
+                    ),
+                });
+            }
+        }
+        Ok(Self::new(self.min, self.max))
+    }
+
+    /// Returns `true` if `point` lies inside or on the boundary of `self`.
+    #[inline]
+    pub fn contains_point(&self, point: [f32; 3]) -> bool {
+        point[0].is_finite()
+            && point[1].is_finite()
+            && point[2].is_finite()
+            && point[0] >= self.min[0]
+            && point[0] <= self.max[0]
+            && point[1] >= self.min[1]
+            && point[1] <= self.max[1]
+            && point[2] >= self.min[2]
+            && point[2] <= self.max[2]
+    }
+}
+
+/// Comparison operator for [`PlayInvariant::ComponentPredicate`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompareOp {
+    /// Equal (`==`).
+    #[serde(alias = "==")]
+    Eq,
+    /// Not equal (`!=`).
+    #[serde(alias = "!=")]
+    Ne,
+    /// Strictly less than (`<`).
+    #[serde(alias = "<")]
+    Lt,
+    /// Less than or equal (`<=`).
+    #[serde(alias = "<=")]
+    Le,
+    /// Strictly greater than (`>`).
+    #[serde(alias = ">")]
+    Gt,
+    /// Greater than or equal (`>=`).
+    #[serde(alias = ">=")]
+    Ge,
+}
+
+/// Temporal quantifier mode for [`PlayInvariant::ComponentPredicate`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PredicateMode {
+    /// Predicate must hold on every evaluated tick (`0..=ticks_executed`).
+    Always,
+    /// Predicate must hold on at least one evaluated tick (`0..=ticks_executed`).
+    Eventually,
+    /// Predicate must never hold on any evaluated tick (`0..=ticks_executed`).
+    Never,
+}
+
+/// Programmable playtest invariant assertion evaluated during [`critic_play`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PlayInvariant {
+    /// Asserts that `entity` reaches `target_entity` and/or `target_zone` at or before
+    /// `before_tick`.
+    ReachEntityOrZone {
+        /// Unique assertion identifier.
+        id: String,
+        /// Semantic name of the moving entity.
+        entity: String,
+        /// Optional target entity semantic name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_entity: Option<String>,
+        /// Optional world-space target AABB zone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_zone: Option<Aabb3>,
+        /// Inclusive post-step deadline tick by which the target must be reached.
+        before_tick: u64,
+    },
+    /// Asserts that `entity`'s world position stays within `aabb` on every tick.
+    StayWithinBounds {
+        /// Unique assertion identifier.
+        id: String,
+        /// Semantic name of the monitored entity.
+        entity: String,
+        /// Allowed world-space bounding volume.
+        aabb: Aabb3,
+    },
+    /// Asserts that zero Luau runtime/logic errors occur during simulation.
+    NoScriptErrors {
+        /// Unique assertion identifier.
+        id: String,
+    },
+    /// Asserts that zero Luau instruction-fuel exhaustion interrupts occur during simulation.
+    NoFuelExhausted {
+        /// Unique assertion identifier.
+        id: String,
+    },
+    /// Asserts a typed POD component field comparison across the run under [`PredicateMode`].
+    ComponentPredicate {
+        /// Unique assertion identifier.
+        id: String,
+        /// Semantic name of the target entity.
+        entity: String,
+        /// Component name in [`ComponentCatalog`] (e.g. `"Transform3D"`, `"ActorScore"`).
+        component: String,
+        /// Field or vector/entity subfield name (e.g. `"jumps"`, `"pos.y"`).
+        field: String,
+        /// Comparison operator.
+        op: CompareOp,
+        /// Expected comparison value.
+        value: Value,
+        /// Temporal mode (`always`, `eventually`, `never`).
+        mode: PredicateMode,
+    },
+    /// Verifies bit-identical [`tethys_sim::SimWorld::state_hash`] parity under periodic single-slot
+    /// rollback and hot [`tethys_script::ScriptRuntime`] reuse.
+    DeterminismCheck {
+        /// Unique assertion identifier.
+        id: String,
+        /// Interval in ticks between injected rollbacks
+        /// (default `Some(30)` = [`DEFAULT_ROLLBACK_EVERY_N_TICKS`]).
+        #[serde(default = "default_rollback_every_n_ticks")]
+        rollback_every_n_ticks: Option<u32>,
+    },
+}
+
+impl PlayInvariant {
+    /// Returns the assertion identifier `id`.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::ReachEntityOrZone { id, .. }
+            | Self::StayWithinBounds { id, .. }
+            | Self::NoScriptErrors { id }
+            | Self::NoFuelExhausted { id }
+            | Self::ComponentPredicate { id, .. }
+            | Self::DeterminismCheck { id, .. } => id,
+        }
+    }
+
+    /// Returns the canonical `snake_case` invariant kind string.
+    pub const fn kind_str(&self) -> &'static str {
+        match self {
+            Self::ReachEntityOrZone { .. } => "reach_entity_or_zone",
+            Self::StayWithinBounds { .. } => "stay_within_bounds",
+            Self::NoScriptErrors { .. } => "no_script_errors",
+            Self::NoFuelExhausted { .. } => "no_fuel_exhausted",
+            Self::ComponentPredicate { .. } => "component_predicate",
+            Self::DeterminismCheck { .. } => "determinism_check",
+        }
+    }
+}
+
+/// Deterministic simulation budgets enforced per tick across [`critic_play`] runs.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PlayBudgets {
+    /// Strict deterministic ceiling on total Luau instruction fuel consumed per tick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_script_fuel_per_tick: Option<u64>,
+    /// Strict deterministic ceiling on live ECS entity count (`World::entity_count()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_active_entities: Option<u32>,
+    /// Strict deterministic ceiling on live dynamic rigid-body count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_dynamic_bodies: Option<u32>,
+    /// Advisory wall-clock tick budget in microseconds accepted in request schema (never evaluated
+    /// via wall-clock timers inside `tethys-argus` Simulation Plane).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_sim_tick_us: Option<u64>,
+}
+
+/// Complete specification for a [`critic_play`] headless playtest invocation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlayRequest {
+    /// Target scene path or semantic scene ID (falls back to replay scene or `project.toml`
+    /// `entry_scene` when `None`).
+    #[serde(default)]
+    pub scene: Option<String>,
+    /// Scripted timeline or `.tethys-replay` driving scenario.
+    pub scenario: PlayScenario,
+    /// Deterministic RNG seeds evaluated in parallel on `rayon` (defaults to `vec![0]`).
+    #[serde(default = "default_seeds")]
+    pub seeds: Vec<u64>,
+    /// Number of fixed simulation ticks to execute per seed (`0..=limits.max_ticks_limit`).
+    pub max_ticks: u64,
+    /// Programmable invariant assertions evaluated across every seed.
+    #[serde(default)]
+    pub invariants: Vec<PlayInvariant>,
+    /// Deterministic per-tick resource budgets.
+    #[serde(default)]
+    pub budgets: PlayBudgets,
+    /// Optional custom [`FlightRecorderConfig`] (defaults to [`FlightRecorderConfig::default`]).
+    #[serde(default)]
+    pub recorder_config: Option<FlightRecorderConfig>,
+    /// Optional hard execution limits and cancellation poll interval.
+    #[serde(default)]
+    pub limits: Option<PlayLimits>,
+}
+
+/// Outcome of evaluating a single [`PlayInvariant`] on one seed.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AssertionResult {
+    /// Invariant identifier matching [`PlayInvariant::id`].
+    pub id: String,
+    /// Canonical `snake_case` invariant kind (`"reach_entity_or_zone"`, etc.).
+    pub kind: String,
+    /// `true` if the invariant held across the run.
+    pub passed: bool,
+    /// First failing or deadline simulation tick when `passed == false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_tick: Option<u64>,
+    /// Concise human- and LLM-readable outcome summary.
+    pub detail: String,
+}
+
+/// Deterministic execution summary for a single RNG `seed` in [`critic_play`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SeedRunReport {
+    /// 64-bit simulation RNG seed.
+    pub seed: u64,
+    /// `true` iff all assertions passed, zero budget violations occurred, and no unhandled script
+    /// error aborted the tick loop.
+    pub passed: bool,
+    /// Number of completed fixed-timestep ticks (`0..=max_ticks`).
+    pub ticks_executed: u64,
+    /// Final 256-bit BLAKE3 [`tethys_sim::SimWorld::state_hash`].
+    #[serde(with = "serde_state_hash")]
+    pub final_state_hash: StateHash,
+    /// Peak per-tick Luau instruction fuel observed across all scripts during this seed run.
+    pub max_script_fuel_observed: u64,
+    /// Peak live ECS entity count observed during this seed run.
+    pub max_active_entities_observed: u32,
+    /// Peak live dynamic rigid-body count observed during this seed run.
+    pub max_dynamic_bodies_observed: u32,
+    /// Ordered assertion results matching [`PlayRequest::invariants`].
+    pub assertions: Vec<AssertionResult>,
+    /// Deterministic budget violation descriptions, if any budget in [`PlayBudgets`] was exceeded.
+    pub budget_violations: Vec<String>,
+}
+
+/// Aggregated multi-seed report returned inside [`PlayOutcome`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlayReport {
+    /// `true` iff every seed in `seed_results` passed.
+    pub passed: bool,
+    /// Canonical workspace-relative scene directory (e.g. `"scenes/arena"`).
+    pub scene: String,
+    /// Workspace BLAKE3 revision digest (`ProjectWorkspace::revision_hash()`).
+    pub base_rev: String,
+    /// Number of parallel seeds executed.
+    pub seeds_run: usize,
+    /// Sum of `ticks_executed` across all executed seeds (plus rollback verification ticks when
+    /// [`PlayInvariant::DeterminismCheck`] is active).
+    pub total_ticks: u64,
+    /// RNG seed whose [`FlightRecorder`] was retained in [`RecordedRun`] (first failing seed in
+    /// request order, or first canonical seed when all pass).
+    pub retained_seed: u64,
+    /// Per-seed reports in exact [`PlayRequest::seeds`] declaration order.
+    pub seed_results: Vec<SeedRunReport>,
+    /// Failed [`AssertionResult`]s from `retained_seed` (or across failing seeds if `retained_seed`
+    /// failed solely on budget violations).
+    pub failed_assertions: Vec<AssertionResult>,
+}
+
+/// Self-contained flight-recorded simulation artifact retained by [`critic_play`] for downstream
+/// zero-resim causal queries (`diff_entity`, `trace_input`, `diagnose_failure`).
+#[derive(Clone, Debug)]
+pub struct RecordedRun {
+    /// Aggregated [`PlayReport`] produced by [`critic_play`].
+    pub report: PlayReport,
+    /// Seed recorded inside [`Self::recorder`].
+    pub retained_seed: u64,
+    /// Retained POD [`FlightRecorder`] for `retained_seed` (all non-retained worker recorders are
+    /// dropped immediately before [`critic_play`] returns).
+    pub recorder: FlightRecorder,
+    /// Sealed POD [`ComponentCatalog`] matching the recorded world schema.
+    pub catalog: ComponentCatalog,
+    /// Frame-0 static and dynamic collider geometry summary for the executed scene.
+    pub geometry: SceneGeometrySummary,
+    /// Active [`WorldProfileConfig`] (dimensionality, plane, gravity).
+    pub profile: WorldProfileConfig,
+    /// Fixed simulation timestep duration in seconds (`f32`).
+    pub dt_secs: f32,
+    /// Frame-0 semantic entity name -> generational [`EntityId`] map.
+    pub entity_ids: BTreeMap<String, EntityId>,
+    /// Original [`PlayInvariant`] specifications evaluated during the run.
+    pub invariants: Vec<PlayInvariant>,
+    fixed_tick: FixedTick,
+    component_schema: Option<ComponentSchemaFile>,
+}
+
+impl RecordedRun {
+    /// Constructs a fresh, sealed empty scratch [`World`] with the exact component, resource, and
+    /// event schema required by [`FlightRecorder::reconstruct_ecs_at`] without retaining or cloning
+    /// the full [`ProjectWorkspace`].
+    pub fn build_scratch_world(&self) -> ArgusResult<World> {
+        let mut scratch = World::with_seed(0);
+        register_sim_defaults(
+            &mut scratch,
+            SimClock::from_fixed_tick(self.fixed_tick)?,
+            self.profile,
+        )?;
+        register_script_events(&mut scratch)?;
+        if let Some(ref schema) = self.component_schema {
+            schema.stage_into_world(&mut scratch)?;
+        }
+        scratch.seal()?;
+        Ok(scratch)
+    }
+
+    /// Exports the retained seed's recorded input stream as a deterministic `.tethys-replay`
+    /// ([`ReplayFile`]).
+    pub fn export_replay(&self) -> ArgusResult<ReplayFile> {
+        let final_hash = self
+            .report
+            .seed_results
+            .iter()
+            .find(|r| r.seed == self.retained_seed)
+            .map(|r| r.final_state_hash);
+        self.recorder.export_replay(
+            &self.report.base_rev,
+            &self.report.scene,
+            self.retained_seed,
+            final_hash,
+        )
+    }
+}
+
+/// Complete output of [`critic_play`] pairing the serializable [`PlayReport`] with the single
+/// retained [`RecordedRun`].
+#[derive(Clone, Debug)]
+pub struct PlayOutcome {
+    /// Serializable multi-seed playtest summary report.
+    pub report: PlayReport,
+    /// Self-contained retained [`RecordedRun`] for causal diagnostics.
+    pub recorded_run: RecordedRun,
+}
+
+/// Executes a bounded, cooperatively cancellable headless playtest across one or more seeds in
+/// parallel on `rayon`, retaining only a single [`FlightRecorder`] (first failing seed in
+/// deterministic seed order, or first canonical seed when all seeds pass).
+pub fn critic_play(
+    workspace: &ProjectWorkspace,
+    scripts: &BTreeMap<String, String>,
+    request: &PlayRequest,
+    shared_static: Option<Arc<StaticColliders>>,
+    cancel: Option<&AtomicBool>,
+) -> ArgusResult<PlayOutcome> {
+    check_cancelled(cancel, "critic.play cancelled before startup")?;
+
+    let limits = request.limits.unwrap_or_default();
+    if request.max_ticks > limits.max_ticks_limit {
+        return Err(ArgusError::BudgetExceeded {
+            reason: format!(
+                "PlayRequest::max_ticks ({}) exceeds PlayLimits::max_ticks_limit ({})",
+                request.max_ticks, limits.max_ticks_limit
+            ),
+        });
+    }
+
+    let decoded_replay = match &request.scenario {
+        PlayScenario::Timeline { .. } => None,
+        PlayScenario::Replay { replay } => {
+            // Validate wire invariants & float finiteness up front.
+            let _ = replay.to_bytes()?;
+            Some(replay.clone())
+        }
+        PlayScenario::ReplayBytes { bytes } => Some(ReplayFile::from_bytes(bytes)?),
+    };
+
+    let seeds: Vec<u64> = if request.seeds.is_empty() {
+        vec![decoded_replay.as_ref().map_or(0, |r| r.seed)]
+    } else {
+        request.seeds.clone()
+    };
+
+    if seeds.is_empty() {
+        return Err(ArgusError::InvalidConfig {
+            reason: "PlayRequest::seeds must contain at least one seed".to_owned(),
+        });
+    }
+    if seeds.len() > limits.max_seeds_limit {
+        return Err(ArgusError::BudgetExceeded {
+            reason: format!(
+                "PlayRequest::seeds length ({}) exceeds PlayLimits::max_seeds_limit ({})",
+                seeds.len(),
+                limits.max_seeds_limit
+            ),
+        });
+    }
+
+    let scene_target = resolve_target_scene_path(workspace, request, decoded_replay.as_ref())?;
+    let (scene_dir_ref, _) =
+        workspace
+            .lookup_scene(&scene_target)
+            .ok_or_else(|| ArgusError::SceneNotFound {
+                scene: scene_target.clone(),
+            })?;
+    let scene_dir = scene_dir_ref.to_owned();
+
+    let recorder_config = request.recorder_config.unwrap_or_default();
+    let _ = recorder_config.resolve_delta_ring_layout()?;
+
+    let fixed_tick = workspace.config.to_fixed_tick()?;
+    let dt_secs = fixed_tick
+        .dt_secs_f32()
+        .map_err(tethys_sim::SimError::from)?;
+    let profile = workspace.config.to_world_profile_config()?;
+
+    // Pre-build shared `Arc<StaticColliders>` and `SceneGeometrySummary` ONCE before `par_iter`!
+    let (static_colliders, geometry) = match shared_static {
+        Some(arc) => (arc, extract_scene_geometry(workspace, &scene_dir)?),
+        None => build_static_colliders_and_geometry(workspace, &scene_dir)?,
+    };
+
+    // Pre-compile sparse input frames ONCE before `par_iter`.
+    let compiled_inputs = match (&request.scenario, decoded_replay.as_ref()) {
+        (PlayScenario::Timeline { entries }, _) => {
+            compile_timeline_entries(entries, request.max_ticks)?
+        }
+        (_, Some(replay)) => compile_replay_frames(replay, request.max_ticks)?,
+        _ => unreachable!(),
+    };
+
+    // Build a probe catalog to pre-validate and pre-compile all invariants before `par_iter`.
+    let probe_catalog = build_probe_catalog(workspace, fixed_tick, profile)?;
+    let compiled_invariants = compile_invariants(&request.invariants, &probe_catalog)?;
+
+    let loaded_script_paths: Vec<String> = workspace
+        .config
+        .scripts
+        .pre_physics
+        .iter()
+        .chain(workspace.config.scripts.post_physics.iter())
+        .cloned()
+        .collect();
+
+    check_cancelled(cancel, "critic.play cancelled after pre-flight setup")?;
+
+    // Stream-retain ONLY the single winning `FlightRecorder` across `rayon` threads so at most
+    // `O(num_threads)` recorders ever coexist in RAM, immediately dropping non-winning recorders!
+    let retained_slot: Mutex<Option<RetainedRecorderCandidate>> = Mutex::new(None);
+    let cancel_interval = limits.cancel_check_interval.max(1);
+
+    let seed_outcomes: Vec<ArgusResult<SeedWorkerSummary>> = if seeds.len() == 1 {
+        vec![run_seed_isolated(
+            0,
+            seeds[0],
+            SeedExecContext {
+                workspace,
+                scripts,
+                scene_dir: &scene_dir,
+                shared_static: &static_colliders,
+                compiled_inputs: &compiled_inputs,
+                compiled_invariants: &compiled_invariants,
+                budgets: &request.budgets,
+                recorder_config,
+                max_ticks: request.max_ticks,
+                cancel_interval,
+                cancel,
+                profile,
+                loaded_script_paths: &loaded_script_paths,
+                retained_slot: &retained_slot,
+            },
+        )]
+    } else {
+        seeds
+            .par_iter()
+            .enumerate()
+            .map(|(seed_idx, &seed)| {
+                run_seed_isolated(
+                    seed_idx,
+                    seed,
+                    SeedExecContext {
+                        workspace,
+                        scripts,
+                        scene_dir: &scene_dir,
+                        shared_static: &static_colliders,
+                        compiled_inputs: &compiled_inputs,
+                        compiled_invariants: &compiled_invariants,
+                        budgets: &request.budgets,
+                        recorder_config,
+                        max_ticks: request.max_ticks,
+                        cancel_interval,
+                        cancel,
+                        profile,
+                        loaded_script_paths: &loaded_script_paths,
+                        retained_slot: &retained_slot,
+                    },
+                )
+            })
+            .collect()
+    };
+
+    // Propagate any cancellation or fatal error in deterministic seed order.
+    let mut summaries = Vec::with_capacity(seed_outcomes.len());
+    for outcome in seed_outcomes {
+        summaries.push(outcome?);
+    }
+    summaries.sort_by_key(|s| s.seed_idx);
+
+    let retained_winner = retained_slot
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .ok_or_else(|| ArgusError::InvalidConfig {
+            reason: "no seed recorder was retained by critic.play".to_owned(),
+        })?;
+
+    let mut total_ticks = 0u64;
+    let mut all_passed = true;
+    let mut seed_results = Vec::with_capacity(summaries.len());
+
+    for summary in summaries {
+        total_ticks = total_ticks
+            .saturating_add(summary.report.ticks_executed)
+            .saturating_add(summary.extra_verification_ticks);
+        if !summary.report.passed {
+            all_passed = false;
+        }
+        seed_results.push(summary.report);
+    }
+
+    let retained_seed = retained_winner.seed;
+    let mut failed_assertions: Vec<AssertionResult> = seed_results
+        .iter()
+        .find(|r| r.seed == retained_seed)
+        .into_iter()
+        .flat_map(|r| r.assertions.iter().filter(|a| !a.passed).cloned())
+        .collect();
+    if failed_assertions.is_empty() && !all_passed {
+        for sr in &seed_results {
+            for a in &sr.assertions {
+                if !a.passed {
+                    failed_assertions.push(a.clone());
+                }
+            }
+            if !failed_assertions.is_empty() {
+                break;
+            }
+        }
+    }
+
+    let report = PlayReport {
+        passed: all_passed,
+        scene: scene_dir,
+        base_rev: retained_winner.base_rev,
+        seeds_run: seed_results.len(),
+        total_ticks,
+        retained_seed,
+        seed_results,
+        failed_assertions,
+    };
+
+    let recorded_run = RecordedRun {
+        report: report.clone(),
+        retained_seed,
+        recorder: retained_winner.recorder,
+        catalog: retained_winner.catalog,
+        geometry,
+        profile,
+        dt_secs,
+        entity_ids: retained_winner.entity_ids,
+        invariants: request.invariants.clone(),
+        fixed_tick,
+        component_schema: workspace.component_schema.clone(),
+    };
+
+    Ok(PlayOutcome {
+        report,
+        recorded_run,
+    })
+}
+
+struct RetainedRecorderCandidate {
+    seed_idx: usize,
+    seed: u64,
+    failed: bool,
+    recorder: FlightRecorder,
+    catalog: ComponentCatalog,
+    entity_ids: BTreeMap<String, EntityId>,
+    base_rev: String,
+}
+
+impl RetainedRecorderCandidate {
+    /// Returns `true` if `(failed, seed_idx)` has strictly higher retention priority than `existing`.
+    ///
+    /// Retention contract:
+    /// 1. Any failing seed (`failed == true`) strictly beats any passing seed (`failed == false`).
+    /// 2. Among two failing seeds (or two passing seeds), the smaller `seed_idx` wins.
+    #[inline]
+    const fn beats(failed: bool, seed_idx: usize, existing: &Self) -> bool {
+        match (failed, existing.failed) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => seed_idx < existing.seed_idx,
+        }
+    }
+}
+
+struct SeedWorkerSummary {
+    seed_idx: usize,
+    report: SeedRunReport,
+    extra_verification_ticks: u64,
+}
+
+#[derive(Copy, Clone)]
+struct SeedExecContext<'a> {
+    workspace: &'a ProjectWorkspace,
+    scripts: &'a BTreeMap<String, String>,
+    scene_dir: &'a str,
+    shared_static: &'a Arc<StaticColliders>,
+    compiled_inputs: &'a CompiledInputSchedule,
+    compiled_invariants: &'a [CompiledInvariant],
+    budgets: &'a PlayBudgets,
+    recorder_config: FlightRecorderConfig,
+    max_ticks: u64,
+    cancel_interval: u64,
+    cancel: Option<&'a AtomicBool>,
+    profile: WorldProfileConfig,
+    loaded_script_paths: &'a [String],
+    retained_slot: &'a Mutex<Option<RetainedRecorderCandidate>>,
+}
+
+fn run_seed_isolated(
+    seed_idx: usize,
+    seed: u64,
+    ctx: SeedExecContext<'_>,
+) -> ArgusResult<SeedWorkerSummary> {
+    let unwind_res = catch_unwind(AssertUnwindSafe(|| {
+        execute_single_seed(seed_idx, seed, ctx)
+    }));
+    match unwind_res {
+        Ok(inner) => inner,
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown non-string panic payload".to_owned()
+            };
+            Err(ArgusError::Script(ScriptError::RuntimeError {
+                script: format!("<critic.play:seed={seed}>"),
+                message: format!("internal rayon worker panic on seed {seed}: {msg}"),
+            }))
+        }
+    }
+}
+
+fn execute_single_seed(
+    seed_idx: usize,
+    seed: u64,
+    ctx: SeedExecContext<'_>,
+) -> ArgusResult<SeedWorkerSummary> {
+    check_cancelled(
+        ctx.cancel,
+        &format!("critic.play cancelled before seed {seed}"),
+    )?;
+
+    // Normal recorded pass uses `checkpoint_slots = 0` because `FlightRecorder` captures POD ECS
+    // keyframes/deltas directly without allocating Rapier physics snapshot pools.
+    let mut booted = build_scene_sim(
+        ctx.workspace,
+        ctx.scripts,
+        ctx.scene_dir,
+        seed,
+        Some(Arc::clone(ctx.shared_static)),
+        0,
+        None,
+    )?;
+
+    let mut recorder = FlightRecorder::new(ctx.recorder_config)?;
+    recorder.record_initial(booted.sim.world_mut())?;
+
+    let mut trackers: Vec<InvariantTracker> = ctx
+        .compiled_invariants
+        .iter()
+        .map(|inv| InvariantTracker::new(inv, &booted))
+        .collect();
+
+    let mut max_script_fuel_observed: u64 = 0;
+    let mut max_active_entities_observed: u32 = booted.sim.world().entity_count();
+    let mut max_dynamic_bodies_observed: u32 = count_dynamic_bodies(booted.sim.world());
+
+    let mut first_fuel_budget_violation: Option<(u64, u64)> = None;
+    let mut first_entity_budget_violation: Option<(u64, u32)> = None;
+    let mut first_body_budget_violation: Option<(u64, u32)> = None;
+
+    if let Some(limit) = ctx.budgets.max_active_entities
+        && max_active_entities_observed > limit
+    {
+        first_entity_budget_violation = Some((0, max_active_entities_observed));
+    }
+    if let Some(limit) = ctx.budgets.max_dynamic_bodies
+        && max_dynamic_bodies_observed > limit
+    {
+        first_body_budget_violation = Some((0, max_dynamic_bodies_observed));
+    }
+
+    // Evaluate spatial & component invariants at Frame 0 (`tick = 0`).
+    for (inv, tracker) in ctx.compiled_invariants.iter().zip(trackers.iter_mut()) {
+        tracker.observe_world_state(0, booted.sim.world(), inv, ctx.profile)?;
+    }
+
+    let mut input_cursor = 0usize;
+    let mut ticks_executed = 0u64;
+    let mut runtime_abort_err: Option<(u64, ScriptError)> = None;
+
+    for step_idx in 0..ctx.max_ticks {
+        if step_idx % ctx.cancel_interval == 0 {
+            check_cancelled(
+                ctx.cancel,
+                &format!("critic.play cancelled at seed {seed} tick {step_idx}"),
+            )?;
+        }
+
+        let input_frame = ctx
+            .compiled_inputs
+            .next_for_tick(step_idx, &mut input_cursor);
+
+        match recorder.step_and_record(&mut booted.sim, &mut booted.scripts, input_frame) {
+            Ok(post_tick) => {
+                ticks_executed = post_tick;
+
+                let tick_fuel = sum_tick_script_fuel(&booted, ctx.loaded_script_paths);
+                if tick_fuel > max_script_fuel_observed {
+                    max_script_fuel_observed = tick_fuel;
+                }
+                if first_fuel_budget_violation.is_none()
+                    && let Some(limit) = ctx.budgets.max_script_fuel_per_tick
+                    && tick_fuel > limit
+                {
+                    first_fuel_budget_violation = Some((post_tick, tick_fuel));
+                }
+
+                let active_entities = booted.sim.world().entity_count();
+                if active_entities > max_active_entities_observed {
+                    max_active_entities_observed = active_entities;
+                }
+                if first_entity_budget_violation.is_none()
+                    && let Some(limit) = ctx.budgets.max_active_entities
+                    && active_entities > limit
+                {
+                    first_entity_budget_violation = Some((post_tick, active_entities));
+                }
+
+                let dynamic_bodies = count_dynamic_bodies(booted.sim.world());
+                if dynamic_bodies > max_dynamic_bodies_observed {
+                    max_dynamic_bodies_observed = dynamic_bodies;
+                }
+                if first_body_budget_violation.is_none()
+                    && let Some(limit) = ctx.budgets.max_dynamic_bodies
+                    && dynamic_bodies > limit
+                {
+                    first_body_budget_violation = Some((post_tick, dynamic_bodies));
+                }
+
+                for (inv, tracker) in ctx.compiled_invariants.iter().zip(trackers.iter_mut()) {
+                    tracker.observe_world_state(post_tick, booted.sim.world(), inv, ctx.profile)?;
+                }
+            }
+            Err(ArgusError::Script(script_err)) => {
+                let attempted_post_tick = step_idx.saturating_add(1);
+                if let ScriptError::FuelExhausted(ref payload) = script_err {
+                    if payload.budget > max_script_fuel_observed {
+                        max_script_fuel_observed = payload.budget;
+                    }
+                    if first_fuel_budget_violation.is_none()
+                        && let Some(limit) = ctx.budgets.max_script_fuel_per_tick
+                        && payload.budget > limit
+                    {
+                        first_fuel_budget_violation = Some((attempted_post_tick, payload.budget));
+                    }
+                }
+                for (inv, tracker) in ctx.compiled_invariants.iter().zip(trackers.iter_mut()) {
+                    tracker.observe_script_error(attempted_post_tick, &script_err, inv);
+                }
+                runtime_abort_err = Some((attempted_post_tick, script_err));
+                break;
+            }
+            Err(other_err) => return Err(other_err),
+        }
+    }
+
+    let final_state_hash = booted.sim.state_hash();
+
+    // Execute Hot-VM Single-Slot (`checkpoint_slots = 1`) Rollback verification if requested!
+    let mut extra_verification_ticks = 0u64;
+    for (inv, tracker) in ctx.compiled_invariants.iter().zip(trackers.iter_mut()) {
+        if let CompiledInvariant::DeterminismCheck {
+            id,
+            rollback_every_n_ticks,
+        } = inv
+        {
+            let outcome = run_hot_vm_single_slot_rollback_check(
+                seed,
+                *rollback_every_n_ticks,
+                ticks_executed,
+                final_state_hash,
+                ctx,
+            )?;
+            extra_verification_ticks =
+                extra_verification_ticks.saturating_add(outcome.ticks_stepped);
+            tracker.determinism_result = Some(AssertionResult {
+                id: id.clone(),
+                kind: "determinism_check".to_owned(),
+                passed: outcome.passed,
+                fail_tick: outcome.fail_tick,
+                detail: outcome.detail,
+            });
+        }
+    }
+
+    let assertions: Vec<AssertionResult> = ctx
+        .compiled_invariants
+        .iter()
+        .zip(trackers)
+        .map(|(inv, tracker)| tracker.finalize(inv, ticks_executed))
+        .collect();
+
+    let mut budget_violations = Vec::new();
+    if let (Some(limit), Some((tick, observed))) = (
+        ctx.budgets.max_script_fuel_per_tick,
+        first_fuel_budget_violation,
+    ) {
+        budget_violations.push(format!(
+            "max_script_fuel_per_tick exceeded at tick {tick}: observed {observed} > limit {limit}"
+        ));
+    }
+    if let (Some(limit), Some((tick, observed))) = (
+        ctx.budgets.max_active_entities,
+        first_entity_budget_violation,
+    ) {
+        budget_violations.push(format!(
+            "max_active_entities exceeded at tick {tick}: observed {observed} > limit {limit}"
+        ));
+    }
+    if let (Some(limit), Some((tick, observed))) =
+        (ctx.budgets.max_dynamic_bodies, first_body_budget_violation)
+    {
+        budget_violations.push(format!(
+            "max_dynamic_bodies exceeded at tick {tick}: observed {observed} > limit {limit}"
+        ));
+    }
+    if let Some((abort_tick, ref script_err)) = runtime_abort_err {
+        let covered_by_assertion = assertions.iter().any(|a| !a.passed);
+        if !covered_by_assertion {
+            budget_violations.push(format!(
+                "unhandled script abort at tick {abort_tick} ({}): {}",
+                script_err.code(),
+                script_err
+            ));
+        }
+    }
+
+    let passed = assertions.iter().all(|a| a.passed)
+        && budget_violations.is_empty()
+        && runtime_abort_err.is_none();
+
+    let report = SeedRunReport {
+        seed,
+        passed,
+        ticks_executed,
+        final_state_hash,
+        max_script_fuel_observed,
+        max_active_entities_observed,
+        max_dynamic_bodies_observed,
+        assertions,
+        budget_violations,
+    };
+
+    // Single-recorder retention gate: keep `recorder` ONLY if this seed beats the current best
+    // candidate; otherwise `recorder` drops immediately on this worker thread!
+    let failed = !report.passed;
+    {
+        let mut guard = ctx
+            .retained_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let should_retain = match guard.as_ref() {
+            None => true,
+            Some(existing) => RetainedRecorderCandidate::beats(failed, seed_idx, existing),
+        };
+        if should_retain {
+            *guard = Some(RetainedRecorderCandidate {
+                seed_idx,
+                seed,
+                failed,
+                recorder,
+                catalog: booted.catalog,
+                entity_ids: booted.hydrated.entity_ids,
+                base_rev: booted.base_rev,
+            });
+        }
+    }
+
+    Ok(SeedWorkerSummary {
+        seed_idx,
+        report,
+        extra_verification_ticks,
+    })
+}
+
+struct RollbackCheckOutcome {
+    passed: bool,
+    fail_tick: Option<u64>,
+    detail: String,
+    ticks_stepped: u64,
+}
+
+/// Rev 1 Mandatory Hot-VM Single-Slot Rollback verification:
+/// - Constructs a `BootstrappedSim` with strictly `checkpoint_slots = 1`.
+/// - Periodically snapshots slot `0` + `scripts.snapshot_input_state()`, steps forward `k_rb`
+///   lookahead ticks, and restores slot `0` + `scripts.restore_input_state(&saved_input)` while
+///   keeping the **exact same hot `ScriptRuntime` instance** (never recreating `ScriptRuntime`!).
+/// - Compares both intermediate post-rollback lookahead hashes and the final `SimWorld::state_hash`
+///   against `continuous_final_hash`.
+fn run_hot_vm_single_slot_rollback_check(
+    seed: u64,
+    rollback_every_n_ticks: u32,
+    target_ticks: u64,
+    continuous_final_hash: StateHash,
+    ctx: SeedExecContext<'_>,
+) -> ArgusResult<RollbackCheckOutcome> {
+    let mut rb = build_scene_sim(
+        ctx.workspace,
+        ctx.scripts,
+        ctx.scene_dir,
+        seed,
+        Some(Arc::clone(ctx.shared_static)),
+        1,
+        None,
+    )?;
+    debug_assert_eq!(rb.sim.checkpoint_capacity(), 1);
+
+    let interval = u64::from(rollback_every_n_ticks.max(1));
+    let k_rb_max = (interval / 2).clamp(1, 5);
+    let short_run_trigger = if target_ticks > 0 && target_ticks <= interval {
+        Some(target_ticks / 2)
+    } else {
+        None
+    };
+
+    let mut main_cursor = 0usize;
+    let mut ticks_stepped = 0u64;
+    let mut pending_lookahead_check: Option<(u64, StateHash)> = None;
+    let mut rollbacks_performed = 0u64;
+
+    for step_idx in 0..target_ticks {
+        if step_idx % ctx.cancel_interval == 0 {
+            check_cancelled(
+                ctx.cancel,
+                &format!("critic.play determinism_check cancelled at seed {seed} tick {step_idx}"),
+            )?;
+        }
+
+        let trigger_rollback =
+            (step_idx > 0 && step_idx % interval == 0) || (short_run_trigger == Some(step_idx));
+
+        if trigger_rollback {
+            let k_rb = k_rb_max.min(target_ticks - step_idx);
+            if k_rb > 0 {
+                rb.sim.capture_checkpoint(0)?;
+                let saved_input = rb.scripts.snapshot_input_state();
+
+                let mut lookahead_cursor = main_cursor;
+                let mut lookahead_ok = true;
+                for offset in 0..k_rb {
+                    let la_tick = step_idx + offset;
+                    if let Some(frame) = ctx
+                        .compiled_inputs
+                        .next_for_tick(la_tick, &mut lookahead_cursor)
+                    {
+                        rb.sim.stage_input_frame(frame);
+                    }
+                    if rb.scripts.step_sim_world(&mut rb.sim).is_err() {
+                        lookahead_ok = false;
+                        break;
+                    }
+                    rb.scripts.clear_guards();
+                    rb.scripts.clear_audio_cmds();
+                    ticks_stepped = ticks_stepped.saturating_add(1);
+                }
+
+                let lookahead_hash = lookahead_ok.then(|| rb.sim.state_hash());
+
+                // Restore single rolling slot `0` and `ScriptInputState` on the EXACT SAME hot
+                // `ScriptRuntime` instance!
+                rb.sim.restore_checkpoint(0)?;
+                rb.scripts.restore_input_state(&saved_input);
+                rb.scripts.clear_guards();
+                rb.scripts.clear_audio_cmds();
+                rollbacks_performed = rollbacks_performed.saturating_add(1);
+
+                if pending_lookahead_check.is_none()
+                    && let Some(la_hash) = lookahead_hash
+                {
+                    pending_lookahead_check = Some((step_idx + k_rb, la_hash));
+                }
+            }
+        }
+
+        if let Some(frame) = ctx
+            .compiled_inputs
+            .next_for_tick(step_idx, &mut main_cursor)
+        {
+            rb.sim.stage_input_frame(frame);
+        }
+        rb.scripts.step_sim_world(&mut rb.sim)?;
+        rb.scripts.clear_guards();
+        rb.scripts.clear_audio_cmds();
+        ticks_stepped = ticks_stepped.saturating_add(1);
+
+        let post_tick = step_idx + 1;
+        if let Some((check_tick, expected_la_hash)) = pending_lookahead_check
+            && post_tick == check_tick
+        {
+            pending_lookahead_check = None;
+            let actual_hash = rb.sim.state_hash();
+            if actual_hash != expected_la_hash {
+                return Ok(RollbackCheckOutcome {
+                    passed: false,
+                    fail_tick: Some(post_tick),
+                    detail: format!(
+                        "hot-VM single-slot rollback state_hash diverged at tick {post_tick}: lookahead={} vs post_rollback={}",
+                        expected_la_hash.to_hex(),
+                        actual_hash.to_hex()
+                    ),
+                    ticks_stepped,
+                });
+            }
+        }
+    }
+
+    let final_rb_hash = rb.sim.state_hash();
+    if final_rb_hash != continuous_final_hash {
+        Ok(RollbackCheckOutcome {
+            passed: false,
+            fail_tick: Some(target_ticks),
+            detail: format!(
+                "final state_hash mismatch after {rollbacks_performed} hot-VM single-slot rollback(s): continuous={} vs rollback={}",
+                continuous_final_hash.to_hex(),
+                final_rb_hash.to_hex()
+            ),
+            ticks_stepped,
+        })
+    } else {
+        Ok(RollbackCheckOutcome {
+            passed: true,
+            fail_tick: None,
+            detail: format!(
+                "state_hash matched bit-for-bit ({}) across {rollbacks_performed} hot-VM single-slot rollback(s)",
+                final_rb_hash.to_hex()
+            ),
+            ticks_stepped,
+        })
+    }
+}
+
+#[inline]
+fn check_cancelled(cancel: Option<&AtomicBool>, reason: &str) -> ArgusResult<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err(ArgusError::Cancelled {
+            reason: reason.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn resolve_target_scene_path(
+    workspace: &ProjectWorkspace,
+    request: &PlayRequest,
+    replay: Option<&ReplayFile>,
+) -> ArgusResult<String> {
+    if let Some(ref s) = request.scene {
+        return Ok(s.clone());
+    }
+    if let Some(rep) = replay
+        && !rep.scene.is_empty()
+    {
+        return Ok(rep.scene.clone());
+    }
+    if let Some(ref entry) = workspace.config.entry_scene {
+        return Ok(entry.clone());
+    }
+    if workspace.scenes.len() == 1
+        && let Some(sole_dir) = workspace.scenes.keys().next()
+    {
+        return Ok(sole_dir.clone());
+    }
+    Err(ArgusError::SceneNotFound {
+        scene: "<unspecified>".to_owned(),
+    })
+}
+
+fn build_probe_catalog(
+    workspace: &ProjectWorkspace,
+    fixed_tick: FixedTick,
+    profile: WorldProfileConfig,
+) -> ArgusResult<ComponentCatalog> {
+    let mut probe = World::with_seed(0);
+    register_sim_defaults(&mut probe, SimClock::from_fixed_tick(fixed_tick)?, profile)?;
+    register_script_events(&mut probe)?;
+    if let Some(ref schema) = workspace.component_schema {
+        schema.stage_into_world(&mut probe)?;
+    }
+    probe.seal()?;
+    Ok(ComponentCatalog::from_sealed_world(
+        &probe,
+        workspace.component_schema.as_ref(),
+    )?)
+}
+
+fn sum_tick_script_fuel(booted: &BootstrappedSim, script_paths: &[String]) -> u64 {
+    let mut total = 0u64;
+    for path in script_paths {
+        total = total.saturating_add(booted.scripts.last_fuel_used(path).unwrap_or(0));
+    }
+    total
+}
+
+/// Counts live `RigidBodyType::Dynamic` rows directly from dense POD component pages with zero
+/// heap allocations.
+fn count_dynamic_bodies(world: &World) -> u32 {
+    let Some(col) = world.column(RigidBody::COMPONENT_ID) else {
+        return 0;
+    };
+    let dense = col.dense_data();
+    let total = dense.len();
+    let stride = dense.stride();
+    if total == 0 || stride == 0 {
+        return 0;
+    }
+    let slots_per_page = dense.slots_per_page();
+    let live_pages = dense.live_pages();
+    let mut dynamic_count = 0u32;
+
+    for page_idx in 0..live_pages {
+        let base_item = page_idx * slots_per_page;
+        let items = (total - base_item).min(slots_per_page);
+        if let Some(page) = dense.page_bytes(page_idx) {
+            for row in page[..items * stride].chunks_exact(stride) {
+                if row[0] == RigidBodyType::Dynamic as u8 {
+                    dynamic_count = dynamic_count.saturating_add(1);
+                }
+            }
+        }
+    }
+    dynamic_count
+}
+
+// =============================================================================
+// Pre-Compiled Input Schedule (O(1) Cursor Lookup Per Tick)
+// =============================================================================
+
+struct CompiledInputSchedule {
+    frames: Vec<TickInputFrame>,
+}
+
+impl CompiledInputSchedule {
+    #[inline]
+    fn next_for_tick(&self, tick: u64, cursor: &mut usize) -> Option<TickInputFrame> {
+        while *cursor < self.frames.len() && self.frames[*cursor].tick < tick {
+            *cursor += 1;
+        }
+        if *cursor < self.frames.len() && self.frames[*cursor].tick == tick {
+            let frame = self.frames[*cursor].clone();
+            *cursor += 1;
+            Some(frame)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct ActionInterval {
+    start: u64,
+    end: u64,
+    value: f32,
+    order: usize,
+}
+
+fn compile_timeline_entries(
+    entries: &[TimelineEntry],
+    max_ticks: u64,
+) -> ArgusResult<CompiledInputSchedule> {
+    let mut by_tick: BTreeMap<u64, Vec<InputEvent>> = BTreeMap::new();
+    let mut action_intervals: BTreeMap<String, Vec<ActionInterval>> = BTreeMap::new();
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if let Some(ref raw_event) = entry.event {
+            if !entry.action.is_empty() {
+                return Err(ArgusError::InvalidConfig {
+                    reason: format!(
+                        "TimelineEntry[{idx}] at tick {} cannot set both 'action' ('{}') and raw 'event'",
+                        entry.tick_start, entry.action
+                    ),
+                });
+            }
+            let mut probe = TickInputFrame {
+                tick: entry.tick_start,
+                events: vec![raw_event.clone()],
+            };
+            validate_and_canonicalize_input_frame(&mut probe)?;
+            if entry.tick_start < max_ticks
+                && let Some(clean_ev) = probe.events.pop()
+            {
+                by_tick.entry(entry.tick_start).or_default().push(clean_ev);
+            }
+        } else {
+            if entry.action.is_empty() {
+                return Err(ArgusError::InvalidConfig {
+                    reason: format!(
+                        "TimelineEntry[{idx}] at tick {} must specify either a non-empty 'action' or 'event'",
+                        entry.tick_start
+                    ),
+                });
+            }
+            if entry.tick_end < entry.tick_start {
+                return Err(ArgusError::InvalidConfig {
+                    reason: format!(
+                        "TimelineEntry[{idx}] action '{}' has tick_end ({}) < tick_start ({})",
+                        entry.action, entry.tick_end, entry.tick_start
+                    ),
+                });
+            }
+            let raw_val = entry.value.unwrap_or(1.0);
+            if !raw_val.is_finite() {
+                return Err(ArgusError::NonFiniteInput {
+                    tick: entry.tick_start,
+                    context: format!(
+                        "TimelineEntry[{idx}] Action('{}').value = {raw_val}",
+                        entry.action
+                    ),
+                });
+            }
+            let clean_val = canonicalize_zero_f32(raw_val);
+            action_intervals
+                .entry(entry.action.clone())
+                .or_default()
+                .push(ActionInterval {
+                    start: entry.tick_start,
+                    end: entry.tick_end,
+                    value: clean_val,
+                    order: idx,
+                });
+        }
+    }
+
+    // Synthesize sparse edge transitions (`Pressed`, `Repeated` on analog value change, `Released`
+    // at `tick_end + 1`) across all intervals per action in `O(K log K)` time!
+    for (action_name, intervals) in &action_intervals {
+        let mut candidate_ticks = BTreeSet::new();
+        for iv in intervals {
+            if iv.start < max_ticks {
+                candidate_ticks.insert(iv.start);
+            }
+            if let Some(rel) = iv.end.checked_add(1)
+                && rel < max_ticks
+            {
+                candidate_ticks.insert(rel);
+            }
+        }
+
+        let active_value_at = |t: u64| -> Option<f32> {
+            intervals
+                .iter()
+                .filter(|iv| t >= iv.start && t <= iv.end)
+                .max_by_key(|iv| iv.order)
+                .map(|iv| iv.value)
+        };
+
+        for t in candidate_ticks {
+            let prev = if t == 0 { None } else { active_value_at(t - 1) };
+            let curr = active_value_at(t);
+
+            match (prev, curr) {
+                (None, Some(val)) => {
+                    by_tick.entry(t).or_default().push(InputEvent::Action {
+                        name: action_name.clone(),
+                        value: val,
+                        state: InputButtonState::Pressed,
+                    });
+                }
+                (Some(prev_v), Some(curr_v)) if prev_v.to_bits() != curr_v.to_bits() => {
+                    by_tick.entry(t).or_default().push(InputEvent::Action {
+                        name: action_name.clone(),
+                        value: curr_v,
+                        state: InputButtonState::Repeated,
+                    });
+                }
+                (Some(_), None) => {
+                    by_tick.entry(t).or_default().push(InputEvent::Action {
+                        name: action_name.clone(),
+                        value: 0.0,
+                        state: InputButtonState::Released,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut frames = Vec::with_capacity(by_tick.len());
+    for (tick, events) in by_tick {
+        if !events.is_empty() {
+            let mut frame = TickInputFrame { tick, events };
+            validate_and_canonicalize_input_frame(&mut frame)?;
+            frames.push(frame);
+        }
+    }
+    Ok(CompiledInputSchedule { frames })
+}
+
+fn compile_replay_frames(
+    replay: &ReplayFile,
+    max_ticks: u64,
+) -> ArgusResult<CompiledInputSchedule> {
+    let mut frames = Vec::new();
+    let mut prev_tick: Option<u64> = None;
+
+    for raw in &replay.frames {
+        let mut frame = raw.clone();
+        validate_and_canonicalize_input_frame(&mut frame)?;
+        if frame.tick >= replay.tick_count {
+            return Err(ArgusError::InvalidReplay {
+                reason: format!(
+                    "replay frame tick {} must be < tick_count ({})",
+                    frame.tick, replay.tick_count
+                ),
+            });
+        }
+        if let Some(prev) = prev_tick
+            && frame.tick <= prev
+        {
+            return Err(ArgusError::InvalidReplay {
+                reason: format!(
+                    "replay frame ticks must be strictly ascending (saw {} after {prev})",
+                    frame.tick
+                ),
+            });
+        }
+        prev_tick = Some(frame.tick);
+        if !frame.is_empty() && frame.tick < max_ticks {
+            frames.push(frame);
+        }
+    }
+    Ok(CompiledInputSchedule { frames })
+}
+
+// =============================================================================
+// Pre-Compiled Zero-Alloc Hot-Path Invariant Evaluators
+// =============================================================================
+
+#[derive(Copy, Clone, Debug)]
+enum FastFieldExtractor {
+    Scalar {
+        offset: usize,
+        pod_type: PodFieldType,
+    },
+    Vec {
+        offset: usize,
+        lanes: usize,
+    },
+    EntityFull {
+        offset: usize,
+    },
+    EntitySub {
+        offset: usize,
+        is_generation: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+enum FastExpectedValue {
+    Float(f64),
+    Signed(i64),
+    Unsigned(u64),
+    Bool(bool),
+    Vec([f32; 4], usize),
+    Entity(Option<EntityId>),
+}
+
+enum CompiledInvariant {
+    ReachEntityOrZone {
+        id: String,
+        entity: String,
+        target_entity: Option<String>,
+        target_zone: Option<Aabb3>,
+        before_tick: u64,
+    },
+    StayWithinBounds {
+        id: String,
+        entity: String,
+        aabb: Aabb3,
+    },
+    NoScriptErrors {
+        id: String,
+    },
+    NoFuelExhausted {
+        id: String,
+    },
+    ComponentPredicate {
+        id: String,
+        entity: String,
+        component_name: String,
+        component_id: ComponentId,
+        component_size: usize,
+        field_name: String,
+        extractor: FastFieldExtractor,
+        op: CompareOp,
+        expected: FastExpectedValue,
+        raw_expected: Value,
+        mode: PredicateMode,
+    },
+    DeterminismCheck {
+        id: String,
+        rollback_every_n_ticks: u32,
+    },
+}
+
+fn compile_invariants(
+    invariants: &[PlayInvariant],
+    catalog: &ComponentCatalog,
+) -> ArgusResult<Vec<CompiledInvariant>> {
+    let mut seen_ids = BTreeSet::new();
+    let mut out = Vec::with_capacity(invariants.len());
+
+    for inv in invariants {
+        let id = inv.id();
+        if id.trim().is_empty() {
+            return Err(ArgusError::InvalidConfig {
+                reason: "PlayInvariant::id must not be empty".to_owned(),
+            });
+        }
+        if !seen_ids.insert(id) {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!("duplicate PlayInvariant id '{id}'"),
+            });
+        }
+
+        match inv {
+            PlayInvariant::ReachEntityOrZone {
+                id,
+                entity,
+                target_entity,
+                target_zone,
+                before_tick,
+            } => {
+                if entity.trim().is_empty() {
+                    return Err(ArgusError::InvalidConfig {
+                        reason: format!("invariant '{id}': entity name must not be empty"),
+                    });
+                }
+                if target_entity.is_none() && target_zone.is_none() {
+                    return Err(ArgusError::InvalidConfig {
+                        reason: format!(
+                            "invariant '{id}': reach_entity_or_zone requires target_entity and/or target_zone"
+                        ),
+                    });
+                }
+                let clean_zone = match target_zone {
+                    Some(z) => Some(z.validate(&format!("invariant '{id}' target_zone"))?),
+                    None => None,
+                };
+                out.push(CompiledInvariant::ReachEntityOrZone {
+                    id: id.clone(),
+                    entity: entity.clone(),
+                    target_entity: target_entity.clone(),
+                    target_zone: clean_zone,
+                    before_tick: *before_tick,
+                });
+            }
+            PlayInvariant::StayWithinBounds { id, entity, aabb } => {
+                if entity.trim().is_empty() {
+                    return Err(ArgusError::InvalidConfig {
+                        reason: format!("invariant '{id}': entity name must not be empty"),
+                    });
+                }
+                let clean_aabb = aabb.validate(&format!("invariant '{id}' aabb"))?;
+                out.push(CompiledInvariant::StayWithinBounds {
+                    id: id.clone(),
+                    entity: entity.clone(),
+                    aabb: clean_aabb,
+                });
+            }
+            PlayInvariant::NoScriptErrors { id } => {
+                out.push(CompiledInvariant::NoScriptErrors { id: id.clone() });
+            }
+            PlayInvariant::NoFuelExhausted { id } => {
+                out.push(CompiledInvariant::NoFuelExhausted { id: id.clone() });
+            }
+            PlayInvariant::ComponentPredicate {
+                id,
+                entity,
+                component,
+                field,
+                op,
+                value,
+                mode,
+            } => {
+                let layout = catalog.by_name(component).ok_or_else(|| {
+                    ArgusError::InvalidConfig {
+                        reason: format!(
+                            "invariant '{id}': unknown component '{component}' in ComponentCatalog"
+                        ),
+                    }
+                })?;
+                let (extractor, expected) = compile_field_predicate(id, layout, field, *op, value)?;
+                out.push(CompiledInvariant::ComponentPredicate {
+                    id: id.clone(),
+                    entity: entity.clone(),
+                    component_name: component.clone(),
+                    component_id: layout.id,
+                    component_size: layout.size,
+                    field_name: field.clone(),
+                    extractor,
+                    op: *op,
+                    expected,
+                    raw_expected: value.clone(),
+                    mode: *mode,
+                });
+            }
+            PlayInvariant::DeterminismCheck {
+                id,
+                rollback_every_n_ticks,
+            } => {
+                let n = rollback_every_n_ticks.unwrap_or(DEFAULT_ROLLBACK_EVERY_N_TICKS);
+                if n == 0 {
+                    return Err(ArgusError::InvalidConfig {
+                        reason: format!("invariant '{id}': rollback_every_n_ticks must be >= 1"),
+                    });
+                }
+                out.push(CompiledInvariant::DeterminismCheck {
+                    id: id.clone(),
+                    rollback_every_n_ticks: n,
+                });
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn resolve_field_extractor(
+    layout: &ComponentLayout,
+    field_name: &str,
+) -> Option<FastFieldExtractor> {
+    if let Some(f) = layout.field(field_name) {
+        return match f.field_type {
+            PodFieldType::Vec2 => Some(FastFieldExtractor::Vec {
+                offset: f.offset,
+                lanes: 2,
+            }),
+            PodFieldType::Vec3 => Some(FastFieldExtractor::Vec {
+                offset: f.offset,
+                lanes: 3,
+            }),
+            PodFieldType::Vec4 | PodFieldType::Quat => Some(FastFieldExtractor::Vec {
+                offset: f.offset,
+                lanes: 4,
+            }),
+            PodFieldType::Entity => Some(FastFieldExtractor::EntityFull { offset: f.offset }),
+            scalar => Some(FastFieldExtractor::Scalar {
+                offset: f.offset,
+                pod_type: scalar,
+            }),
+        };
+    }
+
+    let (base, sub) = field_name.split_once('.')?;
+    let f = layout.field(base)?;
+    match f.field_type {
+        PodFieldType::Vec2 => {
+            let lane = match sub {
+                "x" | "0" => 0,
+                "y" | "1" => 1,
+                _ => return None,
+            };
+            Some(FastFieldExtractor::Scalar {
+                offset: f.offset + lane * 4,
+                pod_type: PodFieldType::F32,
+            })
+        }
+        PodFieldType::Vec3 => {
+            let lane = match sub {
+                "x" | "0" => 0,
+                "y" | "1" => 1,
+                "z" | "2" => 2,
+                _ => return None,
+            };
+            Some(FastFieldExtractor::Scalar {
+                offset: f.offset + lane * 4,
+                pod_type: PodFieldType::F32,
+            })
+        }
+        PodFieldType::Vec4 | PodFieldType::Quat => {
+            let lane = match sub {
+                "x" | "0" => 0,
+                "y" | "1" => 1,
+                "z" | "2" => 2,
+                "w" | "3" => 3,
+                _ => return None,
+            };
+            Some(FastFieldExtractor::Scalar {
+                offset: f.offset + lane * 4,
+                pod_type: PodFieldType::F32,
+            })
+        }
+        PodFieldType::Entity => match sub {
+            "index" => Some(FastFieldExtractor::EntitySub {
+                offset: f.offset,
+                is_generation: false,
+            }),
+            "generation" => Some(FastFieldExtractor::EntitySub {
+                offset: f.offset,
+                is_generation: true,
+            }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn compile_field_predicate(
+    inv_id: &str,
+    layout: &ComponentLayout,
+    field_name: &str,
+    op: CompareOp,
+    expected_val: &Value,
+) -> ArgusResult<(FastFieldExtractor, FastExpectedValue)> {
+    let extractor =
+        resolve_field_extractor(layout, field_name).ok_or_else(|| ArgusError::InvalidConfig {
+            reason: format!(
+                "invariant '{inv_id}': unknown field '{field_name}' on component '{}'",
+                layout.name
+            ),
+        })?;
+
+    let ensure_eq_only = |kind_label: &str| -> ArgusResult<()> {
+        if !matches!(op, CompareOp::Eq | CompareOp::Ne) {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "invariant '{inv_id}': field '{field_name}' ({kind_label}) only supports 'eq' or 'ne' operators"
+                ),
+            });
+        }
+        Ok(())
+    };
+
+    let expected = match extractor {
+        FastFieldExtractor::Scalar { pod_type, .. } => match pod_type {
+            PodFieldType::Bool => {
+                ensure_eq_only("bool")?;
+                let b = expected_val
+                    .as_bool()
+                    .ok_or_else(|| ArgusError::InvalidConfig {
+                        reason: format!(
+                            "invariant '{inv_id}': field '{field_name}' expects a boolean value"
+                        ),
+                    })?;
+                FastExpectedValue::Bool(b)
+            }
+            PodFieldType::F32 | PodFieldType::F64 => {
+                let num = expected_val
+                    .as_f64()
+                    .ok_or_else(|| ArgusError::InvalidConfig {
+                        reason: format!(
+                            "invariant '{inv_id}': field '{field_name}' expects a finite number"
+                        ),
+                    })?;
+                if !num.is_finite() {
+                    return Err(ArgusError::InvalidConfig {
+                        reason: format!(
+                            "invariant '{inv_id}': field '{field_name}' target number must be finite"
+                        ),
+                    });
+                }
+                FastExpectedValue::Float(if num == 0.0 { 0.0 } else { num })
+            }
+            PodFieldType::I8 | PodFieldType::I16 | PodFieldType::I32 | PodFieldType::I64 => {
+                if let Some(i) = expected_val.as_i64() {
+                    FastExpectedValue::Signed(i)
+                } else if let Some(u) = expected_val.as_u64()
+                    && let Ok(i) = i64::try_from(u)
+                {
+                    FastExpectedValue::Signed(i)
+                } else if let Some(f) = expected_val.as_f64()
+                    && f.is_finite()
+                {
+                    FastExpectedValue::Float(f)
+                } else {
+                    return Err(ArgusError::InvalidConfig {
+                        reason: format!(
+                            "invariant '{inv_id}': field '{field_name}' expects a numeric value"
+                        ),
+                    });
+                }
+            }
+            PodFieldType::U8
+            | PodFieldType::U16
+            | PodFieldType::U32
+            | PodFieldType::Handle
+            | PodFieldType::U64 => {
+                if let Some(u) = expected_val.as_u64() {
+                    FastExpectedValue::Unsigned(u)
+                } else if let Some(f) = expected_val.as_f64()
+                    && f.is_finite()
+                {
+                    FastExpectedValue::Float(f)
+                } else {
+                    return Err(ArgusError::InvalidConfig {
+                        reason: format!(
+                            "invariant '{inv_id}': field '{field_name}' expects an unsigned or numeric value"
+                        ),
+                    });
+                }
+            }
+            _ => unreachable!(),
+        },
+        FastFieldExtractor::EntitySub { .. } => {
+            if expected_val.is_null() {
+                ensure_eq_only("null entity subfield")?;
+                FastExpectedValue::Entity(None)
+            } else if let Some(u) = expected_val.as_u64() {
+                FastExpectedValue::Unsigned(u)
+            } else if let Some(f) = expected_val.as_f64()
+                && f.is_finite()
+            {
+                FastExpectedValue::Float(f)
+            } else {
+                return Err(ArgusError::InvalidConfig {
+                    reason: format!(
+                        "invariant '{inv_id}': entity subfield '{field_name}' expects u32 or null"
+                    ),
+                });
+            }
+        }
+        FastFieldExtractor::Vec { lanes, .. } => {
+            ensure_eq_only("vector/quat")?;
+            let arr = expected_val.as_array().ok_or_else(|| ArgusError::InvalidConfig {
+                reason: format!(
+                    "invariant '{inv_id}': field '{field_name}' expects a {lanes}-element numeric array"
+                ),
+            })?;
+            if arr.len() != lanes {
+                return Err(ArgusError::InvalidConfig {
+                    reason: format!(
+                        "invariant '{inv_id}': field '{field_name}' expects {lanes} elements, got {}",
+                        arr.len()
+                    ),
+                });
+            }
+            let mut v = [0.0_f32; 4];
+            for (idx, item) in arr.iter().enumerate() {
+                let f = item.as_f64().ok_or_else(|| ArgusError::InvalidConfig {
+                    reason: format!(
+                        "invariant '{inv_id}': field '{field_name}[{idx}]' must be a finite number"
+                    ),
+                })?;
+                if !f.is_finite() {
+                    return Err(ArgusError::InvalidConfig {
+                        reason: format!(
+                            "invariant '{inv_id}': field '{field_name}[{idx}]' must be finite"
+                        ),
+                    });
+                }
+                v[idx] = canonicalize_zero_f32(f as f32);
+            }
+            FastExpectedValue::Vec(v, lanes)
+        }
+        FastFieldExtractor::EntityFull { .. } => {
+            ensure_eq_only("entity")?;
+            if expected_val.is_null() {
+                FastExpectedValue::Entity(None)
+            } else if let Some(obj) = expected_val.as_object() {
+                let index = obj
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| ArgusError::InvalidConfig {
+                        reason: format!(
+                            "invariant '{inv_id}': entity value must be null or {{\"index\": u32, \"generation\": u32}}"
+                        ),
+                    })?;
+                let generation = obj
+                    .get("generation")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| ArgusError::InvalidConfig {
+                        reason: format!(
+                            "invariant '{inv_id}': entity value must carry u32 'generation'"
+                        ),
+                    })?;
+                let eid = EntityId { index, generation };
+                FastExpectedValue::Entity(eid.is_valid().then_some(eid))
+            } else {
+                return Err(ArgusError::InvalidConfig {
+                    reason: format!(
+                        "invariant '{inv_id}': entity field '{field_name}' expects null or {{\"index\", \"generation\"}}"
+                    ),
+                });
+            }
+        }
+    };
+
+    Ok((extractor, expected))
+}
+
+#[inline]
+fn compare_ord<T: PartialOrd>(actual: T, expected: T, op: CompareOp) -> bool {
+    match op {
+        CompareOp::Eq => actual == expected,
+        CompareOp::Ne => actual != expected,
+        CompareOp::Lt => actual < expected,
+        CompareOp::Le => actual <= expected,
+        CompareOp::Gt => actual > expected,
+        CompareOp::Ge => actual >= expected,
+    }
+}
+
+fn evaluate_fast_predicate(
+    raw: &[u8],
+    extractor: FastFieldExtractor,
+    op: CompareOp,
+    expected: &FastExpectedValue,
+) -> bool {
+    match extractor {
+        FastFieldExtractor::Scalar { offset, pod_type } => match pod_type {
+            PodFieldType::Bool => {
+                let actual = raw[offset] != 0;
+                match expected {
+                    FastExpectedValue::Bool(exp) => compare_ord(actual, *exp, op),
+                    _ => false,
+                }
+            }
+            PodFieldType::F32 => {
+                let actual = f64::from(canonicalize_zero_f32(f32::from_le_bytes([
+                    raw[offset],
+                    raw[offset + 1],
+                    raw[offset + 2],
+                    raw[offset + 3],
+                ])));
+                if !actual.is_finite() {
+                    return op == CompareOp::Ne;
+                }
+                match expected {
+                    FastExpectedValue::Float(exp) => compare_ord(actual, *exp, op),
+                    _ => false,
+                }
+            }
+            PodFieldType::F64 => {
+                let mut bytes = [0u8; 8];
+                bytes.copy_from_slice(&raw[offset..offset + 8]);
+                let raw_f = f64::from_le_bytes(bytes);
+                let actual = if raw_f == 0.0 { 0.0 } else { raw_f };
+                if !actual.is_finite() {
+                    return op == CompareOp::Ne;
+                }
+                match expected {
+                    FastExpectedValue::Float(exp) => compare_ord(actual, *exp, op),
+                    _ => false,
+                }
+            }
+            PodFieldType::I8 => {
+                let actual = i64::from(i8::from_le_bytes([raw[offset]]));
+                match expected {
+                    FastExpectedValue::Signed(exp) => compare_ord(actual, *exp, op),
+                    FastExpectedValue::Float(exp) => compare_ord(actual as f64, *exp, op),
+                    _ => false,
+                }
+            }
+            PodFieldType::I16 => {
+                let actual = i64::from(i16::from_le_bytes([raw[offset], raw[offset + 1]]));
+                match expected {
+                    FastExpectedValue::Signed(exp) => compare_ord(actual, *exp, op),
+                    FastExpectedValue::Float(exp) => compare_ord(actual as f64, *exp, op),
+                    _ => false,
+                }
+            }
+            PodFieldType::I32 => {
+                let actual = i64::from(i32::from_le_bytes([
+                    raw[offset],
+                    raw[offset + 1],
+                    raw[offset + 2],
+                    raw[offset + 3],
+                ]));
+                match expected {
+                    FastExpectedValue::Signed(exp) => compare_ord(actual, *exp, op),
+                    FastExpectedValue::Float(exp) => compare_ord(actual as f64, *exp, op),
+                    _ => false,
+                }
+            }
+            PodFieldType::I64 => {
+                let mut bytes = [0u8; 8];
+                bytes.copy_from_slice(&raw[offset..offset + 8]);
+                let actual = i64::from_le_bytes(bytes);
+                match expected {
+                    FastExpectedValue::Signed(exp) => compare_ord(actual, *exp, op),
+                    FastExpectedValue::Float(exp) => compare_ord(actual as f64, *exp, op),
+                    _ => false,
+                }
+            }
+            PodFieldType::U8 => {
+                let actual = u64::from(raw[offset]);
+                match expected {
+                    FastExpectedValue::Unsigned(exp) => compare_ord(actual, *exp, op),
+                    FastExpectedValue::Float(exp) => compare_ord(actual as f64, *exp, op),
+                    _ => false,
+                }
+            }
+            PodFieldType::U16 => {
+                let actual = u64::from(u16::from_le_bytes([raw[offset], raw[offset + 1]]));
+                match expected {
+                    FastExpectedValue::Unsigned(exp) => compare_ord(actual, *exp, op),
+                    FastExpectedValue::Float(exp) => compare_ord(actual as f64, *exp, op),
+                    _ => false,
+                }
+            }
+            PodFieldType::U32 | PodFieldType::Handle => {
+                let actual = u64::from(u32::from_le_bytes([
+                    raw[offset],
+                    raw[offset + 1],
+                    raw[offset + 2],
+                    raw[offset + 3],
+                ]));
+                match expected {
+                    FastExpectedValue::Unsigned(exp) => compare_ord(actual, *exp, op),
+                    FastExpectedValue::Float(exp) => compare_ord(actual as f64, *exp, op),
+                    _ => false,
+                }
+            }
+            PodFieldType::U64 => {
+                let mut bytes = [0u8; 8];
+                bytes.copy_from_slice(&raw[offset..offset + 8]);
+                let actual = u64::from_le_bytes(bytes);
+                match expected {
+                    FastExpectedValue::Unsigned(exp) => compare_ord(actual, *exp, op),
+                    FastExpectedValue::Float(exp) => compare_ord(actual as f64, *exp, op),
+                    _ => false,
+                }
+            }
+            _ => false,
+        },
+        FastFieldExtractor::EntitySub {
+            offset,
+            is_generation,
+        } => {
+            let index = u32::from_le_bytes([
+                raw[offset],
+                raw[offset + 1],
+                raw[offset + 2],
+                raw[offset + 3],
+            ]);
+            let generation = u32::from_le_bytes([
+                raw[offset + 4],
+                raw[offset + 5],
+                raw[offset + 6],
+                raw[offset + 7],
+            ]);
+            if generation == 0 {
+                return match expected {
+                    FastExpectedValue::Entity(None) => op == CompareOp::Eq,
+                    _ => op == CompareOp::Ne,
+                };
+            }
+            let actual = u64::from(if is_generation { generation } else { index });
+            match expected {
+                FastExpectedValue::Unsigned(exp) => compare_ord(actual, *exp, op),
+                FastExpectedValue::Float(exp) => compare_ord(actual as f64, *exp, op),
+                FastExpectedValue::Entity(None) => op == CompareOp::Ne,
+                _ => false,
+            }
+        }
+        FastFieldExtractor::Vec { offset, lanes } => {
+            let FastExpectedValue::Vec(exp, exp_lanes) = expected else {
+                return false;
+            };
+            if lanes != *exp_lanes {
+                return false;
+            }
+            let mut eq = true;
+            for (i, &exp_lane) in exp.iter().enumerate().take(lanes) {
+                let base = offset + i * 4;
+                let a = canonicalize_zero_f32(f32::from_le_bytes([
+                    raw[base],
+                    raw[base + 1],
+                    raw[base + 2],
+                    raw[base + 3],
+                ]));
+                if a != exp_lane {
+                    eq = false;
+                    break;
+                }
+            }
+            if op == CompareOp::Eq { eq } else { !eq }
+        }
+        FastFieldExtractor::EntityFull { offset } => {
+            let index = u32::from_le_bytes([
+                raw[offset],
+                raw[offset + 1],
+                raw[offset + 2],
+                raw[offset + 3],
+            ]);
+            let generation = u32::from_le_bytes([
+                raw[offset + 4],
+                raw[offset + 5],
+                raw[offset + 6],
+                raw[offset + 7],
+            ]);
+            let actual = if generation != 0 {
+                Some(EntityId { index, generation })
+            } else {
+                None
+            };
+            let FastExpectedValue::Entity(exp) = expected else {
+                return false;
+            };
+            if op == CompareOp::Eq {
+                actual == *exp
+            } else {
+                actual != *exp
+            }
+        }
+    }
+}
+
+struct InvariantTracker {
+    cached_entity: Option<EntityId>,
+    cached_target_entity: Option<EntityId>,
+    ever_seen_entity: bool,
+    reached_tick: Option<u64>,
+    first_fail_tick: Option<u64>,
+    fail_detail: Option<String>,
+    satisfied_eventually_tick: Option<u64>,
+    last_observed_raw: Option<Vec<u8>>,
+    determinism_result: Option<AssertionResult>,
+    catalog: ComponentCatalog,
+}
+
+impl InvariantTracker {
+    fn new(inv: &CompiledInvariant, booted: &BootstrappedSim) -> Self {
+        let cached_entity = match inv {
+            CompiledInvariant::ReachEntityOrZone { entity, .. }
+            | CompiledInvariant::StayWithinBounds { entity, .. }
+            | CompiledInvariant::ComponentPredicate { entity, .. } => {
+                booted.hydrated.entity_ids.get(entity).copied()
+            }
+            _ => None,
+        };
+        let cached_target_entity = match inv {
+            CompiledInvariant::ReachEntityOrZone {
+                target_entity: Some(target),
+                ..
+            } => booted.hydrated.entity_ids.get(target).copied(),
+            _ => None,
+        };
+
+        Self {
+            cached_entity,
+            cached_target_entity,
+            ever_seen_entity: cached_entity.is_some(),
+            reached_tick: None,
+            first_fail_tick: None,
+            fail_detail: None,
+            satisfied_eventually_tick: None,
+            last_observed_raw: None,
+            determinism_result: None,
+            catalog: booted.catalog.clone(),
+        }
+    }
+
+    #[inline]
+    fn resolve_live_entity(
+        &mut self,
+        world: &World,
+        name: &str,
+        is_target: bool,
+    ) -> Option<EntityId> {
+        let slot = if is_target {
+            &mut self.cached_target_entity
+        } else {
+            &mut self.cached_entity
+        };
+        if let Some(id) = *slot
+            && world.is_alive(id)
+        {
+            if !is_target {
+                self.ever_seen_entity = true;
+            }
+            return Some(id);
+        }
+        let looked_up = world.entity_by_name(name);
+        *slot = looked_up;
+        if looked_up.is_some() && !is_target {
+            self.ever_seen_entity = true;
+        }
+        looked_up
+    }
+
+    fn observe_world_state(
+        &mut self,
+        tick: u64,
+        world: &World,
+        inv: &CompiledInvariant,
+        profile: WorldProfileConfig,
+    ) -> ArgusResult<()> {
+        match inv {
+            CompiledInvariant::ReachEntityOrZone {
+                entity,
+                target_entity,
+                target_zone,
+                before_tick,
+                ..
+            } => {
+                if self.reached_tick.is_some() || tick > *before_tick {
+                    return Ok(());
+                }
+                let Some(mover_id) = self.resolve_live_entity(world, entity, false) else {
+                    return Ok(());
+                };
+
+                let mut reached = false;
+                if let Some(target_name) = target_entity
+                    && let Some(target_id) = self.resolve_live_entity(world, target_name, true)
+                    && entity_reaches_target_entity(world, mover_id, target_id, profile)?
+                {
+                    reached = true;
+                }
+                if !reached
+                    && let Some(zone) = target_zone
+                    && entity_reaches_target_zone(world, mover_id, zone, profile)?
+                {
+                    reached = true;
+                }
+                if reached {
+                    self.reached_tick = Some(tick);
+                }
+            }
+            CompiledInvariant::StayWithinBounds { entity, aabb, .. } => {
+                if self.first_fail_tick.is_some() {
+                    return Ok(());
+                }
+                let Some(entity_id) = self.resolve_live_entity(world, entity, false) else {
+                    return Ok(());
+                };
+                let (pos, _) = resolve_live_world_pose_3d(world, entity_id)?;
+                if !aabb.contains_point(pos) {
+                    self.first_fail_tick = Some(tick);
+                    self.fail_detail = Some(format!(
+                        "entity '{entity}' exited bounds at tick {tick}: pos = [{:.3}, {:.3}, {:.3}] outside [{:.3}..={:.3}, {:.3}..={:.3}, {:.3}..={:.3}]",
+                        pos[0],
+                        pos[1],
+                        pos[2],
+                        aabb.min[0],
+                        aabb.max[0],
+                        aabb.min[1],
+                        aabb.max[1],
+                        aabb.min[2],
+                        aabb.max[2]
+                    ));
+                }
+            }
+            CompiledInvariant::ComponentPredicate {
+                entity,
+                component_name,
+                component_id,
+                component_size,
+                field_name,
+                extractor,
+                op,
+                expected,
+                raw_expected,
+                mode,
+                ..
+            } => match mode {
+                PredicateMode::Always => {
+                    if self.first_fail_tick.is_some() {
+                        return Ok(());
+                    }
+                    let Some(eid) = self.resolve_live_entity(world, entity, false) else {
+                        self.first_fail_tick = Some(tick);
+                        self.fail_detail = Some(format!(
+                            "entity '{entity}' was not alive at tick {tick} (mode = always)"
+                        ));
+                        return Ok(());
+                    };
+                    let Some(raw) = world.get_raw(eid, *component_id)? else {
+                        self.first_fail_tick = Some(tick);
+                        self.fail_detail = Some(format!(
+                            "component '{component_name}' missing on '{entity}' at tick {tick} (mode = always)"
+                        ));
+                        return Ok(());
+                    };
+                    if raw.len() < *component_size
+                        || !evaluate_fast_predicate(raw, *extractor, *op, expected)
+                    {
+                        self.first_fail_tick = Some(tick);
+                        let actual_json = self
+                            .catalog
+                            .by_name(component_name)
+                            .and_then(|l| decode_component_field(raw, l, field_name))
+                            .unwrap_or(Value::Null);
+                        self.fail_detail = Some(format!(
+                            "predicate {entity}.{component_name}.{field_name} {:?} {} failed at tick {tick} (actual = {actual_json})",
+                            op, raw_expected
+                        ));
+                    }
+                }
+                PredicateMode::Eventually => {
+                    if self.satisfied_eventually_tick.is_some() {
+                        return Ok(());
+                    }
+                    if let Some(eid) = self.resolve_live_entity(world, entity, false)
+                        && let Some(raw) = world.get_raw(eid, *component_id)?
+                        && raw.len() >= *component_size
+                    {
+                        if evaluate_fast_predicate(raw, *extractor, *op, expected) {
+                            self.satisfied_eventually_tick = Some(tick);
+                        } else {
+                            match &mut self.last_observed_raw {
+                                Some(buf) => {
+                                    buf.clear();
+                                    buf.extend_from_slice(raw);
+                                }
+                                None => {
+                                    self.last_observed_raw = Some(raw.to_vec());
+                                }
+                            }
+                        }
+                    }
+                }
+                PredicateMode::Never => {
+                    if self.first_fail_tick.is_some() {
+                        return Ok(());
+                    }
+                    if let Some(eid) = self.resolve_live_entity(world, entity, false)
+                        && let Some(raw) = world.get_raw(eid, *component_id)?
+                        && raw.len() >= *component_size
+                        && evaluate_fast_predicate(raw, *extractor, *op, expected)
+                    {
+                        self.first_fail_tick = Some(tick);
+                        let actual_json = self
+                            .catalog
+                            .by_name(component_name)
+                            .and_then(|l| decode_component_field(raw, l, field_name))
+                            .unwrap_or(Value::Null);
+                        self.fail_detail = Some(format!(
+                            "forbidden predicate {entity}.{component_name}.{field_name} {:?} {} became true at tick {tick} (actual = {actual_json})",
+                            op, raw_expected
+                        ));
+                    }
+                }
+            },
+            CompiledInvariant::NoScriptErrors { .. }
+            | CompiledInvariant::NoFuelExhausted { .. }
+            | CompiledInvariant::DeterminismCheck { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn observe_script_error(
+        &mut self,
+        attempted_tick: u64,
+        err: &ScriptError,
+        inv: &CompiledInvariant,
+    ) {
+        if self.first_fail_tick.is_some() {
+            return;
+        }
+        match (inv, err) {
+            (CompiledInvariant::NoFuelExhausted { .. }, ScriptError::FuelExhausted(payload)) => {
+                self.first_fail_tick = Some(attempted_tick);
+                self.fail_detail = Some(format!(
+                    "script '{}' exhausted fuel budget ({}) at line {} on tick {attempted_tick}",
+                    payload.script, payload.budget, payload.line
+                ));
+            }
+            (CompiledInvariant::NoScriptErrors { .. }, other_err)
+                if !matches!(other_err, ScriptError::FuelExhausted(_)) =>
+            {
+                self.first_fail_tick = Some(attempted_tick);
+                self.fail_detail = Some(format!(
+                    "script error ({}) at tick {attempted_tick}: {other_err}",
+                    other_err.code()
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    fn finalize(self, inv: &CompiledInvariant, ticks_executed: u64) -> AssertionResult {
+        match inv {
+            CompiledInvariant::ReachEntityOrZone {
+                id,
+                entity,
+                target_entity,
+                target_zone,
+                before_tick,
+            } => {
+                if let Some(t) = self.reached_tick {
+                    AssertionResult {
+                        id: id.clone(),
+                        kind: "reach_entity_or_zone".to_owned(),
+                        passed: true,
+                        fail_tick: None,
+                        detail: format!(
+                            "entity '{entity}' reached target at tick {t} (<= {before_tick})"
+                        ),
+                    }
+                } else {
+                    let deadline = (*before_tick).min(ticks_executed);
+                    let target_desc = match (target_entity, target_zone) {
+                        (Some(te), Some(_)) => format!("entity '{te}' or target_zone"),
+                        (Some(te), None) => format!("entity '{te}'"),
+                        (None, Some(_)) => "target_zone".to_owned(),
+                        (None, None) => "target".to_owned(),
+                    };
+                    AssertionResult {
+                        id: id.clone(),
+                        kind: "reach_entity_or_zone".to_owned(),
+                        passed: false,
+                        fail_tick: Some(deadline),
+                        detail: format!(
+                            "entity '{entity}' did not reach {target_desc} before tick {before_tick} (evaluated through tick {deadline})"
+                        ),
+                    }
+                }
+            }
+            CompiledInvariant::StayWithinBounds { id, entity, .. } => {
+                if let Some(fail_tick) = self.first_fail_tick {
+                    AssertionResult {
+                        id: id.clone(),
+                        kind: "stay_within_bounds".to_owned(),
+                        passed: false,
+                        fail_tick: Some(fail_tick),
+                        detail: self.fail_detail.unwrap_or_else(|| {
+                            format!("entity '{entity}' exited bounds at tick {fail_tick}")
+                        }),
+                    }
+                } else if !self.ever_seen_entity {
+                    AssertionResult {
+                        id: id.clone(),
+                        kind: "stay_within_bounds".to_owned(),
+                        passed: false,
+                        fail_tick: Some(0),
+                        detail: format!("entity '{entity}' was never found in scene"),
+                    }
+                } else {
+                    AssertionResult {
+                        id: id.clone(),
+                        kind: "stay_within_bounds".to_owned(),
+                        passed: true,
+                        fail_tick: None,
+                        detail: format!(
+                            "entity '{entity}' stayed within bounds for all {ticks_executed} tick(s)"
+                        ),
+                    }
+                }
+            }
+            CompiledInvariant::NoScriptErrors { id } => {
+                if let Some(fail_tick) = self.first_fail_tick {
+                    AssertionResult {
+                        id: id.clone(),
+                        kind: "no_script_errors".to_owned(),
+                        passed: false,
+                        fail_tick: Some(fail_tick),
+                        detail: self
+                            .fail_detail
+                            .unwrap_or_else(|| format!("script error at tick {fail_tick}")),
+                    }
+                } else {
+                    AssertionResult {
+                        id: id.clone(),
+                        kind: "no_script_errors".to_owned(),
+                        passed: true,
+                        fail_tick: None,
+                        detail: "zero Luau runtime errors".to_owned(),
+                    }
+                }
+            }
+            CompiledInvariant::NoFuelExhausted { id } => {
+                if let Some(fail_tick) = self.first_fail_tick {
+                    AssertionResult {
+                        id: id.clone(),
+                        kind: "no_fuel_exhausted".to_owned(),
+                        passed: false,
+                        fail_tick: Some(fail_tick),
+                        detail: self.fail_detail.unwrap_or_else(|| {
+                            format!("script fuel exhausted at tick {fail_tick}")
+                        }),
+                    }
+                } else {
+                    AssertionResult {
+                        id: id.clone(),
+                        kind: "no_fuel_exhausted".to_owned(),
+                        passed: true,
+                        fail_tick: None,
+                        detail: "zero Luau fuel exhaustion events".to_owned(),
+                    }
+                }
+            }
+            CompiledInvariant::ComponentPredicate {
+                id,
+                entity,
+                component_name,
+                field_name,
+                op,
+                raw_expected,
+                mode,
+                ..
+            } => match mode {
+                PredicateMode::Always => {
+                    if let Some(fail_tick) = self.first_fail_tick {
+                        AssertionResult {
+                            id: id.clone(),
+                            kind: "component_predicate".to_owned(),
+                            passed: false,
+                            fail_tick: Some(fail_tick),
+                            detail: self
+                                .fail_detail
+                                .unwrap_or_else(|| format!("predicate failed at tick {fail_tick}")),
+                        }
+                    } else {
+                        AssertionResult {
+                            id: id.clone(),
+                            kind: "component_predicate".to_owned(),
+                            passed: true,
+                            fail_tick: None,
+                            detail: format!(
+                                "{entity}.{component_name}.{field_name} {:?} {raw_expected} held always",
+                                op
+                            ),
+                        }
+                    }
+                }
+                PredicateMode::Eventually => {
+                    if let Some(hit_tick) = self.satisfied_eventually_tick {
+                        AssertionResult {
+                            id: id.clone(),
+                            kind: "component_predicate".to_owned(),
+                            passed: true,
+                            fail_tick: None,
+                            detail: format!(
+                                "{entity}.{component_name}.{field_name} {:?} {raw_expected} satisfied at tick {hit_tick}",
+                                op
+                            ),
+                        }
+                    } else {
+                        let last_val = self
+                            .last_observed_raw
+                            .as_deref()
+                            .and_then(|raw| {
+                                self.catalog
+                                    .by_name(component_name)
+                                    .and_then(|l| decode_component_field(raw, l, field_name))
+                            })
+                            .unwrap_or(Value::Null);
+                        AssertionResult {
+                            id: id.clone(),
+                            kind: "component_predicate".to_owned(),
+                            passed: false,
+                            fail_tick: Some(ticks_executed),
+                            detail: format!(
+                                "{entity}.{component_name}.{field_name} {:?} {raw_expected} was never satisfied through tick {ticks_executed} (final = {last_val})",
+                                op
+                            ),
+                        }
+                    }
+                }
+                PredicateMode::Never => {
+                    if let Some(fail_tick) = self.first_fail_tick {
+                        AssertionResult {
+                            id: id.clone(),
+                            kind: "component_predicate".to_owned(),
+                            passed: false,
+                            fail_tick: Some(fail_tick),
+                            detail: self.fail_detail.unwrap_or_else(|| {
+                                format!("forbidden predicate became true at tick {fail_tick}")
+                            }),
+                        }
+                    } else {
+                        AssertionResult {
+                            id: id.clone(),
+                            kind: "component_predicate".to_owned(),
+                            passed: true,
+                            fail_tick: None,
+                            detail: format!(
+                                "{entity}.{component_name}.{field_name} {:?} {raw_expected} never occurred",
+                                op
+                            ),
+                        }
+                    }
+                }
+            },
+            CompiledInvariant::DeterminismCheck { id, .. } => {
+                self.determinism_result.unwrap_or_else(|| AssertionResult {
+                    id: id.clone(),
+                    kind: "determinism_check".to_owned(),
+                    passed: false,
+                    fail_tick: Some(ticks_executed),
+                    detail: "determinism_check did not execute".to_owned(),
+                })
+            }
+        }
+    }
+}
+
+// =============================================================================
+// Shared Zero-Alloc Live ECS Pose & Narrowphase Helpers (Reused by diagnostics.rs)
+// =============================================================================
+
+pub(crate) fn resolve_live_world_pose_3d(
+    world: &World,
+    entity: EntityId,
+) -> ArgusResult<([f32; 3], Quat)> {
+    let has_parent_transform = if let Some(parent) = world.get::<Parent>(entity)? {
+        world.is_alive(parent.entity) && world.get::<Transform3D>(parent.entity)?.is_some()
+    } else {
+        false
+    };
+
+    if has_parent_transform && let Some(gt) = world.get::<GlobalTransform3D>(entity)? {
+        return Ok(extract_pose_from_global_matrix(&gt.cols));
+    }
+
+    if let Some(tf) = world.get::<Transform3D>(entity)? {
+        let pos = [
+            canonicalize_zero_f32(tf.pos[0]),
+            canonicalize_zero_f32(tf.pos[1]),
+            canonicalize_zero_f32(tf.pos[2]),
+        ];
+        return Ok((pos, quat_normalize_algebraic(tf.rotation())));
+    }
+
+    if let Some(gt) = world.get::<GlobalTransform3D>(entity)? {
+        return Ok(extract_pose_from_global_matrix(&gt.cols));
+    }
+
+    Ok(([0.0, 0.0, 0.0], Quat::IDENTITY))
+}
+
+#[inline]
+fn quat_normalize_algebraic(q: Quat) -> Quat {
+    let len_sq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    if len_sq <= 1e-24 {
+        return Quat::IDENTITY;
+    }
+    let inv_len = 1.0 / len_sq.sqrt();
+    Quat::from_xyzw(
+        canonicalize_zero_f32(q.x * inv_len),
+        canonicalize_zero_f32(q.y * inv_len),
+        canonicalize_zero_f32(q.z * inv_len),
+        canonicalize_zero_f32(q.w * inv_len),
+    )
+}
+
+fn extract_pose_from_global_matrix(cols: &[[f32; 4]; 4]) -> ([f32; 3], Quat) {
+    let pos = [
+        canonicalize_zero_f32(cols[3][0]),
+        canonicalize_zero_f32(cols[3][1]),
+        canonicalize_zero_f32(cols[3][2]),
+    ];
+
+    let c0 = [cols[0][0], cols[0][1], cols[0][2]];
+    let c1 = [cols[1][0], cols[1][1], cols[1][2]];
+    let c2 = [cols[2][0], cols[2][1], cols[2][2]];
+
+    let len0 = (c0[0] * c0[0] + c0[1] * c0[1] + c0[2] * c0[2]).sqrt();
+    let len1 = (c1[0] * c1[0] + c1[1] * c1[1] + c1[2] * c1[2]).sqrt();
+    let len2 = (c2[0] * c2[0] + c2[1] * c2[1] + c2[2] * c2[2]).sqrt();
+
+    if len0 <= 1e-6 || len1 <= 1e-6 || len2 <= 1e-6 {
+        return (pos, Quat::IDENTITY);
+    }
+
+    let mut m00 = c0[0] / len0;
+    let mut m10 = c0[1] / len0;
+    let mut m20 = c0[2] / len0;
+
+    let m01 = c1[0] / len1;
+    let m11 = c1[1] / len1;
+    let m21 = c1[2] / len1;
+
+    let m02 = c2[0] / len2;
+    let m12 = c2[1] / len2;
+    let m22 = c2[2] / len2;
+
+    let cross_x = m11 * m22 - m21 * m12;
+    let cross_y = m21 * m02 - m01 * m22;
+    let cross_z = m01 * m12 - m11 * m02;
+    let det = m00 * cross_x + m10 * cross_y + m20 * cross_z;
+    if det < 0.0 {
+        m00 = -m00;
+        m10 = -m10;
+        m20 = -m20;
+    }
+
+    let trace = m00 + m11 + m22;
+    let raw_quat = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        Quat::from_xyzw((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s)
+    } else if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+        Quat::from_xyzw(0.25 * s, (m10 + m01) / s, (m02 + m20) / s, (m21 - m12) / s)
+    } else if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+        Quat::from_xyzw((m10 + m01) / s, 0.25 * s, (m21 + m12) / s, (m02 - m20) / s)
+    } else {
+        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+        Quat::from_xyzw((m02 + m20) / s, (m21 + m12) / s, 0.25 * s, (m10 - m01) / s)
+    };
+
+    (pos, quat_normalize_algebraic(raw_quat))
+}
+
+pub(crate) fn build_live_shape_2d(
+    entity_pos3: [f32; 3],
+    entity_rot3: Quat,
+    collider: Option<&Collider>,
+    plane: PhysicsPlane,
+) -> ArgusResult<(rapier2d::math::Isometry<f32>, SharedShape2D)> {
+    let (rot2d, _) = decompose_quat_2d(entity_rot3, plane)?;
+    let (p0, p1) = match plane {
+        PhysicsPlane::XY => (entity_pos3[0], entity_pos3[1]),
+        PhysicsPlane::XZ => (entity_pos3[0], entity_pos3[2]),
+    };
+
+    let Some(col) = collider else {
+        let iso = rapier2d::math::Isometry::from_parts(
+            rapier2d::na::Translation2::new(p0, p1),
+            rapier2d::na::UnitComplex::identity(),
+        );
+        return Ok((iso, SharedShape2D::ball(1.0e-5)));
+    };
+
+    let (ox, oy) = match plane {
+        PhysicsPlane::XY => (col.offset[0], col.offset[1]),
+        PhysicsPlane::XZ => (col.offset[0], col.offset[2]),
+    };
+    let rot_ox = rot2d.cos * ox - rot2d.sin * oy;
+    let rot_oy = rot2d.sin * ox + rot2d.cos * oy;
+    let cx = canonicalize_zero_f32(p0 + rot_ox);
+    let cy = canonicalize_zero_f32(p1 + rot_oy);
+
+    let (shape, effective_rot) = match col.kind()? {
+        ColliderShapeKind::Cuboid => {
+            let hx = col.half_extents[0].max(1.0e-5);
+            let hy_raw = match plane {
+                PhysicsPlane::XY => col.half_extents[1],
+                PhysicsPlane::XZ => {
+                    if col.half_extents[2] > 0.0 {
+                        col.half_extents[2]
+                    } else {
+                        col.half_extents[1]
+                    }
+                }
+            };
+            (SharedShape2D::cuboid(hx, hy_raw.max(1.0e-5)), rot2d)
+        }
+        ColliderShapeKind::Ball => (SharedShape2D::ball(col.ball_radius().max(1.0e-5)), rot2d),
+        ColliderShapeKind::CapsuleY => match plane {
+            PhysicsPlane::XY => (
+                SharedShape2D::capsule_y(
+                    col.capsule_half_height().max(0.0),
+                    col.capsule_radius().max(1.0e-5),
+                ),
+                rot2d,
+            ),
+            PhysicsPlane::XZ => (
+                SharedShape2D::ball(col.capsule_radius().max(1.0e-5)),
+                Rotation2D::IDENTITY,
+            ),
+        },
+        ColliderShapeKind::CapsuleX => (
+            SharedShape2D::capsule_x(
+                col.capsule_half_height().max(0.0),
+                col.capsule_radius().max(1.0e-5),
+            ),
+            rot2d,
+        ),
+    };
+
+    let iso = rapier2d::math::Isometry::from_parts(
+        rapier2d::na::Translation2::new(cx, cy),
+        effective_rot.to_unit_complex(),
+    );
+    Ok((iso, shape))
+}
+
+pub(crate) fn build_live_shape_3d(
+    entity_pos3: [f32; 3],
+    entity_rot3: Quat,
+    collider: Option<&Collider>,
+) -> ArgusResult<(rapier3d::math::Isometry<f32>, SharedShape3D)> {
+    let Some(col) = collider else {
+        let iso = rapier3d::math::Isometry::from_parts(
+            rapier3d::na::Translation3::new(entity_pos3[0], entity_pos3[1], entity_pos3[2]),
+            rapier3d::na::UnitQuaternion::identity(),
+        );
+        return Ok((iso, SharedShape3D::ball(1.0e-5)));
+    };
+
+    let center3 = Vec3::from_array(entity_pos3) + (entity_rot3 * Vec3::from_array(col.offset));
+    let shape = match col.kind()? {
+        ColliderShapeKind::Cuboid => SharedShape3D::cuboid(
+            col.half_extents[0].max(1.0e-5),
+            col.half_extents[1].max(1.0e-5),
+            col.half_extents[2].max(1.0e-5),
+        ),
+        ColliderShapeKind::Ball => SharedShape3D::ball(col.ball_radius().max(1.0e-5)),
+        ColliderShapeKind::CapsuleY => SharedShape3D::capsule_y(
+            col.capsule_half_height().max(0.0),
+            col.capsule_radius().max(1.0e-5),
+        ),
+        ColliderShapeKind::CapsuleX => SharedShape3D::capsule_x(
+            col.capsule_half_height().max(0.0),
+            col.capsule_radius().max(1.0e-5),
+        ),
+    };
+
+    let q = quat_normalize_algebraic(entity_rot3);
+    let unit_quat = rapier3d::na::UnitQuaternion::new_unchecked(rapier3d::na::Quaternion::new(
+        q.w, q.x, q.y, q.z,
+    ));
+    let iso = rapier3d::math::Isometry::from_parts(
+        rapier3d::na::Translation3::new(
+            canonicalize_zero_f32(center3.x),
+            canonicalize_zero_f32(center3.y),
+            canonicalize_zero_f32(center3.z),
+        ),
+        unit_quat,
+    );
+    Ok((iso, shape))
+}
+
+pub(crate) fn build_zone_shape_2d(
+    zone: &Aabb3,
+    plane: PhysicsPlane,
+) -> (rapier2d::math::Isometry<f32>, SharedShape2D) {
+    let (min0, max0, min1, max1) = match plane {
+        PhysicsPlane::XY => (zone.min[0], zone.max[0], zone.min[1], zone.max[1]),
+        PhysicsPlane::XZ => (zone.min[0], zone.max[0], zone.min[2], zone.max[2]),
+    };
+    let cx = canonicalize_zero_f32((min0 + max0) * 0.5);
+    let cy = canonicalize_zero_f32((min1 + max1) * 0.5);
+    let hx = ((max0 - min0) * 0.5).max(1.0e-5);
+    let hy = ((max1 - min1) * 0.5).max(1.0e-5);
+    let iso = rapier2d::math::Isometry::from_parts(
+        rapier2d::na::Translation2::new(cx, cy),
+        rapier2d::na::UnitComplex::identity(),
+    );
+    (iso, SharedShape2D::cuboid(hx, hy))
+}
+
+pub(crate) fn build_zone_shape_3d(zone: &Aabb3) -> (rapier3d::math::Isometry<f32>, SharedShape3D) {
+    let cx = canonicalize_zero_f32((zone.min[0] + zone.max[0]) * 0.5);
+    let cy = canonicalize_zero_f32((zone.min[1] + zone.max[1]) * 0.5);
+    let cz = canonicalize_zero_f32((zone.min[2] + zone.max[2]) * 0.5);
+    let hx = ((zone.max[0] - zone.min[0]) * 0.5).max(1.0e-5);
+    let hy = ((zone.max[1] - zone.min[1]) * 0.5).max(1.0e-5);
+    let hz = ((zone.max[2] - zone.min[2]) * 0.5).max(1.0e-5);
+    let iso = rapier3d::math::Isometry::from_parts(
+        rapier3d::na::Translation3::new(cx, cy, cz),
+        rapier3d::na::UnitQuaternion::identity(),
+    );
+    (iso, SharedShape3D::cuboid(hx, hy, hz))
+}
+
+fn entity_reaches_target_entity(
+    world: &World,
+    mover_id: EntityId,
+    target_id: EntityId,
+    profile: WorldProfileConfig,
+) -> ArgusResult<bool> {
+    let (m_pos, m_rot) = resolve_live_world_pose_3d(world, mover_id)?;
+    let (t_pos, t_rot) = resolve_live_world_pose_3d(world, target_id)?;
+    let m_col = world.get::<Collider>(mover_id)?;
+    let t_col = world.get::<Collider>(target_id)?;
+    let target_is_solid = t_col.is_some_and(|c| !c.is_sensor());
+
+    match profile.world_profile()? {
+        WorldProfile::Pure2D | WorldProfile::Side25D | WorldProfile::Hd2D => {
+            let plane = profile.plane()?;
+            let (m_iso, m_shape) = build_live_shape_2d(m_pos, m_rot, m_col, plane)?;
+            let (t_iso, t_shape) = build_live_shape_2d(t_pos, t_rot, t_col, plane)?;
+
+            let skin_allowance = world
+                .get::<CharacterController2D>(mover_id)?
+                .map_or(0.0, |cc| cc.contact_skin.max(0.0));
+            let query_margin = REACH_CONTACT_TOLERANCE_M + skin_allowance + 1.0e-3;
+
+            match rapier2d::parry::query::closest_points(
+                &m_iso,
+                m_shape.as_ref(),
+                &t_iso,
+                t_shape.as_ref(),
+                query_margin,
+            ) {
+                Ok(rapier2d::parry::query::ClosestPoints::Intersecting) => Ok(true),
+                Ok(rapier2d::parry::query::ClosestPoints::WithinMargin(p1, p2)) => {
+                    let dist = (p2 - p1).norm();
+                    if dist <= REACH_CONTACT_TOLERANCE_M {
+                        return Ok(true);
+                    }
+                    // Kinematic character controller standing on top of a solid ledge maintains
+                    // `contact_skin` separation along the upward normal (`p1.y >= p2.y`).
+                    if skin_allowance > 0.0
+                        && target_is_solid
+                        && dist <= skin_allowance + REACH_CONTACT_TOLERANCE_M
+                        && (p1.y - p2.y) >= dist * 0.5
+                    {
+                        return Ok(true);
+                    }
+                    Ok(false)
+                }
+                _ => Ok(false),
+            }
+        }
+        WorldProfile::Full3D => {
+            let (m_iso, m_shape) = build_live_shape_3d(m_pos, m_rot, m_col)?;
+            let (t_iso, t_shape) = build_live_shape_3d(t_pos, t_rot, t_col)?;
+
+            let skin_allowance = world
+                .get::<CharacterController3D>(mover_id)?
+                .map_or(0.0, |cc| cc.contact_skin.max(0.0));
+            let query_margin = REACH_CONTACT_TOLERANCE_M + skin_allowance + 1.0e-3;
+
+            match rapier3d::parry::query::closest_points(
+                &m_iso,
+                m_shape.as_ref(),
+                &t_iso,
+                t_shape.as_ref(),
+                query_margin,
+            ) {
+                Ok(rapier3d::parry::query::ClosestPoints::Intersecting) => Ok(true),
+                Ok(rapier3d::parry::query::ClosestPoints::WithinMargin(p1, p2)) => {
+                    let dist = (p2 - p1).norm();
+                    if dist <= REACH_CONTACT_TOLERANCE_M {
+                        return Ok(true);
+                    }
+                    if skin_allowance > 0.0
+                        && target_is_solid
+                        && dist <= skin_allowance + REACH_CONTACT_TOLERANCE_M
+                        && (p1.y - p2.y) >= dist * 0.5
+                    {
+                        return Ok(true);
+                    }
+                    Ok(false)
+                }
+                _ => Ok(false),
+            }
+        }
+    }
+}
+
+fn entity_reaches_target_zone(
+    world: &World,
+    mover_id: EntityId,
+    zone: &Aabb3,
+    profile: WorldProfileConfig,
+) -> ArgusResult<bool> {
+    let (m_pos, m_rot) = resolve_live_world_pose_3d(world, mover_id)?;
+    if zone.contains_point(m_pos) {
+        return Ok(true);
+    }
+    let m_col = world.get::<Collider>(mover_id)?;
+
+    match profile.world_profile()? {
+        WorldProfile::Pure2D | WorldProfile::Side25D | WorldProfile::Hd2D => {
+            let plane = profile.plane()?;
+            let off_axis = match plane {
+                PhysicsPlane::XY => 2,
+                PhysicsPlane::XZ => 1,
+            };
+            let off_half = m_col.map_or(0.0, |c| c.half_extents[off_axis].max(0.0));
+            if m_pos[off_axis] + off_half < zone.min[off_axis] - REACH_CONTACT_TOLERANCE_M
+                || m_pos[off_axis] - off_half > zone.max[off_axis] + REACH_CONTACT_TOLERANCE_M
+            {
+                return Ok(false);
+            }
+
+            let (m_iso, m_shape) = build_live_shape_2d(m_pos, m_rot, m_col, plane)?;
+            let (z_iso, z_shape) = build_zone_shape_2d(zone, plane);
+            match rapier2d::parry::query::closest_points(
+                &m_iso,
+                m_shape.as_ref(),
+                &z_iso,
+                z_shape.as_ref(),
+                REACH_CONTACT_TOLERANCE_M,
+            ) {
+                Ok(rapier2d::parry::query::ClosestPoints::Intersecting) => Ok(true),
+                Ok(rapier2d::parry::query::ClosestPoints::WithinMargin(p1, p2)) => {
+                    Ok((p2 - p1).norm() <= REACH_CONTACT_TOLERANCE_M)
+                }
+                _ => Ok(false),
+            }
+        }
+        WorldProfile::Full3D => {
+            let (m_iso, m_shape) = build_live_shape_3d(m_pos, m_rot, m_col)?;
+            let (z_iso, z_shape) = build_zone_shape_3d(zone);
+            match rapier3d::parry::query::closest_points(
+                &m_iso,
+                m_shape.as_ref(),
+                &z_iso,
+                z_shape.as_ref(),
+                REACH_CONTACT_TOLERANCE_M,
+            ) {
+                Ok(rapier3d::parry::query::ClosestPoints::Intersecting) => Ok(true),
+                Ok(rapier3d::parry::query::ClosestPoints::WithinMargin(p1, p2)) => {
+                    Ok((p2 - p1).norm() <= REACH_CONTACT_TOLERANCE_M)
+                }
+                _ => Ok(false),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tethys_sim::{ColliderFlags, KeyCode};
+
+    fn make_play_fixture(pre_script: &str) -> (ProjectWorkspace, BTreeMap<String, String>) {
+        let project_toml = r#"
+schema_version = 1
+name = "critic_play_test"
+profile = "Pure2D"
+physics_plane = "XY"
+gravity = [0.0, -9.81, 0.0]
+entry_scene = "scenes/arena/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+
+[input]
+include_default_ui_bindings = false
+
+[input.actions.jump]
+keys = ["space"]
+
+[input.actions.move_right]
+keys = ["key_d"]
+
+[input.actions.spawn_box]
+keys = ["key_e"]
+
+[input.actions.trigger_bug]
+keys = ["key_b"]
+
+[input.actions.spin_forever]
+keys = ["key_f"]
+
+[scripts]
+pre_physics = ["scripts/ctrl.luau"]
+"#;
+
+        let components_json = r#"{
+            "schema_version": 1,
+            "components": {
+                "Stats": {
+                    "fields": [
+                        { "name": "jumps", "type": "u32", "default": 0 },
+                        { "name": "lucky_roll", "type": "u32", "default": 0 }
+                    ]
+                }
+            }
+        }"#;
+
+        let box_prefab = r#"{
+            "schema_version": 1,
+            "id": "BoxPrefab",
+            "components": {
+                "Transform3D": { "pos": [0.0, 4.0, 0.0] },
+                "RigidBody": { "body_type": 0 },
+                "Collider": { "shape_kind": 0, "half_extents": [0.25, 0.25, 0.25] }
+            }
+        }"#;
+
+        let scene_json = r#"{
+            "schema_version": 1,
+            "id": "arena",
+            "camera": {
+                "projection": "orthographic",
+                "pos": [0.0, 2.0, 10.0],
+                "target": [0.0, 2.0, 0.0],
+                "ortho_height": 10.0
+            },
+            "layers": ["world"],
+            "ui": []
+        }"#;
+
+        let world_layer = format!(
+            r#"{{
+                "schema_version": 1,
+                "name": "world",
+                "entities": [
+                    {{
+                        "id": "floor",
+                        "components": {{
+                            "Transform3D": {{ "pos": [0.0, -0.5, 0.0] }},
+                            "Collider": {{
+                                "shape_kind": 0,
+                                "flags": {},
+                                "half_extents": [12.0, 0.5, 1.0]
+                            }}
+                        }}
+                    }},
+                    {{
+                        "id": "goal_ledge",
+                        "components": {{
+                            "Transform3D": {{ "pos": [3.0, 1.25, 0.0] }},
+                            "Collider": {{
+                                "shape_kind": 0,
+                                "flags": {},
+                                "half_extents": [1.0, 0.25, 1.0]
+                            }}
+                        }}
+                    }},
+                    {{
+                        "id": "hero",
+                        "components": {{
+                            "Transform3D": {{ "pos": [0.0, 0.5, 0.0] }},
+                            "RigidBody": {{ "body_type": 0, "flags": 1 }},
+                            "Collider": {{
+                                "shape_kind": 0,
+                                "half_extents": [0.4, 0.5, 0.4],
+                                "friction": 0.0
+                            }},
+                            "Stats": {{ "jumps": 0, "lucky_roll": 0 }}
+                        }}
+                    }}
+                ]
+            }}"#,
+            ColliderFlags::STATIC,
+            ColliderFlags::STATIC
+        );
+
+        let files = BTreeMap::from([
+            ("project.toml".to_owned(), project_toml.to_owned()),
+            (
+                "schemas/components.json".to_owned(),
+                components_json.to_owned(),
+            ),
+            ("prefabs/box.prefab.json".to_owned(), box_prefab.to_owned()),
+            ("scenes/arena/scene.json".to_owned(), scene_json.to_owned()),
+            (
+                "scenes/arena/layers/world.layer.json".to_owned(),
+                world_layer,
+            ),
+        ]);
+        let ws = ProjectWorkspace::load_from_files(&files).unwrap();
+        let scripts = BTreeMap::from([("scripts/ctrl.luau".to_owned(), pre_script.to_owned())]);
+        (ws, scripts)
+    }
+
+    const STANDARD_CTRL_SCRIPT: &str = r#"
+--!strict
+local M = {}
+
+function M.on_pre_physics(world: World, cmd: CommandBuffer): ()
+    if tethys.input.just_pressed("trigger_bug") then
+        error("boom_on_demand")
+    end
+    if tethys.input.just_pressed("spin_forever") then
+        while true do
+        end
+    end
+    if tethys.input.just_pressed("spawn_box") then
+        cmd:spawn("prefabs/box.prefab.json", {
+            Transform3D = { pos = { -2.0, 5.0, 0.0 } },
+        })
+    end
+
+    local jump_now: boolean = tethys.input.just_pressed("jump")
+    local move_r: boolean = tethys.input.is_pressed("move_right")
+    local move_val: number = tethys.input.value("move_right")
+    local roll: number = tethys.rng:range_u32(1, 100000)
+
+    world:query({ "RigidBody", "Stats" }, function(batch)
+        if batch.count > 0 then
+            local rbuf = batch.RigidBody.buffer
+            local vx_off: number = batch.RigidBody.offsets.linear_velocity_x
+            local vy_off: number = batch.RigidBody.offsets.linear_velocity_y
+            if move_r then
+                buffer.writef32(rbuf, vx_off, 4.0 * move_val)
+            end
+            if jump_now then
+                buffer.writef32(rbuf, vy_off, 7.5)
+                local sbuf = batch.Stats.buffer
+                local j_off: number = batch.Stats.offsets.jumps
+                local cur: number = buffer.readu32(sbuf, j_off)
+                buffer.writeu32(sbuf, j_off, cur + 1)
+            end
+            if tethys.tick() == 0 then
+                local sbuf = batch.Stats.buffer
+                local r_off: number = batch.Stats.offsets.lucky_roll
+                buffer.writeu32(sbuf, r_off, roll)
+            end
+        end
+    end)
+end
+
+return M
+"#;
+
+    #[test]
+    fn limits_and_cooperative_cancellation_return_exact_argus_errors() {
+        let (ws, scripts) = make_play_fixture(STANDARD_CTRL_SCRIPT);
+
+        // 1. `max_ticks` exceeding `PlayLimits::max_ticks_limit` -> `ARGUS_BUDGET_EXCEEDED`.
+        let req_ticks = PlayRequest {
+            scene: None,
+            scenario: PlayScenario::Timeline { entries: vec![] },
+            seeds: vec![0],
+            max_ticks: 500,
+            invariants: vec![],
+            budgets: PlayBudgets::default(),
+            recorder_config: None,
+            limits: Some(PlayLimits {
+                max_ticks_limit: 100,
+                max_seeds_limit: 8,
+                cancel_check_interval: 16,
+            }),
+        };
+        assert_eq!(
+            critic_play(&ws, &scripts, &req_ticks, None, None)
+                .unwrap_err()
+                .code(),
+            "ARGUS_BUDGET_EXCEEDED"
+        );
+
+        // 2. `seeds.len()` exceeding `PlayLimits::max_seeds_limit` -> `ARGUS_BUDGET_EXCEEDED`.
+        let req_seeds = PlayRequest {
+            scene: None,
+            scenario: PlayScenario::Timeline { entries: vec![] },
+            seeds: vec![1, 2, 3, 4, 5],
+            max_ticks: 10,
+            invariants: vec![],
+            budgets: PlayBudgets::default(),
+            recorder_config: None,
+            limits: Some(PlayLimits {
+                max_ticks_limit: 100,
+                max_seeds_limit: 4,
+                cancel_check_interval: 16,
+            }),
+        };
+        assert_eq!(
+            critic_play(&ws, &scripts, &req_seeds, None, None)
+                .unwrap_err()
+                .code(),
+            "ARGUS_BUDGET_EXCEEDED"
+        );
+
+        // 3. Cooperative `AtomicBool` cancellation -> `ARGUS_CANCELLED`.
+        let cancel_flag = AtomicBool::new(true);
+        let req_cancel = PlayRequest {
+            scene: None,
+            scenario: PlayScenario::Timeline { entries: vec![] },
+            seeds: vec![10, 20],
+            max_ticks: 50,
+            invariants: vec![],
+            budgets: PlayBudgets::default(),
+            recorder_config: None,
+            limits: Some(PlayLimits {
+                max_ticks_limit: 100,
+                max_seeds_limit: 8,
+                cancel_check_interval: 4,
+            }),
+        };
+        assert_eq!(
+            critic_play(&ws, &scripts, &req_cancel, None, Some(&cancel_flag))
+                .unwrap_err()
+                .code(),
+            "ARGUS_CANCELLED"
+        );
+    }
+
+    #[test]
+    fn multi_seed_rayon_execution_is_deterministic_and_retains_single_first_failing_or_canonical_recorder()
+     {
+        let (ws, scripts) = make_play_fixture(STANDARD_CTRL_SCRIPT);
+        let seeds = vec![101, 202, 303, 404, 505, 606];
+
+        // 1. All seeds PASS -> retains canonical first seed (`101`) and matches repeated runs.
+        let req_all_pass = PlayRequest {
+            scene: None,
+            scenario: PlayScenario::Timeline {
+                entries: vec![
+                    TimelineEntry::action(1, 3, "jump", None),
+                    TimelineEntry::action(1, 60, "move_right", Some(0.6)),
+                ],
+            },
+            seeds: seeds.clone(),
+            max_ticks: 90,
+            invariants: vec![
+                PlayInvariant::ReachEntityOrZone {
+                    id: "reach_ledge".to_owned(),
+                    entity: "hero".to_owned(),
+                    target_entity: Some("goal_ledge".to_owned()),
+                    target_zone: None,
+                    before_tick: 90,
+                },
+                PlayInvariant::NoScriptErrors {
+                    id: "no_err".to_owned(),
+                },
+            ],
+            budgets: PlayBudgets::default(),
+            recorder_config: None,
+            limits: None,
+        };
+
+        let out_a = critic_play(&ws, &scripts, &req_all_pass, None, None).unwrap();
+        let out_b = critic_play(&ws, &scripts, &req_all_pass, None, None).unwrap();
+        assert!(out_a.report.passed, "out_a failed: {:?}", out_a.report);
+        assert_eq!(out_a.report, out_b.report);
+        assert_eq!(out_a.report.retained_seed, 101);
+        assert_eq!(out_a.recorded_run.retained_seed, 101);
+        assert_eq!(out_a.recorded_run.recorder.latest_tick(), Some(90));
+
+        // Verify exported `.tethys-replay` from `RecordedRun` replays to the exact same `StateHash`!
+        let exported_replay = out_a.recorded_run.export_replay().unwrap();
+        let replay_bytes = exported_replay.to_bytes().unwrap();
+        let req_replay = PlayRequest {
+            scene: None,
+            scenario: PlayScenario::ReplayBytes {
+                bytes: replay_bytes,
+            },
+            seeds: vec![101],
+            max_ticks: 90,
+            invariants: vec![],
+            budgets: PlayBudgets::default(),
+            recorder_config: None,
+            limits: None,
+        };
+        let replay_out = critic_play(&ws, &scripts, &req_replay, None, None).unwrap();
+        assert_eq!(
+            replay_out.report.seed_results[0].final_state_hash,
+            out_a.report.seed_results[0].final_state_hash
+        );
+
+        // 2. Seed-dependent predicate failure: pick seed `303`'s `lucky_roll` and forbid it via
+        //    `Never` so seeds before `303` pass and `303` is the FIRST failing seed!
+        let mut scratch = out_a.recorded_run.build_scratch_world().unwrap();
+        // Run once to read each seed's `lucky_roll`:
+        let mut roll_of_303: Option<u64> = None;
+        for &sd in &[101u64, 202, 303] {
+            let single = critic_play(
+                &ws,
+                &scripts,
+                &PlayRequest {
+                    seeds: vec![sd],
+                    max_ticks: 5,
+                    invariants: vec![],
+                    ..req_all_pass.clone()
+                },
+                None,
+                None,
+            )
+            .unwrap();
+            single
+                .recorded_run
+                .recorder
+                .reconstruct_ecs_at(1, &mut scratch)
+                .unwrap();
+            let hero = single.recorded_run.entity_ids["hero"];
+            let stats_layout = single.recorded_run.catalog.by_name("Stats").unwrap();
+            let raw = scratch.get_raw(hero, stats_layout.id).unwrap().unwrap();
+            let roll = decode_component_field(raw, stats_layout, "lucky_roll")
+                .unwrap()
+                .as_u64()
+                .unwrap();
+            if sd == 303 {
+                roll_of_303 = Some(roll);
+            }
+        }
+        let target_roll = roll_of_303.unwrap();
+
+        let req_partial_fail = PlayRequest {
+            scene: None,
+            scenario: PlayScenario::Timeline { entries: vec![] },
+            seeds: seeds.clone(),
+            max_ticks: 10,
+            invariants: vec![PlayInvariant::ComponentPredicate {
+                id: "forbid_303_roll".to_owned(),
+                entity: "hero".to_owned(),
+                component: "Stats".to_owned(),
+                field: "lucky_roll".to_owned(),
+                op: CompareOp::Eq,
+                value: serde_json::json!(target_roll),
+                mode: PredicateMode::Never,
+            }],
+            budgets: PlayBudgets::default(),
+            recorder_config: None,
+            limits: None,
+        };
+        let fail_out = critic_play(&ws, &scripts, &req_partial_fail, None, None).unwrap();
+        assert!(!fail_out.report.passed);
+        let expected_first_failing = fail_out
+            .report
+            .seed_results
+            .iter()
+            .find(|r| !r.passed)
+            .unwrap()
+            .seed;
+        assert_eq!(fail_out.report.retained_seed, expected_first_failing);
+        assert_eq!(fail_out.recorded_run.retained_seed, expected_first_failing);
+    }
+
+    #[test]
+    fn all_five_invariant_families_and_deterministic_budgets_pass_and_fail_including_hot_vm_rollback()
+     {
+        let (ws, scripts) = make_play_fixture(STANDARD_CTRL_SCRIPT);
+
+        // 1. Passing run exercising ALL 6 invariant variants (5 families + determinism_check) + all 3 deterministic budgets!
+        let pass_req = PlayRequest {
+            scene: None,
+            scenario: PlayScenario::Timeline {
+                entries: vec![
+                    TimelineEntry::action(2, 4, "jump", None),
+                    TimelineEntry::action(2, 65, "move_right", Some(1.0)),
+                ],
+            },
+            seeds: vec![7],
+            max_ticks: 75,
+            invariants: vec![
+                PlayInvariant::ReachEntityOrZone {
+                    id: "reach_ledge".to_owned(),
+                    entity: "hero".to_owned(),
+                    target_entity: Some("goal_ledge".to_owned()),
+                    target_zone: Some(Aabb3::new([2.0, 1.0, -1.0], [4.0, 3.0, 1.0])),
+                    before_tick: 75,
+                },
+                PlayInvariant::StayWithinBounds {
+                    id: "in_arena".to_owned(),
+                    entity: "hero".to_owned(),
+                    aabb: Aabb3::new([-15.0, -2.0, -5.0], [15.0, 15.0, 5.0]),
+                },
+                PlayInvariant::NoScriptErrors {
+                    id: "clean_scripts".to_owned(),
+                },
+                PlayInvariant::NoFuelExhausted {
+                    id: "clean_fuel".to_owned(),
+                },
+                PlayInvariant::ComponentPredicate {
+                    id: "jumps_eventually_one".to_owned(),
+                    entity: "hero".to_owned(),
+                    component: "Stats".to_owned(),
+                    field: "jumps".to_owned(),
+                    op: CompareOp::Eq,
+                    value: serde_json::json!(1),
+                    mode: PredicateMode::Eventually,
+                },
+                PlayInvariant::ComponentPredicate {
+                    id: "jumps_always_le_one".to_owned(),
+                    entity: "hero".to_owned(),
+                    component: "Stats".to_owned(),
+                    field: "jumps".to_owned(),
+                    op: CompareOp::Le,
+                    value: serde_json::json!(1),
+                    mode: PredicateMode::Always,
+                },
+                PlayInvariant::ComponentPredicate {
+                    id: "jumps_never_gt_five".to_owned(),
+                    entity: "hero".to_owned(),
+                    component: "Stats".to_owned(),
+                    field: "jumps".to_owned(),
+                    op: CompareOp::Gt,
+                    value: serde_json::json!(5),
+                    mode: PredicateMode::Never,
+                },
+                PlayInvariant::DeterminismCheck {
+                    id: "hot_vm_rollback".to_owned(),
+                    rollback_every_n_ticks: Some(15),
+                },
+            ],
+            budgets: PlayBudgets {
+                max_script_fuel_per_tick: Some(500_000),
+                max_active_entities: Some(10),
+                max_dynamic_bodies: Some(4),
+                max_sim_tick_us: Some(2_000),
+            },
+            recorder_config: None,
+            limits: None,
+        };
+
+        let pass_out = critic_play(&ws, &scripts, &pass_req, None, None).unwrap();
+        assert!(
+            pass_out.report.passed,
+            "expected all invariants and budgets to pass, got: {:?}",
+            pass_out.report
+        );
+        assert!(pass_out.report.failed_assertions.is_empty());
+
+        // 2. Failing `ReachEntityOrZone`, `StayWithinBounds`, `ComponentPredicate` (Always, Eventually, Never),
+        //    and deterministic `max_active_entities` / `max_dynamic_bodies` / `max_script_fuel_per_tick` budgets.
+        let fail_spatial_req = PlayRequest {
+            scene: None,
+            scenario: PlayScenario::Timeline {
+                entries: vec![
+                    TimelineEntry::raw_event(
+                        1,
+                        InputEvent::Key {
+                            code: KeyCode::KeyE,
+                            state: InputButtonState::Pressed,
+                        },
+                    ),
+                    TimelineEntry::raw_event(
+                        2,
+                        InputEvent::Key {
+                            code: KeyCode::KeyE,
+                            state: InputButtonState::Released,
+                        },
+                    ),
+                    TimelineEntry::action(3, 5, "jump", None),
+                ],
+            },
+            seeds: vec![7],
+            max_ticks: 30,
+            invariants: vec![
+                PlayInvariant::ReachEntityOrZone {
+                    id: "missed_ledge".to_owned(),
+                    entity: "hero".to_owned(),
+                    target_entity: Some("goal_ledge".to_owned()),
+                    target_zone: None,
+                    before_tick: 30,
+                },
+                PlayInvariant::StayWithinBounds {
+                    id: "tight_y_box".to_owned(),
+                    entity: "hero".to_owned(),
+                    aabb: Aabb3::new([-5.0, -1.0, -1.0], [5.0, 1.0, 1.0]),
+                },
+                PlayInvariant::ComponentPredicate {
+                    id: "always_zero_jumps".to_owned(),
+                    entity: "hero".to_owned(),
+                    component: "Stats".to_owned(),
+                    field: "jumps".to_owned(),
+                    op: CompareOp::Eq,
+                    value: serde_json::json!(0),
+                    mode: PredicateMode::Always,
+                },
+                PlayInvariant::ComponentPredicate {
+                    id: "eventually_ten_jumps".to_owned(),
+                    entity: "hero".to_owned(),
+                    component: "Stats".to_owned(),
+                    field: "jumps".to_owned(),
+                    op: CompareOp::Ge,
+                    value: serde_json::json!(10),
+                    mode: PredicateMode::Eventually,
+                },
+                PlayInvariant::ComponentPredicate {
+                    id: "never_one_jump".to_owned(),
+                    entity: "hero".to_owned(),
+                    component: "Stats".to_owned(),
+                    field: "jumps".to_owned(),
+                    op: CompareOp::Eq,
+                    value: serde_json::json!(1),
+                    mode: PredicateMode::Never,
+                },
+            ],
+            budgets: PlayBudgets {
+                max_script_fuel_per_tick: Some(1),
+                max_active_entities: Some(3),
+                max_dynamic_bodies: Some(1),
+                max_sim_tick_us: None,
+            },
+            recorder_config: None,
+            limits: None,
+        };
+
+        let fail_spatial_out = critic_play(&ws, &scripts, &fail_spatial_req, None, None).unwrap();
+        assert!(!fail_spatial_out.report.passed);
+        assert_eq!(fail_spatial_out.report.failed_assertions.len(), 5);
+        assert_eq!(
+            fail_spatial_out.report.seed_results[0]
+                .budget_violations
+                .len(),
+            3,
+            "expected all 3 deterministic budgets to fail: {:?}",
+            fail_spatial_out.report.seed_results[0].budget_violations
+        );
+
+        // 3. Failing `NoScriptErrors` (while `NoFuelExhausted` remains PASS).
+        let fail_err_req = PlayRequest {
+            scene: None,
+            scenario: PlayScenario::Timeline {
+                entries: vec![TimelineEntry::action(3, 3, "trigger_bug", None)],
+            },
+            seeds: vec![1],
+            max_ticks: 10,
+            invariants: vec![
+                PlayInvariant::NoScriptErrors {
+                    id: "no_err".to_owned(),
+                },
+                PlayInvariant::NoFuelExhausted {
+                    id: "no_fuel".to_owned(),
+                },
+            ],
+            budgets: PlayBudgets::default(),
+            recorder_config: None,
+            limits: None,
+        };
+        let fail_err_out = critic_play(&ws, &scripts, &fail_err_req, None, None).unwrap();
+        assert!(!fail_err_out.report.passed);
+        let assertions = &fail_err_out.report.seed_results[0].assertions;
+        assert!(!assertions[0].passed);
+        assert_eq!(assertions[0].fail_tick, Some(4));
+        assert!(assertions[1].passed);
+
+        // 4. Failing `NoFuelExhausted` (while `NoScriptErrors` remains PASS).
+        let fail_fuel_req = PlayRequest {
+            scene: None,
+            scenario: PlayScenario::Timeline {
+                entries: vec![TimelineEntry::action(2, 2, "spin_forever", None)],
+            },
+            seeds: vec![1],
+            max_ticks: 10,
+            invariants: vec![
+                PlayInvariant::NoScriptErrors {
+                    id: "no_err".to_owned(),
+                },
+                PlayInvariant::NoFuelExhausted {
+                    id: "no_fuel".to_owned(),
+                },
+            ],
+            budgets: PlayBudgets::default(),
+            recorder_config: None,
+            limits: None,
+        };
+        let fail_fuel_out = critic_play(&ws, &scripts, &fail_fuel_req, None, None).unwrap();
+        assert!(!fail_fuel_out.report.passed);
+        let fuel_assertions = &fail_fuel_out.report.seed_results[0].assertions;
+        assert!(fuel_assertions[0].passed);
+        assert!(!fuel_assertions[1].passed);
+        assert_eq!(fuel_assertions[1].fail_tick, Some(3));
+    }
+}
