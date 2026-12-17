@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tethys_argus::{RecordedRun, build_static_colliders, build_static_colliders_with_assets};
 use tethys_assets::pipeline::{CatalogPublishHook, IngestBatchOutcome};
-use tethys_assets::{AssetCatalog, AssetError, AssetManifest, AssetPipeline, IngestOptions};
+use tethys_assets::{
+    AssetCatalog, AssetError, AssetManifest, AssetPipeline, CookQuality, IngestOptions,
+};
 use tethys_core::StateHasher;
 use tethys_ecs::World;
 use tethys_scene::{
@@ -170,8 +172,18 @@ fn publish_manifest_atomic(
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
-    if current.get(&manifest.asset_id) == Some(manifest) {
-        return;
+    if let Some(existing) = current.get(&manifest.asset_id) {
+        if existing == manifest {
+            return;
+        }
+        // Never downgrade an already-published `Final` manifest back to `Preview` for the same
+        // `content_hash` (e.g. out-of-order hook delivery or multi-asset batch completion).
+        if existing.content_hash == manifest.content_hash
+            && existing.cook_quality == CookQuality::Final
+            && manifest.cook_quality == CookQuality::Preview
+        {
+            return;
+        }
     }
     let mut next = (*current).clone();
     if next.upsert(manifest.clone()).is_ok() {
@@ -284,8 +296,35 @@ impl AssetStore {
 
         let batch = pipeline.ingest_batch_detailed(rel_asset_paths, options)?;
         for outcome in &batch.outcomes {
-            if outcome.committed_as_latest {
-                publish_manifest_atomic(&self.catalog, &self.publish_lock, &outcome.manifest);
+            // Non-cache-hit foreground commits were already published atomically under
+            // `publish_lock` by `AssetPipeline`'s `CatalogPublishHook`; re-publishing them here
+            // would risk overwriting a newer concurrent generation or a background
+            // `fast_preview -> Final` upgrade that committed while the rest of the batch ran.
+            if !outcome.cache_hit || !outcome.committed_as_latest {
+                continue;
+            }
+            let _guard = self
+                .publish_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if pipeline.current_generation(&outcome.manifest.asset_id) != outcome.generation {
+                continue;
+            }
+            let current = self.catalog_snapshot();
+            if let Some(existing) = current.get(&outcome.manifest.asset_id) {
+                if existing == &outcome.manifest {
+                    continue;
+                }
+                if existing.cook_quality == CookQuality::Final
+                    && outcome.manifest.cook_quality == CookQuality::Preview
+                {
+                    continue;
+                }
+            }
+            let mut next = (*current).clone();
+            if next.upsert(outcome.manifest.clone()).is_ok() {
+                let mut write_guard = self.catalog.write().unwrap_or_else(PoisonError::into_inner);
+                *write_guard = Arc::new(next);
             }
         }
         Ok((batch, self.catalog_rev()))
@@ -2723,5 +2762,235 @@ return M
         assert_eq!(pool.live_transport_count(), 0);
         assert!(cancel_a.load(Ordering::SeqCst));
         assert!(cancel_unowned.load(Ordering::SeqCst));
+    }
+
+    fn make_test_rgba_png(width: u32, height: u32, seed: u8) -> Vec<u8> {
+        fn crc32_ieee(bytes: &[u8]) -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        fn push_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let crc_start = out.len();
+            out.extend_from_slice(chunk_type);
+            out.extend_from_slice(data);
+            let crc = crc32_ieee(&out[crc_start..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+
+        let row_bytes = 1 + (width as usize) * 4;
+        let raw_len = row_bytes * (height as usize);
+        assert!(raw_len <= 65_535);
+        let mut raw = Vec::with_capacity(raw_len);
+        for y in 0..height {
+            raw.push(0); // Filter type 0 (None)
+            for x in 0..width {
+                raw.push(((x * 13 + y * 7) as u8).wrapping_add(seed));
+                raw.push(((x * 5 + y * 17) as u8).wrapping_add(seed.wrapping_mul(3)));
+                raw.push(((x * 11 + y * 3) as u8).wrapping_add(seed.wrapping_mul(5)));
+                raw.push(255);
+            }
+        }
+
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for &b in &raw {
+            s1 = (s1 + u32::from(b)) % 65_521;
+            s2 = (s2 + s1) % 65_521;
+        }
+        let adler = (s2 << 16) | s1;
+
+        let len16 = raw.len() as u16;
+        let nlen16 = !len16;
+        let mut zlib_stream = Vec::with_capacity(2 + 5 + raw.len() + 4);
+        zlib_stream.extend_from_slice(&[0x78, 0x01, 0x01]);
+        zlib_stream.extend_from_slice(&len16.to_le_bytes());
+        zlib_stream.extend_from_slice(&nlen16.to_le_bytes());
+        zlib_stream.extend_from_slice(&raw);
+        zlib_stream.extend_from_slice(&adler.to_be_bytes());
+
+        let mut png = Vec::new();
+        png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        push_chunk(&mut png, b"IDAT", &zlib_stream);
+        push_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[test]
+    fn asset_store_ingest_batch_never_downgrades_final_to_preview_or_overwrites_newer_generation() {
+        let tmp = TempTestDir::new("asset_batch_fence");
+        let (files, scripts) = multi_scene_fixture();
+        let ws = ProjectWorkspace::load_from_files(&files).unwrap();
+        ws.save_to_dir(&tmp.path).unwrap();
+        let scripts_dir = tmp.path.join("scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        for (rel_path, src) in &scripts {
+            std::fs::write(tmp.path.join(rel_path), src.as_bytes()).unwrap();
+        }
+
+        let tex_dir = tmp.path.join("textures");
+        std::fs::create_dir_all(&tex_dir).unwrap();
+        std::fs::write(tex_dir.join("a_small.png"), make_test_rgba_png(4, 4, 11)).unwrap();
+        std::fs::write(tex_dir.join("b_large.png"), make_test_rgba_png(64, 64, 29)).unwrap();
+        std::fs::write(tex_dir.join("c_large.png"), make_test_rgba_png(64, 64, 53)).unwrap();
+        std::fs::write(tex_dir.join("d_large.png"), make_test_rgba_png(64, 64, 71)).unwrap();
+
+        let base = SharedProjectBase::load_from_dir(&tmp.path).unwrap();
+        let pool = SessionPool::new(base);
+        let store = Arc::clone(pool.asset_store());
+
+        // 1. Multi-asset `fast_preview: true` batch (small asset A + larger assets B/C/D):
+        //    Even if A's background `Preview -> Final` upgrade commits BEFORE the batch finishes
+        //    cooking B/C/D, `AssetStore::ingest_batch` must NEVER revert A back to `Preview`!
+        let batch_paths = vec![
+            "textures/a_small.png".to_owned(),
+            "textures/b_large.png".to_owned(),
+            "textures/c_large.png".to_owned(),
+            "textures/d_large.png".to_owned(),
+        ];
+        let preview_opts = IngestOptions {
+            fast_preview: true,
+            ..IngestOptions::default()
+        };
+        let (batch, _) = store.ingest_batch(&batch_paths, &preview_opts).unwrap();
+        assert_eq!(batch.outcomes.len(), 4);
+
+        // If A's background upgrade already committed on disk before `ingest_batch` returned,
+        // the catalog snapshot MUST already reflect `Final` (never overwritten back to `Preview`).
+        let disk_manifest_path = tmp
+            .path
+            .join(".tethys/manifests/textures/a_small.png.manifest.json");
+        let disk_a: AssetManifest =
+            serde_json::from_slice(&std::fs::read(&disk_manifest_path).unwrap()).unwrap();
+        if disk_a.cook_quality == CookQuality::Final {
+            let snap = pool.asset_catalog_snapshot();
+            assert_eq!(
+                snap.get("textures/a_small.png").unwrap().cook_quality,
+                CookQuality::Final,
+                "post-loop must never revert already-upgraded Final asset A back to Preview"
+            );
+        }
+
+        store.wait_background_jobs();
+
+        // After background upgrades finish, both `asset_catalog_snapshot()` and `asset.manifest`
+        // must report `CookQuality::Final` for asset A.
+        let snap_final = pool.asset_catalog_snapshot();
+        let final_a = snap_final.get("textures/a_small.png").unwrap().clone();
+        assert_eq!(final_a.cook_quality, CookQuality::Final);
+        let manifest_json = crate::tools::call_tool(
+            &pool,
+            None,
+            "asset.manifest",
+            json!({ "handle_or_path": "textures/a_small.png" }),
+        )
+        .unwrap();
+        assert_eq!(manifest_json["cook_quality"], "final");
+
+        // 2. Direct `Final -> Preview` downgrade guard in `publish_manifest_atomic`:
+        //    Attempting to publish a `Preview` manifest with the same `content_hash` over an
+        //    existing `Final` entry must be ignored without bumping `catalog_rev`.
+        let rev_before_downgrade = store.catalog_rev();
+        let mut stale_preview_a = final_a.clone();
+        stale_preview_a.cook_quality = CookQuality::Preview;
+        publish_manifest_atomic(&store.catalog, &store.publish_lock, &stale_preview_a);
+        assert_eq!(store.catalog_rev(), rev_before_downgrade);
+        assert_eq!(
+            pool.asset_catalog_snapshot()
+                .get("textures/a_small.png")
+                .unwrap()
+                .cook_quality,
+            CookQuality::Final
+        );
+
+        // 3. Re-ingesting with `fast_preview: true` (cache-hit path) must retain `CookQuality::Final`.
+        let (cached_batch, _) = store.ingest_batch(&batch_paths, &preview_opts).unwrap();
+        assert_eq!(cached_batch.cache_hits, 4);
+        assert_eq!(
+            pool.asset_catalog_snapshot()
+                .get("textures/a_small.png")
+                .unwrap()
+                .cook_quality,
+            CookQuality::Final
+        );
+        let manifest_after_cache = crate::tools::call_tool(
+            &pool,
+            None,
+            "asset.manifest",
+            json!({ "handle_or_path": "textures/a_small.png" }),
+        )
+        .unwrap();
+        assert_eq!(manifest_after_cache["cook_quality"], "final");
+
+        // 4. Concurrent multi-asset batch (gen-1) vs. newer `Final` ingest (gen-2):
+        //    Update `a_small.png` to v2 and start a `fast_preview: true` batch on A + fresh
+        //    uncached assets, while concurrently updating `a_small.png` to v3 and running a
+        //    `fast_preview: false` (`Final`) ingest. Once both finish, the catalog and
+        //    `asset.manifest` must retain `CookQuality::Final` matching the latest committed
+        //    disk manifest (never reverted to Preview or a superseded generation).
+        std::fs::write(tex_dir.join("a_small.png"), make_test_rgba_png(4, 4, 101)).unwrap();
+        std::fs::write(tex_dir.join("e_large.png"), make_test_rgba_png(64, 64, 97)).unwrap();
+        let store_bg = Arc::clone(&store);
+        let batch_handle = thread::spawn(move || {
+            store_bg
+                .ingest_batch(
+                    &[
+                        "textures/a_small.png".to_owned(),
+                        "textures/e_large.png".to_owned(),
+                    ],
+                    &IngestOptions {
+                        fast_preview: true,
+                        ..IngestOptions::default()
+                    },
+                )
+                .unwrap()
+        });
+
+        std::fs::write(tex_dir.join("a_small.png"), make_test_rgba_png(4, 4, 202)).unwrap();
+        let (v3_batch, _) = store
+            .ingest_batch(
+                &["textures/a_small.png".to_owned()],
+                &IngestOptions {
+                    fast_preview: false,
+                    ..IngestOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            v3_batch.outcomes[0].manifest.cook_quality,
+            CookQuality::Final
+        );
+
+        let _ = batch_handle.join().unwrap();
+        store.wait_background_jobs();
+
+        let disk_latest: AssetManifest =
+            serde_json::from_slice(&std::fs::read(&disk_manifest_path).unwrap()).unwrap();
+        assert_eq!(disk_latest.cook_quality, CookQuality::Final);
+        let snap_latest = pool.asset_catalog_snapshot();
+        let cat_latest = snap_latest.get("textures/a_small.png").unwrap();
+        assert_eq!(cat_latest.cook_quality, CookQuality::Final);
+        assert_eq!(cat_latest.content_hash, disk_latest.content_hash);
+        let manifest_latest = crate::tools::call_tool(
+            &pool,
+            None,
+            "asset.manifest",
+            json!({ "handle_or_path": "textures/a_small.png" }),
+        )
+        .unwrap();
+        assert_eq!(manifest_latest["cook_quality"], "final");
+        assert_eq!(manifest_latest["content_hash"], disk_latest.content_hash);
     }
 }

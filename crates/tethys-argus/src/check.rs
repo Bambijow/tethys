@@ -1618,54 +1618,27 @@ fn validate_slots_asset_bindings(
             }
         }
 
-        // 3. `bone_socket` validation (allows `:` and `|` rig names like `mixamorig:RightHand`).
+        // 3. `bone_socket` validation strictly against the entity's own bound `assets.mesh`
+        //    manifest's `skeleton` (allows `:` and `|` rig names like `mixamorig:RightHand`).
         if let Some(ref bone) = bindings.bone_socket {
-            let self_skel_id = valid_mesh_entry
-                .filter(|e| e.manifest.skeleton.is_some())
-                .map(|e| e.manifest.asset_id.as_str());
-            let parent_skel_id = slot
-                .parent_slot
-                .and_then(|p_idx| slots[p_idx].assets.as_deref())
-                .and_then(|pa| pa.mesh.as_deref())
-                .and_then(|pm| catalog.get_entry(pm))
-                .filter(|e| e.manifest.skeleton.is_some())
-                .map(|e| e.manifest.asset_id.as_str());
-
-            if let Some(sid) = self_skel_id {
-                let in_self = catalog.has_bone_or_socket(sid, bone);
-                let in_parent =
-                    parent_skel_id.is_some_and(|pid| catalog.has_bone_or_socket(pid, bone));
-                if !in_self && !in_parent {
-                    diagnostics.push(CheckDiagnostic {
-                        code: "ERR_BONE_NOT_FOUND".to_owned(),
-                        severity: CheckSeverity::Error,
-                        file: layer_file.to_owned(),
-                        entity: Some(slot.id.to_owned()),
-                        line: None,
-                        message: format!(
-                            "bone or socket '{bone}' bound on entity '{}' does not exist on skeleton of mesh '{sid}'",
-                            slot.id
-                        ),
-                        hint: catalog.valid_bones_hint(sid),
-                    });
-                }
-            } else if let Some(pid) = parent_skel_id {
-                if !catalog.has_bone_or_socket(pid, bone) {
-                    diagnostics.push(CheckDiagnostic {
-                        code: "ERR_BONE_NOT_FOUND".to_owned(),
-                        severity: CheckSeverity::Error,
-                        file: layer_file.to_owned(),
-                        entity: Some(slot.id.to_owned()),
-                        line: None,
-                        message: format!(
-                            "bone or socket '{bone}' bound on entity '{}' does not exist on parent skeleton '{pid}'",
-                            slot.id
-                        ),
-                        hint: catalog.valid_bones_hint(pid),
-                    });
-                }
-            } else if let Some(ref mesh_id) = bindings.mesh {
-                if valid_mesh_entry.is_some() {
+            if let Some(entry) = valid_mesh_entry {
+                let mesh_id = entry.manifest.asset_id.as_str();
+                if entry.manifest.skeleton.is_some() {
+                    if !catalog.has_bone_or_socket(mesh_id, bone) {
+                        diagnostics.push(CheckDiagnostic {
+                            code: "ERR_BONE_NOT_FOUND".to_owned(),
+                            severity: CheckSeverity::Error,
+                            file: layer_file.to_owned(),
+                            entity: Some(slot.id.to_owned()),
+                            line: None,
+                            message: format!(
+                                "bone or socket '{bone}' bound on entity '{}' does not exist on skeleton of mesh '{mesh_id}'",
+                                slot.id
+                            ),
+                            hint: catalog.valid_bones_hint(mesh_id),
+                        });
+                    }
+                } else {
                     diagnostics.push(CheckDiagnostic {
                         code: "ERR_BONE_NOT_FOUND".to_owned(),
                         severity: CheckSeverity::Error,
@@ -1682,7 +1655,7 @@ fn validate_slots_asset_bindings(
                         ),
                     });
                 }
-            } else {
+            } else if bindings.mesh.is_none() {
                 diagnostics.push(CheckDiagnostic {
                     code: "ERR_BONE_NOT_FOUND".to_owned(),
                     severity: CheckSeverity::Error,
@@ -1694,7 +1667,7 @@ fn validate_slots_asset_bindings(
                         slot.id
                     ),
                     hint: Some(
-                        "bind 'assets.mesh' to a 'mesh_rigged' asset or parent under a rigged entity"
+                        "bind 'assets.mesh' to a 'mesh_rigged' asset or remove 'bone_socket'"
                             .to_owned(),
                     ),
                 });
@@ -3649,10 +3622,9 @@ den = 60
                 }
             },
             {
-                "id": "sword_child",
-                "parent": "knight",
+                "id": "knight_pipe_socket",
                 "assets": {
-                    "mesh": "props/banner.glb",
+                    "mesh": "characters/knight.glb",
                     "bone_socket": "arm|wrist"
                 }
             },
@@ -3710,10 +3682,37 @@ den = 60
                 }
             },
             {
+                "id": "rigged_parent",
+                "assets": {
+                    "mesh": "characters/knight.glb"
+                }
+            },
+            {
                 "id": "bad_unskinned_bone",
                 "assets": {
                     "mesh": "props/banner.glb",
                     "bone_socket": "root"
+                }
+            },
+            {
+                "id": "bad_unskinned_bone_under_rigged_parent",
+                "parent": "rigged_parent",
+                "assets": {
+                    "mesh": "props/banner.glb",
+                    "bone_socket": "arm|wrist"
+                }
+            },
+            {
+                "id": "bad_absent_mesh_bone",
+                "assets": {
+                    "bone_socket": "mixamorig:RightHand"
+                }
+            },
+            {
+                "id": "bad_absent_mesh_bone_under_rigged_parent",
+                "parent": "rigged_parent",
+                "assets": {
+                    "bone_socket": "mixamorig:RightHand"
                 }
             },
             {
@@ -3797,6 +3796,15 @@ den = 60
         assert!(has_err("bad_missing_mesh", "ERR_ASSET_NOT_FOUND"));
         assert!(has_err("bad_bone", "ERR_BONE_NOT_FOUND"));
         assert!(has_err("bad_unskinned_bone", "ERR_BONE_NOT_FOUND"));
+        assert!(has_err(
+            "bad_unskinned_bone_under_rigged_parent",
+            "ERR_BONE_NOT_FOUND"
+        ));
+        assert!(has_err("bad_absent_mesh_bone", "ERR_BONE_NOT_FOUND"));
+        assert!(has_err(
+            "bad_absent_mesh_bone_under_rigged_parent",
+            "ERR_BONE_NOT_FOUND"
+        ));
         assert!(has_err("bad_clip_3d", "ERR_ANIM_CLIP_NOT_FOUND"));
         assert!(has_err("bad_clip_2d", "ERR_ANIM_CLIP_NOT_FOUND"));
         assert!(has_err("bad_material_star", "ERR_MATERIAL_NOT_FOUND"));
