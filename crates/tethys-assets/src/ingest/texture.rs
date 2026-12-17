@@ -139,7 +139,7 @@ fn ingest_ktx2_passthrough(
     let filter = ctx.options.filter.unwrap_or(TextureFilter::Linear);
 
     let cook_quality = CookQuality::Final;
-    let cooked_rel = cooked_path_for_tier(ctx, cook_quality, "texture.ktx2");
+    let cooked_rel = ctx.cooked_relative_path_for_tier(cook_quality, "texture.ktx2");
     let mut cooked_artifacts = std::collections::BTreeMap::new();
     cooked_artifacts.insert("texture".to_owned(), cooked_rel);
 
@@ -766,19 +766,6 @@ fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
     let mut arr = [0u8; 8];
     arr.copy_from_slice(&bytes[offset..offset + 8]);
     u64::from_le_bytes(arr)
-}
-
-fn cooked_path_for_tier(ctx: &IngestContext, tier: CookQuality, file_name: &str) -> String {
-    let hex_part = ctx
-        .content_hash
-        .strip_prefix("b3_")
-        .unwrap_or(&ctx.content_hash);
-    let short = if hex_part.len() > 16 {
-        &hex_part[..16]
-    } else {
-        hex_part
-    };
-    format!(".tethys/cooked/{short}/{}/{file_name}", tier.as_str())
 }
 
 /// Lightweight header-only dimension peek for `.png` / `.ktx2` used by `AssetPipeline` to classify

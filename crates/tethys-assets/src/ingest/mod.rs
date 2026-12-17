@@ -102,7 +102,14 @@ impl IngestContext {
     /// Formats a canonical workspace-relative `.tethys/cooked/<short_hash>/<tier>/<file_name>`
     /// path (using the 16-hex-char BLAKE3 prefix to keep manifest token budgets compact).
     pub fn cooked_relative_path(&self, file_name: &str) -> String {
-        let tier = self.cook_quality().as_str();
+        self.cooked_relative_path_for_tier(self.cook_quality(), file_name)
+    }
+
+    pub(crate) fn cooked_relative_path_for_tier(
+        &self,
+        tier: CookQuality,
+        file_name: &str,
+    ) -> String {
         let hex_part = self
             .content_hash
             .strip_prefix("b3_")
@@ -112,7 +119,7 @@ impl IngestContext {
         } else {
             hex_part
         };
-        format!(".tethys/cooked/{short}/{tier}/{file_name}")
+        format!(".tethys/cooked/{short}/{}/{file_name}", tier.as_str())
     }
 }
 

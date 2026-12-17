@@ -963,30 +963,13 @@ pub(crate) fn resolve_slot_world_pose_and_scale_3d(
     let has_parent_transform = slot
         .parent_slot
         .is_some_and(|p_idx| slots[p_idx].geom.local_transform.is_some());
-
-    if has_parent_transform && let Some(Some(gt)) = globals.get(slot_idx) {
-        return extract_pose_and_scale_from_global_matrix(&gt.cols);
-    }
-
-    if let Some(tf) = slot.geom.local_transform {
-        let pos = [
-            canonicalize_zero_f32(tf.pos[0]),
-            canonicalize_zero_f32(tf.pos[1]),
-            canonicalize_zero_f32(tf.pos[2]),
-        ];
-        let scale = Vec3::new(
-            canonicalize_zero_f32(tf.scale[0]),
-            canonicalize_zero_f32(tf.scale[1]),
-            canonicalize_zero_f32(tf.scale[2]),
-        );
-        return (pos, quat_normalize_algebraic(tf.rotation()), scale);
-    }
-
-    if let Some(gt) = slot.geom.explicit_global {
-        return extract_pose_and_scale_from_global_matrix(&gt.cols);
-    }
-
-    ([0.0, 0.0, 0.0], Quat::IDENTITY, Vec3::ONE)
+    let propagated_global = globals.get(slot_idx).and_then(Option::as_ref);
+    resolve_pose_and_scale_from_parts(
+        has_parent_transform,
+        propagated_global,
+        slot.geom.local_transform,
+        slot.geom.explicit_global.as_ref(),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2054,12 +2037,28 @@ pub(crate) fn resolve_world_pose_and_scale_3d(
     } else {
         false
     };
+    let global_tf = world.get::<GlobalTransform3D>(entity)?;
+    let local_tf = world.get::<Transform3D>(entity)?.copied();
+    Ok(resolve_pose_and_scale_from_parts(
+        has_parent_transform,
+        global_tf,
+        local_tf,
+        global_tf,
+    ))
+}
 
-    if has_parent_transform && let Some(gt) = world.get::<GlobalTransform3D>(entity)? {
-        return Ok(extract_pose_and_scale_from_global_matrix(&gt.cols));
+#[inline]
+fn resolve_pose_and_scale_from_parts(
+    has_parent_transform: bool,
+    propagated_global: Option<&GlobalTransform3D>,
+    local_transform: Option<Transform3D>,
+    explicit_global: Option<&GlobalTransform3D>,
+) -> ([f32; 3], Quat, Vec3) {
+    if has_parent_transform && let Some(gt) = propagated_global {
+        return extract_pose_and_scale_from_global_matrix(&gt.cols);
     }
 
-    if let Some(tf) = world.get::<Transform3D>(entity)? {
+    if let Some(tf) = local_transform {
         let pos = [
             canonicalize_zero_f32(tf.pos[0]),
             canonicalize_zero_f32(tf.pos[1]),
@@ -2070,14 +2069,14 @@ pub(crate) fn resolve_world_pose_and_scale_3d(
             canonicalize_zero_f32(tf.scale[1]),
             canonicalize_zero_f32(tf.scale[2]),
         );
-        return Ok((pos, quat_normalize_algebraic(tf.rotation()), scale));
+        return (pos, quat_normalize_algebraic(tf.rotation()), scale);
     }
 
-    if let Some(gt) = world.get::<GlobalTransform3D>(entity)? {
-        return Ok(extract_pose_and_scale_from_global_matrix(&gt.cols));
+    if let Some(gt) = explicit_global {
+        return extract_pose_and_scale_from_global_matrix(&gt.cols);
     }
 
-    Ok(([0.0, 0.0, 0.0], Quat::IDENTITY, Vec3::ONE))
+    ([0.0, 0.0, 0.0], Quat::IDENTITY, Vec3::ONE)
 }
 
 #[inline]

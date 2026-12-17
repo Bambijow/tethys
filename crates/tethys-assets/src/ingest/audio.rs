@@ -182,7 +182,7 @@ pub fn ingest_audio(ctx: &IngestContext, raw_bytes: &[u8]) -> AssetResult<Ingest
     cooked_audio.validate()?;
 
     let cook_quality = CookQuality::Final;
-    let cooked_rel = cooked_path_for_tier(ctx, cook_quality, "audio.taudio");
+    let cooked_rel = ctx.cooked_relative_path_for_tier(cook_quality, "audio.taudio");
     let mut cooked_artifacts = BTreeMap::new();
     cooked_artifacts.insert("audio".to_owned(), cooked_rel);
 
@@ -991,19 +991,6 @@ fn decode_single_qoa_frame(
     }
 
     Ok((channels, sample_rate, pcm, offset + fsize))
-}
-
-fn cooked_path_for_tier(ctx: &IngestContext, tier: CookQuality, file_name: &str) -> String {
-    let hex_part = ctx
-        .content_hash
-        .strip_prefix("b3_")
-        .unwrap_or(&ctx.content_hash);
-    let short = if hex_part.len() > 16 {
-        &hex_part[..16]
-    } else {
-        hex_part
-    };
-    format!(".tethys/cooked/{short}/{}/{file_name}", tier.as_str())
 }
 
 #[cfg(test)]

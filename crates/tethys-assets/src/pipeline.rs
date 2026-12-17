@@ -787,27 +787,16 @@ fn commit_foreground(
             let manifest_path = state.manifest_path_for_norm(norm_rel);
             let manifest_json = result.manifest.to_pretty_canonical_json()?;
             atomic_write_bytes(&manifest_path, manifest_json.as_bytes())?;
-
-            store_cache_record_safe(
-                state,
-                norm_rel,
-                source_bytes_hash,
-                effective_options,
-                result,
-                true,
-            )?;
-            true
-        } else {
-            store_cache_record_safe(
-                state,
-                norm_rel,
-                source_bytes_hash,
-                effective_options,
-                result,
-                false,
-            )?;
-            false
         }
+        store_cache_record_safe(
+            state,
+            norm_rel,
+            source_bytes_hash,
+            effective_options,
+            result,
+            is_latest,
+        )?;
+        is_latest
     };
 
     // Always invoke CatalogPublishHook AFTER releasing `commit_lock` so re-entrant hooks cannot
@@ -918,10 +907,7 @@ fn store_cache_record_safe(
         manifest: result.manifest.clone(),
         dependency_hashes: BTreeMap::new(),
     };
-    let tier_suffix = match result.manifest.cook_quality {
-        CookQuality::Preview => "preview",
-        CookQuality::Final => "final",
-    };
+    let tier_suffix = result.manifest.cook_quality.as_str();
     let record_path = state
         .cache
         .cache_dir()

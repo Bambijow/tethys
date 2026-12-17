@@ -162,12 +162,7 @@ impl fmt::Debug for AssetStore {
     }
 }
 
-fn publish_manifest_atomic(
-    catalog_lock: &RwLock<Arc<AssetCatalog>>,
-    publish_lock: &Mutex<()>,
-    manifest: &AssetManifest,
-) {
-    let _guard = publish_lock.lock().unwrap_or_else(PoisonError::into_inner);
+fn publish_manifest_unlocked(catalog_lock: &RwLock<Arc<AssetCatalog>>, manifest: &AssetManifest) {
     let current = catalog_lock
         .read()
         .unwrap_or_else(PoisonError::into_inner)
@@ -190,6 +185,15 @@ fn publish_manifest_atomic(
         let mut write_guard = catalog_lock.write().unwrap_or_else(PoisonError::into_inner);
         *write_guard = Arc::new(next);
     }
+}
+
+fn publish_manifest_atomic(
+    catalog_lock: &RwLock<Arc<AssetCatalog>>,
+    publish_lock: &Mutex<()>,
+    manifest: &AssetManifest,
+) {
+    let _guard = publish_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    publish_manifest_unlocked(catalog_lock, manifest);
 }
 
 impl AssetStore {
@@ -310,22 +314,7 @@ impl AssetStore {
             if pipeline.current_generation(&outcome.manifest.asset_id) != outcome.generation {
                 continue;
             }
-            let current = self.catalog_snapshot();
-            if let Some(existing) = current.get(&outcome.manifest.asset_id) {
-                if existing == &outcome.manifest {
-                    continue;
-                }
-                if existing.cook_quality == CookQuality::Final
-                    && outcome.manifest.cook_quality == CookQuality::Preview
-                {
-                    continue;
-                }
-            }
-            let mut next = (*current).clone();
-            if next.upsert(outcome.manifest.clone()).is_ok() {
-                let mut write_guard = self.catalog.write().unwrap_or_else(PoisonError::into_inner);
-                *write_guard = Arc::new(next);
-            }
+            publish_manifest_unlocked(&self.catalog, &outcome.manifest);
         }
         Ok((batch, self.catalog_rev()))
     }
