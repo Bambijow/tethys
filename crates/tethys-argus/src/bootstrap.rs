@@ -1640,7 +1640,10 @@ fn build_static_spec_3d(
         .with_flags(collider.flags)
 }
 
-fn resolve_world_pose_3d(world: &World, entity: EntityId) -> ArgusResult<([f32; 3], Quat)> {
+pub(crate) fn resolve_world_pose_3d(
+    world: &World,
+    entity: EntityId,
+) -> ArgusResult<([f32; 3], Quat)> {
     let has_parent_transform = if let Some(parent) = world.get::<Parent>(entity)? {
         world.is_alive(parent.entity) && world.get::<Transform3D>(parent.entity)?.is_some()
     } else {
@@ -1668,7 +1671,7 @@ fn resolve_world_pose_3d(world: &World, entity: EntityId) -> ArgusResult<([f32; 
 }
 
 #[inline]
-fn quat_normalize_algebraic(q: Quat) -> Quat {
+pub(crate) fn quat_normalize_algebraic(q: Quat) -> Quat {
     let len_sq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
     if len_sq <= 1e-24 {
         return Quat::IDENTITY;

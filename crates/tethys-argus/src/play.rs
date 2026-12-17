@@ -31,15 +31,15 @@ use tethys_script::{
     register_script_events,
 };
 use tethys_sim::{
-    CharacterController2D, CharacterController3D, Collider, ColliderShapeKind, GlobalTransform3D,
-    InputButtonState, InputEvent, Parent, PhysicsPlane, RigidBody, RigidBodyType, Rotation2D,
-    SimClock, StaticColliders, TickInputFrame, Transform3D, WorldProfile, WorldProfileConfig,
-    decompose_quat_2d, register_sim_defaults,
+    CharacterController2D, CharacterController3D, Collider, ColliderShapeKind, InputButtonState,
+    InputEvent, PhysicsPlane, RigidBody, RigidBodyType, Rotation2D, SimClock, StaticColliders,
+    TickInputFrame, WorldProfile, WorldProfileConfig, decompose_quat_2d, register_sim_defaults,
 };
 
+pub(crate) use crate::bootstrap::resolve_world_pose_3d as resolve_live_world_pose_3d;
 use crate::bootstrap::{
     BootstrappedSim, SceneGeometrySummary, build_scene_sim, build_static_colliders_and_geometry,
-    extract_scene_geometry,
+    extract_scene_geometry, quat_normalize_algebraic,
 };
 use crate::decode::decode_component_field;
 use crate::error::{ArgusError, ArgusResult, validate_and_canonicalize_input_frame};
@@ -2854,112 +2854,8 @@ impl InvariantTracker {
 }
 
 // =============================================================================
-// Shared Zero-Alloc Live ECS Pose & Narrowphase Helpers (Reused by diagnostics.rs)
+// Shared Zero-Alloc Live ECS Narrowphase Helpers (Reused by diagnostics.rs)
 // =============================================================================
-
-pub(crate) fn resolve_live_world_pose_3d(
-    world: &World,
-    entity: EntityId,
-) -> ArgusResult<([f32; 3], Quat)> {
-    let has_parent_transform = if let Some(parent) = world.get::<Parent>(entity)? {
-        world.is_alive(parent.entity) && world.get::<Transform3D>(parent.entity)?.is_some()
-    } else {
-        false
-    };
-
-    if has_parent_transform && let Some(gt) = world.get::<GlobalTransform3D>(entity)? {
-        return Ok(extract_pose_from_global_matrix(&gt.cols));
-    }
-
-    if let Some(tf) = world.get::<Transform3D>(entity)? {
-        let pos = [
-            canonicalize_zero_f32(tf.pos[0]),
-            canonicalize_zero_f32(tf.pos[1]),
-            canonicalize_zero_f32(tf.pos[2]),
-        ];
-        return Ok((pos, quat_normalize_algebraic(tf.rotation())));
-    }
-
-    if let Some(gt) = world.get::<GlobalTransform3D>(entity)? {
-        return Ok(extract_pose_from_global_matrix(&gt.cols));
-    }
-
-    Ok(([0.0, 0.0, 0.0], Quat::IDENTITY))
-}
-
-#[inline]
-fn quat_normalize_algebraic(q: Quat) -> Quat {
-    let len_sq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
-    if len_sq <= 1e-24 {
-        return Quat::IDENTITY;
-    }
-    let inv_len = 1.0 / len_sq.sqrt();
-    Quat::from_xyzw(
-        canonicalize_zero_f32(q.x * inv_len),
-        canonicalize_zero_f32(q.y * inv_len),
-        canonicalize_zero_f32(q.z * inv_len),
-        canonicalize_zero_f32(q.w * inv_len),
-    )
-}
-
-fn extract_pose_from_global_matrix(cols: &[[f32; 4]; 4]) -> ([f32; 3], Quat) {
-    let pos = [
-        canonicalize_zero_f32(cols[3][0]),
-        canonicalize_zero_f32(cols[3][1]),
-        canonicalize_zero_f32(cols[3][2]),
-    ];
-
-    let c0 = [cols[0][0], cols[0][1], cols[0][2]];
-    let c1 = [cols[1][0], cols[1][1], cols[1][2]];
-    let c2 = [cols[2][0], cols[2][1], cols[2][2]];
-
-    let len0 = (c0[0] * c0[0] + c0[1] * c0[1] + c0[2] * c0[2]).sqrt();
-    let len1 = (c1[0] * c1[0] + c1[1] * c1[1] + c1[2] * c1[2]).sqrt();
-    let len2 = (c2[0] * c2[0] + c2[1] * c2[1] + c2[2] * c2[2]).sqrt();
-
-    if len0 <= 1e-6 || len1 <= 1e-6 || len2 <= 1e-6 {
-        return (pos, Quat::IDENTITY);
-    }
-
-    let mut m00 = c0[0] / len0;
-    let mut m10 = c0[1] / len0;
-    let mut m20 = c0[2] / len0;
-
-    let m01 = c1[0] / len1;
-    let m11 = c1[1] / len1;
-    let m21 = c1[2] / len1;
-
-    let m02 = c2[0] / len2;
-    let m12 = c2[1] / len2;
-    let m22 = c2[2] / len2;
-
-    let cross_x = m11 * m22 - m21 * m12;
-    let cross_y = m21 * m02 - m01 * m22;
-    let cross_z = m01 * m12 - m11 * m02;
-    let det = m00 * cross_x + m10 * cross_y + m20 * cross_z;
-    if det < 0.0 {
-        m00 = -m00;
-        m10 = -m10;
-        m20 = -m20;
-    }
-
-    let trace = m00 + m11 + m22;
-    let raw_quat = if trace > 0.0 {
-        let s = (trace + 1.0).sqrt() * 2.0;
-        Quat::from_xyzw((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s)
-    } else if m00 > m11 && m00 > m22 {
-        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
-        Quat::from_xyzw(0.25 * s, (m10 + m01) / s, (m02 + m20) / s, (m21 - m12) / s)
-    } else if m11 > m22 {
-        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
-        Quat::from_xyzw((m10 + m01) / s, 0.25 * s, (m21 + m12) / s, (m02 - m20) / s)
-    } else {
-        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
-        Quat::from_xyzw((m02 + m20) / s, (m21 + m12) / s, 0.25 * s, (m10 - m01) / s)
-    };
-
-    (pos, quat_normalize_algebraic(raw_quat))
-}
 
 pub(crate) fn build_live_shape_2d(
     entity_pos3: [f32; 3],

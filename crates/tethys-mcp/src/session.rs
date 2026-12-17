@@ -906,34 +906,17 @@ fn build_warm_runtime(
     let mut full_rt = ScriptRuntime::with_defaults(catalog.clone())?;
     full_rt.set_prefab_spawner(Box::new(workspace.prefab_spawner()));
     let mut all_siblings_ok = true;
-
-    for p in pre_paths {
-        if let Some(src) = scripts_map.get(p) {
-            if full_rt
-                .load_script(p, ScriptPhase::PrePhysics, src)
-                .is_err()
+    'phases: for (paths, phase) in [
+        (pre_paths, ScriptPhase::PrePhysics),
+        (post_paths, ScriptPhase::PostPhysics),
+    ] {
+        for p in paths {
+            if scripts_map
+                .get(p)
+                .is_none_or(|src| full_rt.load_script(p, phase, src).is_err())
             {
                 all_siblings_ok = false;
-                break;
-            }
-        } else {
-            all_siblings_ok = false;
-            break;
-        }
-    }
-    if all_siblings_ok {
-        for p in post_paths {
-            if let Some(src) = scripts_map.get(p) {
-                if full_rt
-                    .load_script(p, ScriptPhase::PostPhysics, src)
-                    .is_err()
-                {
-                    all_siblings_ok = false;
-                    break;
-                }
-            } else {
-                all_siblings_ok = false;
-                break;
+                break 'phases;
             }
         }
     }
