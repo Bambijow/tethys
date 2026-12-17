@@ -955,7 +955,7 @@ struct SessionEntry {
 struct PoolState {
     sessions: BTreeMap<SimSessionId, SessionEntry>,
     transport_leases: BTreeMap<TransportSessionId, BTreeSet<SimSessionId>>,
-    revoked_transports: BTreeSet<TransportSessionId>,
+    live_transports: BTreeSet<TransportSessionId>,
 }
 
 impl PoolState {
@@ -1061,11 +1061,57 @@ impl SessionPool {
         guard.sessions.len()
     }
 
+    /// Allocates a cryptographically unguessable 128-bit HTTP [`TransportSessionId`] formatted as
+    /// `"mcp_http_<32 lowercase hex chars>"`.
+    pub fn allocate_http_transport_id(&self) -> TransportSessionId {
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            let mut bytes = [0u8; 16];
+            if let Ok(mut file) = std::fs::File::open("/dev/urandom")
+                && file.read_exact(&mut bytes).is_ok()
+            {
+                return TransportSessionId(format!("mcp_http_{}", encode_hex_lower_16(&bytes)));
+            }
+        }
+
+        let seq = self.next_transport_seq.fetch_add(1, Ordering::SeqCst);
+        let mut hasher = StateHasher::new();
+        hasher.update_bytes(b"tethys.mcp.http_session_id.v1");
+        hasher.update_u64(u64::from(std::process::id()));
+        hasher.update_u64(seq);
+        hasher.update_u64(std::ptr::from_ref(self) as usize as u64);
+        hasher.update_u64(std::ptr::from_ref(&seq) as usize as u64);
+        hasher.update_u64(crate::monotonic_now_ms());
+        let hex = hasher.finish().to_hex();
+        TransportSessionId(format!("mcp_http_{}", &hex[..32]))
+    }
+
     /// Allocates a unique [`TransportSessionId`] with the given transport `prefix` (e.g. `"stdio"`
     /// or `"http"`).
+    ///
+    /// HTTP transport IDs (`"http"`) use 128 bits of OS entropy (`mcp_http_<32 hex chars>`), while
+    /// local stdio transport IDs remain sequential (`mcp_stdio_{seq:04}`).
     pub fn allocate_transport_id(&self, prefix: &str) -> TransportSessionId {
+        if prefix == "http" {
+            return self.allocate_http_transport_id();
+        }
         let seq = self.next_transport_seq.fetch_add(1, Ordering::SeqCst);
         TransportSessionId(format!("mcp_{prefix}_{seq:04}"))
+    }
+
+    /// Registers `transport_id` as an active live transport permitted to fork and own
+    /// [`SimSession`]s until [`SessionPool::reclaim_transport`] or
+    /// [`SessionPool::reclaim_all_sessions`] is called.
+    pub fn register_transport(&self, transport_id: &TransportSessionId) {
+        let mut state = self.lock_state();
+        state.live_transports.insert(transport_id.clone());
+    }
+
+    /// Returns the number of currently registered live transports in the pool.
+    pub fn live_transport_count(&self) -> usize {
+        let state = self.lock_state();
+        state.live_transports.len()
     }
 
     /// Forks a new Copy-on-Write [`SimSession`] from [`SharedProjectBase`], validating optional
@@ -1089,13 +1135,13 @@ impl SessionPool {
         let active_scene = self.resolve_fork_scene(requested_scene)?;
 
         // Fast pre-check under a brief pool lock before cloning workspace/scripts so full pools
-        // or revoked transports fail immediately without unnecessary CoW allocation.
+        // or non-live transports fail immediately without unnecessary CoW allocation.
         {
             let mut state = self.lock_state();
             let _ = state.sweep_poisoned();
 
             if let Some(ref tid) = owner_transport
-                && state.revoked_transports.contains(tid)
+                && !state.live_transports.contains(tid)
             {
                 return Err(McpError::SessionNotFound {
                     session_id: tid.0.clone(),
@@ -1125,12 +1171,12 @@ impl SessionPool {
         );
         let session_arc = Arc::new(Mutex::new(session));
 
-        // Atomically re-verify transport revocation and capacity under the pool lock before commit.
+        // Atomically re-verify transport liveness and capacity under the pool lock before commit.
         let mut state = self.lock_state();
         let _ = state.sweep_poisoned();
 
         if let Some(ref tid) = owner_transport
-            && state.revoked_transports.contains(tid)
+            && !state.live_transports.contains(tid)
         {
             cancel.store(true, Ordering::SeqCst);
             return Err(McpError::SessionNotFound {
@@ -1188,12 +1234,13 @@ impl SessionPool {
         Ok(())
     }
 
-    /// Cancels and reclaims all [`SimSession`]s leased to `transport_id`, permanently marks
-    /// `transport_id` revoked so concurrent in-flight `fork_session` calls cannot leak a zombie
-    /// session, immediately frees their pool slots, and returns the number of reclaimed sessions.
+    /// Cancels and reclaims all [`SimSession`]s leased to `transport_id`, removes `transport_id`
+    /// from the live transport set so concurrent in-flight `fork_session` calls cannot leak a
+    /// zombie session, immediately frees their pool slots, and returns the number of reclaimed
+    /// sessions.
     pub fn reclaim_transport(&self, transport_id: &TransportSessionId) -> usize {
         let mut state = self.lock_state();
-        state.revoked_transports.insert(transport_id.clone());
+        state.live_transports.remove(transport_id);
         let mut reclaimed = 0usize;
 
         if let Some(owned_ids) = state.transport_leases.remove(transport_id) {
@@ -1223,18 +1270,16 @@ impl SessionPool {
     }
 
     /// Cancels and drains ALL active [`SimSession`] entries in the pool directly (setting
-    /// `cancel = true` on every entry and revoking any owning transports), returning the number of
-    /// drained sessions.
+    /// `cancel = true` on every entry and clearing all live transport registrations), returning
+    /// the number of drained sessions.
     pub fn reclaim_all_sessions(&self) -> usize {
         let mut state = self.lock_state();
         let drained = core::mem::take(&mut state.sessions);
         let count = drained.len();
         state.transport_leases.clear();
+        state.live_transports.clear();
         for (_, entry) in drained {
             entry.cancel.store(true, Ordering::SeqCst);
-            if let Some(owner) = entry.owner_transport {
-                state.revoked_transports.insert(owner);
-            }
         }
         count
     }
@@ -1363,8 +1408,19 @@ impl SessionPool {
     }
 }
 
-/// RAII lease guard that automatically calls [`SessionPool::reclaim_transport`] on drop (`EOF`,
-/// transport error, or panic unwind).
+#[cfg(unix)]
+fn encode_hex_lower_16(bytes: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for &b in bytes {
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 0x0f)] as char);
+    }
+    out
+}
+
+/// RAII lease guard that registers a transport on construction and automatically calls
+/// [`SessionPool::reclaim_transport`] on drop (`EOF`, transport error, or panic unwind).
 #[derive(Debug)]
 pub struct TransportLeaseGuard {
     pool: Arc<SessionPool>,
@@ -1372,8 +1428,10 @@ pub struct TransportLeaseGuard {
 }
 
 impl TransportLeaseGuard {
-    /// Creates a new RAII [`TransportLeaseGuard`] bound to `(pool, transport_id)`.
+    /// Creates a new RAII [`TransportLeaseGuard`] bound to `(pool, transport_id)` and registers
+    /// `transport_id` as live in `pool`.
     pub fn new(pool: Arc<SessionPool>, transport_id: TransportSessionId) -> Self {
+        pool.register_transport(&transport_id);
         Self { pool, transport_id }
     }
 
@@ -1989,6 +2047,9 @@ return M
         let pool = build_test_pool();
         let transport_a = pool.allocate_transport_id("http");
         let transport_b = pool.allocate_transport_id("http");
+        pool.register_transport(&transport_a);
+        pool.register_transport(&transport_b);
+        assert_eq!(pool.live_transport_count(), 2);
 
         let mut a_cancels = Vec::new();
         for _ in 0..10 {
@@ -2018,6 +2079,7 @@ return M
         // Reclaiming transport A cancels all 10 of A's sessions and frees 10 slots immediately.
         let reclaimed = pool.reclaim_transport(&transport_a);
         assert_eq!(reclaimed, 10);
+        assert_eq!(pool.live_transport_count(), 1);
         assert_eq!(pool.active_sessions(), 6);
         for (id, cancel) in &a_cancels {
             assert!(cancel.load(Ordering::SeqCst));
@@ -2098,6 +2160,7 @@ return M
             let _ = pool.close_session(&id, None);
         }
         assert_eq!(pool.active_sessions(), 0);
+        assert_eq!(pool.live_transport_count(), 0);
     }
 
     #[test]
@@ -2304,6 +2367,9 @@ return M
         let pool = build_test_pool();
         let client_a = pool.allocate_transport_id("http");
         let client_b = pool.allocate_transport_id("http");
+        pool.register_transport(&client_a);
+        pool.register_transport(&client_b);
+        assert_eq!(pool.live_transport_count(), 2);
 
         // Client A forks a SimSession via `session.fork`.
         let fork_a =
@@ -2393,6 +2459,7 @@ return M
         let drained = pool.reclaim_all_sessions();
         assert_eq!(drained, 2);
         assert_eq!(pool.active_sessions(), 0);
+        assert_eq!(pool.live_transport_count(), 0);
         assert!(cancel_a.load(Ordering::SeqCst));
         assert!(cancel_unowned.load(Ordering::SeqCst));
     }

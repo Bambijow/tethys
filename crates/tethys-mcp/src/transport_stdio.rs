@@ -213,11 +213,16 @@ mod tests {
         serve_stdio(Arc::clone(&pool), reader, &mut output_buf).unwrap();
 
         // Immediately upon EOF return, `TransportLeaseGuard` MUST have reclaimed the unclosed
-        // `SimSession` forked in request #3!
+        // `SimSession` forked in request #3 and unregistered the stdio transport!
         assert_eq!(
             pool.active_sessions(),
             0,
             "TransportLeaseGuard must reclaim unclosed stdio SimSessions on EOF"
+        );
+        assert_eq!(
+            pool.live_transport_count(),
+            0,
+            "TransportLeaseGuard must unregister stdio transport on EOF"
         );
 
         let output_text = String::from_utf8(output_buf).unwrap();

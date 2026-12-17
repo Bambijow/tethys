@@ -171,7 +171,8 @@ impl SharedHttpState {
         let _ = self.sweep_expired_http_sessions();
         let now = monotonic_now_ms();
         let seq = self.next_activity_seq.fetch_add(1, Ordering::SeqCst);
-        let tid = self.pool.allocate_transport_id("http");
+        let tid = self.pool.allocate_http_transport_id();
+        self.pool.register_transport(&tid);
         let limit = self.effective_max_http_sessions();
 
         let evicted: Vec<TransportSessionId> = {
@@ -1922,6 +1923,7 @@ mod tests {
     fn http_delete_ignores_stdio_and_unknown_sessions_without_reclaiming_stdio() {
         let pool = build_test_pool();
         let stdio_tid = pool.allocate_transport_id("stdio");
+        pool.register_transport(&stdio_tid);
         let (stdio_sim_id, _, _) = pool
             .fork_session(None, None, Some(stdio_tid.clone()))
             .unwrap();
@@ -2274,8 +2276,141 @@ mod tests {
             "HttpServerHandle drop/shutdown must wake idle keep-alive workers immediately (took {elapsed_ms} ms)"
         );
         assert_eq!(pool.active_sessions(), 0);
+        assert_eq!(pool.live_transport_count(), 0);
 
         drop(reader);
         drop(sock);
+    }
+
+    #[test]
+    fn http_initialize_issues_128bit_random_session_id_and_rejects_sequential_guess() {
+        let pool = build_test_pool();
+        let server = serve_http(
+            Arc::clone(&pool),
+            HttpServerConfig {
+                bind: "127.0.0.1:0".to_owned(),
+                ..HttpServerConfig::default()
+            },
+        )
+        .unwrap();
+        let addr = server.local_addr();
+
+        let post_rpc = |sid: Option<&str>, body_val: Value| -> RawHttpResponse {
+            let body = serde_json::to_string(&body_val).unwrap();
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let sid_hdr = sid
+                .map(|id| format!("Mcp-Session-Id: {id}\r\n"))
+                .unwrap_or_default();
+            write!(
+                s,
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\n{sid_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let mut r = BufReader::new(s);
+            read_raw_http_response(&mut r)
+        };
+
+        let init_payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        });
+
+        let resp1 = post_rpc(None, init_payload.clone());
+        assert_eq!(resp1.status, 200);
+        let sid1 = resp1.headers["mcp-session-id"].clone();
+        assert_ne!(sid1, "mcp_http_0001");
+        let hex1 = sid1
+            .strip_prefix("mcp_http_")
+            .expect("Mcp-Session-Id must start with 'mcp_http_'");
+        assert_eq!(
+            hex1.len(),
+            32,
+            "HTTP Mcp-Session-Id must contain 32 lowercase hex chars (128 bits), got '{sid1}'"
+        );
+        assert!(
+            hex1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "HTTP Mcp-Session-Id suffix must be lowercase hex, got '{sid1}'"
+        );
+
+        let resp2 = post_rpc(None, init_payload);
+        assert_eq!(resp2.status, 200);
+        let sid2 = resp2.headers["mcp-session-id"].clone();
+        assert_ne!(sid1, sid2, "consecutive HTTP session IDs must be distinct");
+
+        // Guessing sequential `mcp_http_0001` MUST be rejected with 404 Not Found.
+        let guessed_resp = post_rpc(
+            Some("mcp_http_0001"),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+        );
+        assert_eq!(guessed_resp.status, 404);
+
+        server.join().unwrap();
+        assert_eq!(pool.live_transport_count(), 0);
+    }
+
+    #[test]
+    fn http_fifty_initialize_delete_cycles_leave_zero_live_transports_and_bounded_state() {
+        let pool = build_test_pool();
+        let server = serve_http(
+            Arc::clone(&pool),
+            HttpServerConfig {
+                bind: "127.0.0.1:0".to_owned(),
+                ..HttpServerConfig::default()
+            },
+        )
+        .unwrap();
+        let addr = server.local_addr();
+
+        let init_body = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        }))
+        .unwrap();
+
+        for cycle in 0..50usize {
+            let mut s_init = TcpStream::connect(addr).unwrap();
+            s_init
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            write!(
+                s_init,
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{init_body}",
+                init_body.len()
+            )
+            .unwrap();
+            let mut r_init = BufReader::new(s_init);
+            let init_resp = read_raw_http_response(&mut r_init);
+            assert_eq!(init_resp.status, 200, "cycle {cycle} initialize failed");
+            let sid = init_resp.headers["mcp-session-id"].clone();
+            assert_eq!(pool.live_transport_count(), 1);
+            assert_eq!(server.tracked_http_session_count(), 1);
+
+            let mut s_del = TcpStream::connect(addr).unwrap();
+            s_del
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            write!(
+                s_del,
+                "DELETE /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: {sid}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut r_del = BufReader::new(s_del);
+            let del_resp = read_raw_http_response(&mut r_del);
+            assert_eq!(del_resp.status, 204, "cycle {cycle} DELETE /mcp failed");
+            assert_eq!(pool.live_transport_count(), 0);
+            assert_eq!(server.tracked_http_session_count(), 0);
+        }
+
+        assert_eq!(pool.live_transport_count(), 0);
+        assert_eq!(pool.active_sessions(), 0);
+        assert_eq!(server.tracked_http_session_count(), 0);
+
+        server.join().unwrap();
     }
 }
