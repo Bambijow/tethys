@@ -514,12 +514,9 @@ impl CausalRing {
             .take_while(move |rec| rec.tick <= end_tick)
     }
 
-    fn push(&mut self, mut record: TickCausalRecord) {
-        if record.is_empty() {
-            return;
-        }
+    fn truncate_from(&mut self, cutoff_tick: u64) {
         while let Some(back) = self.records.back() {
-            if back.tick >= record.tick {
+            if back.tick >= cutoff_tick {
                 if let Some(removed) = self.records.pop_back() {
                     self.total_bytes = self.total_bytes.saturating_sub(removed.cached_bytes);
                 }
@@ -527,6 +524,13 @@ impl CausalRing {
                 break;
             }
         }
+    }
+
+    fn push(&mut self, mut record: TickCausalRecord) {
+        if record.is_empty() {
+            return;
+        }
+        self.truncate_from(record.tick);
         record.cached_bytes = record.compute_bytes();
         self.total_bytes = self.total_bytes.saturating_add(record.cached_bytes);
         self.records.push_back(record);
@@ -632,6 +636,8 @@ pub struct FlightRecorder {
     lifecycle_ring_bytes: usize,
     prev_slot_generations: Vec<u32>,
     prev_slot_alive: Vec<bool>,
+    initial_tick: Option<u64>,
+    inputs_evicted: bool,
     latest_tick: Option<u64>,
 }
 
@@ -658,6 +664,8 @@ impl FlightRecorder {
             lifecycle_ring_bytes: 0,
             prev_slot_generations: Vec::new(),
             prev_slot_alive: Vec::new(),
+            initial_tick: None,
+            inputs_evicted: false,
             latest_tick: None,
         })
     }
@@ -749,6 +757,8 @@ impl FlightRecorder {
         self.lifecycle_ring_bytes = 0;
         self.prev_slot_generations.clear();
         self.prev_slot_alive.clear();
+        self.initial_tick = None;
+        self.inputs_evicted = false;
         self.latest_tick = None;
     }
 
@@ -772,6 +782,7 @@ impl FlightRecorder {
         self.push_keyframe_from_world(world, initial_tick)?;
         self.sync_allocator_baseline(world);
         world.clear_all_dirty_bits();
+        self.initial_tick = Some(initial_tick);
         self.latest_tick = Some(initial_tick);
 
         if self.total_bytes() > self.config.max_bytes {
@@ -802,13 +813,11 @@ impl FlightRecorder {
         world.seal()?;
 
         if self.keyframes.is_empty() {
+            let clean_input = validate_input_for_tick(tick, raw_input)?;
             // If `record_initial` was not called explicitly, treat `tick` as the initial keyframe.
             self.record_initial_at_tick(tick, world)?;
-            if let Some(mut frame) = raw_input {
-                validate_and_canonicalize_input_frame(&mut frame)?;
-                if !frame.is_empty() {
-                    self.push_input_entry(tick, frame);
-                }
+            if let Some(frame) = clean_input {
+                self.push_input_entry(tick, frame);
             }
             self.capture_causal_record(tick, world, input_traces, guards, script_errors)?;
             self.enforce_atomic_budgets(world, tick)?;
@@ -828,13 +837,7 @@ impl FlightRecorder {
         }
 
         // 1. Validate and store sparse pre-UI input frame before mutating recorder rings.
-        let clean_input = match raw_input {
-            Some(mut frame) => {
-                validate_and_canonicalize_input_frame(&mut frame)?;
-                if frame.is_empty() { None } else { Some(frame) }
-            }
-            None => None,
-        };
+        let clean_input = validate_input_for_tick(tick, raw_input)?;
 
         // 2. Generational entity lifecycle diff BEFORE `capture_delta` clears allocator dirty bits.
         //    Fast path: `O(1)` zero-allocation skip when `!world.allocator().is_dirty()`.
@@ -932,23 +935,17 @@ impl FlightRecorder {
         });
 
         let post_tick = pre_tick.saturating_add(1);
-        let new_guards = if scripts.guards().entries().len() >= guards_before {
-            &scripts.guards().entries()[guards_before..]
+        let new_guards: Vec<GuardEval> = if scripts.guards().entries().len() >= guards_before {
+            scripts.guards().entries()[guards_before..].to_vec()
         } else {
-            &[]
+            Vec::new()
         };
+        scripts.clear_guards();
 
         if let Some(script_err) = captured_script_err {
             let err_rec = [ScriptErrorRecord::from_script_error(post_tick, &script_err)];
             let traces = sim.ui_traces().to_vec();
-            let _ = self.record_tick(
-                post_tick,
-                sim.world_mut(),
-                clean_input,
-                &traces,
-                new_guards,
-                &err_rec,
-            );
+            self.record_aborted_step_causal(post_tick, sim.world(), &traces, &new_guards, &err_rec);
             return Err(ArgusError::Script(script_err));
         }
 
@@ -959,7 +956,7 @@ impl FlightRecorder {
             sim.world_mut(),
             clean_input,
             &traces,
-            new_guards,
+            &new_guards,
             &[],
         )?;
         Ok(new_tick)
@@ -1220,6 +1217,9 @@ impl FlightRecorder {
 
     /// Exports the retained sparse non-empty [`TickInputFrame`]s into a deterministic
     /// [`ReplayFile`].
+    ///
+    /// Returns [`ArgusError::InvalidReplay`] if earlier recorded history/inputs were evicted or if
+    /// the recording did not begin at tick `0` (when `latest_tick > 0`).
     pub fn export_replay(
         &self,
         base_rev: impl Into<String>,
@@ -1228,6 +1228,22 @@ impl FlightRecorder {
         final_state_hash: Option<StateHash>,
     ) -> ArgusResult<ReplayFile> {
         let tick_count = self.latest_tick.unwrap_or(0);
+        if self.inputs_evicted {
+            return Err(ArgusError::InvalidReplay {
+                reason: format!(
+                    "cannot export complete replay through tick {tick_count}: earlier recorded history/inputs were evicted (oldest_reconstructible_tick = {:?})",
+                    self.oldest_reconstructible_tick()
+                ),
+            });
+        }
+        if tick_count > 0 && self.initial_tick != Some(0) {
+            return Err(ArgusError::InvalidReplay {
+                reason: format!(
+                    "cannot export replay through tick {tick_count}: recording did not start at tick 0 (initial_tick = {:?})",
+                    self.initial_tick
+                ),
+            });
+        }
         let mut frames = Vec::with_capacity(self.input_ring.len());
         for entry in &self.input_ring {
             if !entry.frame.is_empty() && entry.frame.tick < tick_count {
@@ -1338,6 +1354,8 @@ impl FlightRecorder {
         guards: &[GuardEval],
         script_errors: &[ScriptErrorRecord],
     ) -> ArgusResult<()> {
+        self.causal_ring.truncate_from(tick);
+
         let collisions: Vec<CollisionEvent> = match world.events::<CollisionEvent>() {
             Ok(reader) => reader.iter_current().copied().collect(),
             Err(_) => Vec::new(),
@@ -1368,6 +1386,27 @@ impl FlightRecorder {
         };
         self.causal_ring.push(record);
         Ok(())
+    }
+
+    /// Records causal telemetry from an aborted `step_and_record` attempt without advancing
+    /// `latest_tick`, mutating `delta_ring`/`input_ring`/`lifecycle_ring`, or clearing ECS dirty
+    /// bits, while keeping `total_bytes() <= config.max_bytes` and keyframe contiguity intact.
+    fn record_aborted_step_causal(
+        &mut self,
+        attempted_tick: u64,
+        world: &World,
+        input_traces: &[InputTrace],
+        guards: &[GuardEval],
+        script_errors: &[ScriptErrorRecord],
+    ) {
+        let _ =
+            self.capture_causal_record(attempted_tick, world, input_traces, guards, script_errors);
+        while self.keyframes.len() >= 2 && self.total_bytes() > self.config.max_bytes {
+            self.evict_oldest_keyframe_epoch();
+        }
+        if self.total_bytes() > self.config.max_bytes {
+            self.causal_ring.truncate_from(attempted_tick);
+        }
     }
 
     fn oldest_kf_has_intact_deltas(&self) -> bool {
@@ -1452,11 +1491,16 @@ impl FlightRecorder {
             }
         }
 
+        if cutoff_tick >= 1 {
+            self.inputs_evicted = true;
+        }
+
         while let Some(front_in) = self.input_ring.front() {
             if front_in.post_tick <= cutoff_tick {
                 if let Some(removed) = self.input_ring.pop_front() {
                     self.input_ring_bytes =
                         self.input_ring_bytes.saturating_sub(removed.cached_bytes);
+                    self.inputs_evicted = true;
                 }
             } else {
                 break;
@@ -1466,7 +1510,7 @@ impl FlightRecorder {
         self.causal_ring.evict_before(cutoff_tick);
 
         while let Some(front_lc) = self.lifecycle_ring.front() {
-            if front_lc.tick() <= cutoff_tick {
+            if front_lc.tick() < cutoff_tick {
                 if let Some(removed) = self.lifecycle_ring.pop_front() {
                     self.lifecycle_ring_bytes = self
                         .lifecycle_ring_bytes
@@ -1531,6 +1575,31 @@ impl FlightRecorder {
     }
 }
 
+fn validate_input_for_tick(
+    tick: u64,
+    raw_input: Option<TickInputFrame>,
+) -> ArgusResult<Option<TickInputFrame>> {
+    match raw_input {
+        Some(mut frame) => {
+            if tick > 0 && frame.tick.checked_add(1) != Some(tick) {
+                return Err(ArgusError::InvalidReplay {
+                    reason: format!(
+                        "FlightRecorder::record_tick input frame tick {} does not match post-step tick {tick} (expected frame.tick + 1 == {tick})",
+                        frame.tick
+                    ),
+                });
+            }
+            validate_and_canonicalize_input_frame(&mut frame)?;
+            if frame.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(frame))
+            }
+        }
+        None => Ok(None),
+    }
+}
+
 fn normalize_entity_lookup<'a>(lookup: EntityLookup<'a>) -> EntityLookup<'a> {
     match lookup {
         EntityLookup::Id(id) => EntityLookup::Id(id),
@@ -1544,5 +1613,448 @@ fn normalize_entity_lookup<'a>(lookup: EntityLookup<'a>) -> EntityLookup<'a> {
             }
             EntityLookup::Name(s)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use tethys_scene::ProjectWorkspace;
+    use tethys_sim::{KeyCode, TickInputFrame};
+
+    use crate::bootstrap::{BootstrappedSim, build_scene_sim};
+
+    use super::*;
+
+    fn build_minimal_workspace(
+        pre_script: &str,
+        post_script: &str,
+    ) -> (ProjectWorkspace, BTreeMap<String, String>) {
+        let project_toml = r#"
+schema_version = 1
+name = "recorder_repair_test"
+profile = "Pure2D"
+physics_plane = "XY"
+gravity = [0.0, -9.81, 0.0]
+entry_scene = "scenes/box/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+
+[input]
+include_default_ui_bindings = false
+
+[input.actions.ping]
+keys = ["space"]
+
+[scripts]
+pre_physics = ["scripts/ctrl.luau"]
+post_physics = ["scripts/post.luau"]
+"#;
+        let components_json = r#"{
+            "schema_version": 1,
+            "components": {
+                "Counter": {
+                    "fields": [
+                        { "name": "hits", "type": "u32", "default": 0 }
+                    ]
+                }
+            }
+        }"#;
+        let scene_json = r#"{
+            "schema_version": 1,
+            "id": "box",
+            "camera": {
+                "projection": "perspective",
+                "pos": [0.0, 2.0, 8.0],
+                "target": [0.0, 0.0, 0.0],
+                "fov_deg": 60.0
+            },
+            "layers": ["actors"],
+            "ui": []
+        }"#;
+        let actors_layer = r#"{
+            "schema_version": 1,
+            "name": "actors",
+            "entities": [
+                {
+                    "id": "actor",
+                    "components": {
+                        "Transform3D": { "pos": [0.0, 1.0, 0.0] },
+                        "Counter": { "hits": 0 }
+                    }
+                }
+            ]
+        }"#;
+
+        let files = BTreeMap::from([
+            ("project.toml".to_owned(), project_toml.to_owned()),
+            (
+                "schemas/components.json".to_owned(),
+                components_json.to_owned(),
+            ),
+            ("scenes/box/scene.json".to_owned(), scene_json.to_owned()),
+            (
+                "scenes/box/layers/actors.layer.json".to_owned(),
+                actors_layer.to_owned(),
+            ),
+        ]);
+        let workspace = ProjectWorkspace::load_from_files(&files).unwrap();
+        let scripts = BTreeMap::from([
+            ("scripts/ctrl.luau".to_owned(), pre_script.to_owned()),
+            ("scripts/post.luau".to_owned(), post_script.to_owned()),
+        ]);
+        (workspace, scripts)
+    }
+
+    const NOOP_POST_SCRIPT: &str = r#"
+--!strict
+local M = {}
+function M.on_post_physics(_world: World, _cmd: CommandBuffer): ()
+end
+return M
+"#;
+
+    fn boot_minimal(pre_script: &str) -> (ProjectWorkspace, BootstrappedSim) {
+        let (workspace, scripts) = build_minimal_workspace(pre_script, NOOP_POST_SCRIPT);
+        let booted = build_scene_sim(&workspace, &scripts, "scenes/box", 99, None, 2, None)
+            .expect("bootstrap minimal scene");
+        (workspace, booted)
+    }
+
+    #[test]
+    fn export_replay_rejects_evicted_history_and_non_zero_initial_tick() {
+        let noop_script = r#"
+--!strict
+local M = {}
+function M.on_pre_physics(_world: World, _cmd: CommandBuffer): ()
+end
+return M
+"#;
+        let (_ws, mut booted) = boot_minimal(noop_script);
+
+        // 1. Force eviction under a tight `max_ticks` cap and prove `export_replay` refuses
+        //    to silently emit a truncated replay.
+        let mut rec = FlightRecorder::new(FlightRecorderConfig {
+            max_ticks: 6,
+            keyframe_interval: 2,
+            max_bytes: 2 * 1024 * 1024,
+            delta_ring_bytes: 0,
+        })
+        .unwrap();
+        rec.record_initial(booted.sim.world_mut()).unwrap();
+
+        for step_idx in 0..12u64 {
+            let input = if step_idx % 2 == 0 {
+                Some(TickInputFrame::new(step_idx).key_down(KeyCode::Space))
+            } else {
+                Some(TickInputFrame::new(step_idx).key_up(KeyCode::Space))
+            };
+            rec.step_and_record(&mut booted.sim, &mut booted.scripts, input)
+                .unwrap();
+        }
+        assert!(
+            rec.oldest_reconstructible_tick().unwrap() > 0,
+            "tight max_ticks must have evicted keyframe 0"
+        );
+        let err = rec
+            .export_replay("rev", "scenes/box", 99, None)
+            .unwrap_err();
+        assert!(
+            matches!(err, ArgusError::InvalidReplay { .. }),
+            "expected InvalidReplay after eviction, got {err:?}"
+        );
+
+        // 2. Also prove eviction triggered by a tight `max_bytes` cap causes `export_replay`
+        //    to return `Err(ArgusError::InvalidReplay { .. })`.
+        let (_ws2, mut booted2) = boot_minimal(noop_script);
+        let single_kf_len = booted2.sim.world().capture_keyframe(0).unwrap().byte_len();
+        let tight_bytes = (single_kf_len * 4).max(32 * 1024);
+        let mut tight_rec = FlightRecorder::new(FlightRecorderConfig {
+            max_ticks: 1_000,
+            keyframe_interval: 2,
+            max_bytes: tight_bytes,
+            ..FlightRecorderConfig::default()
+        })
+        .unwrap();
+        tight_rec.record_initial(booted2.sim.world_mut()).unwrap();
+        for step_idx in 0..24u64 {
+            let input = if step_idx == 0 {
+                Some(TickInputFrame::new(step_idx).key_down(KeyCode::Space))
+            } else {
+                None
+            };
+            tight_rec
+                .step_and_record(&mut booted2.sim, &mut booted2.scripts, input)
+                .unwrap();
+        }
+        assert!(tight_rec.oldest_reconstructible_tick().unwrap() > 0);
+        let tight_err = tight_rec
+            .export_replay("rev", "scenes/box", 99, None)
+            .unwrap_err();
+        assert!(
+            matches!(tight_err, ArgusError::InvalidReplay { .. }),
+            "expected InvalidReplay after max_bytes eviction, got {tight_err:?}"
+        );
+
+        // 3. Non-zero `initial_tick` must also be rejected when `latest_tick > 0`.
+        let mut non_zero_rec = FlightRecorder::with_defaults().unwrap();
+        non_zero_rec
+            .record_initial_at_tick(5, booted2.sim.world_mut())
+            .unwrap();
+        non_zero_rec
+            .record_tick(
+                6,
+                booted2.sim.world_mut(),
+                Some(TickInputFrame::new(5).key_down(KeyCode::Space)),
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+        let non_zero_err = non_zero_rec
+            .export_replay("rev", "scenes/box", 99, None)
+            .unwrap_err();
+        assert!(
+            matches!(non_zero_err, ArgusError::InvalidReplay { .. }),
+            "expected InvalidReplay for non-zero initial_tick, got {non_zero_err:?}"
+        );
+
+        // 4. `clear()` must reset `inputs_evicted` and `initial_tick` so a fresh tick-0
+        //    recording exports cleanly.
+        rec.clear();
+        let (_ws3, mut booted3) = boot_minimal(noop_script);
+        rec.record_initial(booted3.sim.world_mut()).unwrap();
+        rec.step_and_record(
+            &mut booted3.sim,
+            &mut booted3.scripts,
+            Some(TickInputFrame::new(0).key_down(KeyCode::Space)),
+        )
+        .unwrap();
+        let clean_replay = rec.export_replay("rev", "scenes/box", 99, None).unwrap();
+        assert_eq!(clean_replay.tick_count, 1);
+        assert_eq!(clean_replay.frames.len(), 1);
+    }
+
+    #[test]
+    fn step_and_record_script_error_keeps_tick_sync_dirty_bits_and_clears_guards() {
+        let healthy_script = r#"
+--!strict
+local M = {}
+function M.on_pre_physics(world: World, _cmd: CommandBuffer): ()
+    tethys.guard("healthy_tick", true, { t = tethys.tick() })
+    world:query({ "Counter" }, function(batch)
+        if batch.count > 0 then
+            local buf = batch.Counter.buffer
+            local off: number = batch.Counter.offsets.hits
+            local cur: number = buffer.readu32(buf, off)
+            buffer.writeu32(buf, off, cur + 1)
+        end
+    end)
+end
+return M
+"#;
+        let failing_post_script = r#"
+--!strict
+local M = {}
+function M.on_post_physics(_world: World, _cmd: CommandBuffer): ()
+    error("intentional_mid_tick_failure")
+end
+return M
+"#;
+        let (ws, mut booted) = boot_minimal(healthy_script);
+        let mut scratch = booted.build_scratch_world(&ws).unwrap();
+        let mut recorder = FlightRecorder::with_defaults().unwrap();
+        recorder.record_initial(booted.sim.world_mut()).unwrap();
+
+        // Step tick 0 -> 1 cleanly and verify `ScriptRuntime::guards` is cleared after capture.
+        let t1 = recorder
+            .step_and_record(&mut booted.sim, &mut booted.scripts, None)
+            .unwrap();
+        assert_eq!(t1, 1);
+        assert_eq!(recorder.latest_tick(), Some(1));
+        assert_eq!(booted.sim.tick().unwrap(), 1);
+        assert!(
+            booted.scripts.guards().entries().is_empty(),
+            "step_and_record must clear ScriptRuntime::guards after capturing tick 1"
+        );
+        assert!(
+            recorder
+                .causal_ring()
+                .get(1)
+                .unwrap()
+                .guards
+                .iter()
+                .any(|g| g.guard == "healthy_tick")
+        );
+
+        // Hot-reload failing post-physics script: pre-physics commits its guard and mutates
+        // `Counter`, then post-physics throws a ScriptError before SimClock advances.
+        booted
+            .scripts
+            .hot_reload("scripts/post.luau", failing_post_script)
+            .unwrap();
+
+        let err = recorder
+            .step_and_record(&mut booted.sim, &mut booted.scripts, None)
+            .unwrap_err();
+        assert_eq!(err.code(), "ARGUS_SCRIPT_ERROR");
+
+        // `sim.tick()` did NOT advance, so `recorder.latest_tick()` MUST remain `Some(1)`.
+        assert_eq!(booted.sim.tick().unwrap(), 1);
+        assert_eq!(recorder.latest_tick(), Some(booted.sim.tick().unwrap()));
+        // `ScriptRuntime::guards` must also be cleared on the error branch.
+        assert!(
+            booted.scripts.guards().entries().is_empty(),
+            "step_and_record must clear ScriptRuntime::guards on script-error branch"
+        );
+        // Tick 1's valid causal record must NOT be clobbered.
+        assert!(
+            recorder
+                .causal_ring()
+                .get(1)
+                .unwrap()
+                .guards
+                .iter()
+                .any(|g| g.guard == "healthy_tick")
+        );
+        // The failed attempt's ScriptErrorRecord and pre-error guard must be recorded in CausalRing.
+        let err_causal = recorder
+            .causal_ring()
+            .get(2)
+            .expect("aborted step causal record must be present at attempted tick 2");
+        assert_eq!(err_causal.script_errors.len(), 1);
+        assert_eq!(err_causal.script_errors[0].code, "SCRIPT_RUNTIME_ERROR");
+        assert!(
+            err_causal.guards.iter().any(|g| g.guard == "healthy_tick"),
+            "guards emitted before script failure must be preserved in CausalRing"
+        );
+
+        // Restore clean post-physics script and step again: must advance cleanly 1 -> 2 with zero
+        // contiguous-tick desync AND intact ECS dirty bits (exact state_hash reconstruction!).
+        booted
+            .scripts
+            .hot_reload("scripts/post.luau", NOOP_POST_SCRIPT)
+            .unwrap();
+        let t2 = recorder
+            .step_and_record(&mut booted.sim, &mut booted.scripts, None)
+            .unwrap();
+        assert_eq!(t2, 2);
+        assert_eq!(booted.sim.tick().unwrap(), 2);
+        assert_eq!(recorder.latest_tick(), Some(2));
+        assert!(booted.scripts.guards().entries().is_empty());
+
+        recorder.reconstruct_ecs_at(2, &mut scratch).unwrap();
+        assert_eq!(
+            scratch.state_hash(),
+            booted.sim.world().state_hash(),
+            "dirty bits from partial pre-error mutation must be captured by the next real tick"
+        );
+
+        let t3 = recorder
+            .step_and_record(&mut booted.sim, &mut booted.scripts, None)
+            .unwrap();
+        assert_eq!(t3, 3);
+        assert_eq!(recorder.latest_tick(), Some(3));
+    }
+
+    #[test]
+    fn lifecycle_eviction_keeps_cutoff_tick_and_record_tick_validates_input_tick() {
+        let noop_script = r#"
+--!strict
+local M = {}
+function M.on_pre_physics(_world: World, _cmd: CommandBuffer): ()
+end
+return M
+"#;
+        let (_ws, mut booted) = boot_minimal(noop_script);
+
+        // 1. `record_tick` must reject mismatched `raw_input.tick + 1 != tick` when `tick > 0`,
+        //    both on an empty recorder and on an initialized recorder, without mutating state.
+        let mut direct_rec = FlightRecorder::with_defaults().unwrap();
+        let bad_empty = direct_rec
+            .record_tick(
+                2,
+                booted.sim.world_mut(),
+                Some(TickInputFrame::new(0).key_down(KeyCode::Space)),
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap_err();
+        assert!(matches!(bad_empty, ArgusError::InvalidReplay { .. }));
+        assert_eq!(direct_rec.latest_tick(), None);
+
+        direct_rec.record_initial(booted.sim.world_mut()).unwrap();
+        let bad_mismatch = direct_rec
+            .record_tick(
+                1,
+                booted.sim.world_mut(),
+                Some(TickInputFrame::new(4).key_down(KeyCode::Space)),
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap_err();
+        assert!(matches!(bad_mismatch, ArgusError::InvalidReplay { .. }));
+        assert_eq!(direct_rec.latest_tick(), Some(0));
+
+        // Matching `frame.tick + 1 == tick` succeeds cleanly.
+        direct_rec
+            .record_tick(
+                1,
+                booted.sim.world_mut(),
+                Some(TickInputFrame::new(0).key_down(KeyCode::Space)),
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(direct_rec.latest_tick(), Some(1));
+
+        // 2. Lifecycle eviction must use strict `< cutoff_tick` so events occurring ON
+        //    `oldest_reconstructible_tick` remain queryable via `entity_lifecycle_between`.
+        let mut lc_rec = FlightRecorder::new(FlightRecorderConfig {
+            max_ticks: 5,
+            keyframe_interval: 3,
+            max_bytes: 2 * 1024 * 1024,
+            delta_ring_bytes: 0,
+        })
+        .unwrap();
+        lc_rec.record_initial(booted.sim.world_mut()).unwrap();
+
+        let mut spawned_at_3: Option<EntityId> = None;
+        for tick in 1..=7u64 {
+            if tick == 3 {
+                let id = booted.sim.world_mut().spawn();
+                booted
+                    .sim
+                    .world_mut()
+                    .set_stable_name(id, "spawned_on_cutoff")
+                    .unwrap();
+                spawned_at_3 = Some(id);
+            }
+            lc_rec
+                .record_tick(tick, booted.sim.world_mut(), None, &[], &[], &[])
+                .unwrap();
+        }
+        let spawned_id = spawned_at_3.expect("entity spawned on tick 3");
+        assert_eq!(
+            lc_rec.oldest_reconstructible_tick(),
+            Some(3),
+            "keyframe 0 must be evicted leaving keyframe 3 as oldest_reconstructible_tick"
+        );
+        let summary = lc_rec.entity_lifecycle_between(spawned_id, 3, 7).unwrap();
+        assert_eq!(summary.entity_at_tick_a, Some(spawned_id));
+        assert!(
+            summary.events.iter().any(|ev| matches!(
+                ev,
+                EntityLifecycleEvent::EntitySpawned { tick: 3, entity, .. } if *entity == spawned_id
+            )),
+            "EntitySpawned on oldest_reconstructible_tick (3) must be preserved, got {:?}",
+            summary.events
+        );
     }
 }
