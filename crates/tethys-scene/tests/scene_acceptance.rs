@@ -481,8 +481,102 @@ post_physics = ["scripts/scoring.luau"]
 
 /// Checks that every JSON object in `raw` has strictly alphabetically sorted keys at every depth.
 fn assert_json_keys_alphabetically_sorted(raw: &str, file_label: &str) {
-    // Parse token-by-token via recursive descent on object key order by checking line-level
-    // formatted canonical JSON, and also verify canonical re-serialization is byte-identical.
+    use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
+    struct SortedKeyChecker<'a> {
+        file_label: &'a str,
+    }
+
+    impl<'de> DeserializeSeed<'de> for SortedKeyChecker<'_> {
+        type Value = ();
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for SortedKeyChecker<'_> {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("any valid JSON value")
+        }
+
+        fn visit_bool<E>(self, _v: bool) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_i64<E>(self, _v: i64) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_u64<E>(self, _v: u64) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_f64<E>(self, _v: f64) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_str<E>(self, _v: &str) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_unit<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            while seq
+                .next_element_seed(SortedKeyChecker {
+                    file_label: self.file_label,
+                })?
+                .is_some()
+            {}
+            Ok(())
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut prev_key: Option<String> = None;
+            while let Some(key) = map.next_key::<String>()? {
+                if let Some(ref prev) = prev_key {
+                    assert!(
+                        prev < &key,
+                        "keys out of order in '{}': '{}' came before '{}'",
+                        self.file_label,
+                        prev,
+                        key
+                    );
+                }
+                prev_key = Some(key);
+                map.next_value_seed(SortedKeyChecker {
+                    file_label: self.file_label,
+                })?;
+            }
+            Ok(())
+        }
+    }
+
+    // Independently verify every JSON object's keys appear in strictly ascending UTF-8 order
+    // by traversing raw token order via `serde_json::Deserializer`.
+    let mut de = serde_json::Deserializer::from_str(raw);
+    SortedKeyChecker { file_label }
+        .deserialize(&mut de)
+        .unwrap_or_else(|e| panic!("failed to parse JSON '{file_label}': {e}"));
+    de.end()
+        .unwrap_or_else(|e| panic!("trailing tokens in JSON '{file_label}': {e}"));
+
+    // Also verify canonical re-serialization is byte-identical.
     let val = parse_json_no_duplicate_keys(raw)
         .unwrap_or_else(|e| panic!("failed to parse canonical JSON '{file_label}': {e}"));
     let reformatted = tethys_scene::format_canonical_json(&val)
@@ -491,33 +585,6 @@ fn assert_json_keys_alphabetically_sorted(raw: &str, file_label: &str) {
         raw, reformatted,
         "file '{file_label}' is not in canonical sorted-key / inline-vector format"
     );
-
-    // Independently verify every indentation level's object keys appear in strictly ascending UTF-8 order.
-    let mut key_stacks: Vec<Option<String>> = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.ends_with('{') {
-            key_stacks.push(None);
-        } else if trimmed == "}" || trimmed == "}," {
-            key_stacks.pop();
-        } else if let Some(rest) = trimmed.strip_prefix('"') {
-            if let Some(colon_idx) = rest.find("\": ") {
-                let key = &rest[..colon_idx];
-                if let Some(prev_slot) = key_stacks.last_mut() {
-                    if let Some(prev_key) = prev_slot.as_deref() {
-                        assert!(
-                            prev_key < key,
-                            "keys out of order in '{file_label}': '{prev_key}' came before '{key}'"
-                        );
-                    }
-                    *prev_slot = Some(key.to_owned());
-                }
-                if trimmed.ends_with('{') {
-                    key_stacks.push(None);
-                }
-            }
-        }
-    }
 }
 
 /// Deterministic Fisher-Yates shuffle using `SimRng`.
@@ -2017,7 +2084,7 @@ keys = ["enter"]
     assert_eq!(err.json_path, "/fixed_dt/num");
 
     // 7. Normalizes `-0.0` to `+0.0` in memory and in `to_canonical_toml()`.
-    let cfg_neg_zero = ProjectConfig::from_toml_str(
+    let mut cfg_neg_zero = ProjectConfig::from_toml_str(
         "name = \"negz\"\nprofile = \"Pure2D\"\ngravity = [-0.0, -9.81, -0.0]\n",
     )
     .unwrap();
@@ -2025,6 +2092,13 @@ keys = ["enter"]
     assert_eq!(cfg_neg_zero.gravity[2].to_bits(), 0.0_f32.to_bits());
     let canon_toml = cfg_neg_zero.to_canonical_toml().unwrap();
     assert!(!canon_toml.contains("-0.0"));
+
+    // Directly mutate in-memory `gravity` to `-0.0` and verify `to_canonical_toml()` normalizes it.
+    cfg_neg_zero.gravity = [-0.0, -9.81, -0.0];
+    assert_eq!(cfg_neg_zero.gravity[0].to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(cfg_neg_zero.gravity[2].to_bits(), (-0.0_f32).to_bits());
+    let canon_toml_from_mem = cfg_neg_zero.to_canonical_toml().unwrap();
+    assert!(!canon_toml_from_mem.contains("-0.0"));
 }
 
 // =============================================================================
@@ -2064,6 +2138,8 @@ fn ac5_prebaked_spawner_frame0_hydration_and_atomic_save_pruning() {
     }
 
     let floor_id = hydrated.entity_ids["arena_floor"];
+    let hero_id = hydrated.entity_ids["a_hero"];
+    let sun_id = hydrated.entity_ids["sun_anchor"];
     let boss_id = hydrated.entity_ids["boss_slime"];
     let aura_id = hydrated.entity_ids["boss_aura"];
 
@@ -2078,25 +2154,89 @@ fn ac5_prebaked_spawner_frame0_hydration_and_atomic_save_pruning() {
         Some(Parent::new(boss_id))
     );
 
+    let read_f32 =
+        |bytes: &[u8], off: usize| f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+    let read_u16 =
+        |bytes: &[u8], off: usize| u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap());
+    let read_u32 =
+        |bytes: &[u8], off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+    let read_i32 =
+        |bytes: &[u8], off: usize| i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+    let read_vec4 = |bytes: &[u8], off: usize| {
+        [
+            read_f32(bytes, off),
+            read_f32(bytes, off + 4),
+            read_f32(bytes, off + 8),
+            read_f32(bytes, off + 12),
+        ]
+    };
+
+    let health_layout = catalog.by_name("Health").unwrap();
+    let loot_layout = catalog.by_name("LootDrop").unwrap();
+    let light_layout = catalog.by_name("LightEmitter").unwrap();
+
+    // Verify omitted non-zero default-expanded POD fields on `a_hero`:
+    let hero_tf = world.get::<Transform3D>(hero_id).unwrap().unwrap();
+    assert_eq!(hero_tf.pos, [1.0, 2.0, 3.0]);
+    assert_eq!(hero_tf.rot, [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(hero_tf.scale, [1.0, 1.0, 1.0]);
+
+    let hero_health = world.get_raw(hero_id, health_layout.id).unwrap().unwrap();
+    assert_eq!(
+        read_f32(hero_health, health_layout.field("hp").unwrap().offset),
+        120.0
+    );
+    assert_eq!(
+        read_f32(hero_health, health_layout.field("regen").unwrap().offset),
+        1.0
+    );
+    assert_eq!(
+        read_u16(hero_health, health_layout.field("armor").unwrap().offset),
+        0
+    );
+
+    let hero_loot = world.get_raw(hero_id, loot_layout.id).unwrap().unwrap();
+    assert_eq!(
+        read_u32(hero_loot, loot_layout.field("table_id").unwrap().offset),
+        1
+    );
+    assert_eq!(
+        read_i32(hero_loot, loot_layout.field("gold").unwrap().offset),
+        10
+    );
+    assert_eq!(
+        hero_loot[loot_layout.field("guaranteed").unwrap().offset],
+        0
+    );
+
+    // Verify omitted non-zero default-expanded POD fields on `sun_anchor`:
+    let sun_light = world.get_raw(sun_id, light_layout.id).unwrap().unwrap();
+    assert_eq!(
+        read_vec4(sun_light, light_layout.field("color").unwrap().offset),
+        [1.0, 1.0, 1.0, 1.0]
+    );
+    assert_eq!(
+        read_f32(sun_light, light_layout.field("intensity").unwrap().offset),
+        1.0
+    );
+
     // Verify native + custom default-expanded POD payloads on `boss_slime`:
     // `enemy_base` removed `RigidBody`; `slime_boss` kept `Collider`, set `Health.{hp: 500, armor: 25}`,
     // `LootDrop.{table_id: 3, gold: 25, guaranteed: true}`, `Transform3D.scale = [2, 2, 2]`;
     // `boss_slime` overrode `Health.regen = 1.0` and `Transform3D.pos = [2, 1, 4]`.
     assert!(world.get::<RigidBody>(boss_id).unwrap().is_none());
-    assert!(world.get::<Collider>(boss_id).unwrap().is_some());
+    let boss_collider = world.get::<Collider>(boss_id).unwrap().unwrap();
+    assert_eq!(boss_collider.half_extents, [0.5, 0.5, 0.5]);
+    assert_eq!(boss_collider.friction, 0.5);
+    assert_eq!(boss_collider.density, 1.0);
+    assert_eq!(boss_collider.collision_groups, u32::MAX);
+    assert_eq!(boss_collider.collision_mask, u32::MAX);
     let boss_tf = world.get::<Transform3D>(boss_id).unwrap().unwrap();
     assert_eq!(boss_tf.pos, [2.0, 1.0, 4.0]);
+    assert_eq!(boss_tf.rot, [0.0, 0.0, 0.0, 1.0]);
     assert_eq!(boss_tf.scale, [2.0, 2.0, 2.0]);
 
-    let health_layout = catalog.by_name("Health").unwrap();
     let boss_health = world.get_raw(boss_id, health_layout.id).unwrap().unwrap();
-    let read_f32 =
-        |bytes: &[u8], off: usize| f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
-    let read_u16 =
-        |bytes: &[u8], off: usize| u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap());
-    let read_i32 =
-        |bytes: &[u8], off: usize| i32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
-
     assert_eq!(
         read_f32(boss_health, health_layout.field("hp").unwrap().offset),
         500.0
@@ -2110,8 +2250,11 @@ fn ac5_prebaked_spawner_frame0_hydration_and_atomic_save_pruning() {
         25
     );
 
-    let loot_layout = catalog.by_name("LootDrop").unwrap();
     let boss_loot = world.get_raw(boss_id, loot_layout.id).unwrap().unwrap();
+    assert_eq!(
+        read_u32(boss_loot, loot_layout.field("table_id").unwrap().offset),
+        3
+    );
     assert_eq!(
         read_i32(boss_loot, loot_layout.field("gold").unwrap().offset),
         25
@@ -2170,6 +2313,7 @@ fn ac5_prebaked_spawner_frame0_hydration_and_atomic_save_pruning() {
 
     let spawned_tf = world.get::<Transform3D>(spawned_id).unwrap().unwrap();
     assert_eq!(spawned_tf.pos, [5.0, 6.0, 7.0]);
+    assert_eq!(spawned_tf.rot, [0.0, 0.0, 0.0, 1.0]);
     assert_eq!(spawned_tf.scale, [2.0, 2.0, 2.0]);
     let spawned_health = world
         .get_raw(spawned_id, health_layout.id)
@@ -2187,8 +2331,26 @@ fn ac5_prebaked_spawner_frame0_hydration_and_atomic_save_pruning() {
         read_u16(spawned_health, health_layout.field("armor").unwrap().offset),
         25
     );
+    let spawned_loot = world.get_raw(spawned_id, loot_layout.id).unwrap().unwrap();
+    assert_eq!(
+        read_u32(spawned_loot, loot_layout.field("table_id").unwrap().offset),
+        3
+    );
+    assert_eq!(
+        read_i32(spawned_loot, loot_layout.field("gold").unwrap().offset),
+        25
+    );
+    assert_eq!(
+        spawned_loot[loot_layout.field("guaranteed").unwrap().offset],
+        1
+    );
     assert!(world.get::<RigidBody>(spawned_id).unwrap().is_none());
-    assert!(world.get::<Collider>(spawned_id).unwrap().is_some());
+    let spawned_collider = world.get::<Collider>(spawned_id).unwrap().unwrap();
+    assert_eq!(spawned_collider.half_extents, [0.5, 0.5, 0.5]);
+    assert_eq!(spawned_collider.friction, 0.5);
+    assert_eq!(spawned_collider.density, 1.0);
+    assert_eq!(spawned_collider.collision_groups, u32::MAX);
+    assert_eq!(spawned_collider.collision_mask, u32::MAX);
 
     // 3. Atomic `save_to_dir` pruning while preserving unmanaged files (`scripts/demo.luau`).
     let tmp = TempWorkspaceDir::new("ac5_save_prune");
