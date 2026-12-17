@@ -1,6 +1,7 @@
 //! Full-workspace loader, validator, canonical serializer, BLAKE3 revision hasher, atomic
 //! directory saver, and deterministic Frame-0 ECS scene hydration.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ use crate::model::{
 };
 use crate::prefab::{
     ResolvedEntity, ResolvedPrefab, ScenePrefabSpawner, minimize_entity_at_path, minimize_prefab,
-    resolve_all_prefabs, resolve_entity, resolve_entity_at_path,
+    resolve_all_prefabs, resolve_entity_at_path,
 };
 use crate::project::ProjectConfig;
 use crate::registry::ComponentTypeRegistry;
@@ -384,55 +385,18 @@ impl ProjectWorkspace {
             .with_file("project.toml"));
         }
 
-        // 2. Optional `schemas/components.json`
-        let schemas_dir = root.join("schemas");
-        if exists_no_follow(&schemas_dir) {
-            ensure_not_symlink_dir(&schemas_dir, "schemas", &canonical_root)?;
-            let comp_path = schemas_dir.join("components.json");
-            if exists_no_follow(&comp_path) {
-                read_regular_file_checked(
-                    &comp_path,
-                    "schemas/components.json",
-                    &canonical_root,
-                    &mut files,
-                )?;
-            }
-        }
-
-        // 3. `prefabs/**/*.prefab.json`
-        let prefabs_dir = root.join("prefabs");
-        if exists_no_follow(&prefabs_dir) {
-            collect_matching_files_recursive(
-                &prefabs_dir,
-                "prefabs",
-                &canonical_root,
-                &mut |rel| rel.ends_with(".prefab.json"),
-                &mut files,
-            )?;
-        }
-
-        // 4. `scenes/**/scene.json` and `scenes/**/layers/*.layer.json` (plus any stray `.layer.json`)
-        let scenes_dir = root.join("scenes");
-        if exists_no_follow(&scenes_dir) {
-            collect_matching_files_recursive(
-                &scenes_dir,
-                "scenes",
-                &canonical_root,
-                &mut |rel| rel.ends_with("/scene.json") || rel.ends_with(".layer.json"),
-                &mut files,
-            )?;
-        }
-
-        // 5. `ui/**/*.ui.json`
-        let ui_dir = root.join("ui");
-        if exists_no_follow(&ui_dir) {
-            collect_matching_files_recursive(
-                &ui_dir,
-                "ui",
-                &canonical_root,
-                &mut |rel| rel.ends_with(".ui.json"),
-                &mut files,
-            )?;
+        // 2..5. Discover and read all workspace-managed regular files under `schemas/`,
+        //       `prefabs/`, `scenes/`, and `ui/`.
+        for (rel_path, disk_path) in discover_managed_paths(root, &canonical_root)? {
+            let content = std::fs::read_to_string(&disk_path).map_err(|err| {
+                SceneError::new(
+                    SceneErrorCode::ErrIo,
+                    "",
+                    format!("failed to read '{rel_path}': {err}"),
+                )
+                .with_file(rel_path.clone())
+            })?;
+            files.insert(rel_path, content);
         }
 
         Self::load_from_files(&files)
@@ -782,13 +746,21 @@ impl ProjectWorkspace {
         Ok(format!("rev_{}", &hex[..16]))
     }
 
-    /// Atomically saves all canonical workspace files under `root`.
+    /// Saves all canonical workspace files under `root` and cleans up removed managed files.
     ///
     /// Calls [`Self::serialize_canonical_files`] up front so zero disk I/O occurs if validation
-    /// or serialization fails, then writes every file via a temporary sibling file
-    /// (`<parent>/.<filename>.tethys-tmp-<counter>`), `flush` + `sync_all`, and `std::fs::rename`.
+    /// or serialization fails. Each file is written atomically via a temporary sibling file
+    /// (`<parent>/.<filename>.tethys-tmp-<counter>`), `flush` + `sync_all`, and `std::fs::rename`
+    /// in dependency order (`schemas/components.json` -> `prefabs/*` -> `ui/*` ->
+    /// `scenes/**/layers/*.layer.json` -> `scenes/**/scene.json` -> `project.toml`). After all
+    /// writes succeed, any previously persisted workspace-managed regular file not present in the
+    /// current canonical file set is removed without following symlinks or touching unmanaged files.
     pub fn save_to_dir(&self, root: &Path) -> SceneResult<()> {
         let canonical_files = self.serialize_canonical_files()?;
+        for rel_path in canonical_files.keys() {
+            let _ = validate_relative_path(rel_path, "")
+                .map_err(|e| attach_file_if_absent(e, rel_path))?;
+        }
 
         let root_label = root.display().to_string();
         std::fs::create_dir_all(root).map_err(|err| {
@@ -809,10 +781,30 @@ impl ProjectWorkspace {
             .with_file(root_label)
         })?;
 
-        for (rel_path, content) in &canonical_files {
-            let _ = validate_relative_path(rel_path, "")
-                .map_err(|e| attach_file_if_absent(e, rel_path))?;
+        for rel_path in ordered_save_paths(&canonical_files) {
+            let content = &canonical_files[rel_path];
             write_file_atomically(root, &canonical_root, rel_path, content.as_bytes())?;
+        }
+
+        // Prune stale workspace-managed regular files that were removed from the workspace.
+        let existing_managed = discover_managed_paths(root, &canonical_root)?;
+        let mut stale_managed: Vec<(&str, &Path)> = existing_managed
+            .iter()
+            .filter(|(rel_path, _)| !canonical_files.contains_key(rel_path.as_str()))
+            .map(|(rel_path, disk_path)| (rel_path.as_str(), disk_path.as_path()))
+            .collect();
+        stale_managed.sort_by_key(|(rel_path, _)| (Reverse(save_write_phase(rel_path)), *rel_path));
+
+        for (rel_path, disk_path) in stale_managed {
+            verify_regular_file_checked(disk_path, rel_path, &canonical_root)?;
+            std::fs::remove_file(disk_path).map_err(|err| {
+                SceneError::new(
+                    SceneErrorCode::ErrIo,
+                    "",
+                    format!("failed to remove stale managed file '{rel_path}': {err}"),
+                )
+                .with_file(rel_path.to_owned())
+            })?;
         }
 
         Ok(())
@@ -924,9 +916,10 @@ impl ProjectWorkspace {
                 );
                 ordered_ids.push(entity_spec.id.clone());
 
-                let resolved = resolve_entity(
+                let resolved = resolve_entity_at_path(
                     entity_spec,
                     &layer_name,
+                    &ent_ptr,
                     &self.resolved_prefabs,
                     &self.registry,
                 )
@@ -1012,6 +1005,18 @@ impl ProjectWorkspace {
 
             let mut encoded_rows = Vec::with_capacity(resolved.components.len());
             for (comp_name, fields) in &resolved.components {
+                if comp_name == Parent::NAME {
+                    return Err(SceneError::new(
+                        SceneErrorCode::ErrInvalidFieldValue,
+                        "",
+                        "component 'Parent' is derived from the semantic 'parent' field and cannot be authored directly",
+                    )
+                    .with_file(layer_file.clone())
+                    .with_entity(resolved.id.clone())
+                    .with_hint(
+                        "set the entity-level 'parent' semantic ID instead of authoring a raw ECS 'Parent' component",
+                    ));
+                }
                 let layout = catalog.by_name(comp_name).ok_or_else(|| {
                     SceneError::new(
                         SceneErrorCode::ErrEcsHydration,
@@ -1463,11 +1468,34 @@ fn ensure_not_symlink_dir(dir: &Path, rel_label: &str, canonical_root: &Path) ->
     Ok(())
 }
 
-fn read_regular_file_checked(
+fn save_write_phase(rel_path: &str) -> u8 {
+    if rel_path == "schemas/components.json" {
+        0
+    } else if rel_path.starts_with("prefabs/") && rel_path.ends_with(".prefab.json") {
+        1
+    } else if rel_path.starts_with("ui/") && rel_path.ends_with(".ui.json") {
+        2
+    } else if rel_path.starts_with("scenes/") && rel_path.ends_with(".layer.json") {
+        3
+    } else if rel_path.starts_with("scenes/") && rel_path.ends_with("/scene.json") {
+        4
+    } else if rel_path == "project.toml" {
+        5
+    } else {
+        6
+    }
+}
+
+fn ordered_save_paths(canonical_files: &BTreeMap<String, String>) -> Vec<&str> {
+    let mut paths: Vec<&str> = canonical_files.keys().map(String::as_str).collect();
+    paths.sort_by_key(|rel_path| (save_write_phase(rel_path), *rel_path));
+    paths
+}
+
+fn verify_regular_file_checked(
     path: &Path,
     rel_path: &str,
     canonical_root: &Path,
-    out: &mut BTreeMap<String, String>,
 ) -> SceneResult<()> {
     let _ = validate_relative_path(rel_path, "").map_err(|e| attach_file_if_absent(e, rel_path))?;
 
@@ -1513,6 +1541,17 @@ fn read_regular_file_checked(
         .with_file(rel_path.to_owned()));
     }
 
+    Ok(())
+}
+
+fn read_regular_file_checked(
+    path: &Path,
+    rel_path: &str,
+    canonical_root: &Path,
+    out: &mut BTreeMap<String, String>,
+) -> SceneResult<()> {
+    verify_regular_file_checked(path, rel_path, canonical_root)?;
+
     let content = std::fs::read_to_string(path).map_err(|err| {
         SceneError::new(
             SceneErrorCode::ErrIo,
@@ -1526,12 +1565,68 @@ fn read_regular_file_checked(
     Ok(())
 }
 
-fn collect_matching_files_recursive(
+fn discover_managed_paths(
+    root: &Path,
+    canonical_root: &Path,
+) -> SceneResult<BTreeMap<String, PathBuf>> {
+    let mut managed = BTreeMap::new();
+
+    // Optional `schemas/components.json`
+    let schemas_dir = root.join("schemas");
+    if exists_no_follow(&schemas_dir) {
+        ensure_not_symlink_dir(&schemas_dir, "schemas", canonical_root)?;
+        let comp_path = schemas_dir.join("components.json");
+        if exists_no_follow(&comp_path) {
+            verify_regular_file_checked(&comp_path, "schemas/components.json", canonical_root)?;
+            managed.insert("schemas/components.json".to_owned(), comp_path);
+        }
+    }
+
+    // `prefabs/**/*.prefab.json`
+    let prefabs_dir = root.join("prefabs");
+    if exists_no_follow(&prefabs_dir) {
+        collect_managed_paths_recursive(
+            &prefabs_dir,
+            "prefabs",
+            canonical_root,
+            &mut |rel| rel.ends_with(".prefab.json"),
+            &mut managed,
+        )?;
+    }
+
+    // `scenes/**/scene.json` and `scenes/**/layers/*.layer.json` (plus any stray `.layer.json`)
+    let scenes_dir = root.join("scenes");
+    if exists_no_follow(&scenes_dir) {
+        collect_managed_paths_recursive(
+            &scenes_dir,
+            "scenes",
+            canonical_root,
+            &mut |rel| rel.ends_with("/scene.json") || rel.ends_with(".layer.json"),
+            &mut managed,
+        )?;
+    }
+
+    // `ui/**/*.ui.json`
+    let ui_dir = root.join("ui");
+    if exists_no_follow(&ui_dir) {
+        collect_managed_paths_recursive(
+            &ui_dir,
+            "ui",
+            canonical_root,
+            &mut |rel| rel.ends_with(".ui.json"),
+            &mut managed,
+        )?;
+    }
+
+    Ok(managed)
+}
+
+fn collect_managed_paths_recursive(
     dir: &Path,
     rel_dir: &str,
     canonical_root: &Path,
     predicate: &mut dyn FnMut(&str) -> bool,
-    out: &mut BTreeMap<String, String>,
+    out: &mut BTreeMap<String, PathBuf>,
 ) -> SceneResult<()> {
     ensure_not_symlink_dir(dir, rel_dir, canonical_root)?;
 
@@ -1590,7 +1685,7 @@ fn collect_matching_files_recursive(
         }
 
         if meta.is_dir() {
-            collect_matching_files_recursive(
+            collect_managed_paths_recursive(
                 &entry_path,
                 &child_rel,
                 canonical_root,
@@ -1598,7 +1693,8 @@ fn collect_matching_files_recursive(
                 out,
             )?;
         } else if meta.is_file() && predicate(&child_rel) {
-            read_regular_file_checked(&entry_path, &child_rel, canonical_root, out)?;
+            verify_regular_file_checked(&entry_path, &child_rel, canonical_root)?;
+            out.insert(child_rel, entry_path);
         }
     }
 
@@ -2325,6 +2421,222 @@ keys = ["space"]
 
         let err = ProjectWorkspace::load_from_dir(&tmp_root).unwrap_err();
         assert_eq!(err.code, SceneErrorCode::ErrInvalidPath);
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let _ = std::fs::remove_file(&outside_file);
+    }
+
+    #[test]
+    fn load_from_files_rejects_authored_raw_parent_component_on_entity_and_prefab() {
+        let base_files = build_rich_workspace_files();
+
+        // 1. Entity authoring raw ECS `"Parent": {"entity": [0, 0]}` in `components`
+        let mut bad_entity_files = base_files.clone();
+        bad_entity_files.insert(
+            "scenes/level_02/layers/main.layer.json".to_owned(),
+            r#"{
+                "schema_version": 1,
+                "name": "main",
+                "entities": [
+                    {
+                        "id": "bad_parent_entity",
+                        "components": {
+                            "Parent": { "entity": [0, 0] },
+                            "Transform3D": {}
+                        }
+                    }
+                ]
+            }"#
+            .to_owned(),
+        );
+        let err = ProjectWorkspace::load_from_files(&bad_entity_files).unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+        assert_eq!(err.json_path, "/entities/0/components/Parent");
+        assert_eq!(
+            err.file.as_deref(),
+            Some("scenes/level_02/layers/main.layer.json")
+        );
+        assert_eq!(err.entity.as_deref(), Some("bad_parent_entity"));
+        assert!(err.message.contains("Parent"));
+
+        // 2. Entity authoring raw ECS `"Parent": {"entity": [0, 0]}` in `overrides`
+        let mut bad_override_files = base_files.clone();
+        bad_override_files.insert(
+            "scenes/level_02/layers/main.layer.json".to_owned(),
+            r#"{
+                "schema_version": 1,
+                "name": "main",
+                "entities": [
+                    {
+                        "id": "bad_override_entity",
+                        "prefab": "actor_base",
+                        "overrides": {
+                            "Parent": { "entity": [0, 0] }
+                        }
+                    }
+                ]
+            }"#
+            .to_owned(),
+        );
+        let err = ProjectWorkspace::load_from_files(&bad_override_files).unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+        assert_eq!(err.json_path, "/entities/0/overrides/Parent");
+        assert_eq!(
+            err.file.as_deref(),
+            Some("scenes/level_02/layers/main.layer.json")
+        );
+
+        // 3. Prefab authoring raw ECS `"Parent": {"entity": [0, 0]}` in `components`
+        let mut bad_prefab_files = base_files;
+        bad_prefab_files.insert(
+            "prefabs/actor_base.prefab.json".to_owned(),
+            r#"{
+                "schema_version": 1,
+                "id": "actor_base",
+                "components": {
+                    "Collider": {},
+                    "Health": { "hp": 50.0 },
+                    "Parent": { "entity": [0, 0] },
+                    "RigidBody": {},
+                    "Transform3D": { "scale": [0.0, 0.0, 0.0] }
+                }
+            }"#
+            .to_owned(),
+        );
+        let err = ProjectWorkspace::load_from_files(&bad_prefab_files).unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+        assert_eq!(err.json_path, "/components/Parent");
+        assert_eq!(err.file.as_deref(), Some("prefabs/actor_base.prefab.json"));
+        assert!(err.message.contains("Parent"));
+    }
+
+    #[test]
+    fn save_to_dir_orders_writes_prunes_removed_managed_files_and_preserves_unmanaged_files() {
+        let files = build_rich_workspace_files();
+        let mut ws = ProjectWorkspace::load_from_files(&files).unwrap();
+
+        // Verify exact dependency write order:
+        // schemas/components.json -> prefabs/* -> ui/* -> scenes/**/layers/*.layer.json -> scenes/**/scene.json -> project.toml
+        let initial_canonical = ws.serialize_canonical_files().unwrap();
+        let ordered = ordered_save_paths(&initial_canonical);
+        assert_eq!(
+            ordered,
+            vec![
+                "schemas/components.json",
+                "prefabs/actor_base.prefab.json",
+                "prefabs/guard.prefab.json",
+                "ui/hud.ui.json",
+                "ui/pause.ui.json",
+                "scenes/level_01/layers/actors.layer.json",
+                "scenes/level_01/layers/terrain.layer.json",
+                "scenes/level_02/layers/main.layer.json",
+                "scenes/level_01/scene.json",
+                "scenes/level_02/scene.json",
+                "project.toml",
+            ]
+        );
+
+        let unique_id = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_root = std::env::temp_dir().join(format!(
+            "tethys_scene_prune_test_{}_{}",
+            std::process::id(),
+            unique_id
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+
+        ws.save_to_dir(&tmp_root).unwrap();
+
+        // Plant unrelated unmanaged files across unmanaged directories and inside managed folders.
+        let unmanaged_files = [
+            ("scripts/gameplay.luau", "return function() end\n"),
+            ("shaders/pbr.slang", "// shader\n"),
+            ("assets/hero.glb", "glb-placeholder"),
+            (".git/HEAD", "ref: refs/heads/main\n"),
+            ("prefabs/README.md", "prefab notes\n"),
+            ("scenes/level_01/notes.txt", "scene notes\n"),
+            ("ui/notes.txt", "ui notes\n"),
+        ];
+        for (rel, body) in unmanaged_files {
+            let full = tmp_root.join(rel);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, body).unwrap();
+        }
+
+        // Remove a layer (`actors`), a prefab (`prefabs/guard.prefab.json`), and a UI doc (`ui/pause.ui.json`).
+        {
+            let level1 = ws.scenes.get_mut("scenes/level_01").unwrap();
+            level1.scene.layers.retain(|l| l != "actors");
+            level1.layers.remove("actors");
+            level1.scene.ui.retain(|u| u != "ui/pause.ui.json");
+        }
+        ws.prefabs.remove("prefabs/guard.prefab.json");
+        ws.ui_docs.remove("ui/pause.ui.json");
+        ws.validate_and_canonicalize().unwrap();
+
+        let updated_rev = ws.revision_hash().unwrap();
+        ws.save_to_dir(&tmp_root).unwrap();
+
+        // Stale managed files must be removed from disk.
+        assert!(
+            !tmp_root
+                .join("scenes/level_01/layers/actors.layer.json")
+                .exists()
+        );
+        assert!(!tmp_root.join("prefabs/guard.prefab.json").exists());
+        assert!(!tmp_root.join("ui/pause.ui.json").exists());
+
+        // Reloading from disk must succeed with the exact same revision hash!
+        let reloaded = ProjectWorkspace::load_from_dir(&tmp_root).unwrap();
+        assert_eq!(reloaded.revision_hash().unwrap(), updated_rev);
+        assert!(!reloaded.prefabs.contains_key("prefabs/guard.prefab.json"));
+        assert!(!reloaded.ui_docs.contains_key("ui/pause.ui.json"));
+        assert!(
+            !reloaded.scenes["scenes/level_01"]
+                .layers
+                .contains_key("actors")
+        );
+
+        // Every unmanaged file must remain completely untouched.
+        for (rel, expected_body) in unmanaged_files {
+            let actual = std::fs::read_to_string(tmp_root.join(rel)).unwrap();
+            assert_eq!(actual, expected_body, "unmanaged file '{rel}' was altered");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_to_dir_refuses_to_follow_or_remove_stale_symlink() {
+        let files = build_rich_workspace_files();
+        let ws = ProjectWorkspace::load_from_files(&files).unwrap();
+
+        let unique_id = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_root = std::env::temp_dir().join(format!(
+            "tethys_scene_save_symlink_test_{}_{}",
+            std::process::id(),
+            unique_id
+        ));
+        let outside_file = std::env::temp_dir().join(format!(
+            "tethys_scene_save_outside_{}_{}.prefab.json",
+            std::process::id(),
+            unique_id
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let _ = std::fs::remove_file(&outside_file);
+
+        ws.save_to_dir(&tmp_root).unwrap();
+        std::fs::write(&outside_file, "do-not-delete").unwrap();
+        let stale_link = tmp_root.join("prefabs").join("stale_link.prefab.json");
+        std::os::unix::fs::symlink(&outside_file, &stale_link).unwrap();
+
+        let err = ws.save_to_dir(&tmp_root).unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidPath);
+        assert!(std::fs::symlink_metadata(&stale_link).is_ok());
+        assert_eq!(
+            std::fs::read_to_string(&outside_file).unwrap(),
+            "do-not-delete"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
         let _ = std::fs::remove_file(&outside_file);

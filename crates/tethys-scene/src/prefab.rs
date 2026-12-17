@@ -4,14 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use tethys_ecs::{ComponentId, EntityId, World};
+use tethys_ecs::{ComponentId, EntityId, SimComponent, World};
 use tethys_script::{
     ComponentCatalog, ComponentOverrideMap, PrefabSpawner, PreparedSpawn, ScriptError, ScriptResult,
 };
+use tethys_sim::Parent;
 
-use crate::error::{
-    SceneError, SceneErrorCode, SceneResult, join_json_pointer, join_json_pointer_index,
-};
+use crate::error::{SceneError, SceneErrorCode, SceneResult, join_json_pointer};
 use crate::model::{
     ComponentMap, EntitySpec, MAX_PREFAB_DEPTH, PREFAB_SCHEMA_VERSION, PrefabDocument,
     validate_prefab_ref, validate_semantic_id,
@@ -158,7 +157,7 @@ pub fn lookup_resolved_prefab<'a>(
 /// - [`MAX_PREFAB_DEPTH`] limit ([`SceneErrorCode::ErrPrefabDepthExceeded`] at `"/extends"`).
 /// - Parent prefab existence ([`SceneErrorCode::ErrPrefabNotFound`] at `"/extends"`).
 /// - Non-stale `removed_components` ([`SceneErrorCode::ErrUnknownComponent`] /
-///   [`SceneErrorCode::ErrComponentNotPresent`] at `"/removed_components/<i>"`).
+///   [`SceneErrorCode::ErrComponentNotPresent`] at `"/removed_components"`).
 /// - Full POD field validation and numeric canonicalization via [`ComponentTypeRegistry`].
 pub fn resolve_prefab(
     prefab_path: &str,
@@ -310,6 +309,9 @@ fn resolve_prefab_with_index(
             .map_err(|e| e.with_file(step_path))?;
         }
 
+        reject_derived_parent_in_map(&doc.components, "/components")
+            .map_err(|e| e.with_file(step_path))?;
+
         let canonical_overrides = registry
             .validate_and_canonicalize_component_map(&doc.components, "/components")
             .map_err(|e| e.with_file(step_path))?;
@@ -342,18 +344,54 @@ fn validate_prefab_header(doc: &PrefabDocument, file_path: &str) -> SceneResult<
     Ok(())
 }
 
+fn reject_derived_parent_component_err(json_path: String) -> SceneError {
+    SceneError::new(
+        SceneErrorCode::ErrInvalidFieldValue,
+        json_path,
+        "component 'Parent' is derived from the semantic 'parent' field and cannot be authored directly",
+    )
+    .with_hint(
+        "set the entity-level 'parent' semantic ID instead of authoring a raw ECS 'Parent' component",
+    )
+}
+
+fn reject_derived_parent_in_map(
+    components: &ComponentMap,
+    base_json_path: &str,
+) -> SceneResult<()> {
+    if components.contains_key(Parent::NAME) {
+        return Err(reject_derived_parent_component_err(join_json_pointer(
+            base_json_path,
+            Parent::NAME,
+        )));
+    }
+    Ok(())
+}
+
+fn reject_derived_parent_in_removed(
+    removed_components: &BTreeSet<String>,
+    removed_base_path: &str,
+) -> SceneResult<()> {
+    if removed_components.contains(Parent::NAME) {
+        return Err(reject_derived_parent_component_err(
+            removed_base_path.to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn apply_removed_components(
     materialized: &mut ComponentMap,
     removed_components: &BTreeSet<String>,
     removed_base_path: &str,
     registry: &ComponentTypeRegistry,
 ) -> SceneResult<()> {
-    for (idx, comp_name) in removed_components.iter().enumerate() {
-        let item_path = join_json_pointer_index(removed_base_path, idx);
+    reject_derived_parent_in_removed(removed_components, removed_base_path)?;
+    for comp_name in removed_components {
         if registry.get(comp_name).is_none() {
             return Err(SceneError::new(
                 SceneErrorCode::ErrUnknownComponent,
-                item_path,
+                removed_base_path,
                 format!("unknown component '{comp_name}' in removed_components"),
             )
             .with_hint(registry.known_components_hint()));
@@ -361,7 +399,7 @@ fn apply_removed_components(
         if !materialized.contains_key(comp_name) {
             return Err(SceneError::new(
                 SceneErrorCode::ErrComponentNotPresent,
-                item_path,
+                removed_base_path,
                 format!(
                     "cannot remove component '{comp_name}': component is not present on parent prefab"
                 ),
@@ -451,6 +489,8 @@ pub fn resolve_entity_at_path(
         .map_err(|e| attach_entity_if_absent(e, &entity.id))?;
 
         let overrides_path = join_json_pointer(base_json_path, "overrides");
+        reject_derived_parent_in_map(&entity.overrides, &overrides_path)
+            .map_err(|e| attach_entity_if_absent(e, &entity.id))?;
         let canonical_overrides = registry
             .validate_and_canonicalize_component_map(&entity.overrides, &overrides_path)
             .map_err(|e| attach_entity_if_absent(e, &entity.id))?;
@@ -458,9 +498,18 @@ pub fn resolve_entity_at_path(
         layer_components_onto_materialized(&mut materialized, canonical_overrides, registry)
             .map_err(|e| attach_entity_if_absent(e, &entity.id))?;
 
+        if materialized.contains_key(Parent::NAME) {
+            return Err(attach_entity_if_absent(
+                reject_derived_parent_component_err(join_json_pointer(base_json_path, "prefab")),
+                &entity.id,
+            ));
+        }
+
         Some(parent_prefab.path.clone())
     } else {
         let comps_path = join_json_pointer(base_json_path, "components");
+        reject_derived_parent_in_map(&entity.components, &comps_path)
+            .map_err(|e| attach_entity_if_absent(e, &entity.id))?;
         let canonical_comps = registry
             .validate_and_canonicalize_component_map(&entity.components, &comps_path)
             .map_err(|e| attach_entity_if_absent(e, &entity.id))?;
@@ -601,6 +650,7 @@ pub fn minimize_prefab(
             "/removed_components",
             registry,
         )?;
+        reject_derived_parent_in_map(&prefab.components, "/components")?;
         let canonical_comps =
             registry.validate_and_canonicalize_component_map(&prefab.components, "/components")?;
         layer_components_onto_materialized(&mut materialized, canonical_comps, registry)?;
@@ -617,6 +667,7 @@ pub fn minimize_prefab(
         })
     } else {
         let mut materialized = ComponentMap::new();
+        reject_derived_parent_in_map(&prefab.components, "/components")?;
         let canonical_comps =
             registry.validate_and_canonicalize_component_map(&prefab.components, "/components")?;
         layer_components_onto_materialized(&mut materialized, canonical_comps, registry)?;
@@ -778,6 +829,12 @@ impl PrefabSpawner for ScenePrefabSpawner {
         let mut prepared_rows: Vec<(ComponentId, Vec<u8>)> =
             Vec::with_capacity(all_component_names.len());
         for comp_name in all_component_names {
+            if comp_name == Parent::NAME {
+                return Err(ScriptError::InvalidFieldLayout(
+                    "component 'Parent' is derived from the semantic 'parent' field and cannot be authored directly"
+                        .to_owned(),
+                ));
+            }
             let layout = catalog
                 .by_name(comp_name)
                 .ok_or_else(|| ScriptError::UnknownComponent(comp_name.to_owned()))?;
@@ -811,9 +868,22 @@ impl PrefabSpawner for ScenePrefabSpawner {
             unreachable!("ScenePrefabSpawner::prepare_spawn always returns EncodedRows");
         };
 
+        world.seal()?;
+        for (comp_id, row_bytes) in &prepared_rows {
+            let layout = catalog.by_id(*comp_id).ok_or_else(|| {
+                ScriptError::UnknownComponent(format!("ComponentId({})", comp_id.0))
+            })?;
+            world
+                .component_registry()
+                .verify_layout(*comp_id, row_bytes.len(), layout.align)?;
+        }
+
         let entity = world.spawn();
         for (comp_id, row_bytes) in &prepared_rows {
-            world.insert_raw(entity, *comp_id, row_bytes)?;
+            if let Err(err) = world.insert_raw(entity, *comp_id, row_bytes) {
+                let _ = world.despawn(entity);
+                return Err(err.into());
+            }
         }
         Ok(entity)
     }
@@ -930,7 +1000,8 @@ mod tests {
         bad_prefabs.insert("prefabs/ghost_boss.prefab.json".to_owned(), stale_child);
         let err = resolve_prefab("prefabs/ghost_boss.prefab.json", &bad_prefabs, &reg).unwrap_err();
         assert_eq!(err.code, SceneErrorCode::ErrComponentNotPresent);
-        assert_eq!(err.json_path, "/removed_components/0");
+        assert_eq!(err.json_path, "/removed_components");
+        assert!(err.message.contains("Collider"));
         assert_eq!(err.file.as_deref(), Some("prefabs/ghost_boss.prefab.json"));
     }
 
@@ -1317,5 +1388,293 @@ mod tests {
         let level = i32::from_le_bytes(stats_bytes[lvl_off..lvl_off + 4].try_into().unwrap());
         assert_eq!(hp, 120.0);
         assert_eq!(level, 4);
+    }
+
+    #[test]
+    fn rejects_authored_raw_parent_component_in_prefabs_entities_and_spawner() {
+        let (reg, custom_schema) = test_registry_and_schema();
+
+        let valid_base = PrefabDocument {
+            schema_version: 1,
+            id: "base".to_owned(),
+            extends: None,
+            components: BTreeMap::from([("Transform3D".to_owned(), BTreeMap::new())]),
+            removed_components: BTreeSet::new(),
+        };
+        let valid_prefabs = BTreeMap::from([("prefabs/base.prefab.json".to_owned(), valid_base)]);
+        let resolved_valid = resolve_all_prefabs(&valid_prefabs, &reg).unwrap();
+
+        let expected_msg = "component 'Parent' is derived from the semantic 'parent' field and cannot be authored directly";
+        let expected_hint = "set the entity-level 'parent' semantic ID instead of authoring a raw ECS 'Parent' component";
+
+        // 1. Root prefab authoring `"Parent": {"entity": [0, 0]}` in `components`
+        let bad_root_prefab = PrefabDocument {
+            schema_version: 1,
+            id: "bad_root".to_owned(),
+            extends: None,
+            components: BTreeMap::from([(
+                "Parent".to_owned(),
+                BTreeMap::from([("entity".to_owned(), json!([0, 0]))]),
+            )]),
+            removed_components: BTreeSet::new(),
+        };
+        let bad_root_map = BTreeMap::from([(
+            "prefabs/bad_root.prefab.json".to_owned(),
+            bad_root_prefab.clone(),
+        )]);
+        let err = resolve_prefab("prefabs/bad_root.prefab.json", &bad_root_map, &reg).unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+        assert_eq!(err.json_path, "/components/Parent");
+        assert_eq!(err.file.as_deref(), Some("prefabs/bad_root.prefab.json"));
+        assert_eq!(err.message, expected_msg);
+        assert_eq!(err.hint.as_deref(), Some(expected_hint));
+
+        let err = minimize_prefab(&bad_root_prefab, &resolved_valid, &reg).unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+        assert_eq!(err.json_path, "/components/Parent");
+        assert_eq!(err.message, expected_msg);
+        assert_eq!(err.hint.as_deref(), Some(expected_hint));
+
+        // 2. Derived prefab authoring `"Parent"` in `removed_components`
+        let bad_derived_removed = PrefabDocument {
+            schema_version: 1,
+            id: "bad_derived".to_owned(),
+            extends: Some("base".to_owned()),
+            components: ComponentMap::new(),
+            removed_components: BTreeSet::from(["Parent".to_owned()]),
+        };
+        let mut derived_map = valid_prefabs.clone();
+        derived_map.insert(
+            "prefabs/bad_derived.prefab.json".to_owned(),
+            bad_derived_removed.clone(),
+        );
+        let err =
+            resolve_prefab("prefabs/bad_derived.prefab.json", &derived_map, &reg).unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+        assert_eq!(err.json_path, "/removed_components");
+        assert_eq!(err.file.as_deref(), Some("prefabs/bad_derived.prefab.json"));
+        assert_eq!(err.message, expected_msg);
+        assert_eq!(err.hint.as_deref(), Some(expected_hint));
+
+        let err = minimize_prefab(&bad_derived_removed, &resolved_valid, &reg).unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+        assert_eq!(err.json_path, "/removed_components");
+
+        // 3. Standalone entity authoring `"Parent": {"entity": [0, 0]}` in `components`
+        let bad_entity_comps = EntitySpec {
+            id: "rogue_entity".to_owned(),
+            parent: None,
+            prefab: None,
+            components: BTreeMap::from([(
+                "Parent".to_owned(),
+                BTreeMap::from([("entity".to_owned(), json!([0, 0]))]),
+            )]),
+            overrides: ComponentMap::new(),
+            removed_components: BTreeSet::new(),
+        };
+        let err = resolve_entity_at_path(
+            &bad_entity_comps,
+            "gameplay",
+            "/entities/0",
+            &resolved_valid,
+            &reg,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+        assert_eq!(err.json_path, "/entities/0/components/Parent");
+        assert_eq!(err.entity.as_deref(), Some("rogue_entity"));
+        assert_eq!(err.message, expected_msg);
+        assert_eq!(err.hint.as_deref(), Some(expected_hint));
+
+        let err = minimize_entity_at_path(&bad_entity_comps, "/entities/0", &resolved_valid, &reg)
+            .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+        assert_eq!(err.json_path, "/entities/0/components/Parent");
+
+        // 4. Prefab-instance entity authoring `"Parent"` in `overrides`
+        let bad_entity_overrides = EntitySpec {
+            id: "rogue_override".to_owned(),
+            parent: None,
+            prefab: Some("base".to_owned()),
+            components: ComponentMap::new(),
+            overrides: BTreeMap::from([(
+                "Parent".to_owned(),
+                BTreeMap::from([("entity".to_owned(), json!([0, 0]))]),
+            )]),
+            removed_components: BTreeSet::new(),
+        };
+        let err = resolve_entity_at_path(
+            &bad_entity_overrides,
+            "gameplay",
+            "/entities/1",
+            &resolved_valid,
+            &reg,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+        assert_eq!(err.json_path, "/entities/1/overrides/Parent");
+        assert_eq!(err.entity.as_deref(), Some("rogue_override"));
+
+        let err =
+            minimize_entity_at_path(&bad_entity_overrides, "/entities/1", &resolved_valid, &reg)
+                .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+        assert_eq!(err.json_path, "/entities/1/overrides/Parent");
+
+        // 5. Prefab-instance entity authoring `"Parent"` in `removed_components`
+        let bad_entity_removed = EntitySpec {
+            id: "rogue_removed".to_owned(),
+            parent: None,
+            prefab: Some("base".to_owned()),
+            components: ComponentMap::new(),
+            overrides: ComponentMap::new(),
+            removed_components: BTreeSet::from(["Parent".to_owned()]),
+        };
+        let err = resolve_entity_at_path(
+            &bad_entity_removed,
+            "gameplay",
+            "/entities/2",
+            &resolved_valid,
+            &reg,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+        assert_eq!(err.json_path, "/entities/2/removed_components");
+        assert_eq!(err.entity.as_deref(), Some("rogue_removed"));
+
+        // 6. ScenePrefabSpawner defensively rejects `"Parent"` in call-site overrides & templates
+        let mut world = World::new();
+        register_sim_defaults(&mut world, SimClock::HZ_60, WorldProfileConfig::full_3d()).unwrap();
+        custom_schema.stage_into_world(&mut world).unwrap();
+        world.seal().unwrap();
+        let catalog = ComponentCatalog::from_sealed_world(&world, Some(&custom_schema)).unwrap();
+
+        let spawner = ScenePrefabSpawner::new(resolved_valid);
+        let parent_override: ComponentOverrideMap = BTreeMap::from([(
+            "Parent".to_owned(),
+            BTreeMap::from([("entity".to_owned(), json!([0, 0]))]),
+        )]);
+        let err = spawner
+            .prepare_spawn(&catalog, "base", &parent_override)
+            .unwrap_err();
+        assert!(matches!(err, ScriptError::InvalidFieldLayout(_)));
+
+        let handcrafted_parent_spawner = ScenePrefabSpawner::new(BTreeMap::from([(
+            "prefabs/tampered.prefab.json".to_owned(),
+            ResolvedPrefab {
+                path: "prefabs/tampered.prefab.json".to_owned(),
+                id: "tampered".to_owned(),
+                inheritance_chain: vec!["prefabs/tampered.prefab.json".to_owned()],
+                components: BTreeMap::from([(
+                    "Parent".to_owned(),
+                    BTreeMap::from([("entity".to_owned(), json!([0, 0]))]),
+                )]),
+            },
+        )]));
+        let err = handcrafted_parent_spawner
+            .prepare_spawn(&catalog, "tampered", &BTreeMap::new())
+            .unwrap_err();
+        assert!(matches!(err, ScriptError::InvalidFieldLayout(_)));
+    }
+
+    #[test]
+    fn failed_spawn_prefab_leaves_world_entity_count_unchanged() {
+        let (reg, custom_schema) = test_registry_and_schema();
+        let prefabs = BTreeMap::from([(
+            "prefabs/unit.prefab.json".to_owned(),
+            PrefabDocument {
+                schema_version: 1,
+                id: "unit".to_owned(),
+                extends: None,
+                components: BTreeMap::from([
+                    ("Transform3D".to_owned(), BTreeMap::new()),
+                    (
+                        "Stats".to_owned(),
+                        BTreeMap::from([("hp".to_owned(), json!(42.0))]),
+                    ),
+                ]),
+                removed_components: BTreeSet::new(),
+            },
+        )]);
+        let resolved = resolve_all_prefabs(&prefabs, &reg).unwrap();
+        let spawner = ScenePrefabSpawner::new(resolved);
+
+        // Build catalog from a world that DOES register `Stats`.
+        let mut catalog_world = World::new();
+        register_sim_defaults(
+            &mut catalog_world,
+            SimClock::HZ_60,
+            WorldProfileConfig::full_3d(),
+        )
+        .unwrap();
+        custom_schema.stage_into_world(&mut catalog_world).unwrap();
+        catalog_world.seal().unwrap();
+        let catalog =
+            ComponentCatalog::from_sealed_world(&catalog_world, Some(&custom_schema)).unwrap();
+
+        // Target world lacks `Stats` registration: `Transform3D` would succeed, `Stats` fails.
+        let mut missing_comp_world = World::new();
+        register_sim_defaults(
+            &mut missing_comp_world,
+            SimClock::HZ_60,
+            WorldProfileConfig::full_3d(),
+        )
+        .unwrap();
+        missing_comp_world.seal().unwrap();
+        let existing = missing_comp_world.spawn();
+        assert_eq!(missing_comp_world.entity_count(), 1);
+
+        let err = spawner
+            .spawn_prefab(&mut missing_comp_world, &catalog, "unit", &BTreeMap::new())
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ScriptError::Ecs(tethys_ecs::EcsError::UnregisteredComponent { .. })
+        ));
+        assert_eq!(missing_comp_world.entity_count(), 1);
+        assert!(missing_comp_world.is_alive(existing));
+
+        // Target world has a DIFFERENT layout size for `Stats` at the same ComponentId.
+        let mismatched_schema = ComponentSchemaFile::from_json_str(
+            r#"{
+                "schema_version": 1,
+                "components": {
+                    "Marker": {
+                        "fields": [
+                            { "name": "active", "type": "bool", "default": true }
+                        ]
+                    },
+                    "Stats": {
+                        "fields": [
+                            { "name": "hp", "type": "f32", "default": 1.0 },
+                            { "name": "level", "type": "i32", "default": 1 },
+                            { "name": "extra", "type": "u64", "default": 0 }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let mut mismatched_world = World::new();
+        register_sim_defaults(
+            &mut mismatched_world,
+            SimClock::HZ_60,
+            WorldProfileConfig::full_3d(),
+        )
+        .unwrap();
+        mismatched_schema
+            .stage_into_world(&mut mismatched_world)
+            .unwrap();
+        mismatched_world.seal().unwrap();
+        assert_eq!(mismatched_world.entity_count(), 0);
+
+        let err = spawner
+            .spawn_prefab(&mut mismatched_world, &catalog, "unit", &BTreeMap::new())
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ScriptError::Ecs(tethys_ecs::EcsError::ComponentLayoutMismatch { .. })
+        ));
+        assert_eq!(mismatched_world.entity_count(), 0);
     }
 }
