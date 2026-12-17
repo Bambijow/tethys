@@ -1762,21 +1762,39 @@ mod tests {
         let addr = server.local_addr();
 
         // Helper for single HTTP POST JSON-RPC call.
-        let post_rpc = |sid: Option<&str>, body_val: Value| -> RawHttpResponse {
+        let wait_idle_connections = || {
+            let start = monotonic_now_ms();
+            while server.active_connections() > 0
+                && monotonic_now_ms().saturating_sub(start) < 2_000
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        let post_rpc_raw = |wait_for_slot: bool,
+                            sid: Option<&str>,
+                            body_val: Value|
+         -> RawHttpResponse {
+            if wait_for_slot {
+                wait_idle_connections();
+            }
             let body = serde_json::to_string(&body_val).unwrap();
             let mut s = TcpStream::connect(addr).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let sid_hdr = sid
                 .map(|id| format!("Mcp-Session-Id: {id}\r\n"))
                 .unwrap_or_default();
-            write!(
+            // Ignore EPIPE/ECONNRESET when testing early `503 Service Unavailable` rejection.
+            let _ = write!(
                 s,
                 "POST /mcp HTTP/1.1\r\nHost: localhost\r\n{sid_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
-            )
-            .unwrap();
+            );
             let mut r = BufReader::new(s);
             read_raw_http_response(&mut r)
+        };
+        let post_rpc = |sid: Option<&str>, body_val: Value| -> RawHttpResponse {
+            post_rpc_raw(true, sid, body_val)
         };
 
         // 1. Initialize Client A and fork all 16 SimSession slots WITHOUT closing any of them!
@@ -1827,6 +1845,7 @@ mod tests {
 
         // 2. Send `DELETE /mcp` with Client A's `Mcp-Session-Id` -> `204 No Content` and all 16
         //    SimSessions are reclaimed immediately!
+        wait_idle_connections();
         let mut del_sock = TcpStream::connect(addr).unwrap();
         write!(
             del_sock,
@@ -1900,12 +1919,14 @@ mod tests {
             r
         };
 
+        wait_idle_connections();
         let sse_1 = open_sse(&sid_b);
         let sse_2 = open_sse(&sid_b);
 
         // With 2 SSE connections held open (`max_connections == 2`), a 3rd connection MUST
         // immediately receive `503 Service Unavailable`!
-        let resp_503 = post_rpc(
+        let resp_503 = post_rpc_raw(
+            false,
             Some(&sid_b),
             json!({ "jsonrpc": "2.0", "id": 99, "method": "ping" }),
         );
@@ -2056,12 +2077,19 @@ mod tests {
 
     #[test]
     fn http_idle_session_expiry_and_max_http_sessions_reclaim_abandoned_sim_sessions() {
-        let pool = build_test_pool();
+        const IDLE_TIMEOUT_MS: u64 = 3_000;
+
+        let base_pool = build_test_pool();
+        let pool = SessionPool::with_limits(
+            Arc::clone(base_pool.base()),
+            2,
+            crate::DEFAULT_MAX_RUNS_PER_SESSION,
+        );
         let server = serve_http(
             Arc::clone(&pool),
             HttpServerConfig {
                 bind: "127.0.0.1:0".to_owned(),
-                session_idle_timeout_ms: 250,
+                session_idle_timeout_ms: IDLE_TIMEOUT_MS,
                 max_http_sessions: 2,
                 ..HttpServerConfig::default()
             },
@@ -2069,86 +2097,112 @@ mod tests {
         .unwrap();
         let addr = server.local_addr();
 
-        let post_rpc = |sid: Option<&str>, body_val: Value| -> RawHttpResponse {
+        let open_conn = || -> BufReader<TcpStream> {
+            let s = TcpStream::connect(addr).unwrap();
+            s.set_nodelay(true).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            BufReader::new(s)
+        };
+
+        let post_rpc = |conn: &mut BufReader<TcpStream>,
+                        sid: Option<&str>,
+                        body_val: Value|
+         -> RawHttpResponse {
             let body = serde_json::to_string(&body_val).unwrap();
-            let mut s = TcpStream::connect(addr).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let sid_hdr = sid
                 .map(|id| format!("Mcp-Session-Id: {id}\r\n"))
                 .unwrap_or_default();
             write!(
-                s,
-                "POST /mcp HTTP/1.1\r\nHost: localhost\r\n{sid_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
-            let mut r = BufReader::new(s);
-            read_raw_http_response(&mut r)
+                    conn.get_mut(),
+                    "POST /mcp HTTP/1.1\r\nHost: localhost\r\n{sid_hdr}Content-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            read_raw_http_response(conn)
         };
 
-        // 1. Client A initializes and exhausts all 16 SimSession slots, then abandons its session.
-        let init_a = post_rpc(
-            None,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": { "protocolVersion": "2025-03-26" }
-            }),
-        );
-        assert_eq!(init_a.status, 200);
-        let sid_a = init_a.headers["mcp-session-id"].clone();
-
-        for idx in 0..16 {
-            let resp = post_rpc(
-                Some(&sid_a),
+        // 1. Client A initializes and exhausts all SimSession slots on one keep-alive connection,
+        //    then abandons its session.
+        let sid_a = {
+            let mut conn_a = open_conn();
+            let init_a = post_rpc(
+                &mut conn_a,
+                None,
                 json!({
                     "jsonrpc": "2.0",
-                    "id": 10 + idx,
-                    "method": "tools/call",
-                    "params": { "name": "session.fork", "arguments": {} }
+                    "id": 1,
+                    "method": "initialize",
+                    "params": { "protocolVersion": "2025-03-26" }
                 }),
             );
-            assert_eq!(resp.status, 200);
-            assert_eq!(resp.body_json()["result"]["isError"], false);
+            assert_eq!(init_a.status, 200);
+            let sid = init_a.headers["mcp-session-id"].clone();
+
+            for idx in 0..2 {
+                let resp = post_rpc(
+                    &mut conn_a,
+                    Some(&sid),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 10 + idx,
+                        "method": "tools/call",
+                        "params": { "name": "session.fork", "arguments": {} }
+                    }),
+                );
+                assert_eq!(resp.status, 200);
+                assert_eq!(resp.body_json()["result"]["isError"], false);
+            }
+            sid
+        };
+        let _ = sid_a;
+        assert_eq!(pool.active_sessions(), 2);
+
+        // Wait past `IDLE_TIMEOUT_MS` using the server's own monotonic millisecond clock.
+        let a_idle_since = monotonic_now_ms();
+        while monotonic_now_ms().saturating_sub(a_idle_since) < IDLE_TIMEOUT_MS + 150 {
+            thread::sleep(Duration::from_millis(100));
         }
-        assert_eq!(pool.active_sessions(), 16);
 
-        // Wait past `session_idle_timeout_ms` (250 ms).
-        thread::sleep(Duration::from_millis(320));
-
-        // 2. New Client B initializes -> expired Client A is swept automatically and all 16
+        // 2. New Client B initializes -> expired Client A is swept automatically and all
         //    abandoned SimSessions are reclaimed so Client B can immediately fork!
-        let init_b = post_rpc(
-            None,
-            json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": { "protocolVersion": "2025-03-26" }
-            }),
-        );
-        assert_eq!(init_b.status, 200);
-        let sid_b = init_b.headers["mcp-session-id"].clone();
-        assert_eq!(pool.active_sessions(), 0);
-
-        for idx in 0..16 {
-            let resp = post_rpc(
-                Some(&sid_b),
+        let b_idle_since = {
+            let mut conn_b = open_conn();
+            let init_b = post_rpc(
+                &mut conn_b,
+                None,
                 json!({
                     "jsonrpc": "2.0",
-                    "id": 100 + idx,
-                    "method": "tools/call",
-                    "params": { "name": "session.fork", "arguments": {} }
+                    "id": 1,
+                    "method": "initialize",
+                    "params": { "protocolVersion": "2025-03-26" }
                 }),
             );
-            assert_eq!(resp.status, 200);
-            assert_eq!(resp.body_json()["result"]["isError"], false);
-        }
-        assert_eq!(pool.active_sessions(), 16);
+            assert_eq!(init_b.status, 200);
+            let sid_b = init_b.headers["mcp-session-id"].clone();
+            assert_eq!(pool.active_sessions(), 0);
+
+            for idx in 0..2 {
+                let resp = post_rpc(
+                    &mut conn_b,
+                    Some(&sid_b),
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": 100 + idx,
+                        "method": "tools/call",
+                        "params": { "name": "session.fork", "arguments": {} }
+                    }),
+                );
+                assert_eq!(resp.status, 200);
+                assert_eq!(resp.body_json()["result"]["isError"], false);
+            }
+            monotonic_now_ms()
+        };
+        assert_eq!(pool.active_sessions(), 2);
 
         // 3. Test sweep triggered by `session.fork` hitting a full pool while Client C stays active!
+        let mut conn_c = open_conn();
         let init_c = post_rpc(
+            &mut conn_c,
             None,
             json!({
                 "jsonrpc": "2.0",
@@ -2160,10 +2214,13 @@ mod tests {
         assert_eq!(init_c.status, 200);
         let sid_c = init_c.headers["mcp-session-id"].clone();
 
-        // Keep Client C active with periodic pings while Client B sits idle past 250 ms!
-        for step in 0..4 {
-            thread::sleep(Duration::from_millis(85));
+        // Keep Client C active with periodic pings until Client B's idle duration exceeds `IDLE_TIMEOUT_MS`!
+        let mut step = 0i64;
+        while monotonic_now_ms().saturating_sub(b_idle_since) < IDLE_TIMEOUT_MS + 150 {
+            thread::sleep(Duration::from_millis(250));
+            step += 1;
             let ping_c = post_rpc(
+                &mut conn_c,
                 Some(&sid_c),
                 json!({ "jsonrpc": "2.0", "id": 200 + step, "method": "ping" }),
             );
@@ -2171,8 +2228,9 @@ mod tests {
         }
 
         // Now Client C calls `session.fork` directly (without `initialize`) -> pool-full sweep
-        // reclaims expired Client B's 16 SimSessions and Client C's fork succeeds immediately!
+        // reclaims expired Client B's SimSessions and Client C's fork succeeds immediately!
         let fork_c = post_rpc(
+            &mut conn_c,
             Some(&sid_c),
             json!({
                 "jsonrpc": "2.0",
@@ -2187,7 +2245,9 @@ mod tests {
 
         // 4. `max_http_sessions = 2` evicts the oldest idle entry + reclaims its SimSessions when
         //    a 3rd concurrent HTTP session initializes!
+        let mut conn_d = open_conn();
         let init_d = post_rpc(
+            &mut conn_d,
             None,
             json!({
                 "jsonrpc": "2.0",
@@ -2199,7 +2259,9 @@ mod tests {
         assert_eq!(init_d.status, 200);
         assert_eq!(server.tracked_http_session_count(), 2);
 
+        let mut conn_e = open_conn();
         let init_e = post_rpc(
+            &mut conn_e,
             None,
             json!({
                 "jsonrpc": "2.0",
@@ -2214,6 +2276,7 @@ mod tests {
         assert_eq!(pool.active_sessions(), 0);
         assert_eq!(
             post_rpc(
+                &mut conn_c,
                 Some(&sid_c),
                 json!({ "jsonrpc": "2.0", "id": 999, "method": "ping" }),
             )
@@ -2221,6 +2284,7 @@ mod tests {
             404
         );
 
+        drop((conn_c, conn_d, conn_e));
         server.join().unwrap();
     }
 

@@ -9,7 +9,8 @@ use serde_json::{Map, Value, json};
 use tethys_argus::{
     Aabb3, CheckOptions, DEFAULT_RESTING_CONTACT_SLOP_M, DEFAULT_THIN_WALL_THRESHOLD_M,
     FlightRecorderConfig, PlayBudgets, PlayInvariant, PlayLimits, PlayRequest, PlayScenario,
-    ReplayFile, critic_check, critic_play, diagnose_failure, diff_entity, trace_input,
+    ReplayFile, critic_check, critic_play, diagnose_failure, diff_entity, quantize_1e3,
+    trace_input,
 };
 use tethys_core::math::{Mat4, Quat, Vec3, canonicalize_zero_f32};
 use tethys_scene::{
@@ -977,7 +978,7 @@ fn handle_script_put(
             "path": outcome.path,
             "phase": script_phase_str(outcome.phase),
             "validated": true,
-            "hot_reload_ms": outcome.hot_reload_ms,
+            "hot_reload_ms": quantize_1e3(outcome.hot_reload_ms),
             "queried_components": outcome.queried_components,
             "exported_functions": outcome.exported_functions,
         }))
@@ -1024,7 +1025,7 @@ fn handle_critic_check(
 
         Ok(json!({
             "ok": report.ok,
-            "elapsed_ms": elapsed_ms,
+            "elapsed_ms": quantize_1e3(elapsed_ms),
             "checked_scenes": report.checked_scenes,
             "checked_scripts": report.checked_scripts,
             "checked_entities": report.checked_entities,
@@ -1136,8 +1137,8 @@ fn handle_critic_play(
         Ok(json!({
             "run_id": run_id,
             "passed": report.passed,
-            "elapsed_ms": elapsed_ms,
-            "ticks_per_sec": ticks_per_sec,
+            "elapsed_ms": quantize_1e3(elapsed_ms),
+            "ticks_per_sec": quantize_1e3(ticks_per_sec),
             "retained_seed": report.retained_seed,
             "seeds_run": report.seeds_run,
             "total_ticks": report.total_ticks,

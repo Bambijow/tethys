@@ -6,6 +6,7 @@
 //! Rapier narrowphase non-penetration with a `1e-4 m` resting-contact slop, and non-blocking 3D
 //! thin static wall warnings (`< 0.08 m`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -13,12 +14,12 @@ use rapier2d::geometry::SharedShape as SharedShape2D;
 use rapier3d::geometry::SharedShape as SharedShape3D;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use tethys_core::math::{Quat, Vec3, canonicalize_zero_f32};
-use tethys_ecs::World;
+use tethys_core::math::{Mat3, Quat, Vec3, canonicalize_zero_f32};
+use tethys_ecs::{SimComponent, World};
 use tethys_scene::{
-    ComponentTypeRegistry, LoadedScene, MAX_HIERARCHY_DEPTH, ProjectWorkspace, SceneError,
-    join_json_pointer, join_json_pointer_index, resolve_all_prefabs, resolve_entity_at_path,
-    validate_relative_path,
+    ComponentTypeRegistry, LAYER_SCHEMA_VERSION, LayerDocument, LoadedScene, MAX_HIERARCHY_DEPTH,
+    PREFAB_SCHEMA_VERSION, ProjectWorkspace, ResolvedPrefab, SceneError, is_valid_semantic_id,
+    join_json_pointer_index, resolve_all_prefabs, resolve_entity_at_path, validate_relative_path,
 };
 use tethys_script::{
     ComponentCatalog, DiagnosticSeverity, ScriptDiagnostic, ScriptError, ValidatorConfig,
@@ -26,13 +27,17 @@ use tethys_script::{
 };
 use tethys_sim::{
     DEFAULT_UI_VIEWPORT_HEIGHT, DEFAULT_UI_VIEWPORT_WIDTH, DeterministicMonospaceMetrics,
-    PhysicsPlane, Rotation2D, SimClock, TextMetricsProvider, UiTree, WorldProfile,
-    WorldProfileConfig, decompose_quat_2d, register_sim_defaults,
+    GlobalTransform3D, Parent, PhysicsPlane, Rotation2D, SimClock, TextMetricsProvider, UiTree,
+    WorldProfile, WorldProfileConfig, decompose_quat_2d, register_sim_defaults,
 };
 
 use crate::bootstrap::{
-    ColliderShapeSummary, SceneColliderSummary, SceneGeometrySummary, extract_scene_geometry,
+    ColliderShapeSummary, ExtractedEntityGeometry, FastPrefabIndex, SceneColliderSummary,
+    ValidatedEntitySlot, is_entity_invariants_fast_valid, is_valid_pod_value,
+    is_valid_relative_path_str, resolve_slot_world_pose_3d, validate_and_extract_entity_fast,
+    validate_static_collider_2d, validate_static_collider_3d,
 };
+use crate::error::ArgusError;
 
 /// Default Frame-0 resting-contact tolerance (`1e-4 m` = `0.1 mm`) below which touching or
 /// micro-settling dynamic/kinematic colliders pass `T = 0` non-penetration without false positives.
@@ -42,9 +47,14 @@ pub const DEFAULT_RESTING_CONTACT_SLOP_M: f32 = 1.0e-4;
 /// occluders emit an advisory `WARN_THIN_STATIC_WALL` warning.
 pub const DEFAULT_THIN_WALL_THRESHOLD_M: f32 = 0.08;
 
-/// Minimum script count at or above which `critic_check` parallelizes Luau static validation on
-/// `rayon`.
-const PARALLEL_SCRIPT_VALIDATION_THRESHOLD: usize = 4;
+/// Minimum script count (or cumulative source byte volume) at or above which `critic_check`
+/// parallelizes Luau static validation on `rayon`. Smaller batches (e.g. 10 scripts in `< 1 ms`)
+/// execute faster sequentially without thread-pool wakeup or CFS spin contention.
+const PARALLEL_SCRIPT_VALIDATION_THRESHOLD: usize = 32;
+const PARALLEL_SCRIPT_BYTES_THRESHOLD: usize = 64 * 1024;
+
+/// Conservative stack-AABB broadphase padding (`1e-4 m`) guarding against FP boundary culling.
+const BROADPHASE_AABB_PAD_M: f32 = 1.0e-4;
 
 const fn default_resting_contact_slop_m() -> f32 {
     DEFAULT_RESTING_CONTACT_SLOP_M
@@ -138,8 +148,6 @@ pub fn critic_check(
     options: &CheckOptions,
 ) -> CheckReport {
     let mut diagnostics = Vec::new();
-    let mut checked_scenes = Vec::new();
-    let mut checked_entities = 0usize;
 
     let slop_valid =
         options.resting_contact_slop_m.is_finite() && options.resting_contact_slop_m >= 0.0;
@@ -217,12 +225,16 @@ pub fn critic_check(
         });
     }
 
-    let active_registry = if schema_ok {
-        match ComponentTypeRegistry::new(workspace.component_schema.as_ref()) {
-            Ok(reg) => Some(reg),
-            Err(err) => {
-                diagnostics.push(scene_error_to_diagnostic(err, "schemas/components.json"));
-                None
+    let active_registry: Option<Cow<'_, ComponentTypeRegistry>> = if schema_ok {
+        if can_borrow_workspace_registry(workspace) {
+            Some(Cow::Borrowed(&workspace.registry))
+        } else {
+            match ComponentTypeRegistry::new(workspace.component_schema.as_ref()) {
+                Ok(reg) => Some(Cow::Owned(reg)),
+                Err(err) => {
+                    diagnostics.push(scene_error_to_diagnostic(err, "schemas/components.json"));
+                    None
+                }
             }
         }
     } else {
@@ -230,25 +242,37 @@ pub fn critic_check(
     };
 
     for (prefab_path, prefab_doc) in &workspace.prefabs {
-        if let Err(err) = validate_relative_path(prefab_path, "") {
+        if !is_valid_relative_path_str(prefab_path)
+            && let Err(err) = validate_relative_path(prefab_path, "")
+        {
             diagnostics.push(scene_error_to_diagnostic(err, prefab_path));
         }
-        if let Err(err) = prefab_doc.validate_invariants() {
+        if (prefab_doc.schema_version != PREFAB_SCHEMA_VERSION
+            || !is_valid_semantic_id(&prefab_doc.id)
+            || prefab_doc.extends.is_some()
+            || !prefab_doc.removed_components.is_empty())
+            && let Err(err) = prefab_doc.validate_invariants()
+        {
             diagnostics.push(scene_error_to_diagnostic(err, prefab_path));
         }
     }
 
-    let resolved_prefabs = if let Some(ref reg) = active_registry {
-        match resolve_all_prefabs(&workspace.prefabs, reg) {
-            Ok(resolved) => Some(resolved),
-            Err(err) => {
-                diagnostics.push(scene_error_to_diagnostic(err, "prefabs"));
-                None
+    let resolved_prefabs: Option<Cow<'_, BTreeMap<String, ResolvedPrefab>>> =
+        if let Some(ref reg) = active_registry {
+            if matches!(reg, Cow::Borrowed(_)) && can_borrow_resolved_prefabs(workspace, reg) {
+                Some(Cow::Borrowed(&workspace.resolved_prefabs))
+            } else {
+                match resolve_all_prefabs(&workspace.prefabs, reg) {
+                    Ok(resolved) => Some(Cow::Owned(resolved)),
+                    Err(err) => {
+                        diagnostics.push(scene_error_to_diagnostic(err, "prefabs"));
+                        None
+                    }
+                }
             }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
 
     let ui_metrics: Arc<dyn TextMetricsProvider> =
         Arc::new(DeterministicMonospaceMetrics::default());
@@ -315,34 +339,14 @@ pub fn critic_check(
         }
     }
 
-    // 2. Build a lightweight sealed `ComponentCatalog` once and validate all supplied Luau scripts.
-    let catalog = build_lightweight_catalog(workspace, config_ok && schema_ok);
-    let validator_cfg = ValidatorConfig::default();
+    // 2. Prepare script list and target scenes, then execute Luau static validation and
+    //    single-pass scene structural + narrowphase geometric validation concurrently.
     let script_entries: Vec<(&str, &str)> = scripts
         .iter()
         .map(|(path, src)| (path.as_str(), src.as_str()))
         .collect();
     let checked_scripts = script_entries.len();
 
-    let script_diags: Vec<CheckDiagnostic> =
-        if script_entries.len() >= PARALLEL_SCRIPT_VALIDATION_THRESHOLD {
-            script_entries
-                .par_iter()
-                .flat_map_iter(|(path, src)| {
-                    validate_single_script(path, src, catalog.as_ref(), &validator_cfg)
-                })
-                .collect()
-        } else {
-            script_entries
-                .iter()
-                .flat_map(|(path, src)| {
-                    validate_single_script(path, src, catalog.as_ref(), &validator_cfg)
-                })
-                .collect()
-        };
-    diagnostics.extend(script_diags);
-
-    // 3. Resolve target scenes and validate structural + geometric invariants.
     let target_scenes: Vec<(&str, &LoadedScene)> = match options.scene.as_deref() {
         Some(target) => match workspace.lookup_scene(target) {
             Some(pair) => vec![pair],
@@ -374,51 +378,69 @@ pub fn critic_check(
     } else {
         workspace.config.to_world_profile_config().ok()
     };
+    let fast_prefab_index = resolved_prefabs.as_deref().map(FastPrefabIndex::new);
+    let geometry_prereqs_ok = config_ok && schema_ok && slop_valid && thin_valid;
 
-    for (scene_dir, loaded_scene) in target_scenes {
-        checked_scenes.push(scene_dir.to_owned());
-        let (scene_valid, entity_count, entity_files) = validate_loaded_scene(
-            workspace,
-            scene_dir,
-            loaded_scene,
-            active_registry.as_ref(),
-            resolved_prefabs.as_ref(),
-            &mut diagnostics,
-        );
-        checked_entities = checked_entities.saturating_add(entity_count);
+    let total_script_bytes: usize = script_entries.iter().map(|(_, src)| src.len()).sum();
+    let use_parallel_scripts = script_entries.len() >= PARALLEL_SCRIPT_VALIDATION_THRESHOLD
+        || total_script_bytes >= PARALLEL_SCRIPT_BYTES_THRESHOLD;
 
-        if scene_valid
-            && config_ok
-            && schema_ok
-            && slop_valid
-            && thin_valid
-            && let Some(profile) = profile_opt
-        {
-            match extract_scene_geometry(workspace, scene_dir) {
-                Ok(geometry) => {
-                    check_scene_geometry(
-                        scene_dir,
-                        &geometry,
-                        profile,
-                        options,
-                        &entity_files,
-                        &mut diagnostics,
-                    );
-                }
-                Err(err) => {
-                    diagnostics.push(CheckDiagnostic {
-                        code: err.code().to_owned(),
-                        severity: CheckSeverity::Error,
-                        file: format!("{scene_dir}/scene.json"),
-                        entity: None,
-                        line: None,
-                        message: err.to_string(),
-                        hint: None,
-                    });
-                }
-            }
+    let run_scripts = || -> Vec<CheckDiagnostic> {
+        if script_entries.is_empty() {
+            return Vec::new();
         }
-    }
+        let catalog = build_lightweight_catalog(workspace, config_ok && schema_ok);
+        let validator_cfg = ValidatorConfig::default();
+        if use_parallel_scripts {
+            script_entries
+                .par_iter()
+                .flat_map_iter(|(path, src)| {
+                    validate_single_script(path, src, catalog.as_ref(), &validator_cfg)
+                })
+                .collect()
+        } else {
+            script_entries
+                .iter()
+                .flat_map(|(path, src)| {
+                    validate_single_script(path, src, catalog.as_ref(), &validator_cfg)
+                })
+                .collect()
+        }
+    };
+
+    let run_scenes = || -> (Vec<String>, usize, Vec<CheckDiagnostic>) {
+        let mut scene_names = Vec::with_capacity(target_scenes.len());
+        let mut ent_total = 0usize;
+        let mut scene_diags = Vec::new();
+
+        for &(scene_dir, loaded_scene) in &target_scenes {
+            scene_names.push(scene_dir.to_owned());
+            let entity_count = validate_and_check_loaded_scene(
+                workspace,
+                scene_dir,
+                loaded_scene,
+                active_registry.as_deref(),
+                resolved_prefabs.as_deref(),
+                fast_prefab_index.as_ref(),
+                geometry_prereqs_ok.then_some(profile_opt).flatten(),
+                options,
+                &mut scene_diags,
+            );
+            ent_total = ent_total.saturating_add(entity_count);
+        }
+
+        (scene_names, ent_total, scene_diags)
+    };
+
+    let (script_diags, (checked_scenes, checked_entities, scene_diags)) =
+        if use_parallel_scripts && !target_scenes.is_empty() {
+            rayon::join(run_scripts, run_scenes)
+        } else {
+            (run_scripts(), run_scenes())
+        };
+
+    diagnostics.extend(script_diags);
+    diagnostics.extend(scene_diags);
 
     // Deterministic output ordering: `(severity, file, entity, line, code, message)`.
     diagnostics.sort_by(|a, b| {
@@ -542,27 +564,146 @@ fn build_lightweight_catalog(
     build_with_schema(false)
 }
 
-fn extract_layer_name_and_file(scene_dir: &str, layer_entry: &str) -> (String, String) {
+fn can_borrow_workspace_registry(workspace: &ProjectWorkspace) -> bool {
+    let custom_count = workspace
+        .component_schema
+        .as_ref()
+        .map_or(0, |s| s.components.len());
+    if workspace.registry.len() != 7 + custom_count {
+        return false;
+    }
+    if let Some(ref schema) = workspace.component_schema {
+        for (cname, cdef) in &schema.components {
+            let Some(spec) = workspace.registry.get(cname) else {
+                return false;
+            };
+            if spec.is_native || spec.fields.len() != cdef.fields.len() {
+                return false;
+            }
+            for fdef in &cdef.fields {
+                let Some(fspec) = spec.fields.get(&fdef.name) else {
+                    return false;
+                };
+                if fspec.field_type != fdef.field_type {
+                    return false;
+                }
+                if let Some(ref raw_default) = fdef.default
+                    && &fspec.default_json != raw_default
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn can_borrow_resolved_prefabs(workspace: &ProjectWorkspace, reg: &ComponentTypeRegistry) -> bool {
+    if workspace.prefabs.len() != workspace.resolved_prefabs.len() {
+        return false;
+    }
+    for (path, doc) in &workspace.prefabs {
+        if !is_valid_relative_path_str(path)
+            || doc.schema_version != PREFAB_SCHEMA_VERSION
+            || !is_valid_semantic_id(&doc.id)
+            || doc.extends.is_some()
+            || !doc.removed_components.is_empty()
+            || doc.components.contains_key(Parent::NAME)
+        {
+            return false;
+        }
+        let Some(resolved) = workspace.resolved_prefabs.get(path) else {
+            return false;
+        };
+        if resolved.id != doc.id || resolved.components.len() != doc.components.len() {
+            return false;
+        }
+        for (comp_name, fields) in &doc.components {
+            let Some(comp_spec) = reg.get(comp_name) else {
+                return false;
+            };
+            let Some(res_fields) = resolved.components.get(comp_name) else {
+                return false;
+            };
+            for (fname, fval) in fields {
+                let Some(fspec) = comp_spec.fields.get(fname) else {
+                    return false;
+                };
+                if !is_valid_pod_value(fspec.field_type, fval)
+                    || res_fields.get(fname) != Some(fval)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn extract_layer_name_and_file<'a>(scene_dir: &str, layer_entry: &'a str) -> (&'a str, String) {
     let trimmed = layer_entry.trim_end_matches(".layer.json");
     let short_name = trimmed.rsplit('/').next().unwrap_or(trimmed);
     (
-        short_name.to_owned(),
+        short_name,
         format!("{scene_dir}/layers/{short_name}.layer.json"),
     )
 }
 
-fn validate_loaded_scene(
+#[derive(Copy, Clone)]
+struct BorrowedCollider<'a> {
+    entity_name: &'a str,
+    layer_idx: usize,
+    entity_index: u32,
+    shape: ColliderShapeSummary,
+    half_extents: [f32; 3],
+    local_offset: [f32; 3],
+    world_position: [f32; 3],
+    world_rotation: [f32; 4],
+    is_sensor: bool,
+    collision_groups: u32,
+    collision_mask: u32,
+}
+
+impl BorrowedCollider<'_> {
+    #[inline]
+    fn to_summary(self) -> SceneColliderSummary {
+        SceneColliderSummary {
+            entity_name: String::new(),
+            entity_index: self.entity_index,
+            entity_generation: 1,
+            shape: self.shape,
+            half_extents: self.half_extents,
+            local_offset: self.local_offset,
+            world_position: self.world_position,
+            world_rotation: self.world_rotation,
+            flags: 0,
+            is_static: false,
+            is_sensor: self.is_sensor,
+            is_one_way: false,
+            collision_groups: self.collision_groups,
+            collision_mask: self.collision_mask,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_and_check_loaded_scene(
     workspace: &ProjectWorkspace,
     scene_dir: &str,
     loaded_scene: &LoadedScene,
     registry: Option<&ComponentTypeRegistry>,
-    resolved_prefabs: Option<&BTreeMap<String, tethys_scene::ResolvedPrefab>>,
+    resolved_prefabs: Option<&BTreeMap<String, ResolvedPrefab>>,
+    fast_prefab_index: Option<&FastPrefabIndex<'_>>,
+    geometry_profile: Option<WorldProfileConfig>,
+    options: &CheckOptions,
     diagnostics: &mut Vec<CheckDiagnostic>,
-) -> (bool, usize, BTreeMap<String, String>) {
+) -> usize {
     let scene_file = format!("{scene_dir}/scene.json");
     let mut valid = true;
 
-    if let Err(err) = validate_relative_path(&scene_file, "") {
+    if !is_valid_relative_path_str(&scene_file)
+        && let Err(err) = validate_relative_path(&scene_file, "")
+    {
         valid = false;
         diagnostics.push(scene_error_to_diagnostic(err, &scene_file));
     }
@@ -589,11 +730,12 @@ fn validate_loaded_scene(
         }
     }
 
-    let mut ordered_layers = Vec::with_capacity(loaded_scene.scene.layers.len());
-    let mut seen_layers = BTreeSet::new();
+    let mut ordered_layers: Vec<(&str, String, &LayerDocument)> =
+        Vec::with_capacity(loaded_scene.scene.layers.len());
+    let mut seen_layers: BTreeSet<&str> = BTreeSet::new();
     for layer_entry in &loaded_scene.scene.layers {
         let (layer_name, layer_file) = extract_layer_name_and_file(scene_dir, layer_entry);
-        if !seen_layers.insert(layer_name.clone()) {
+        if !seen_layers.insert(layer_name) {
             valid = false;
             diagnostics.push(CheckDiagnostic {
                 code: "ERR_SCHEMA_VALIDATION".to_owned(),
@@ -609,7 +751,7 @@ fn validate_loaded_scene(
             });
             continue;
         }
-        let Some(layer_doc) = loaded_scene.layers.get(&layer_name) else {
+        let Some(layer_doc) = loaded_scene.layers.get(layer_name) else {
             valid = false;
             diagnostics.push(CheckDiagnostic {
                 code: "ERR_LAYER_NOT_FOUND".to_owned(),
@@ -625,10 +767,6 @@ fn validate_loaded_scene(
             });
             continue;
         };
-        if let Err(err) = layer_doc.validate() {
-            valid = false;
-            diagnostics.push(scene_error_to_diagnostic(err, &layer_file));
-        }
         if layer_doc.name != layer_name {
             valid = false;
             diagnostics.push(CheckDiagnostic {
@@ -644,11 +782,11 @@ fn validate_loaded_scene(
                 hint: None,
             });
         }
-        ordered_layers.push((layer_name, layer_file));
+        ordered_layers.push((layer_name, layer_file, layer_doc));
     }
 
     for extra_name in loaded_scene.layers.keys() {
-        if !seen_layers.contains(extra_name) {
+        if !seen_layers.contains(extra_name.as_str()) {
             valid = false;
             diagnostics.push(CheckDiagnostic {
                 code: "ERR_SCHEMA_VALIDATION".to_owned(),
@@ -665,17 +803,62 @@ fn validate_loaded_scene(
         }
     }
 
-    let mut entity_files: BTreeMap<String, String> = BTreeMap::new();
-    let mut parent_links: BTreeMap<String, Option<String>> = BTreeMap::new();
-    let mut ordered_ids: Vec<String> = Vec::new();
-    let mut entity_count = 0usize;
+    let entity_count: usize = ordered_layers
+        .iter()
+        .map(|(_, _, doc)| doc.entities.len())
+        .sum();
 
-    for (layer_name, layer_file) in &ordered_layers {
-        let layer_doc = &loaded_scene.layers[layer_name];
-        entity_count = entity_count.saturating_add(layer_doc.entities.len());
+    // First build a flat `(entity_id, layer_idx, decl_order)` index in 1 contiguous Vec allocation
+    // to detect duplicate IDs and resolve parent links in O(N log N) without any BTreeMap nodes!
+    let mut id_records: Vec<(&str, usize, usize)> = Vec::with_capacity(entity_count);
+    let mut decl_seq = 0usize;
+    for (layer_idx, &(_, _, layer_doc)) in ordered_layers.iter().enumerate() {
+        for entity_spec in &layer_doc.entities {
+            id_records.push((entity_spec.id.as_str(), layer_idx, decl_seq));
+            decl_seq += 1;
+        }
+    }
+    id_records.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.2.cmp(&b.2)));
+
+    let mut is_duplicate_decl: Vec<bool> = Vec::new();
+    let mut layer_has_dup: Vec<bool> = vec![false; ordered_layers.len()];
+    for idx in 1..id_records.len() {
+        if id_records[idx].0 == id_records[idx - 1].0 {
+            if is_duplicate_decl.is_empty() {
+                is_duplicate_decl.resize(entity_count, false);
+            }
+            is_duplicate_decl[id_records[idx].2] = true;
+            if id_records[idx].1 == id_records[idx - 1].1 {
+                layer_has_dup[id_records[idx].1] = true;
+            }
+        }
+    }
+
+    let mut raw_parents: Vec<Option<&str>> = Vec::new();
+    let mut slots: Vec<ValidatedEntitySlot<'_>> = Vec::with_capacity(entity_count);
+    let mut decl_to_slot: Vec<usize> = if is_duplicate_decl.is_empty() {
+        Vec::new()
+    } else {
+        vec![usize::MAX; entity_count]
+    };
+    let mut has_any_parent = false;
+    let mut cur_decl = 0usize;
+
+    for (layer_idx, &(layer_name, ref layer_file, layer_doc)) in ordered_layers.iter().enumerate() {
+        let mut layer_needs_slow_validate = layer_has_dup[layer_idx]
+            || layer_doc.schema_version != LAYER_SCHEMA_VERSION
+            || !is_valid_semantic_id(&layer_doc.name);
 
         for (ent_idx, entity_spec) in layer_doc.entities.iter().enumerate() {
-            if entity_files.contains_key(&entity_spec.id) {
+            let this_decl = cur_decl;
+            cur_decl += 1;
+
+            if !is_entity_invariants_fast_valid(entity_spec) {
+                layer_needs_slow_validate = true;
+            }
+
+            let is_dup = !is_duplicate_decl.is_empty() && is_duplicate_decl[this_decl];
+            let assigned_slot = if is_dup {
                 valid = false;
                 diagnostics.push(CheckDiagnostic {
                     code: "ERR_DUPLICATE_ENTITY_ID".to_owned(),
@@ -691,217 +874,507 @@ fn validate_loaded_scene(
                         "ensure every entity ID is unique across all scene layers".to_owned(),
                     ),
                 });
+                None
             } else {
-                entity_files.insert(entity_spec.id.clone(), layer_file.clone());
-                parent_links.insert(entity_spec.id.clone(), entity_spec.parent.clone());
-                ordered_ids.push(entity_spec.id.clone());
-            }
-
-            if let (Some(reg), Some(prefabs)) = (registry, resolved_prefabs) {
-                let ent_ptr = join_json_pointer_index("/entities", ent_idx);
-                if let Err(err) =
-                    resolve_entity_at_path(entity_spec, layer_name, &ent_ptr, prefabs, reg)
-                {
-                    valid = false;
-                    diagnostics.push(scene_error_to_diagnostic(err, layer_file));
+                let slot_idx = slots.len();
+                if !decl_to_slot.is_empty() {
+                    decl_to_slot[this_decl] = slot_idx;
                 }
-            }
-        }
-    }
-
-    // Validate parent existence and acyclic, bounded parent-child hierarchy.
-    let mut parents_ok = true;
-    for id in &ordered_ids {
-        if let Some(Some(parent_id)) = parent_links.get(id)
-            && !entity_files.contains_key(parent_id)
-        {
-            valid = false;
-            parents_ok = false;
-            diagnostics.push(CheckDiagnostic {
-                code: "ERR_ENTITY_NOT_FOUND".to_owned(),
-                severity: CheckSeverity::Error,
-                file: entity_files[id].clone(),
-                entity: Some(id.clone()),
-                line: None,
-                message: format!(
-                    "parent entity '{parent_id}' referenced by entity '{id}' does not exist in scene '{}'",
-                    loaded_scene.scene.id
-                ),
-                hint: Some(format!("spawn '{parent_id}' or clear '{id}.parent'")),
-            });
-        }
-    }
-
-    if parents_ok {
-        let mut state: BTreeMap<&str, u8> = BTreeMap::new();
-        let mut depths: BTreeMap<&str, usize> = BTreeMap::new();
-
-        for start_id in &ordered_ids {
-            if state.get(start_id.as_str()) == Some(&2) {
-                continue;
-            }
-            let mut chain: Vec<&str> = Vec::new();
-            let mut cursor = start_id.as_str();
-            let mut cycle_detected = false;
-
-            loop {
-                match state.get(cursor).copied().unwrap_or(0) {
-                    2 => break,
-                    1 => {
-                        cycle_detected = true;
-                        valid = false;
-                        diagnostics.push(CheckDiagnostic {
-                            code: "ERR_HIERARCHY_CYCLE".to_owned(),
-                            severity: CheckSeverity::Error,
-                            file: entity_files[cursor].clone(),
-                            entity: Some(cursor.to_owned()),
-                            line: None,
-                            message: format!(
-                                "parent-child hierarchy cycle detected at entity '{cursor}'"
-                            ),
-                            hint: Some("break the cyclic 'parent' chain".to_owned()),
-                        });
-                        break;
+                if entity_spec.parent.is_some() {
+                    if !has_any_parent {
+                        has_any_parent = true;
+                        raw_parents.resize(slot_idx, None);
                     }
-                    _ => {
-                        state.insert(cursor, 1);
-                        chain.push(cursor);
-                        match parent_links.get(cursor).and_then(Option::as_deref) {
-                            Some(parent_id) => cursor = parent_id,
-                            None => break,
+                    raw_parents.push(entity_spec.parent.as_deref());
+                } else if has_any_parent {
+                    raw_parents.push(None);
+                }
+                slots.push(ValidatedEntitySlot {
+                    id: entity_spec.id.as_str(),
+                    layer_idx,
+                    parent_slot: None,
+                    depth: 0,
+                    geom: ExtractedEntityGeometry::default(),
+                });
+                Some(slot_idx)
+            };
+
+            if let (Some(reg), Some(prefabs), Some(prefab_idx)) =
+                (registry, resolved_prefabs, fast_prefab_index)
+            {
+                match validate_and_extract_entity_fast(entity_spec, reg, prefab_idx) {
+                    Ok(geom) => {
+                        if let Some(slot_idx) = assigned_slot {
+                            slots[slot_idx].geom = geom;
+                        }
+                    }
+                    Err(()) => {
+                        let ent_ptr = join_json_pointer_index("/entities", ent_idx);
+                        if let Err(err) =
+                            resolve_entity_at_path(entity_spec, layer_name, &ent_ptr, prefabs, reg)
+                        {
+                            valid = false;
+                            diagnostics.push(scene_error_to_diagnostic(err, layer_file));
                         }
                     }
                 }
             }
+        }
 
-            if cycle_detected {
-                for node in chain {
-                    state.insert(node, 2);
-                }
-                continue;
-            }
+        if layer_needs_slow_validate && let Err(err) = layer_doc.validate() {
+            valid = false;
+            diagnostics.push(scene_error_to_diagnostic(err, layer_file));
+        }
+    }
 
-            for &node in chain.iter().rev() {
-                let depth = match parent_links.get(node).and_then(Option::as_deref) {
-                    None => 0,
-                    Some(parent_id) => depths.get(parent_id).copied().unwrap_or(0) + 1,
-                };
-                depths.insert(node, depth);
-                state.insert(node, 2);
-                if depth > MAX_HIERARCHY_DEPTH {
+    // Validate parent existence and acyclic, bounded parent-child hierarchy over flat Vec slots.
+    if has_any_parent {
+        if !is_duplicate_decl.is_empty() {
+            id_records.dedup_by_key(|r| r.0);
+        }
+        let lookup_slot = |target_id: &str| -> Option<usize> {
+            let pos = id_records
+                .binary_search_by_key(&target_id, |&(id, _, _)| id)
+                .ok()?;
+            let decl = id_records[pos].2;
+            let slot_idx = if decl_to_slot.is_empty() {
+                decl
+            } else {
+                decl_to_slot[decl]
+            };
+            (slot_idx != usize::MAX).then_some(slot_idx)
+        };
+
+        let mut parents_ok = true;
+        for (slot_idx, parent_opt) in raw_parents.iter().enumerate() {
+            if let Some(parent_id) = *parent_opt {
+                if let Some(p_idx) = lookup_slot(parent_id) {
+                    slots[slot_idx].parent_slot = Some(p_idx);
+                } else {
                     valid = false;
-                    let _ = join_json_pointer("", "parent");
+                    parents_ok = false;
+                    let slot = &slots[slot_idx];
                     diagnostics.push(CheckDiagnostic {
-                        code: "ERR_HIERARCHY_DEPTH_EXCEEDED".to_owned(),
+                        code: "ERR_ENTITY_NOT_FOUND".to_owned(),
                         severity: CheckSeverity::Error,
-                        file: entity_files[node].clone(),
-                        entity: Some(node.to_owned()),
+                        file: ordered_layers[slot.layer_idx].1.clone(),
+                        entity: Some(slot.id.to_owned()),
                         line: None,
                         message: format!(
-                            "entity '{node}' hierarchy depth {depth} exceeds MAX_HIERARCHY_DEPTH ({MAX_HIERARCHY_DEPTH})"
+                            "parent entity '{parent_id}' referenced by entity '{}' does not exist in scene '{}'",
+                            slot.id, loaded_scene.scene.id
                         ),
-                        hint: None,
+                        hint: Some(format!("spawn '{parent_id}' or clear '{}.parent'", slot.id)),
                     });
+                }
+            }
+        }
+
+        if parents_ok {
+            let n = slots.len();
+            let mut state = vec![0u8; n];
+            let mut chain: Vec<usize> = Vec::new();
+
+            for start_idx in 0..n {
+                if state[start_idx] == 2 {
+                    continue;
+                }
+                chain.clear();
+                let mut cursor = start_idx;
+                let mut cycle_detected = false;
+
+                loop {
+                    match state[cursor] {
+                        2 => break,
+                        1 => {
+                            cycle_detected = true;
+                            valid = false;
+                            let slot = &slots[cursor];
+                            diagnostics.push(CheckDiagnostic {
+                                code: "ERR_HIERARCHY_CYCLE".to_owned(),
+                                severity: CheckSeverity::Error,
+                                file: ordered_layers[slot.layer_idx].1.clone(),
+                                entity: Some(slot.id.to_owned()),
+                                line: None,
+                                message: format!(
+                                    "parent-child hierarchy cycle detected at entity '{}'",
+                                    slot.id
+                                ),
+                                hint: Some("break the cyclic 'parent' chain".to_owned()),
+                            });
+                            break;
+                        }
+                        _ => {
+                            state[cursor] = 1;
+                            chain.push(cursor);
+                            match slots[cursor].parent_slot {
+                                Some(parent_idx) => cursor = parent_idx,
+                                None => break,
+                            }
+                        }
+                    }
+                }
+
+                if cycle_detected {
+                    for &node in &chain {
+                        state[node] = 2;
+                    }
+                    continue;
+                }
+
+                for &node in chain.iter().rev() {
+                    let depth = match slots[node].parent_slot {
+                        None => 0,
+                        Some(parent_idx) => slots[parent_idx].depth + 1,
+                    };
+                    slots[node].depth = depth;
+                    state[node] = 2;
+                    if depth > MAX_HIERARCHY_DEPTH {
+                        valid = false;
+                        let slot = &slots[node];
+                        diagnostics.push(CheckDiagnostic {
+                            code: "ERR_HIERARCHY_DEPTH_EXCEEDED".to_owned(),
+                            severity: CheckSeverity::Error,
+                            file: ordered_layers[slot.layer_idx].1.clone(),
+                            entity: Some(slot.id.to_owned()),
+                            line: None,
+                            message: format!(
+                                "entity '{}' hierarchy depth {depth} exceeds MAX_HIERARCHY_DEPTH ({MAX_HIERARCHY_DEPTH})",
+                                slot.id
+                            ),
+                            hint: None,
+                        });
+                    }
                 }
             }
         }
     }
 
-    (valid, entity_count, entity_files)
+    if valid && let Some(profile) = geometry_profile {
+        if let Err(err) = check_slots_geometry_zero_alloc(
+            workspace,
+            &slots,
+            has_any_parent,
+            profile,
+            options,
+            &ordered_layers,
+            diagnostics,
+        ) {
+            diagnostics.push(CheckDiagnostic {
+                code: err.code().to_owned(),
+                severity: CheckSeverity::Error,
+                file: scene_file,
+                entity: None,
+                line: None,
+                message: err.to_string(),
+                hint: None,
+            });
+        }
+    }
+
+    entity_count
 }
 
-#[inline]
-fn groups_interact(a: &SceneColliderSummary, b: &SceneColliderSummary) -> bool {
-    (a.collision_groups & b.collision_mask) != 0 && (b.collision_groups & a.collision_mask) != 0
-}
-
-fn check_scene_geometry(
-    scene_dir: &str,
-    geometry: &SceneGeometrySummary,
+fn check_slots_geometry_zero_alloc(
+    workspace: &ProjectWorkspace,
+    slots: &[ValidatedEntitySlot<'_>],
+    has_any_parent: bool,
     profile: WorldProfileConfig,
     options: &CheckOptions,
-    entity_files: &BTreeMap<String, String>,
+    ordered_layers: &[(&str, String, &LayerDocument)],
     diagnostics: &mut Vec<CheckDiagnostic>,
-) {
-    let default_scene_file = format!("{scene_dir}/scene.json");
-    let file_for = |entity_name: &str| -> String {
-        entity_files
-            .get(entity_name)
-            .cloned()
-            .unwrap_or_else(|| default_scene_file.clone())
+) -> Result<(), ArgusError> {
+    let ft = workspace.config.to_fixed_tick()?;
+    let _ = SimClock::from_fixed_tick(ft)?;
+    let world_profile = profile.world_profile()?;
+
+    let already_ordered = !has_any_parent
+        && slots
+            .windows(2)
+            .all(|w| (w[0].layer_idx, w[0].id) <= (w[1].layer_idx, w[1].id));
+
+    let sorted_order: Vec<usize> = if already_ordered {
+        Vec::new()
+    } else {
+        let mut order: Vec<usize> = (0..slots.len()).collect();
+        order.sort_unstable_by(|&a, &b| {
+            (slots[a].depth, slots[a].layer_idx, slots[a].id).cmp(&(
+                slots[b].depth,
+                slots[b].layer_idx,
+                slots[b].id,
+            ))
+        });
+        order
     };
 
-    let Ok(world_profile) = profile.world_profile() else {
-        return;
+    let mut globals: Vec<Option<GlobalTransform3D>> = if has_any_parent {
+        vec![None; slots.len()]
+    } else {
+        Vec::new()
     };
-
-    // 4. Thin 3D Static Occluder Warning (Non-Blocking in v0).
-    if world_profile == WorldProfile::Full3D {
-        let thin_threshold = options.thin_wall_threshold_m;
-        for col in &geometry.static_colliders {
-            if !col.is_sensor && col.shape == ColliderShapeSummary::Cuboid {
-                let min_half = col.half_extents[0]
-                    .min(col.half_extents[1])
-                    .min(col.half_extents[2]);
-                let full_thickness = canonicalize_zero_f32(2.0 * min_half);
-                if full_thickness < thin_threshold {
-                    diagnostics.push(CheckDiagnostic {
-                        code: "WARN_THIN_STATIC_WALL".to_owned(),
-                        severity: CheckSeverity::Warning,
-                        file: file_for(&col.entity_name),
-                        entity: Some(col.entity_name.clone()),
-                        line: None,
-                        message: format!(
-                            "3D static cuboid '{}' has minimum full thickness {:.4} m (< {:.4} m threshold), risking GI/SDF light leaks",
-                            col.entity_name, full_thickness, thin_threshold
-                        ),
-                        hint: Some(format!(
-                            "increase all half_extents of '{}' to at least {:.3} m",
-                            col.entity_name,
-                            thin_threshold * 0.5
-                        )),
-                    });
-                }
+    if has_any_parent {
+        for rank in 0..slots.len() {
+            let slot_idx = sorted_order.get(rank).copied().unwrap_or(rank);
+            let slot = &slots[slot_idx];
+            if let Some(local_tf) = slot.geom.local_transform {
+                let local_mat = local_tf.to_mat4();
+                let world_mat = match slot.parent_slot {
+                    Some(p_idx) if slots[p_idx].geom.local_transform.is_some() => {
+                        let p_gt = globals[p_idx].unwrap_or(GlobalTransform3D::IDENTITY);
+                        p_gt.to_mat4() * local_mat
+                    }
+                    _ => local_mat,
+                };
+                globals[slot_idx] = Some(GlobalTransform3D::from_mat4(world_mat));
+            } else {
+                globals[slot_idx] = slot.geom.explicit_global;
             }
         }
     }
 
-    // 3. Exact `T = 0` Non-Penetration Check with `1e-4 m` Resting-Contact Slop.
-    let slop = options.resting_contact_slop_m;
-    let statics: Vec<&SceneColliderSummary> = geometry
-        .static_colliders
-        .iter()
-        .filter(|c| !c.is_sensor)
-        .collect();
-    let spawnables: Vec<&SceneColliderSummary> = geometry
-        .dynamic_colliders
-        .iter()
-        .filter(|c| !c.is_sensor)
-        .collect();
-
-    if statics.is_empty() || spawnables.is_empty() {
-        return;
-    }
+    let mut statics: Vec<BorrowedCollider<'_>> = Vec::new();
+    let mut spawnables: Vec<BorrowedCollider<'_>> = Vec::new();
 
     match world_profile {
         WorldProfile::Pure2D | WorldProfile::Side25D | WorldProfile::Hd2D => {
-            let Ok(plane) = profile.plane() else {
-                return;
-            };
-            check_non_penetration_2d(&statics, &spawnables, plane, slop, &file_for, diagnostics);
+            let plane = profile.plane()?;
+            for rank in 0..slots.len() {
+                let slot_idx = sorted_order.get(rank).copied().unwrap_or(rank);
+                let slot = &slots[slot_idx];
+                let Some(collider) = slot.geom.collider else {
+                    continue;
+                };
+                let shape_kind = collider.kind()?;
+                let (entity_pos3, entity_rot3) =
+                    resolve_slot_world_pose_3d(slot_idx, slots, &globals);
+                let offset3 = Vec3::from_array(collider.offset);
+                let world_center3 = Vec3::from_array(entity_pos3) + (entity_rot3 * offset3);
+                let bc = BorrowedCollider {
+                    entity_name: slot.id,
+                    layer_idx: slot.layer_idx,
+                    entity_index: u32::try_from(rank).unwrap_or(u32::MAX),
+                    shape: ColliderShapeSummary::from(shape_kind),
+                    half_extents: collider.half_extents,
+                    local_offset: collider.offset,
+                    world_position: [
+                        canonicalize_zero_f32(world_center3.x),
+                        canonicalize_zero_f32(world_center3.y),
+                        canonicalize_zero_f32(world_center3.z),
+                    ],
+                    world_rotation: [
+                        canonicalize_zero_f32(entity_rot3.x),
+                        canonicalize_zero_f32(entity_rot3.y),
+                        canonicalize_zero_f32(entity_rot3.z),
+                        canonicalize_zero_f32(entity_rot3.w),
+                    ],
+                    is_sensor: collider.is_sensor(),
+                    collision_groups: collider.collision_groups,
+                    collision_mask: collider.collision_mask,
+                };
+                if collider.is_static() {
+                    validate_static_collider_2d(
+                        &collider,
+                        shape_kind,
+                        entity_pos3,
+                        entity_rot3,
+                        plane,
+                    )?;
+                    if !bc.is_sensor {
+                        statics.push(bc);
+                    }
+                } else if !bc.is_sensor {
+                    spawnables.push(bc);
+                }
+            }
+
+            if !statics.is_empty() && !spawnables.is_empty() {
+                check_non_penetration_2d(
+                    &statics,
+                    &spawnables,
+                    plane,
+                    options.resting_contact_slop_m,
+                    ordered_layers,
+                    diagnostics,
+                );
+            }
         }
         WorldProfile::Full3D => {
-            check_non_penetration_3d(&statics, &spawnables, slop, &file_for, diagnostics);
+            let thin_threshold = options.thin_wall_threshold_m;
+            for rank in 0..slots.len() {
+                let slot_idx = sorted_order.get(rank).copied().unwrap_or(rank);
+                let slot = &slots[slot_idx];
+                let Some(collider) = slot.geom.collider else {
+                    continue;
+                };
+                let shape_kind = collider.kind()?;
+                let (entity_pos3, entity_rot3) =
+                    resolve_slot_world_pose_3d(slot_idx, slots, &globals);
+                let offset3 = Vec3::from_array(collider.offset);
+                let world_center3 = Vec3::from_array(entity_pos3) + (entity_rot3 * offset3);
+                let bc = BorrowedCollider {
+                    entity_name: slot.id,
+                    layer_idx: slot.layer_idx,
+                    entity_index: u32::try_from(rank).unwrap_or(u32::MAX),
+                    shape: ColliderShapeSummary::from(shape_kind),
+                    half_extents: collider.half_extents,
+                    local_offset: collider.offset,
+                    world_position: [
+                        canonicalize_zero_f32(world_center3.x),
+                        canonicalize_zero_f32(world_center3.y),
+                        canonicalize_zero_f32(world_center3.z),
+                    ],
+                    world_rotation: [
+                        canonicalize_zero_f32(entity_rot3.x),
+                        canonicalize_zero_f32(entity_rot3.y),
+                        canonicalize_zero_f32(entity_rot3.z),
+                        canonicalize_zero_f32(entity_rot3.w),
+                    ],
+                    is_sensor: collider.is_sensor(),
+                    collision_groups: collider.collision_groups,
+                    collision_mask: collider.collision_mask,
+                };
+                if collider.is_static() {
+                    validate_static_collider_3d(&collider, shape_kind, world_center3, entity_rot3)?;
+                    if !bc.is_sensor {
+                        if bc.shape == ColliderShapeSummary::Cuboid {
+                            let min_half = bc.half_extents[0]
+                                .min(bc.half_extents[1])
+                                .min(bc.half_extents[2]);
+                            let full_thickness = canonicalize_zero_f32(2.0 * min_half);
+                            if full_thickness < thin_threshold {
+                                diagnostics.push(CheckDiagnostic {
+                                    code: "WARN_THIN_STATIC_WALL".to_owned(),
+                                    severity: CheckSeverity::Warning,
+                                    file: ordered_layers[bc.layer_idx].1.clone(),
+                                    entity: Some(bc.entity_name.to_owned()),
+                                    line: None,
+                                    message: format!(
+                                        "3D static cuboid '{}' has minimum full thickness {:.4} m (< {:.4} m threshold), risking GI/SDF light leaks",
+                                        bc.entity_name, full_thickness, thin_threshold
+                                    ),
+                                    hint: Some(format!(
+                                        "increase all half_extents of '{}' to at least {:.3} m",
+                                        bc.entity_name,
+                                        thin_threshold * 0.5
+                                    )),
+                                });
+                            }
+                        }
+                        statics.push(bc);
+                    }
+                } else if !bc.is_sensor {
+                    spawnables.push(bc);
+                }
+            }
+
+            if !statics.is_empty() && !spawnables.is_empty() {
+                check_non_penetration_3d(
+                    &statics,
+                    &spawnables,
+                    options.resting_contact_slop_m,
+                    ordered_layers,
+                    diagnostics,
+                );
+            }
         }
     }
+
+    Ok(())
 }
 
-struct PreparedCollider2D<'a> {
-    summary: &'a SceneColliderSummary,
-    iso: rapier2d::math::Isometry<f32>,
-    shape: SharedShape2D,
+#[inline]
+fn groups_interact(a: &BorrowedCollider<'_>, b: &BorrowedCollider<'_>) -> bool {
+    (a.collision_groups & b.collision_mask) != 0 && (b.collision_groups & a.collision_mask) != 0
+}
+
+struct FastBroadphaseCollider2D<'a> {
+    summary: BorrowedCollider<'a>,
     aabb_min: [f32; 2],
     aabb_max: [f32; 2],
+    prepared: Option<(rapier2d::math::Isometry<f32>, SharedShape2D)>,
+}
+
+#[inline]
+fn compute_fast_aabb_2d(
+    summary: &BorrowedCollider<'_>,
+    plane: PhysicsPlane,
+) -> Option<([f32; 2], [f32; 2])> {
+    let rot3 = Quat::from_array(summary.world_rotation);
+    let (rot2d, _) = decompose_quat_2d(rot3, plane).ok()?;
+
+    let world_pos = Vec3::from_array(summary.world_position);
+    let local_off = Vec3::from_array(summary.local_offset);
+    let (px, py) = if local_off == Vec3::ZERO {
+        match plane {
+            PhysicsPlane::XY => (world_pos.x, world_pos.y),
+            PhysicsPlane::XZ => (world_pos.x, world_pos.z),
+        }
+    } else {
+        let entity_pos3 = world_pos - (rot3 * local_off);
+        let (p0, p1) = match plane {
+            PhysicsPlane::XY => (entity_pos3.x, entity_pos3.y),
+            PhysicsPlane::XZ => (entity_pos3.x, entity_pos3.z),
+        };
+        let (ox, oy) = match plane {
+            PhysicsPlane::XY => (local_off.x, local_off.y),
+            PhysicsPlane::XZ => (local_off.x, local_off.z),
+        };
+        let rot_ox = rot2d.cos * ox - rot2d.sin * oy;
+        let rot_oy = rot2d.sin * ox + rot2d.cos * oy;
+        (p0 + rot_ox, p1 + rot_oy)
+    };
+
+    let c = rot2d.cos.abs();
+    let s = rot2d.sin.abs();
+    let (ex, ey) = match summary.shape {
+        ColliderShapeSummary::Cuboid => {
+            let hx = summary.half_extents[0];
+            let hy = match plane {
+                PhysicsPlane::XY => summary.half_extents[1],
+                PhysicsPlane::XZ => {
+                    if summary.half_extents[2] > 0.0 {
+                        summary.half_extents[2]
+                    } else {
+                        summary.half_extents[1]
+                    }
+                }
+            };
+            if !hx.is_finite() || !hy.is_finite() || hx <= 0.0 || hy <= 0.0 {
+                return None;
+            }
+            (c * hx + s * hy, s * hx + c * hy)
+        }
+        ColliderShapeSummary::Ball => {
+            let r = summary.half_extents[0];
+            if !r.is_finite() || r <= 0.0 {
+                return None;
+            }
+            (r, r)
+        }
+        ColliderShapeSummary::CapsuleY => {
+            let r = summary.half_extents[0];
+            let hh = summary.half_extents[1];
+            if !r.is_finite() || !hh.is_finite() || r <= 0.0 || hh < 0.0 {
+                return None;
+            }
+            match plane {
+                PhysicsPlane::XY => (s * hh + r, c * hh + r),
+                PhysicsPlane::XZ => (r, r),
+            }
+        }
+        ColliderShapeSummary::CapsuleX => {
+            let hh = summary.half_extents[0];
+            let r = summary.half_extents[1];
+            if !r.is_finite() || !hh.is_finite() || r <= 0.0 || hh < 0.0 {
+                return None;
+            }
+            (c * hh + r, s * hh + r)
+        }
+    };
+
+    let pad_x = ex + BROADPHASE_AABB_PAD_M;
+    let pad_y = ey + BROADPHASE_AABB_PAD_M;
+    Some(([px - pad_x, py - pad_y], [px + pad_x, py + pad_y]))
 }
 
 pub(crate) fn build_rapier_shape_and_iso_2d(
@@ -988,59 +1461,86 @@ pub(crate) fn build_rapier_shape_and_iso_2d(
 }
 
 fn check_non_penetration_2d(
-    statics: &[&SceneColliderSummary],
-    spawnables: &[&SceneColliderSummary],
+    statics: &[BorrowedCollider<'_>],
+    spawnables: &[BorrowedCollider<'_>],
     plane: PhysicsPlane,
     slop: f32,
-    file_for: &dyn Fn(&str) -> String,
+    ordered_layers: &[(&str, String, &LayerDocument)],
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
-    let mut prepared_statics: Vec<PreparedCollider2D<'_>> = statics
-        .iter()
-        .filter_map(|&s| {
-            let (iso, shape) = build_rapier_shape_and_iso_2d(s, plane)?;
-            let aabb = shape.compute_aabb(&iso);
-            Some(PreparedCollider2D {
-                summary: s,
-                iso,
-                shape,
-                aabb_min: [aabb.mins.x, aabb.mins.y],
-                aabb_max: [aabb.maxs.x, aabb.maxs.y],
-            })
-        })
-        .collect();
+    let mut env_min = [f32::INFINITY; 2];
+    let mut env_max = [f32::NEG_INFINITY; 2];
+    let mut prepared_statics: Vec<FastBroadphaseCollider2D<'_>> = Vec::with_capacity(statics.len());
+
+    for &s in statics {
+        let Some((aabb_min, aabb_max)) = compute_fast_aabb_2d(&s, plane) else {
+            continue;
+        };
+        env_min[0] = env_min[0].min(aabb_min[0]);
+        env_min[1] = env_min[1].min(aabb_min[1]);
+        env_max[0] = env_max[0].max(aabb_max[0]);
+        env_max[1] = env_max[1].max(aabb_max[1]);
+        prepared_statics.push(FastBroadphaseCollider2D {
+            summary: s,
+            aabb_min,
+            aabb_max,
+            prepared: None,
+        });
+    }
+    if prepared_statics.is_empty() {
+        return;
+    }
 
     // Sort static AABBs ascending by `aabb_min[0]` for `< 1 ms` X-axis sweep-and-prune.
-    prepared_statics.sort_by(|a, b| {
+    prepared_statics.sort_unstable_by(|a, b| {
         a.aabb_min[0]
             .total_cmp(&b.aabb_min[0])
             .then_with(|| a.summary.entity_index.cmp(&b.summary.entity_index))
     });
 
-    for &dyn_summary in spawnables {
-        let Some((dyn_iso, dyn_shape)) = build_rapier_shape_and_iso_2d(dyn_summary, plane) else {
+    for dyn_summary in spawnables {
+        let Some((d_min, d_max)) = compute_fast_aabb_2d(dyn_summary, plane) else {
             continue;
         };
-        let dyn_aabb = dyn_shape.compute_aabb(&dyn_iso);
-        let d_min = [dyn_aabb.mins.x, dyn_aabb.mins.y];
-        let d_max = [dyn_aabb.maxs.x, dyn_aabb.maxs.y];
+        if d_max[0] < env_min[0]
+            || d_min[0] > env_max[0]
+            || d_max[1] < env_min[1]
+            || d_min[1] > env_max[1]
+        {
+            continue;
+        }
 
-        for st in &prepared_statics {
+        let mut dyn_prepared: Option<(rapier2d::math::Isometry<f32>, SharedShape2D)> = None;
+
+        for st in &mut prepared_statics {
             if st.aabb_min[0] > d_max[0] {
                 break;
             }
             if st.aabb_max[0] < d_min[0] || st.aabb_min[1] > d_max[1] || st.aabb_max[1] < d_min[1] {
                 continue;
             }
-            if !groups_interact(dyn_summary, st.summary) {
+            if !groups_interact(dyn_summary, &st.summary) {
                 continue;
             }
 
+            if dyn_prepared.is_none() {
+                dyn_prepared = build_rapier_shape_and_iso_2d(&dyn_summary.to_summary(), plane);
+            }
+            let Some((ref dyn_iso, ref dyn_shape)) = dyn_prepared else {
+                break;
+            };
+            if st.prepared.is_none() {
+                st.prepared = build_rapier_shape_and_iso_2d(&st.summary.to_summary(), plane);
+            }
+            let Some((ref st_iso, ref st_shape)) = st.prepared else {
+                continue;
+            };
+
             if let Ok(Some(contact)) = rapier2d::parry::query::contact(
-                &dyn_iso,
+                dyn_iso,
                 dyn_shape.as_ref(),
-                &st.iso,
-                st.shape.as_ref(),
+                st_iso,
+                st_shape.as_ref(),
                 0.0,
             ) && contact.dist < -slop
             {
@@ -1048,8 +1548,8 @@ fn check_non_penetration_2d(
                 diagnostics.push(CheckDiagnostic {
                     code: "ERR_INITIAL_PENETRATION".to_owned(),
                     severity: CheckSeverity::Error,
-                    file: file_for(&dyn_summary.entity_name),
-                    entity: Some(dyn_summary.entity_name.clone()),
+                    file: ordered_layers[dyn_summary.layer_idx].1.clone(),
+                    entity: Some(dyn_summary.entity_name.to_owned()),
                     line: None,
                     message: format!(
                         "entity '{}' penetrates static collider '{}' at T = 0 by {:.5} m (exceeds {:.5} m resting-contact slop)",
@@ -1065,12 +1565,69 @@ fn check_non_penetration_2d(
     }
 }
 
-struct PreparedCollider3D<'a> {
-    summary: &'a SceneColliderSummary,
-    iso: rapier3d::math::Isometry<f32>,
-    shape: SharedShape3D,
+struct FastBroadphaseCollider3D<'a> {
+    summary: BorrowedCollider<'a>,
     aabb_min: [f32; 3],
     aabb_max: [f32; 3],
+    prepared: Option<(rapier3d::math::Isometry<f32>, SharedShape3D)>,
+}
+
+#[inline]
+fn compute_fast_aabb_3d(summary: &BorrowedCollider<'_>) -> Option<([f32; 3], [f32; 3])> {
+    let [qx, qy, qz, qw] = summary.world_rotation;
+    let len_sq = qx * qx + qy * qy + qz * qz + qw * qw;
+    let unit_q = if len_sq > 1e-24 {
+        let inv = 1.0 / len_sq.sqrt();
+        Quat::from_xyzw(qx * inv, qy * inv, qz * inv, qw * inv)
+    } else {
+        Quat::IDENTITY
+    };
+    let rot_mat = Mat3::from_quat(unit_q);
+    let c0 = rot_mat.x_axis.abs();
+    let c1 = rot_mat.y_axis.abs();
+    let c2 = rot_mat.z_axis.abs();
+
+    let ext = match summary.shape {
+        ColliderShapeSummary::Cuboid => {
+            let [hx, hy, hz] = summary.half_extents;
+            if !hx.is_finite()
+                || !hy.is_finite()
+                || !hz.is_finite()
+                || hx <= 0.0
+                || hy <= 0.0
+                || hz <= 0.0
+            {
+                return None;
+            }
+            c0 * hx + c1 * hy + c2 * hz
+        }
+        ColliderShapeSummary::Ball => {
+            let r = summary.half_extents[0];
+            if !r.is_finite() || r <= 0.0 {
+                return None;
+            }
+            Vec3::splat(r)
+        }
+        ColliderShapeSummary::CapsuleY => {
+            let r = summary.half_extents[0];
+            let hh = summary.half_extents[1];
+            if !r.is_finite() || !hh.is_finite() || r <= 0.0 || hh < 0.0 {
+                return None;
+            }
+            c1 * hh + Vec3::splat(r)
+        }
+        ColliderShapeSummary::CapsuleX => {
+            let hh = summary.half_extents[0];
+            let r = summary.half_extents[1];
+            if !r.is_finite() || !hh.is_finite() || r <= 0.0 || hh < 0.0 {
+                return None;
+            }
+            c0 * hh + Vec3::splat(r)
+        }
+    } + Vec3::splat(BROADPHASE_AABB_PAD_M);
+
+    let center = Vec3::from_array(summary.world_position);
+    Some(((center - ext).to_array(), (center + ext).to_array()))
 }
 
 pub(crate) fn build_rapier_shape_and_iso_3d(
@@ -1141,42 +1698,58 @@ pub(crate) fn build_rapier_shape_and_iso_3d(
 }
 
 fn check_non_penetration_3d(
-    statics: &[&SceneColliderSummary],
-    spawnables: &[&SceneColliderSummary],
+    statics: &[BorrowedCollider<'_>],
+    spawnables: &[BorrowedCollider<'_>],
     slop: f32,
-    file_for: &dyn Fn(&str) -> String,
+    ordered_layers: &[(&str, String, &LayerDocument)],
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) {
-    let mut prepared_statics: Vec<PreparedCollider3D<'_>> = statics
-        .iter()
-        .filter_map(|&s| {
-            let (iso, shape) = build_rapier_shape_and_iso_3d(s)?;
-            let aabb = shape.compute_aabb(&iso);
-            Some(PreparedCollider3D {
-                summary: s,
-                iso,
-                shape,
-                aabb_min: [aabb.mins.x, aabb.mins.y, aabb.mins.z],
-                aabb_max: [aabb.maxs.x, aabb.maxs.y, aabb.maxs.z],
-            })
-        })
-        .collect();
+    let mut env_min = [f32::INFINITY; 3];
+    let mut env_max = [f32::NEG_INFINITY; 3];
+    let mut prepared_statics: Vec<FastBroadphaseCollider3D<'_>> = Vec::with_capacity(statics.len());
 
-    prepared_statics.sort_by(|a, b| {
+    for &s in statics {
+        let Some((aabb_min, aabb_max)) = compute_fast_aabb_3d(&s) else {
+            continue;
+        };
+        for axis in 0..3 {
+            env_min[axis] = env_min[axis].min(aabb_min[axis]);
+            env_max[axis] = env_max[axis].max(aabb_max[axis]);
+        }
+        prepared_statics.push(FastBroadphaseCollider3D {
+            summary: s,
+            aabb_min,
+            aabb_max,
+            prepared: None,
+        });
+    }
+    if prepared_statics.is_empty() {
+        return;
+    }
+
+    prepared_statics.sort_unstable_by(|a, b| {
         a.aabb_min[0]
             .total_cmp(&b.aabb_min[0])
             .then_with(|| a.summary.entity_index.cmp(&b.summary.entity_index))
     });
 
-    for &dyn_summary in spawnables {
-        let Some((dyn_iso, dyn_shape)) = build_rapier_shape_and_iso_3d(dyn_summary) else {
+    for dyn_summary in spawnables {
+        let Some((d_min, d_max)) = compute_fast_aabb_3d(dyn_summary) else {
             continue;
         };
-        let dyn_aabb = dyn_shape.compute_aabb(&dyn_iso);
-        let d_min = [dyn_aabb.mins.x, dyn_aabb.mins.y, dyn_aabb.mins.z];
-        let d_max = [dyn_aabb.maxs.x, dyn_aabb.maxs.y, dyn_aabb.maxs.z];
+        if d_max[0] < env_min[0]
+            || d_min[0] > env_max[0]
+            || d_max[1] < env_min[1]
+            || d_min[1] > env_max[1]
+            || d_max[2] < env_min[2]
+            || d_min[2] > env_max[2]
+        {
+            continue;
+        }
 
-        for st in &prepared_statics {
+        let mut dyn_prepared: Option<(rapier3d::math::Isometry<f32>, SharedShape3D)> = None;
+
+        for st in &mut prepared_statics {
             if st.aabb_min[0] > d_max[0] {
                 break;
             }
@@ -1188,15 +1761,28 @@ fn check_non_penetration_3d(
             {
                 continue;
             }
-            if !groups_interact(dyn_summary, st.summary) {
+            if !groups_interact(dyn_summary, &st.summary) {
                 continue;
             }
 
+            if dyn_prepared.is_none() {
+                dyn_prepared = build_rapier_shape_and_iso_3d(&dyn_summary.to_summary());
+            }
+            let Some((ref dyn_iso, ref dyn_shape)) = dyn_prepared else {
+                break;
+            };
+            if st.prepared.is_none() {
+                st.prepared = build_rapier_shape_and_iso_3d(&st.summary.to_summary());
+            }
+            let Some((ref st_iso, ref st_shape)) = st.prepared else {
+                continue;
+            };
+
             if let Ok(Some(contact)) = rapier3d::parry::query::contact(
-                &dyn_iso,
+                dyn_iso,
                 dyn_shape.as_ref(),
-                &st.iso,
-                st.shape.as_ref(),
+                st_iso,
+                st_shape.as_ref(),
                 0.0,
             ) && contact.dist < -slop
             {
@@ -1204,8 +1790,8 @@ fn check_non_penetration_3d(
                 diagnostics.push(CheckDiagnostic {
                     code: "ERR_INITIAL_PENETRATION".to_owned(),
                     severity: CheckSeverity::Error,
-                    file: file_for(&dyn_summary.entity_name),
-                    entity: Some(dyn_summary.entity_name.clone()),
+                    file: ordered_layers[dyn_summary.layer_idx].1.clone(),
+                    entity: Some(dyn_summary.entity_name.to_owned()),
                     line: None,
                     message: format!(
                         "entity '{}' penetrates static collider '{}' at T = 0 by {:.5} m (exceeds {:.5} m resting-contact slop)",
@@ -1547,5 +2133,152 @@ return M
         assert_eq!(report.checked_entities, 500);
         assert_eq!(report.checked_scripts, 10);
         assert_eq!(report.checked_scenes, vec!["scenes/arena".to_owned()]);
+    }
+
+    #[test]
+    fn fast_validator_preserves_diagnostic_codes_parented_penetration_and_parallel_script_batch() {
+        let (mut ws, _) = make_check_workspace("Pure2D", 0.5, None);
+
+        // 1. Corrupt entity fields, unknown components, duplicate IDs, missing parent, and 34 scripts
+        //    (>= PARALLEL_SCRIPT_VALIDATION_THRESHOLD) to verify full diagnostic parity + sorting.
+        {
+            let scene = ws.scenes.get_mut("scenes/arena").unwrap();
+            let layer = scene.layers.get_mut("world").unwrap();
+            layer.entities.push(tethys_scene::EntitySpec {
+                id: "hero".to_owned(),
+                parent: None,
+                prefab: None,
+                components: BTreeMap::new(),
+                overrides: BTreeMap::new(),
+                removed_components: BTreeSet::new(),
+            });
+            layer.entities.push(tethys_scene::EntitySpec {
+                id: "bad_comp_ent".to_owned(),
+                parent: Some("missing_parent".to_owned()),
+                prefab: None,
+                components: BTreeMap::from([(
+                    "NoSuchComp".to_owned(),
+                    BTreeMap::from([("x".to_owned(), serde_json::json!(1))]),
+                )]),
+                overrides: BTreeMap::new(),
+                removed_components: BTreeSet::new(),
+            });
+            layer.entities.push(tethys_scene::EntitySpec {
+                id: "bad_prefab_ent".to_owned(),
+                parent: None,
+                prefab: Some("prefabs/missing.prefab.json".to_owned()),
+                components: BTreeMap::new(),
+                overrides: BTreeMap::new(),
+                removed_components: BTreeSet::new(),
+            });
+        }
+
+        let mut many_scripts = BTreeMap::new();
+        many_scripts.insert(
+            "scripts/ctrl.luau".to_owned(),
+            "--!strict\nlocal M = {}\nfunction M.on_pre_physics(_w: World, _c: CommandBuffer): ()\nend\nreturn M\n"
+                .to_owned(),
+        );
+        for idx in 0..33 {
+            let src = if idx == 17 {
+                "local M = {}\nreturn M\n".to_owned()
+            } else {
+                "--!strict\nlocal M = {}\nfunction M.on_pre_physics(_w: World, _c: CommandBuffer): ()\nend\nreturn M\n"
+                    .to_owned()
+            };
+            many_scripts.insert(format!("scripts/batch_{idx:02}.luau"), src);
+        }
+
+        let rep = critic_check(&ws, &many_scripts, &CheckOptions::default());
+        assert!(!rep.ok);
+        assert_eq!(rep.checked_scripts, 34);
+        let codes: BTreeSet<&str> = rep.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert!(codes.contains("ERR_DUPLICATE_ENTITY_ID"), "got: {codes:?}");
+        assert!(codes.contains("ERR_ENTITY_NOT_FOUND"), "got: {codes:?}");
+        assert!(codes.contains("ERR_UNKNOWN_COMPONENT"), "got: {codes:?}");
+        assert!(codes.contains("ERR_PREFAB_NOT_FOUND"), "got: {codes:?}");
+        assert!(codes.contains("MISSING_STRICT_DIRECTIVE"), "got: {codes:?}");
+
+        // 2. Parented hierarchy T = 0 penetration check (`root(y=1.0) -> child_hero(local y=-0.6)`
+        //    => world `y = 0.4`, penetrating static floor top at `y = 0.0` by `0.10 m > 1e-4 m`).
+        let project_toml = r#"
+schema_version = 1
+name = "parented_penetration_check"
+profile = "Pure2D"
+physics_plane = "XY"
+gravity = [0.0, -9.81, 0.0]
+entry_scene = "scenes/arena/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+"#;
+        let scene_json = r#"{
+            "schema_version": 1,
+            "id": "arena",
+            "camera": {
+                "projection": "orthographic",
+                "pos": [0.0, 2.0, 10.0],
+                "target": [0.0, 0.0, 0.0],
+                "ortho_height": 10.0
+            },
+            "layers": ["world"],
+            "ui": []
+        }"#;
+        let world_layer = format!(
+            r#"{{
+                "schema_version": 1,
+                "name": "world",
+                "entities": [
+                    {{
+                        "id": "floor",
+                        "components": {{
+                            "Transform3D": {{ "pos": [0.0, -0.5, 0.0] }},
+                            "Collider": {{
+                                "shape_kind": 0,
+                                "flags": {},
+                                "half_extents": [10.0, 0.5, 1.0]
+                            }}
+                        }}
+                    }},
+                    {{
+                        "id": "rig_root",
+                        "components": {{
+                            "Transform3D": {{ "pos": [0.0, 1.0, 0.0] }}
+                        }}
+                    }},
+                    {{
+                        "id": "child_hero",
+                        "parent": "rig_root",
+                        "components": {{
+                            "Transform3D": {{ "pos": [0.0, -0.6, 0.0] }},
+                            "RigidBody": {{ "body_type": 0 }},
+                            "Collider": {{
+                                "shape_kind": 0,
+                                "half_extents": [0.5, 0.5, 0.5]
+                            }}
+                        }}
+                    }}
+                ]
+            }}"#,
+            ColliderFlags::STATIC
+        );
+        let files = BTreeMap::from([
+            ("project.toml".to_owned(), project_toml.to_owned()),
+            ("scenes/arena/scene.json".to_owned(), scene_json.to_owned()),
+            (
+                "scenes/arena/layers/world.layer.json".to_owned(),
+                world_layer,
+            ),
+        ]);
+        let ws_hier = ProjectWorkspace::load_from_files(&files).unwrap();
+        let rep_hier = critic_check(&ws_hier, &BTreeMap::new(), &CheckOptions::default());
+        assert!(!rep_hier.ok);
+        assert_eq!(rep_hier.diagnostics.len(), 1);
+        assert_eq!(rep_hier.diagnostics[0].code, "ERR_INITIAL_PENETRATION");
+        assert_eq!(
+            rep_hier.diagnostics[0].entity.as_deref(),
+            Some("child_hero")
+        );
     }
 }

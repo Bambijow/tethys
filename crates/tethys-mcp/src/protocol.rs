@@ -399,7 +399,8 @@ mod tests {
         let is_error = result["isError"].as_bool().unwrap();
         let text = result["content"][0]["text"].as_str().unwrap().to_owned();
         let structured = result["structuredContent"].clone();
-        // Verify compact text parses to identical JSON as structuredContent!
+        // Verify compact text matches canonical wire serialization and parses identically!
+        assert_eq!(serde_json::to_string(&structured).unwrap(), text);
         let reparsed: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(reparsed, structured);
         (is_error, structured, text)
@@ -898,5 +899,52 @@ return M
         );
         assert!(is_err);
         assert_eq!(missing_run["code"], "ERR_RUN_NOT_FOUND");
+    }
+
+    #[test]
+    fn quantized_wall_clock_metrics_roundtrip_without_ulp_drift() {
+        use tethys_argus::quantize_1e3;
+
+        let mut samples = vec![
+            -0.0,
+            0.0,
+            1.0e-9,
+            0.000_499_999_999,
+            0.000_500_000_001,
+            0.123_456_789_012_345_67,
+            0.384_719_283_746_192_83,
+            1.000_000_000_000_000_2,
+            15.999_999_999_999_998,
+            25_268.384_719_283_746,
+            999_999.999_499_999_9,
+        ];
+        for i in 0..2_000u64 {
+            // Irrational-like sub-nanosecond durations that frequently trigger 17-digit non-Clinger
+            // decimal exponents when unquantized.
+            samples.push((i as f64) * 0.013_791_357_913_579_137);
+        }
+
+        for raw in samples {
+            let q = quantize_1e3(raw);
+            if q == 0.0 {
+                assert_eq!(
+                    q.to_bits(),
+                    0.0_f64.to_bits(),
+                    "-0.0 must canonicalize to +0.0"
+                );
+            }
+            let call_res = CallToolResult::success(json!({
+                "elapsed_ms": q,
+                "hot_reload_ms": q,
+                "ticks_per_sec": quantize_1e3(q * 1_234.567_89),
+            }));
+            let wire_text = &call_res.content[0].text;
+            assert_eq!(
+                &serde_json::to_string(&call_res.structured_content).unwrap(),
+                wire_text
+            );
+            let reparsed: Value = serde_json::from_str(wire_text).unwrap();
+            assert_eq!(reparsed, call_res.structured_content);
+        }
     }
 }
