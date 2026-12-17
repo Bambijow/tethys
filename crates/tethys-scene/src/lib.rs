@@ -1,0 +1,52 @@
+//! Declarative scene, layer, prefab, and `project.toml` workspace models, single-source POD
+//! component type registry, and embedded Draft 2020-12 JSON Schema validation for the Tethys
+//! Simulation Plane.
+//!
+//! `tethys-scene` provides:
+//! - Structured, machine-parseable diagnostics ([`SceneError`], [`SceneErrorCode`],
+//!   [`SceneResult`]) with RFC 6901 JSON Pointer helpers.
+//! - Hardened `project.toml` loading, eager validation, float hygiene (`-0.0 -> +0.0`), and
+//!   canonical TOML serialization ([`ProjectConfig`], [`ProjectProfile`],
+//!   [`PhysicsPlaneConfig`], [`FixedDtConfig`], [`ProjectInputConfig`], [`ActionBindingSpec`],
+//!   [`ProjectScriptsConfig`]).
+//! - Declarative document models ([`SceneDocument`], [`LayerDocument`], [`EntitySpec`],
+//!   [`PrefabDocument`], [`CameraSpec`], [`CameraProjection`], [`EnvironmentSpec`]) and strict
+//!   semantic ID / safe relative-path validators.
+//! - Single-source [`ComponentTypeRegistry`] covering all 7 native `tethys-sim` components and
+//!   custom gameplay components from `schemas/components.json`.
+//! - Duplicate-key-rejecting JSON parsing ([`parse_json_no_duplicate_keys`]) and embedded Draft
+//!   2020-12 JSON Schema validation ([`SchemaRegistry`], [`SchemaKind`]).
+
+#![deny(missing_docs)]
+// `SceneError` carries 6 public structured diagnostic fields (128 bytes total) and is only
+// returned on cold scene-loading, validation, and patching paths, never inside per-tick loops.
+#![allow(clippy::result_large_err)]
+
+use {blake3 as _, thiserror as _};
+
+pub mod error;
+pub mod model;
+pub mod project;
+pub mod registry;
+pub mod schema;
+
+pub use error::{
+    SceneError, SceneErrorCode, SceneResult, escape_json_pointer_segment, join_json_pointer,
+    join_json_pointer_index,
+};
+pub use model::{
+    CameraProjection, CameraSpec, ComponentMap, EntitySpec, EnvironmentSpec, LAYER_SCHEMA_VERSION,
+    LayerDocument, MAX_HIERARCHY_DEPTH, MAX_PREFAB_DEPTH, MAX_SEMANTIC_ID_LEN,
+    PATCH_SCHEMA_VERSION, PREFAB_SCHEMA_VERSION, PrefabDocument, SCENE_SCHEMA_VERSION,
+    SceneDocument, is_valid_semantic_id, validate_prefab_ref, validate_relative_path,
+    validate_semantic_id,
+};
+pub use project::{
+    ActionBindingSpec, FixedDtConfig, PROJECT_SCHEMA_VERSION, PhysicsPlaneConfig, ProjectConfig,
+    ProjectInputConfig, ProjectProfile, ProjectScriptsConfig,
+};
+pub use registry::{ComponentFieldSpec, ComponentTypeRegistry, ComponentTypeSpec};
+pub use schema::{
+    DRAFT_2020_12_SCHEMA_URI, MAX_JSON_BRACKET_DEPTH, SchemaKind, SchemaRegistry,
+    parse_json_no_duplicate_keys,
+};

@@ -1,0 +1,1235 @@
+//! Single-source [`ComponentTypeRegistry`] covering all 7 native `tethys-sim` components and
+//! optional custom gameplay components from `schemas/components.json`.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Map, Number, Value, json};
+use tethys_core::math::canonicalize_zero_f32;
+use tethys_ecs::SimComponent;
+use tethys_script::{ComponentSchemaFile, PodFieldType};
+use tethys_sim::{
+    CharacterController2D, CharacterController3D, Collider, GlobalTransform3D, Parent, RigidBody,
+    Transform3D,
+};
+
+use crate::error::{
+    SceneError, SceneErrorCode, SceneResult, escape_json_pointer_segment, join_json_pointer,
+    join_json_pointer_index,
+};
+use crate::model::ComponentMap;
+
+/// Exact integer boundary (`2^53`) up to which IEEE 754 `f64` represents integers losslessly.
+const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
+
+/// Metadata for a single named POD field within a registered component type.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComponentFieldSpec {
+    /// Canonical ASCII field identifier.
+    pub name: String,
+    /// Plain-old-data field type shared with `tethys-script`.
+    pub field_type: PodFieldType,
+    /// Canonical JSON default value matching exact Rust `Default` or schema default.
+    pub default_json: Value,
+}
+
+/// Complete schema metadata for a registered native or gameplay component type.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComponentTypeSpec {
+    /// Canonical component name.
+    pub name: String,
+    /// `true` for the 7 native `tethys-sim` components; `false` for custom gameplay components.
+    pub is_native: bool,
+    /// Deterministic map of field names to their POD type and canonical JSON default.
+    pub fields: BTreeMap<String, ComponentFieldSpec>,
+}
+
+/// Single-source registry of all native `tethys-sim` and custom gameplay component types.
+///
+/// Drives field validation, numeric canonicalization, default JSON generation, and dynamic
+/// Draft 2020-12 JSON Schema generation for component maps.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComponentTypeRegistry {
+    components: BTreeMap<String, ComponentTypeSpec>,
+}
+
+impl ComponentTypeRegistry {
+    /// Constructs a [`ComponentTypeRegistry`] populated with all 7 native `tethys-sim` components
+    /// and any custom gameplay components declared in `custom_schema`.
+    pub fn new(custom_schema: Option<&ComponentSchemaFile>) -> SceneResult<Self> {
+        let mut components = BTreeMap::new();
+        for native in build_native_component_specs() {
+            components.insert(native.name.clone(), native);
+        }
+
+        if let Some(schema) = custom_schema {
+            schema.validate().map_err(|err| {
+                SceneError::new(
+                    SceneErrorCode::ErrSchemaValidation,
+                    "",
+                    format!("invalid custom component schema: {err}"),
+                )
+            })?;
+
+            for (comp_name, comp_def) in &schema.components {
+                if components.contains_key(comp_name) {
+                    return Err(SceneError::new(
+                        SceneErrorCode::ErrSchemaValidation,
+                        join_json_pointer("/components", comp_name),
+                        format!(
+                            "gameplay component '{comp_name}' collides with reserved native component"
+                        ),
+                    ));
+                }
+
+                let mut fields = BTreeMap::new();
+                for (field_idx, field_def) in comp_def.fields.iter().enumerate() {
+                    let default_path = format!(
+                        "{}/fields/{field_idx}/default",
+                        join_json_pointer("/components", comp_name)
+                    );
+                    let default_json = match &field_def.default {
+                        Some(raw) => canonicalize_and_validate_pod_value(
+                            comp_name,
+                            &field_def.name,
+                            field_def.field_type,
+                            raw,
+                            &default_path,
+                        )?,
+                        None => default_json_for_pod_type(field_def.field_type),
+                    };
+
+                    fields.insert(
+                        field_def.name.clone(),
+                        ComponentFieldSpec {
+                            name: field_def.name.clone(),
+                            field_type: field_def.field_type,
+                            default_json,
+                        },
+                    );
+                }
+
+                components.insert(
+                    comp_name.clone(),
+                    ComponentTypeSpec {
+                        name: comp_name.clone(),
+                        is_native: false,
+                        fields,
+                    },
+                );
+            }
+        }
+
+        Ok(Self { components })
+    }
+
+    /// Looks up a registered [`ComponentTypeSpec`] by canonical component name.
+    pub fn get(&self, name: &str) -> Option<&ComponentTypeSpec> {
+        self.components.get(name)
+    }
+
+    /// Iterates over all registered `(name, spec)` pairs in deterministic lexicographic order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &ComponentTypeSpec)> {
+        self.components
+            .iter()
+            .map(|(name, spec)| (name.as_str(), spec))
+    }
+
+    /// Returns the number of registered component types.
+    pub fn len(&self) -> usize {
+        self.components.len()
+    }
+
+    /// Returns `true` if no component types are registered.
+    pub fn is_empty(&self) -> bool {
+        self.components.is_empty()
+    }
+
+    /// Returns a freshly materialized map of canonical default field values for `comp_name`.
+    pub fn default_component_json(&self, comp_name: &str) -> SceneResult<BTreeMap<String, Value>> {
+        let spec = self.components.get(comp_name).ok_or_else(|| {
+            SceneError::new(
+                SceneErrorCode::ErrUnknownComponent,
+                "",
+                format!("unknown component '{comp_name}'"),
+            )
+            .with_hint(self.known_components_hint())
+        })?;
+        Ok(spec
+            .fields
+            .iter()
+            .map(|(k, v)| (k.clone(), v.default_json.clone()))
+            .collect())
+    }
+
+    /// Validates and canonicalizes a single field value against the registered POD field type.
+    ///
+    /// Emits:
+    /// - [`SceneErrorCode::ErrUnknownComponent`] if `comp_name` is not registered.
+    /// - [`SceneErrorCode::ErrUnknownField`] if `field_name` does not exist on `comp_name`.
+    /// - [`SceneErrorCode::ErrInvalidFieldValue`] (or [`SceneErrorCode::ErrNonFiniteNumber`]) if
+    ///   `value` fails type, arity, or numeric range checks.
+    pub fn canonicalize_and_validate_field(
+        &self,
+        comp_name: &str,
+        field_name: &str,
+        value: &Value,
+        json_path: &str,
+    ) -> SceneResult<Value> {
+        let Some(comp_spec) = self.components.get(comp_name) else {
+            let comp_path = strip_trailing_field_segment(json_path, field_name);
+            return Err(SceneError::new(
+                SceneErrorCode::ErrUnknownComponent,
+                comp_path,
+                format!("unknown component '{comp_name}'"),
+            )
+            .with_hint(self.known_components_hint()));
+        };
+
+        let Some(field_spec) = comp_spec.fields.get(field_name) else {
+            return Err(SceneError::new(
+                SceneErrorCode::ErrUnknownField,
+                json_path,
+                format!("component '{comp_name}' has no field '{field_name}'"),
+            )
+            .with_hint(known_fields_hint(comp_spec)));
+        };
+
+        canonicalize_and_validate_pod_value(
+            comp_name,
+            field_name,
+            field_spec.field_type,
+            value,
+            json_path,
+        )
+    }
+
+    /// Validates and canonicalizes every component and field inside `components` deterministically.
+    pub fn validate_and_canonicalize_component_map(
+        &self,
+        components: &ComponentMap,
+        base_json_path: &str,
+    ) -> SceneResult<ComponentMap> {
+        let mut canonical = ComponentMap::new();
+        for (comp_name, fields) in components {
+            let comp_path = join_json_pointer(base_json_path, comp_name);
+            let Some(comp_spec) = self.components.get(comp_name) else {
+                return Err(SceneError::new(
+                    SceneErrorCode::ErrUnknownComponent,
+                    comp_path,
+                    format!("unknown component '{comp_name}'"),
+                )
+                .with_hint(self.known_components_hint()));
+            };
+
+            let mut canonical_fields = BTreeMap::new();
+            for (field_name, field_val) in fields {
+                let field_path = join_json_pointer(&comp_path, field_name);
+                let Some(field_spec) = comp_spec.fields.get(field_name) else {
+                    return Err(SceneError::new(
+                        SceneErrorCode::ErrUnknownField,
+                        field_path,
+                        format!("component '{comp_name}' has no field '{field_name}'"),
+                    )
+                    .with_hint(known_fields_hint(comp_spec)));
+                };
+                let norm = canonicalize_and_validate_pod_value(
+                    comp_name,
+                    field_name,
+                    field_spec.field_type,
+                    field_val,
+                    &field_path,
+                )?;
+                canonical_fields.insert(field_name.clone(), norm);
+            }
+            canonical.insert(comp_name.clone(), canonical_fields);
+        }
+        Ok(canonical)
+    }
+
+    /// Generates a Draft 2020-12 JSON Schema object describing a [`ComponentMap`] for all
+    /// currently registered native and custom gameplay components.
+    pub fn to_json_schema_component_map(&self) -> Value {
+        let mut comp_props = Map::new();
+        for (comp_name, comp_spec) in &self.components {
+            let mut field_props = Map::new();
+            for (field_name, field_spec) in &comp_spec.fields {
+                field_props.insert(
+                    field_name.clone(),
+                    pod_type_to_json_schema(field_spec.field_type),
+                );
+            }
+            let mut comp_schema = Map::new();
+            comp_schema.insert("type".to_owned(), Value::String("object".to_owned()));
+            comp_schema.insert("additionalProperties".to_owned(), Value::Bool(false));
+            comp_schema.insert("properties".to_owned(), Value::Object(field_props));
+            comp_props.insert(comp_name.clone(), Value::Object(comp_schema));
+        }
+
+        let mut root = Map::new();
+        root.insert("type".to_owned(), Value::String("object".to_owned()));
+        root.insert("additionalProperties".to_owned(), Value::Bool(false));
+        root.insert("properties".to_owned(), Value::Object(comp_props));
+        Value::Object(root)
+    }
+
+    /// Returns a sorted JSON array of all registered component names (for `enum` schemas).
+    pub(crate) fn component_name_enum_values(&self) -> Vec<Value> {
+        self.components
+            .keys()
+            .map(|name| Value::String(name.clone()))
+            .collect()
+    }
+
+    /// Formats an actionable hint listing known component names.
+    pub(crate) fn known_components_hint(&self) -> String {
+        let names: Vec<&str> = self.components.keys().map(String::as_str).collect();
+        format!("registered components: {}", names.join(", "))
+    }
+}
+
+fn known_fields_hint(spec: &ComponentTypeSpec) -> String {
+    if spec.fields.is_empty() {
+        format!(
+            "component '{}' is a marker component with no fields",
+            spec.name
+        )
+    } else {
+        let names: Vec<&str> = spec.fields.keys().map(String::as_str).collect();
+        format!("valid fields on '{}': {}", spec.name, names.join(", "))
+    }
+}
+
+fn strip_trailing_field_segment(json_path: &str, field_name: &str) -> String {
+    let suffix = format!("/{}", escape_json_pointer_segment(field_name));
+    json_path
+        .strip_suffix(&suffix)
+        .unwrap_or(json_path)
+        .to_owned()
+}
+
+fn f32_to_canonical_json(v: f32) -> Value {
+    let clean = canonicalize_zero_f32(v);
+    let text = serde_json::to_string(&clean).expect("finite f32 serializes to JSON number");
+    serde_json::from_str(&text).expect("serialized f32 parses back as JSON number")
+}
+
+fn f64_to_canonical_json(v: f64) -> Value {
+    let clean = if v == 0.0 { 0.0 } else { v };
+    Value::Number(Number::from_f64(clean).expect("finite f64 converts to JSON number"))
+}
+
+fn f32_array_to_json<const N: usize>(arr: [f32; N]) -> Value {
+    Value::Array(arr.into_iter().map(f32_to_canonical_json).collect())
+}
+
+fn default_json_for_pod_type(field_type: PodFieldType) -> Value {
+    match field_type {
+        PodFieldType::F32 => f32_to_canonical_json(0.0),
+        PodFieldType::F64 => f64_to_canonical_json(0.0),
+        PodFieldType::I8
+        | PodFieldType::U8
+        | PodFieldType::I16
+        | PodFieldType::U16
+        | PodFieldType::I32
+        | PodFieldType::U32
+        | PodFieldType::I64
+        | PodFieldType::U64
+        | PodFieldType::Handle => Value::Number(Number::from(0u64)),
+        PodFieldType::Bool => Value::Bool(false),
+        PodFieldType::Vec2 => f32_array_to_json([0.0, 0.0]),
+        PodFieldType::Vec3 => f32_array_to_json([0.0, 0.0, 0.0]),
+        PodFieldType::Vec4 => f32_array_to_json([0.0, 0.0, 0.0, 0.0]),
+        PodFieldType::Quat => f32_array_to_json([0.0, 0.0, 0.0, 1.0]),
+        PodFieldType::Entity => Value::Null,
+    }
+}
+
+fn canonicalize_f32_value(
+    comp: &str,
+    field: &str,
+    value: &Value,
+    json_path: &str,
+) -> SceneResult<Value> {
+    let Some(raw) = value.as_f64() else {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrInvalidFieldValue,
+            json_path,
+            format!("component '{comp}' field '{field}' expected finite f32 number"),
+        ));
+    };
+    if !raw.is_finite() {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrNonFiniteNumber,
+            json_path,
+            format!("component '{comp}' field '{field}' value is not finite"),
+        ));
+    }
+    let narrowed = raw as f32;
+    if !narrowed.is_finite() {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrInvalidFieldValue,
+            json_path,
+            format!("component '{comp}' field '{field}' value {raw} is out of finite f32 range"),
+        ));
+    }
+    Ok(f32_to_canonical_json(narrowed))
+}
+
+fn canonicalize_f64_value(
+    comp: &str,
+    field: &str,
+    value: &Value,
+    json_path: &str,
+) -> SceneResult<Value> {
+    let Some(raw) = value.as_f64() else {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrInvalidFieldValue,
+            json_path,
+            format!("component '{comp}' field '{field}' expected finite f64 number"),
+        ));
+    };
+    if !raw.is_finite() {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrNonFiniteNumber,
+            json_path,
+            format!("component '{comp}' field '{field}' value is not finite"),
+        ));
+    }
+    Ok(f64_to_canonical_json(raw))
+}
+
+fn canonicalize_signed_int(
+    comp: &str,
+    field: &str,
+    type_name: &str,
+    min: i64,
+    max: i64,
+    value: &Value,
+    json_path: &str,
+) -> SceneResult<Value> {
+    let Value::Number(num) = value else {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrInvalidFieldValue,
+            json_path,
+            format!("component '{comp}' field '{field}' expected {type_name} integer"),
+        ));
+    };
+
+    let parsed = if let Some(v) = num.as_i64() {
+        v
+    } else if let Some(u) = num.as_u64() {
+        i64::try_from(u).map_err(|_| {
+            SceneError::new(
+                SceneErrorCode::ErrInvalidFieldValue,
+                json_path,
+                format!("component '{comp}' field '{field}' value {u} is out of {type_name} range [{min}..={max}]"),
+            )
+        })?
+    } else if let Some(f) = num.as_f64() {
+        if !f.is_finite() {
+            return Err(SceneError::new(
+                SceneErrorCode::ErrNonFiniteNumber,
+                json_path,
+                format!("component '{comp}' field '{field}' value is not finite"),
+            ));
+        }
+        if f.fract() != 0.0 || f.abs() > MAX_EXACT_F64_INT {
+            return Err(SceneError::new(
+                SceneErrorCode::ErrInvalidFieldValue,
+                json_path,
+                format!(
+                    "component '{comp}' field '{field}' expected exact {type_name} integer, got {f}"
+                ),
+            ));
+        }
+        let v = f as i64;
+        if (v as f64) != f {
+            return Err(SceneError::new(
+                SceneErrorCode::ErrInvalidFieldValue,
+                json_path,
+                format!(
+                    "component '{comp}' field '{field}' value {f} cannot be represented as exact {type_name}"
+                ),
+            ));
+        }
+        v
+    } else {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrInvalidFieldValue,
+            json_path,
+            format!("component '{comp}' field '{field}' expected {type_name} integer"),
+        ));
+    };
+
+    if parsed < min || parsed > max {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrInvalidFieldValue,
+            json_path,
+            format!(
+                "component '{comp}' field '{field}' value {parsed} is out of {type_name} range [{min}..={max}]"
+            ),
+        ));
+    }
+
+    Ok(Value::Number(Number::from(parsed)))
+}
+
+fn canonicalize_unsigned_int(
+    comp: &str,
+    field: &str,
+    type_name: &str,
+    max: u64,
+    value: &Value,
+    json_path: &str,
+) -> SceneResult<Value> {
+    let Value::Number(num) = value else {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrInvalidFieldValue,
+            json_path,
+            format!("component '{comp}' field '{field}' expected {type_name} unsigned integer"),
+        ));
+    };
+
+    let parsed = if let Some(v) = num.as_u64() {
+        v
+    } else if let Some(i) = num.as_i64() {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrInvalidFieldValue,
+            json_path,
+            format!(
+                "component '{comp}' field '{field}' value {i} is out of {type_name} range [0..={max}]"
+            ),
+        ));
+    } else if let Some(f) = num.as_f64() {
+        if !f.is_finite() {
+            return Err(SceneError::new(
+                SceneErrorCode::ErrNonFiniteNumber,
+                json_path,
+                format!("component '{comp}' field '{field}' value is not finite"),
+            ));
+        }
+        if f < 0.0 || f.fract() != 0.0 || f > MAX_EXACT_F64_INT {
+            return Err(SceneError::new(
+                SceneErrorCode::ErrInvalidFieldValue,
+                json_path,
+                format!(
+                    "component '{comp}' field '{field}' expected exact {type_name} unsigned integer, got {f}"
+                ),
+            ));
+        }
+        let v = f as u64;
+        if (v as f64) != f {
+            return Err(SceneError::new(
+                SceneErrorCode::ErrInvalidFieldValue,
+                json_path,
+                format!(
+                    "component '{comp}' field '{field}' value {f} cannot be represented as exact {type_name}"
+                ),
+            ));
+        }
+        v
+    } else {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrInvalidFieldValue,
+            json_path,
+            format!("component '{comp}' field '{field}' expected {type_name} unsigned integer"),
+        ));
+    };
+
+    if parsed > max {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrInvalidFieldValue,
+            json_path,
+            format!(
+                "component '{comp}' field '{field}' value {parsed} is out of {type_name} range [0..={max}]"
+            ),
+        ));
+    }
+
+    Ok(Value::Number(Number::from(parsed)))
+}
+
+fn canonicalize_f32_vec(
+    comp: &str,
+    field: &str,
+    expected_len: usize,
+    value: &Value,
+    json_path: &str,
+) -> SceneResult<Value> {
+    let Some(arr) = value.as_array() else {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrInvalidFieldValue,
+            json_path,
+            format!("component '{comp}' field '{field}' expected array of {expected_len} numbers"),
+        ));
+    };
+    if arr.len() != expected_len {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrInvalidFieldValue,
+            json_path,
+            format!(
+                "component '{comp}' field '{field}' expected array of length {expected_len}, got {}",
+                arr.len()
+            ),
+        ));
+    }
+    let mut out = Vec::with_capacity(expected_len);
+    for (idx, elem) in arr.iter().enumerate() {
+        let elem_path = join_json_pointer_index(json_path, idx);
+        out.push(canonicalize_f32_value(comp, field, elem, &elem_path)?);
+    }
+    Ok(Value::Array(out))
+}
+
+fn canonicalize_and_validate_pod_value(
+    comp: &str,
+    field: &str,
+    field_type: PodFieldType,
+    value: &Value,
+    json_path: &str,
+) -> SceneResult<Value> {
+    match field_type {
+        PodFieldType::F32 => canonicalize_f32_value(comp, field, value, json_path),
+        PodFieldType::F64 => canonicalize_f64_value(comp, field, value, json_path),
+        PodFieldType::I8 => canonicalize_signed_int(
+            comp,
+            field,
+            "i8",
+            i64::from(i8::MIN),
+            i64::from(i8::MAX),
+            value,
+            json_path,
+        ),
+        PodFieldType::U8 => {
+            canonicalize_unsigned_int(comp, field, "u8", u64::from(u8::MAX), value, json_path)
+        }
+        PodFieldType::I16 => canonicalize_signed_int(
+            comp,
+            field,
+            "i16",
+            i64::from(i16::MIN),
+            i64::from(i16::MAX),
+            value,
+            json_path,
+        ),
+        PodFieldType::U16 => {
+            canonicalize_unsigned_int(comp, field, "u16", u64::from(u16::MAX), value, json_path)
+        }
+        PodFieldType::I32 => canonicalize_signed_int(
+            comp,
+            field,
+            "i32",
+            i64::from(i32::MIN),
+            i64::from(i32::MAX),
+            value,
+            json_path,
+        ),
+        PodFieldType::U32 => {
+            canonicalize_unsigned_int(comp, field, "u32", u64::from(u32::MAX), value, json_path)
+        }
+        PodFieldType::I64 => {
+            canonicalize_signed_int(comp, field, "i64", i64::MIN, i64::MAX, value, json_path)
+        }
+        PodFieldType::U64 => {
+            canonicalize_unsigned_int(comp, field, "u64", u64::MAX, value, json_path)
+        }
+        PodFieldType::Bool => match value.as_bool() {
+            Some(b) => Ok(Value::Bool(b)),
+            None => Err(SceneError::new(
+                SceneErrorCode::ErrInvalidFieldValue,
+                json_path,
+                format!("component '{comp}' field '{field}' expected boolean"),
+            )),
+        },
+        PodFieldType::Vec2 => canonicalize_f32_vec(comp, field, 2, value, json_path),
+        PodFieldType::Vec3 => canonicalize_f32_vec(comp, field, 3, value, json_path),
+        PodFieldType::Vec4 | PodFieldType::Quat => {
+            canonicalize_f32_vec(comp, field, 4, value, json_path)
+        }
+        PodFieldType::Entity => match value {
+            Value::Null => Ok(Value::Null),
+            Value::Array(arr) if arr.len() == 2 => {
+                let idx = canonicalize_unsigned_int(
+                    comp,
+                    field,
+                    "u32",
+                    u64::from(u32::MAX),
+                    &arr[0],
+                    &join_json_pointer_index(json_path, 0),
+                )?;
+                let gen_val = canonicalize_unsigned_int(
+                    comp,
+                    field,
+                    "u32",
+                    u64::from(u32::MAX),
+                    &arr[1],
+                    &join_json_pointer_index(json_path, 1),
+                )?;
+                Ok(Value::Array(vec![idx, gen_val]))
+            }
+            Value::Object(map) => {
+                if map.len() != 2 || !map.contains_key("index") || !map.contains_key("generation") {
+                    return Err(SceneError::new(
+                        SceneErrorCode::ErrInvalidFieldValue,
+                        json_path,
+                        format!(
+                            "component '{comp}' field '{field}' entity object must contain exactly 'index' and 'generation'"
+                        ),
+                    ));
+                }
+                let idx = canonicalize_unsigned_int(
+                    comp,
+                    field,
+                    "u32",
+                    u64::from(u32::MAX),
+                    &map["index"],
+                    &join_json_pointer(json_path, "index"),
+                )?;
+                let gen_val = canonicalize_unsigned_int(
+                    comp,
+                    field,
+                    "u32",
+                    u64::from(u32::MAX),
+                    &map["generation"],
+                    &join_json_pointer(json_path, "generation"),
+                )?;
+                let mut out = Map::new();
+                out.insert("index".to_owned(), idx);
+                out.insert("generation".to_owned(), gen_val);
+                Ok(Value::Object(out))
+            }
+            _ => Err(SceneError::new(
+                SceneErrorCode::ErrInvalidFieldValue,
+                json_path,
+                format!(
+                    "component '{comp}' field '{field}' expected null, [index, generation], or {{index, generation}}"
+                ),
+            )),
+        },
+        PodFieldType::Handle => match value {
+            Value::Null => Ok(Value::Null),
+            other => {
+                canonicalize_unsigned_int(comp, field, "u32", u64::from(u32::MAX), other, json_path)
+            }
+        },
+    }
+}
+
+fn pod_type_to_json_schema(field_type: PodFieldType) -> Value {
+    match field_type {
+        PodFieldType::F32 | PodFieldType::F64 => json!({ "type": "number" }),
+        PodFieldType::I8 => json!({ "type": "integer", "minimum": i8::MIN, "maximum": i8::MAX }),
+        PodFieldType::U8 => json!({ "type": "integer", "minimum": 0, "maximum": u8::MAX }),
+        PodFieldType::I16 => {
+            json!({ "type": "integer", "minimum": i16::MIN, "maximum": i16::MAX })
+        }
+        PodFieldType::U16 => json!({ "type": "integer", "minimum": 0, "maximum": u16::MAX }),
+        PodFieldType::I32 => {
+            json!({ "type": "integer", "minimum": i32::MIN, "maximum": i32::MAX })
+        }
+        PodFieldType::U32 => json!({ "type": "integer", "minimum": 0, "maximum": u32::MAX }),
+        PodFieldType::I64 => {
+            json!({ "type": "integer", "minimum": i64::MIN, "maximum": i64::MAX })
+        }
+        PodFieldType::U64 => json!({ "type": "integer", "minimum": 0, "maximum": u64::MAX }),
+        PodFieldType::Bool => json!({ "type": "boolean" }),
+        PodFieldType::Vec2 => json!({
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 2,
+            "maxItems": 2
+        }),
+        PodFieldType::Vec3 => json!({
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 3,
+            "maxItems": 3
+        }),
+        PodFieldType::Vec4 | PodFieldType::Quat => json!({
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 4,
+            "maxItems": 4
+        }),
+        PodFieldType::Entity => json!({
+            "oneOf": [
+                { "type": "null" },
+                {
+                    "type": "array",
+                    "items": { "type": "integer", "minimum": 0, "maximum": u32::MAX },
+                    "minItems": 2,
+                    "maxItems": 2
+                },
+                {
+                    "type": "object",
+                    "required": ["index", "generation"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "index": { "type": "integer", "minimum": 0, "maximum": u32::MAX },
+                        "generation": { "type": "integer", "minimum": 0, "maximum": u32::MAX }
+                    }
+                }
+            ]
+        }),
+        PodFieldType::Handle => json!({
+            "oneOf": [
+                { "type": "null" },
+                { "type": "integer", "minimum": 0, "maximum": u32::MAX }
+            ]
+        }),
+    }
+}
+
+fn field_spec(
+    name: &str,
+    field_type: PodFieldType,
+    default_json: Value,
+) -> (String, ComponentFieldSpec) {
+    (
+        name.to_owned(),
+        ComponentFieldSpec {
+            name: name.to_owned(),
+            field_type,
+            default_json,
+        },
+    )
+}
+
+fn build_native_component_specs() -> [ComponentTypeSpec; 7] {
+    let tf = Transform3D::default();
+    let transform = ComponentTypeSpec {
+        name: Transform3D::NAME.to_owned(),
+        is_native: true,
+        fields: BTreeMap::from([
+            field_spec("pos", PodFieldType::Vec3, f32_array_to_json(tf.pos)),
+            field_spec("rot", PodFieldType::Quat, f32_array_to_json(tf.rot)),
+            field_spec("scale", PodFieldType::Vec3, f32_array_to_json(tf.scale)),
+        ]),
+    };
+
+    let gtf = GlobalTransform3D::default();
+    let global_transform = ComponentTypeSpec {
+        name: GlobalTransform3D::NAME.to_owned(),
+        is_native: true,
+        fields: BTreeMap::from([
+            field_spec("col0", PodFieldType::Vec4, f32_array_to_json(gtf.cols[0])),
+            field_spec("col1", PodFieldType::Vec4, f32_array_to_json(gtf.cols[1])),
+            field_spec("col2", PodFieldType::Vec4, f32_array_to_json(gtf.cols[2])),
+            field_spec("col3", PodFieldType::Vec4, f32_array_to_json(gtf.cols[3])),
+        ]),
+    };
+
+    let parent_default = Parent::default();
+    let parent_entity_json = if parent_default.entity.is_valid() {
+        json!([
+            parent_default.entity.index,
+            parent_default.entity.generation
+        ])
+    } else {
+        Value::Null
+    };
+    let parent = ComponentTypeSpec {
+        name: Parent::NAME.to_owned(),
+        is_native: true,
+        fields: BTreeMap::from([field_spec(
+            "entity",
+            PodFieldType::Entity,
+            parent_entity_json,
+        )]),
+    };
+
+    let rb = RigidBody::default();
+    let rigid_body = ComponentTypeSpec {
+        name: RigidBody::NAME.to_owned(),
+        is_native: true,
+        fields: BTreeMap::from([
+            field_spec("body_type", PodFieldType::U8, json!(rb.body_type)),
+            field_spec("flags", PodFieldType::U8, json!(rb.flags)),
+            field_spec(
+                "linear_damping",
+                PodFieldType::F32,
+                f32_to_canonical_json(rb.linear_damping),
+            ),
+            field_spec(
+                "angular_damping",
+                PodFieldType::F32,
+                f32_to_canonical_json(rb.angular_damping),
+            ),
+            field_spec(
+                "gravity_scale",
+                PodFieldType::F32,
+                f32_to_canonical_json(rb.gravity_scale),
+            ),
+            field_spec(
+                "linear_velocity",
+                PodFieldType::Vec3,
+                f32_array_to_json(rb.linear_velocity),
+            ),
+            field_spec(
+                "angular_velocity",
+                PodFieldType::Vec3,
+                f32_array_to_json(rb.angular_velocity),
+            ),
+        ]),
+    };
+
+    let col = Collider::default();
+    let collider = ComponentTypeSpec {
+        name: Collider::NAME.to_owned(),
+        is_native: true,
+        fields: BTreeMap::from([
+            field_spec("shape_kind", PodFieldType::U8, json!(col.shape_kind)),
+            field_spec("flags", PodFieldType::U8, json!(col.flags)),
+            field_spec(
+                "half_extents",
+                PodFieldType::Vec3,
+                f32_array_to_json(col.half_extents),
+            ),
+            field_spec("offset", PodFieldType::Vec3, f32_array_to_json(col.offset)),
+            field_spec(
+                "friction",
+                PodFieldType::F32,
+                f32_to_canonical_json(col.friction),
+            ),
+            field_spec(
+                "restitution",
+                PodFieldType::F32,
+                f32_to_canonical_json(col.restitution),
+            ),
+            field_spec(
+                "density",
+                PodFieldType::F32,
+                f32_to_canonical_json(col.density),
+            ),
+            field_spec(
+                "collision_groups",
+                PodFieldType::U32,
+                json!(col.collision_groups),
+            ),
+            field_spec(
+                "collision_mask",
+                PodFieldType::U32,
+                json!(col.collision_mask),
+            ),
+        ]),
+    };
+
+    let cc2 = CharacterController2D::default();
+    let cc2d = ComponentTypeSpec {
+        name: CharacterController2D::NAME.to_owned(),
+        is_native: true,
+        fields: BTreeMap::from([
+            field_spec(
+                "desired_translation",
+                PodFieldType::Vec2,
+                f32_array_to_json(cc2.desired_translation),
+            ),
+            field_spec(
+                "velocity",
+                PodFieldType::Vec2,
+                f32_array_to_json(cc2.velocity),
+            ),
+            field_spec(
+                "max_slope_climb_cos",
+                PodFieldType::F32,
+                f32_to_canonical_json(cc2.max_slope_climb_cos),
+            ),
+            field_spec(
+                "min_slope_slide_cos",
+                PodFieldType::F32,
+                f32_to_canonical_json(cc2.min_slope_slide_cos),
+            ),
+            field_spec(
+                "snap_to_ground_dist",
+                PodFieldType::F32,
+                f32_to_canonical_json(cc2.snap_to_ground_dist),
+            ),
+            field_spec(
+                "autostep_max_height",
+                PodFieldType::F32,
+                f32_to_canonical_json(cc2.autostep_max_height),
+            ),
+            field_spec(
+                "autostep_min_width",
+                PodFieldType::F32,
+                f32_to_canonical_json(cc2.autostep_min_width),
+            ),
+            field_spec(
+                "contact_skin",
+                PodFieldType::F32,
+                f32_to_canonical_json(cc2.contact_skin),
+            ),
+            field_spec(
+                "ground_normal",
+                PodFieldType::Vec2,
+                f32_array_to_json(cc2.ground_normal),
+            ),
+            field_spec(
+                "coyote_max_ticks",
+                PodFieldType::U16,
+                json!(cc2.coyote_max_ticks),
+            ),
+            field_spec(
+                "coyote_remaining_ticks",
+                PodFieldType::U16,
+                json!(cc2.coyote_remaining_ticks),
+            ),
+            field_spec(
+                "jump_buffer_max_ticks",
+                PodFieldType::U16,
+                json!(cc2.jump_buffer_max_ticks),
+            ),
+            field_spec(
+                "jump_buffer_remaining_ticks",
+                PodFieldType::U16,
+                json!(cc2.jump_buffer_remaining_ticks),
+            ),
+            field_spec("flags", PodFieldType::U32, json!(cc2.flags)),
+        ]),
+    };
+
+    let cc3 = CharacterController3D::default();
+    let cc3d = ComponentTypeSpec {
+        name: CharacterController3D::NAME.to_owned(),
+        is_native: true,
+        fields: BTreeMap::from([
+            field_spec(
+                "desired_translation",
+                PodFieldType::Vec3,
+                f32_array_to_json(cc3.desired_translation),
+            ),
+            field_spec(
+                "velocity",
+                PodFieldType::Vec3,
+                f32_array_to_json(cc3.velocity),
+            ),
+            field_spec(
+                "max_slope_climb_cos",
+                PodFieldType::F32,
+                f32_to_canonical_json(cc3.max_slope_climb_cos),
+            ),
+            field_spec(
+                "min_slope_slide_cos",
+                PodFieldType::F32,
+                f32_to_canonical_json(cc3.min_slope_slide_cos),
+            ),
+            field_spec(
+                "step_height",
+                PodFieldType::F32,
+                f32_to_canonical_json(cc3.step_height),
+            ),
+            field_spec(
+                "step_min_width",
+                PodFieldType::F32,
+                f32_to_canonical_json(cc3.step_min_width),
+            ),
+            field_spec(
+                "snap_to_ground_dist",
+                PodFieldType::F32,
+                f32_to_canonical_json(cc3.snap_to_ground_dist),
+            ),
+            field_spec(
+                "contact_skin",
+                PodFieldType::F32,
+                f32_to_canonical_json(cc3.contact_skin),
+            ),
+            field_spec(
+                "ground_normal",
+                PodFieldType::Vec3,
+                f32_array_to_json(cc3.ground_normal),
+            ),
+            field_spec("flags", PodFieldType::U32, json!(cc3.flags)),
+        ]),
+    };
+
+    [
+        transform,
+        global_transform,
+        parent,
+        rigid_body,
+        collider,
+        cc2d,
+        cc3d,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tethys_ecs::World;
+    use tethys_script::ComponentCatalog;
+    use tethys_sim::{SimClock, WorldProfileConfig, register_sim_defaults};
+
+    const CUSTOM_SCHEMA_JSON: &str = r#"{
+        "schema_version": 1,
+        "components": {
+            "Health": {
+                "fields": [
+                    { "name": "hp", "type": "f32", "default": 100 },
+                    { "name": "max_hp", "type": "f32", "default": 100.0 },
+                    { "name": "shield", "type": "u16", "default": 0 },
+                    { "name": "invulnerable", "type": "bool", "default": false }
+                ]
+            },
+            "TargetLink": {
+                "fields": [
+                    { "name": "target", "type": "entity" },
+                    { "name": "asset", "type": "handle", "default": 42 },
+                    { "name": "orient", "type": "quat" }
+                ]
+            }
+        }
+    }"#;
+
+    #[test]
+    fn native_registry_has_exact_field_and_default_byte_parity_with_script_catalog() {
+        let schema = ComponentSchemaFile::from_json_str(CUSTOM_SCHEMA_JSON).unwrap();
+        let registry = ComponentTypeRegistry::new(Some(&schema)).unwrap();
+
+        let mut world = World::new();
+        register_sim_defaults(&mut world, SimClock::HZ_60, WorldProfileConfig::full_3d()).unwrap();
+        schema.stage_into_world(&mut world).unwrap();
+        world.seal().unwrap();
+        let catalog = ComponentCatalog::from_sealed_world(&world, Some(&schema)).unwrap();
+
+        assert_eq!(registry.len(), catalog.len());
+        assert_eq!(registry.len(), 7 + 2);
+
+        for layout in catalog.iter() {
+            let spec = registry
+                .get(&layout.name)
+                .unwrap_or_else(|| panic!("missing component '{}'", layout.name));
+            assert_eq!(spec.is_native, layout.is_native);
+            assert_eq!(spec.fields.len(), layout.fields.len());
+
+            for field in &layout.fields {
+                let reg_field = spec.fields.get(&field.name).unwrap_or_else(|| {
+                    panic!("missing field '{}' on '{}'", field.name, layout.name)
+                });
+                assert_eq!(reg_field.field_type, field.field_type);
+            }
+
+            // Encoding default_component_json onto a zeroed row must reproduce exact default_bytes!
+            let defaults = registry.default_component_json(&layout.name).unwrap();
+            let mut encoded = vec![0u8; layout.size];
+            catalog
+                .encode_field_overrides(layout.id, &mut encoded, &defaults)
+                .unwrap();
+            assert_eq!(
+                encoded, layout.default_bytes,
+                "default JSON byte mismatch for component '{}'",
+                layout.name
+            );
+        }
+    }
+
+    #[test]
+    fn canonicalizes_int_to_float_neg_zero_and_rejects_fractional_ints() {
+        let schema = ComponentSchemaFile::from_json_str(CUSTOM_SCHEMA_JSON).unwrap();
+        let registry = ComponentTypeRegistry::new(Some(&schema)).unwrap();
+
+        // Integer 1 coerced to float 1.0 on F32 and Vec3
+        let coerced = registry
+            .canonicalize_and_validate_field("Health", "hp", &json!(1), "/Health/hp")
+            .unwrap();
+        assert!(coerced.is_f64());
+        assert_eq!(coerced.to_string(), "1.0");
+
+        let coerced_vec = registry
+            .canonicalize_and_validate_field(
+                "Transform3D",
+                "pos",
+                &json!([-0.0, 2, -3]),
+                "/Transform3D/pos",
+            )
+            .unwrap();
+        assert_eq!(coerced_vec.to_string(), "[0.0,2.0,-3.0]");
+
+        // Integral float 1.0 on integer field canonicalizes to exact integer 1
+        let coerced_int = registry
+            .canonicalize_and_validate_field("Health", "shield", &json!(5.0), "/Health/shield")
+            .unwrap();
+        assert_eq!(coerced_int.as_u64(), Some(5));
+
+        // Fractional float 1.5 rejected on integer field
+        let err = registry
+            .canonicalize_and_validate_field("Health", "shield", &json!(1.5), "/Health/shield")
+            .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+        assert_eq!(err.json_path, "/Health/shield");
+
+        // Out-of-bounds u8 on RigidBody.body_type
+        let err = registry
+            .canonicalize_and_validate_field(
+                "RigidBody",
+                "body_type",
+                &json!(300),
+                "/RigidBody/body_type",
+            )
+            .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+        assert_eq!(err.json_path, "/RigidBody/body_type");
+
+        // Wrong vector length -> ERR_INVALID_FIELD_VALUE
+        let err = registry
+            .canonicalize_and_validate_field(
+                "Transform3D",
+                "pos",
+                &json!([1.0, 2.0]),
+                "/Transform3D/pos",
+            )
+            .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+        assert_eq!(err.json_path, "/Transform3D/pos");
+
+        // Bad element inside vector -> exact index path
+        let err = registry
+            .canonicalize_and_validate_field(
+                "Transform3D",
+                "pos",
+                &json!([1.0, "bad", 3.0]),
+                "/Transform3D/pos",
+            )
+            .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+        assert_eq!(err.json_path, "/Transform3D/pos/1");
+
+        // Unknown component and unknown field
+        let err = registry
+            .canonicalize_and_validate_field("Ghost", "x", &json!(1), "/components/Ghost/x")
+            .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrUnknownComponent);
+        assert_eq!(err.json_path, "/components/Ghost");
+
+        let err = registry
+            .canonicalize_and_validate_field(
+                "Transform3D",
+                "velocity",
+                &json!([0, 0, 0]),
+                "/components/Transform3D/velocity",
+            )
+            .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrUnknownField);
+        assert_eq!(err.json_path, "/components/Transform3D/velocity");
+    }
+
+    #[test]
+    fn generates_draft_2020_12_component_map_schema_for_native_and_custom_types() {
+        let schema = ComponentSchemaFile::from_json_str(CUSTOM_SCHEMA_JSON).unwrap();
+        let registry = ComponentTypeRegistry::new(Some(&schema)).unwrap();
+
+        let map_schema = registry.to_json_schema_component_map();
+        assert_eq!(map_schema["type"], "object");
+        assert_eq!(map_schema["additionalProperties"], false);
+        let props = map_schema["properties"].as_object().unwrap();
+        assert_eq!(props.len(), 9);
+        assert!(props.contains_key("Transform3D"));
+        assert!(props.contains_key("CharacterController3D"));
+        assert!(props.contains_key("Health"));
+        assert!(props.contains_key("TargetLink"));
+        assert_eq!(props["Health"]["additionalProperties"], false);
+        assert_eq!(props["Health"]["properties"]["hp"]["type"], "number");
+        assert_eq!(props["Health"]["properties"]["shield"]["type"], "integer");
+        assert_eq!(props["Health"]["properties"]["shield"]["maximum"], 65535);
+    }
+}
