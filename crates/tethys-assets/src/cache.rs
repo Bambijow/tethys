@@ -134,10 +134,25 @@ pub struct StatIndex {
 }
 
 impl StatIndex {
+    /// Returns `true` if `(mtime_sec, mtime_nanos)` is racily close to or newer than
+    /// `stat-index.json`'s filesystem modification timestamp `(self.written_at_sec,
+    /// self.written_at_nanos)`.
+    ///
+    /// Treats any entry in the same whole second (`mtime_sec >= self.written_at_sec`) OR with
+    /// `(mtime_sec, mtime_nanos) >= (self.written_at_sec, self.written_at_nanos)` as racy so both
+    /// coarse 1-second filesystems (`index_mtime_nanos == 0`) and same-tick/same-second rewrites
+    /// always fall back to raw BLAKE3 hashing.
+    #[inline]
+    pub fn is_mtime_racy(&self, mtime_sec: u64, mtime_nanos: u32) -> bool {
+        mtime_sec >= self.written_at_sec
+            || (mtime_sec, mtime_nanos) >= (self.written_at_sec, self.written_at_nanos)
+    }
+
     /// Returns `true` if `entry` is clean and safe to reuse without re-reading file bytes:
     /// - `disk_len == entry.len`
     /// - `(disk_mtime_sec, disk_mtime_nanos) == (entry.mtime_sec, entry.mtime_nanos)`
-    /// - **Racy-clean guard**: `(disk_mtime_sec, disk_mtime_nanos) < (self.written_at_sec, self.written_at_nanos)`
+    /// - **Racy-clean guard**: `!self.is_mtime_racy(disk_mtime_sec, disk_mtime_nanos)` against
+    ///   `stat-index.json`'s own filesystem-domain modification timestamp
     /// - `entry.source_bytes_hash` is a valid `"b3_<hex>"` tag.
     #[inline]
     pub fn is_entry_racy_clean(
@@ -149,7 +164,7 @@ impl StatIndex {
     ) -> bool {
         disk_len == entry.len
             && (disk_mtime_sec, disk_mtime_nanos) == (entry.mtime_sec, entry.mtime_nanos)
-            && (disk_mtime_sec, disk_mtime_nanos) < (self.written_at_sec, self.written_at_nanos)
+            && !self.is_mtime_racy(disk_mtime_sec, disk_mtime_nanos)
             && is_valid_blake3_hash_tag(&entry.source_bytes_hash)
     }
 }
@@ -168,6 +183,10 @@ pub struct CachedAssetRecord {
     pub pipeline_version: String,
     /// Validated semantic asset manifest.
     pub manifest: AssetManifest,
+    /// Sorted normalized external source dependency paths (`rel_path -> source_bytes_hash`)
+    /// verified on every cache lookup (e.g. `.bin` buffers referenced by a `.gltf` asset).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dependency_hashes: BTreeMap<String, String>,
 }
 
 /// Outcome of [`AssetCache::resolve_source_hash_detailed`], exposing whether raw disk bytes had to
@@ -198,10 +217,37 @@ impl AssetCache {
         let stat_index_path = cache_dir.join("stat-index.json");
 
         let initial_index = if stat_index_path.is_file() {
-            std::fs::read_to_string(&stat_index_path)
+            let fs_mtime = std::fs::symlink_metadata(&stat_index_path)
+                .ok()
+                .and_then(|meta| file_mtime_unix(&meta));
+            let mut loaded = std::fs::read_to_string(&stat_index_path)
                 .ok()
                 .and_then(|s| serde_json::from_str::<StatIndex>(&s).ok())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            match fs_mtime {
+                Some((fs_sec, fs_nanos)) => {
+                    if (loaded.written_at_sec == 0 && loaded.written_at_nanos == 0)
+                        || (fs_sec, fs_nanos) < (loaded.written_at_sec, loaded.written_at_nanos)
+                    {
+                        loaded.written_at_sec = fs_sec;
+                        loaded.written_at_nanos = fs_nanos;
+                    }
+                }
+                None => {
+                    loaded.written_at_sec = 0;
+                    loaded.written_at_nanos = 0;
+                }
+            }
+            // Smudge/drop any racily-clean entries on load so files modified in the same
+            // filesystem tick as `stat-index.json` always fall back to raw BLAKE3 hashing.
+            let written_sec = loaded.written_at_sec;
+            let written_nanos = loaded.written_at_nanos;
+            loaded.entries.retain(|_, entry| {
+                entry.mtime_sec < written_sec
+                    && (entry.mtime_sec, entry.mtime_nanos) < (written_sec, written_nanos)
+                    && is_valid_blake3_hash_tag(&entry.source_bytes_hash)
+            });
+            loaded
         } else {
             StatIndex::default()
         };
@@ -240,11 +286,27 @@ impl AssetCache {
             .clone()
     }
 
-    /// Persists the current [`StatIndex`] to `.tethys/cache/stat-index.json` using the current
-    /// wall-clock Unix timestamp for `written_at`.
+    /// Persists the current [`StatIndex`] to `.tethys/cache/stat-index.json` and anchors
+    /// `written_at` to the filesystem's **own** modification timestamp of `stat-index.json`
+    /// (`std::fs::symlink_metadata(&self.stat_index_path)?.modified()`), staying strictly in the
+    /// filesystem's clock domain without relying on wall-clock `SystemTime::now()`.
     pub fn flush_stat_index(&self) -> AssetResult<()> {
-        let (sec, nanos) = system_time_now_unix().unwrap_or((0, 0));
-        self.flush_stat_index_at(sec, nanos)
+        let mut guard = self
+            .stat_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.written_at_sec = 0;
+        guard.written_at_nanos = 0;
+        let serialized = serde_json::to_vec_pretty(&*guard)
+            .map_err(|err| AssetError::cache_corrupt(None, err.to_string()))?;
+        atomic_write_bytes(&self.stat_index_path, &serialized)?;
+
+        let meta = std::fs::symlink_metadata(&self.stat_index_path)
+            .map_err(|err| AssetError::io(self.stat_index_path.display().to_string(), err))?;
+        let (fs_sec, fs_nanos) = file_mtime_unix(&meta).unwrap_or((0, 0));
+        guard.written_at_sec = fs_sec;
+        guard.written_at_nanos = fs_nanos;
+        Ok(())
     }
 
     /// Persists the current [`StatIndex`] with an explicit `(written_at_sec, written_at_nanos)`
@@ -309,17 +371,29 @@ impl AssetCache {
         let stat_tuple = file_stat_unix(&meta);
 
         if let Some((disk_len, mtime_sec, mtime_nanos)) = stat_tuple {
-            let guard = self
+            let mut guard = self
                 .stat_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = guard.entries.get(&norm_rel)
-                && guard.is_entry_racy_clean(entry, disk_len, mtime_sec, mtime_nanos)
-            {
-                return Ok(SourceHashResolution {
-                    source_bytes_hash: entry.source_bytes_hash.clone(),
-                    used_stat_fast_path: true,
-                });
+            let is_clean_hit = guard.entries.get(&norm_rel).map(|entry| {
+                if guard.is_entry_racy_clean(entry, disk_len, mtime_sec, mtime_nanos) {
+                    Ok(entry.source_bytes_hash.clone())
+                } else {
+                    Err(guard.is_mtime_racy(entry.mtime_sec, entry.mtime_nanos))
+                }
+            });
+            match is_clean_hit {
+                Some(Ok(source_bytes_hash)) => {
+                    return Ok(SourceHashResolution {
+                        source_bytes_hash,
+                        used_stat_fast_path: true,
+                    });
+                }
+                Some(Err(true)) => {
+                    // Smudge/drop racily-clean entry before re-hashing from disk.
+                    guard.entries.remove(&norm_rel);
+                }
+                _ => {}
             }
         }
 
@@ -370,6 +444,10 @@ impl AssetCache {
     /// - When `require_final` is `true`, **never** returns a [`CookQuality::Preview`] entry.
     /// - When `require_final` is `false` (`fast_preview: true`), prefers an already-cached
     ///   [`CookQuality::Final`] entry over [`CookQuality::Preview`].
+    /// - Re-verifies every tracked external dependency in `record.dependency_hashes` via the same
+    ///   racy-clean [`Self::resolve_source_hash`] guard (missing or modified dependency => MISS).
+    /// - Always rebinds `record.manifest.asset_id` to the canonical queried `rel_asset_path` so
+    ///   byte-identical assets share cooked artifacts without leaking each other's `asset_id`.
     /// - Verifies that **every** path in `manifest.cooked_artifacts` exists as a regular file on
     ///   disk under `project_root` before returning a hit!
     pub fn lookup_fast(
@@ -378,13 +456,17 @@ impl AssetCache {
         call_options: &IngestOptions,
         require_final: bool,
     ) -> AssetResult<Option<CachedAssetRecord>> {
+        let norm_rel = normalize_and_validate_asset_path(rel_asset_path)?;
         let (source_bytes_hash, _effective, composite_key) =
-            self.compute_lookup_key_for_asset(rel_asset_path, call_options)?;
+            self.compute_lookup_key_for_asset(&norm_rel, call_options)?;
 
         // Always check `Final` first (satisfies both `require_final: true` and `false`!).
-        if let Some(record) =
-            self.try_load_verified_tier(&composite_key, &source_bytes_hash, CookQuality::Final)?
-        {
+        if let Some(record) = self.try_load_verified_tier(
+            &norm_rel,
+            &composite_key,
+            &source_bytes_hash,
+            CookQuality::Final,
+        )? {
             return Ok(Some(record));
         }
 
@@ -392,7 +474,12 @@ impl AssetCache {
             return Ok(None);
         }
 
-        self.try_load_verified_tier(&composite_key, &source_bytes_hash, CookQuality::Preview)
+        self.try_load_verified_tier(
+            &norm_rel,
+            &composite_key,
+            &source_bytes_hash,
+            CookQuality::Preview,
+        )
     }
 
     /// Atomically stores a cooked [`AssetManifest`] in the appropriate tier (`Preview` or `Final`)
@@ -403,10 +490,30 @@ impl AssetCache {
         call_options: &IngestOptions,
         manifest: &AssetManifest,
     ) -> AssetResult<CachedAssetRecord> {
+        self.store_with_deps(rel_asset_path, call_options, manifest, &[])
+    }
+
+    /// Atomically stores a cooked [`AssetManifest`] along with resolved BLAKE3 hashes for external
+    /// source dependencies (`dep_rel_paths`, e.g. `.bin` buffers or texture files referenced by a
+    /// `.gltf` JSON document) and flushes `stat-index.json`.
+    pub fn store_with_deps(
+        &self,
+        rel_asset_path: &str,
+        call_options: &IngestOptions,
+        manifest: &AssetManifest,
+        dep_rel_paths: &[String],
+    ) -> AssetResult<CachedAssetRecord> {
         manifest.validate()?;
         let (source_bytes_hash, _effective, composite_key) =
             self.compute_lookup_key_for_asset(rel_asset_path, call_options)?;
         self.verify_all_cooked_artifacts_exist(manifest)?;
+
+        let mut dependency_hashes = BTreeMap::new();
+        for dep_path in dep_rel_paths {
+            let norm_dep = normalize_and_validate_asset_path(dep_path)?;
+            let dep_hash = self.resolve_source_hash(&norm_dep)?;
+            dependency_hashes.insert(norm_dep, dep_hash);
+        }
 
         let record = CachedAssetRecord {
             composite_key: composite_key.clone(),
@@ -414,6 +521,7 @@ impl AssetCache {
             cook_quality: manifest.cook_quality,
             pipeline_version: INGEST_PIPELINE_VERSION.to_owned(),
             manifest: manifest.clone(),
+            dependency_hashes,
         };
 
         let record_path = self.tier_record_path(&composite_key, manifest.cook_quality);
@@ -436,6 +544,7 @@ impl AssetCache {
 
     fn try_load_verified_tier(
         &self,
+        norm_rel: &str,
         composite_key: &str,
         expected_source_hash: &str,
         expected_tier: CookQuality,
@@ -448,7 +557,7 @@ impl AssetCache {
             Ok(s) => s,
             Err(_) => return Ok(None),
         };
-        let Ok(record) = serde_json::from_str::<CachedAssetRecord>(&raw) else {
+        let Ok(mut record) = serde_json::from_str::<CachedAssetRecord>(&raw) else {
             return Ok(None);
         };
 
@@ -460,6 +569,30 @@ impl AssetCache {
         {
             return Ok(None);
         }
+
+        // Guard against cross-directory aliasing when external relative dependencies exist (e.g.
+        // two identical `.gltf` JSON files in different folders pointing to different sibling `.bin`
+        // files).
+        if !record.dependency_hashes.is_empty()
+            && parent_rel_dir(&record.manifest.asset_id) != parent_rel_dir(norm_rel)
+        {
+            return Ok(None);
+        }
+
+        // Re-verify every tracked external dependency via the racy-clean stat/BLAKE3 resolver.
+        for (dep_path, expected_dep_hash) in &record.dependency_hashes {
+            if !is_valid_blake3_hash_tag(expected_dep_hash) {
+                return Ok(None);
+            }
+            match self.resolve_source_hash(dep_path) {
+                Ok(actual_hash) if actual_hash == *expected_dep_hash => {}
+                _ => return Ok(None),
+            }
+        }
+
+        // Always rebind `manifest.asset_id` to the queried canonical relative asset path so
+        // byte-identical assets share content-addressed cooked artifacts without leaking IDs.
+        record.manifest.asset_id = norm_rel.to_owned();
 
         if record.manifest.validate().is_err() {
             return Ok(None);
@@ -489,17 +622,22 @@ impl AssetCache {
     }
 }
 
+fn parent_rel_dir(rel_path: &str) -> &str {
+    match rel_path.rsplit_once('/') {
+        Some((dir, _)) => dir,
+        None => "",
+    }
+}
+
 #[allow(clippy::disallowed_types)]
-fn system_time_now_unix() -> Option<(u64, u32)> {
-    let dur = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
+fn file_mtime_unix(meta: &std::fs::Metadata) -> Option<(u64, u32)> {
+    let mtime = meta.modified().ok()?;
+    let dur = mtime.duration_since(std::time::UNIX_EPOCH).ok()?;
     Some((dur.as_secs(), dur.subsec_nanos()))
 }
 
 #[allow(clippy::disallowed_types)]
 fn file_stat_unix(meta: &std::fs::Metadata) -> Option<(u64, u64, u32)> {
-    let mtime = meta.modified().ok()?;
-    let dur = mtime.duration_since(std::time::UNIX_EPOCH).ok()?;
-    Some((meta.len(), dur.as_secs(), dur.subsec_nanos()))
+    let (sec, nanos) = file_mtime_unix(meta)?;
+    Some((meta.len(), sec, nanos))
 }

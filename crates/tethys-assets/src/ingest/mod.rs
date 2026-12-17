@@ -150,4 +150,8 @@ pub struct IngestFormatResult {
     pub manifest: AssetManifest,
     /// Cooked binary payloads ready to be written atomically under `.tethys/cooked/`.
     pub artifacts: CookedAssetArtifacts,
+    /// Workspace-relative paths of external source files read while cooking this asset (e.g.
+    /// external `.bin` buffers or texture images referenced by a `.gltf` JSON document) that must
+    /// be tracked for cache invalidation.
+    pub dependency_paths: Vec<String>,
 }

@@ -125,9 +125,14 @@ pub struct AssetBindingsPatch {
         with = "double_option"
     )]
     pub collider_mesh: Option<Option<String>>,
-    /// Optional `use_mesh_collider` boolean update.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub use_mesh_collider: Option<bool>,
+    /// Tri-state `use_mesh_collider` update (`None` = unchanged, `Some(None)` = clear,
+    /// `Some(Some(b))` = set `true` or `false`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub use_mesh_collider: Option<Option<bool>>,
     /// Tri-state `collider_flags` update.
     #[serde(
         default,
@@ -174,8 +179,8 @@ struct RawAssetBindingsPatchWire {
     flipbook: Option<Option<String>>,
     #[serde(default, with = "double_option")]
     collider_mesh: Option<Option<String>>,
-    #[serde(default)]
-    use_mesh_collider: Option<bool>,
+    #[serde(default, with = "double_option")]
+    use_mesh_collider: Option<Option<bool>>,
     #[serde(default, with = "double_option")]
     collider_flags: Option<Option<u8>>,
     #[serde(default, with = "double_option")]
@@ -230,11 +235,17 @@ impl AssetBindingsPatch {
 
         if let Some(ref opt_mesh) = self.mesh {
             staged.mesh = match opt_mesh {
-                Some(p) => Some(validate_asset_path(
-                    p,
-                    &join_json_pointer(base_path, "mesh"),
-                )?),
-                None => None,
+                Some(p) => {
+                    staged.cleared.remove("mesh");
+                    Some(validate_asset_path(
+                        p,
+                        &join_json_pointer(base_path, "mesh"),
+                    )?)
+                }
+                None => {
+                    staged.cleared.insert("mesh".to_owned());
+                    None
+                }
             };
         }
 
@@ -245,13 +256,16 @@ impl AssetBindingsPatch {
         for (slot, opt_val) in &self.materials {
             let slot_ptr = join_json_pointer(&mats_base, slot);
             validate_asset_symbol_id(slot, &slot_ptr)?;
+            let tombstone_key = format!("materials:{slot}");
             match opt_val {
                 Some(val) => {
                     let norm_val = validate_and_normalize_material_value(val, &slot_ptr)?;
+                    staged.cleared.remove(&tombstone_key);
                     staged.materials.insert(slot.clone(), norm_val);
                 }
                 None => {
                     staged.materials.remove(slot);
+                    staged.cleared.insert(tombstone_key);
                 }
             }
         }
@@ -260,9 +274,13 @@ impl AssetBindingsPatch {
             staged.anim_clip = match opt_clip {
                 Some(c) => {
                     validate_asset_symbol_id(c, &join_json_pointer(base_path, "anim_clip"))?;
+                    staged.cleared.remove("anim_clip");
                     Some(c.clone())
                 }
-                None => None,
+                None => {
+                    staged.cleared.insert("anim_clip".to_owned());
+                    None
+                }
             };
         }
 
@@ -270,63 +288,111 @@ impl AssetBindingsPatch {
             staged.bone_socket = match opt_sock {
                 Some(s) => {
                     validate_asset_symbol_id(s, &join_json_pointer(base_path, "bone_socket"))?;
+                    staged.cleared.remove("bone_socket");
                     Some(s.clone())
                 }
-                None => None,
+                None => {
+                    staged.cleared.insert("bone_socket".to_owned());
+                    None
+                }
             };
         }
 
         if let Some(ref opt_sound) = self.sound {
             staged.sound = match opt_sound {
-                Some(p) => Some(validate_asset_path(
-                    p,
-                    &join_json_pointer(base_path, "sound"),
-                )?),
-                None => None,
+                Some(p) => {
+                    staged.cleared.remove("sound");
+                    Some(validate_asset_path(
+                        p,
+                        &join_json_pointer(base_path, "sound"),
+                    )?)
+                }
+                None => {
+                    staged.cleared.insert("sound".to_owned());
+                    None
+                }
             };
         }
 
         if let Some(ref opt_sprite) = self.sprite {
             staged.sprite = match opt_sprite {
-                Some(p) => Some(validate_asset_path(
-                    p,
-                    &join_json_pointer(base_path, "sprite"),
-                )?),
-                None => None,
+                Some(p) => {
+                    staged.cleared.remove("sprite");
+                    Some(validate_asset_path(
+                        p,
+                        &join_json_pointer(base_path, "sprite"),
+                    )?)
+                }
+                None => {
+                    staged.cleared.insert("sprite".to_owned());
+                    None
+                }
             };
         }
 
         if let Some(ref opt_fb) = self.flipbook {
             staged.flipbook = match opt_fb {
-                Some(p) => Some(validate_asset_path(
-                    p,
-                    &join_json_pointer(base_path, "flipbook"),
-                )?),
-                None => None,
+                Some(p) => {
+                    staged.cleared.remove("flipbook");
+                    Some(validate_asset_path(
+                        p,
+                        &join_json_pointer(base_path, "flipbook"),
+                    )?)
+                }
+                None => {
+                    staged.cleared.insert("flipbook".to_owned());
+                    None
+                }
             };
         }
 
         if let Some(ref opt_cm) = self.collider_mesh {
             staged.collider_mesh = match opt_cm {
-                Some(p) => Some(validate_asset_path(
-                    p,
-                    &join_json_pointer(base_path, "collider_mesh"),
-                )?),
-                None => None,
+                Some(p) => {
+                    staged.cleared.remove("collider_mesh");
+                    Some(validate_asset_path(
+                        p,
+                        &join_json_pointer(base_path, "collider_mesh"),
+                    )?)
+                }
+                None => {
+                    staged.cleared.insert("collider_mesh".to_owned());
+                    None
+                }
             };
         }
 
         if let Some(use_col) = self.use_mesh_collider {
             staged.use_mesh_collider = use_col;
+            if use_col.is_some() {
+                staged.cleared.remove("use_mesh_collider");
+            } else {
+                staged.cleared.insert("use_mesh_collider".to_owned());
+            }
         }
         if let Some(flags) = self.collider_flags {
             staged.collider_flags = flags;
+            if flags.is_some() {
+                staged.cleared.remove("collider_flags");
+            } else {
+                staged.cleared.insert("collider_flags".to_owned());
+            }
         }
         if let Some(groups) = self.collision_groups {
             staged.collision_groups = groups;
+            if groups.is_some() {
+                staged.cleared.remove("collision_groups");
+            } else {
+                staged.cleared.insert("collision_groups".to_owned());
+            }
         }
         if let Some(mask) = self.collision_mask {
             staged.collision_mask = mask;
+            if mask.is_some() {
+                staged.cleared.remove("collision_mask");
+            } else {
+                staged.cleared.insert("collision_mask".to_owned());
+            }
         }
 
         *target = staged;
@@ -1781,18 +1847,23 @@ fn exec_update_prefab(
         }
     };
 
-    let parent_comps: Option<ComponentMap> = match effective_extends {
-        Some(ref parent_ref) => {
-            let err_ptr = if extends.is_some() {
-                &extends_ptr
-            } else {
-                &prefab_ptr
-            };
-            let parent_path = locate_prefab_path(&staged.prefabs, parent_ref, err_ptr)?;
-            Some(staged.resolved_prefabs[&parent_path].components.clone())
-        }
-        None => None,
-    };
+    let (parent_comps, parent_assets): (Option<ComponentMap>, Option<EntityAssetBindings>) =
+        match effective_extends {
+            Some(ref parent_ref) => {
+                let err_ptr = if extends.is_some() {
+                    &extends_ptr
+                } else {
+                    &prefab_ptr
+                };
+                let parent_path = locate_prefab_path(&staged.prefabs, parent_ref, err_ptr)?;
+                let resolved_parent = &staged.resolved_prefabs[&parent_path];
+                (
+                    Some(resolved_parent.components.clone()),
+                    Some(resolved_parent.assets.clone()),
+                )
+            }
+            None => (None, None),
+        };
 
     // Snapshot pre-op resolved parent components for all dependent prefabs and cross-scene
     // prefab-instance entities so removing an ancestor component cannot silently convert
@@ -1839,6 +1910,7 @@ fn exec_update_prefab(
         prefab_doc.extends = effective_extends;
         if prefab_doc.extends.is_none() {
             prefab_doc.removed_components.clear();
+            prefab_doc.assets.cleared.clear();
         }
 
         for (comp_name, field_map) in canonical_set {
@@ -1884,9 +1956,14 @@ fn exec_update_prefab(
 
         if let Some(patch_assets) = assets_patch {
             let assets_ptr = join_json_pointer(op_path, "assets");
+            let mut effective_assets = match &parent_assets {
+                Some(p) => EntityAssetBindings::inherit_from(p, &prefab_doc.assets),
+                None => prefab_doc.assets.clone(),
+            };
             patch_assets
-                .validate_and_apply(&mut prefab_doc.assets, &assets_ptr)
+                .validate_and_apply(&mut effective_assets, &assets_ptr)
                 .map_err(|e| e.with_file_if_absent(&target_prefab_path))?;
+            prefab_doc.assets = effective_assets.minimize_against_parent(parent_assets.as_ref());
         }
     }
 
@@ -2038,10 +2115,23 @@ fn exec_update_assets(
     let mut updated_entity =
         staged.scenes[&scene_dir].layers[&entity_layer_name].entities[entity_idx].clone();
 
+    let parent_assets: Option<&EntityAssetBindings> = updated_entity
+        .prefab
+        .as_deref()
+        .and_then(|prefab_ref| lookup_resolved_prefab(prefab_ref, &staged.resolved_prefabs))
+        .map(|resolved_prefab| &resolved_prefab.assets);
+
+    let mut effective_assets = match parent_assets {
+        Some(p) => EntityAssetBindings::inherit_from(p, &updated_entity.assets),
+        None => updated_entity.assets.clone(),
+    };
+
     let assets_ptr = join_json_pointer(op_path, "assets");
     assets_patch
-        .validate_and_apply(&mut updated_entity.assets, &assets_ptr)
+        .validate_and_apply(&mut effective_assets, &assets_ptr)
         .map_err(|e| e.with_entity_if_absent(entity))?;
+
+    updated_entity.assets = effective_assets.minimize_against_parent(parent_assets);
 
     let minimized = minimize_entity_at_path(
         &updated_entity,
@@ -3756,7 +3846,7 @@ include_default_ui_bindings = true
             goblin_01.assets.sound.as_deref(),
             Some("audio/goblin_idle.ogg")
         );
-        assert!(goblin_01.assets.use_mesh_collider);
+        assert!(goblin_01.assets.uses_mesh_collider());
         assert_eq!(
             goblin_01.assets.materials,
             BTreeMap::from([
@@ -3825,7 +3915,7 @@ include_default_ui_bindings = true
             sword.assets.collider_mesh.as_deref(),
             Some("weapons/iron_sword_col.glb")
         );
-        assert!(sword.assets.use_mesh_collider);
+        assert!(sword.assets.uses_mesh_collider());
         assert_eq!(sword.assets.collider_flags, Some(2));
         assert_eq!(
             sword.assets.materials,
@@ -3872,5 +3962,180 @@ include_default_ui_bindings = true
         assert_eq!(ws.revision_hash().unwrap(), snap_rev);
         assert_eq!(ws.serialize_canonical_files().unwrap(), snap_files);
         assert_eq!(ws.resolved_prefabs, snap_prefabs);
+    }
+
+    #[test]
+    fn fix3_prefab_asset_tristate_tombstone_and_blender_material_roundtrip() {
+        let mut files = build_multi_scene_workspace_files();
+        let mut base_json: Value =
+            serde_json::from_str(&files["prefabs/actor_base.prefab.json"]).unwrap();
+        base_json["assets"] = json!({
+            "mesh": "characters/actor_base.glb",
+            "material": "base_skin",
+            "materials": {
+                "armor": "iron_plate",
+                "cape": "cloth_blue"
+            },
+            "sound": "audio/base_step.ogg",
+            "use_mesh_collider": true
+        });
+        files.insert(
+            "prefabs/actor_base.prefab.json".to_owned(),
+            serde_json::to_string_pretty(&base_json).unwrap(),
+        );
+
+        let mut ws = ProjectWorkspace::load_from_files(&files).unwrap();
+
+        // Confirm `goblin_01` inherits `use_mesh_collider: Some(true)`, `mesh`, and `materials["*"]`.
+        let before = ws.resolve_scene_entities("scenes/level_01").unwrap();
+        let g_before = before.iter().find(|e| e.id == "goblin_01").unwrap();
+        assert_eq!(g_before.assets.use_mesh_collider, Some(true));
+        assert!(g_before.assets.uses_mesh_collider());
+        assert_eq!(
+            g_before.assets.mesh.as_deref(),
+            Some("characters/actor_base.glb")
+        );
+        assert_eq!(
+            g_before.assets.materials.get("*").map(String::as_str),
+            Some("base_skin")
+        );
+
+        // Patch `goblin_01`:
+        // - Explicitly disable inherited `use_mesh_collider: true` via `false`
+        // - Clear inherited `mesh` via `null`
+        // - Clear inherited `materials["*"]` via `null`
+        // - Override `materials["armor"]` with Blender/glTF material symbol `"Body:Skin.001"`
+        let patch = json!({
+            "scene": "scenes/level_01",
+            "ops": [
+                {
+                    "op": "update_assets",
+                    "layer": "gameplay",
+                    "entity": "goblin_01",
+                    "assets": {
+                        "use_mesh_collider": false,
+                        "mesh": null,
+                        "materials": {
+                            "*": null,
+                            "armor": "Body:Skin.001"
+                        }
+                    }
+                }
+            ]
+        });
+        ws.apply_patch_json(&serde_json::to_string(&patch).unwrap())
+            .unwrap();
+
+        // 1. Check minimized on-disk representation retains tri-state `Some(false)` and `cleared` tombstones.
+        let goblin_spec = ws.scenes["scenes/level_01"].layers["gameplay"]
+            .entities
+            .iter()
+            .find(|e| e.id == "goblin_01")
+            .unwrap();
+        assert_eq!(goblin_spec.assets.use_mesh_collider, Some(false));
+        assert_eq!(goblin_spec.assets.mesh, None);
+        assert_eq!(
+            goblin_spec.assets.materials,
+            BTreeMap::from([("armor".to_owned(), "Body:Skin.001".to_owned())])
+        );
+        assert_eq!(
+            goblin_spec.assets.cleared,
+            BTreeSet::from(["materials:*".to_owned(), "mesh".to_owned()])
+        );
+
+        // 2. Check resolved representation applies `Some(false)` and tombstones cleanly.
+        let after = ws.resolve_scene_entities("scenes/level_01").unwrap();
+        let g_after = after.iter().find(|e| e.id == "goblin_01").unwrap();
+        assert_eq!(g_after.assets.use_mesh_collider, Some(false));
+        assert!(!g_after.assets.uses_mesh_collider());
+        assert_eq!(g_after.assets.mesh, None);
+        assert_eq!(g_after.assets.sound.as_deref(), Some("audio/base_step.ogg"));
+        assert_eq!(
+            g_after.assets.materials,
+            BTreeMap::from([
+                ("armor".to_owned(), "Body:Skin.001".to_owned()),
+                ("cape".to_owned(), "cloth_blue".to_owned()),
+            ])
+        );
+        assert!(g_after.assets.cleared.is_empty());
+
+        // 3. Exact round-trip: `serialize_canonical_files` -> `load_from_files` (Draft 2020-12 schema
+        //    validation!) -> `resolve_scene_entities` must match bit-for-bit!
+        let canonical_files = ws.serialize_canonical_files().unwrap();
+        let reloaded = ProjectWorkspace::load_from_files(&canonical_files).unwrap();
+        let reloaded_entities = reloaded.resolve_scene_entities("scenes/level_01").unwrap();
+        let g_reloaded = reloaded_entities
+            .iter()
+            .find(|e| e.id == "goblin_01")
+            .unwrap();
+        assert_eq!(g_reloaded.assets, g_after.assets);
+
+        // 4. `clear_materials: true` on a prefab instance clears ALL inherited material slots via tombstones.
+        let clear_all_mats = json!({
+            "scene": "scenes/level_01",
+            "ops": [
+                {
+                    "op": "update_assets",
+                    "layer": "gameplay",
+                    "entity": "goblin_01",
+                    "assets": {
+                        "clear_materials": true
+                    }
+                }
+            ]
+        });
+        ws.apply_patch_json(&serde_json::to_string(&clear_all_mats).unwrap())
+            .unwrap();
+        let cleared_entities = ws.resolve_scene_entities("scenes/level_01").unwrap();
+        let g_cleared = cleared_entities
+            .iter()
+            .find(|e| e.id == "goblin_01")
+            .unwrap();
+        assert!(g_cleared.assets.materials.is_empty());
+
+        // 5. Restoring `mesh` back to the parent's value drops the `"mesh"` tombstone automatically.
+        let restore_mesh = json!({
+            "scene": "scenes/level_01",
+            "ops": [
+                {
+                    "op": "update_assets",
+                    "layer": "gameplay",
+                    "entity": "goblin_01",
+                    "assets": {
+                        "mesh": "characters/actor_base.glb"
+                    }
+                }
+            ]
+        });
+        ws.apply_patch_json(&serde_json::to_string(&restore_mesh).unwrap())
+            .unwrap();
+        let goblin_restored = ws.scenes["scenes/level_01"].layers["gameplay"]
+            .entities
+            .iter()
+            .find(|e| e.id == "goblin_01")
+            .unwrap();
+        assert_eq!(goblin_restored.assets.mesh, None);
+        assert!(!goblin_restored.assets.cleared.contains("mesh"));
+
+        // 6. Schema rejects contradictory simultaneous field + `cleared` tombstone on `spawn_entity`.
+        let bad_tombstone = json!({
+            "scene": "scenes/level_01",
+            "ops": [
+                {
+                    "op": "spawn_entity",
+                    "layer": "gameplay",
+                    "entity": "bad_tombstone_ent",
+                    "prefab": "prefabs/goblin.prefab.json",
+                    "assets": {
+                        "mesh": "characters/other.glb",
+                        "cleared": ["mesh"]
+                    }
+                }
+            ]
+        });
+        let err = ws
+            .apply_patch_json(&serde_json::to_string(&bad_tombstone).unwrap())
+            .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
     }
 }

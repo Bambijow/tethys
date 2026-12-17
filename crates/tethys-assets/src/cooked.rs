@@ -46,6 +46,12 @@ pub const MAX_COOKED_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum LOD count per [`CookedMesh`] (`LOD0..=LOD3`).
 pub const MAX_MESH_LODS: usize = 4;
 
+/// Hard upper bound (`256`) on convex hulls decoded in a [`CookedColliderShape::CompoundVhacd`].
+pub const MAX_HULLS: usize = 256;
+
+/// Hard upper bound (`65_536`) on string items decoded by `read_vec_str` in cooked binaries.
+pub const MAX_STR_VEC_ITEMS: usize = 65_536;
+
 /// Canonical output sample rate (`48_000 Hz`) for [`CookedAudio`].
 pub const CANONICAL_AUDIO_SAMPLE_RATE: u32 = 48_000;
 
@@ -320,7 +326,7 @@ impl CookedMesh {
             for _ in 0..icount {
                 indices.push(r.read_u32()?);
             }
-            let scount = r.read_len(12)?;
+            let scount = r.read_len(13)?;
             let mut submeshes = Vec::with_capacity(scount);
             for _ in 0..scount {
                 let material = r.read_str()?;
@@ -447,7 +453,7 @@ impl CookedSkeleton {
     /// Decodes a [`CookedSkeleton`] from `.tskel` bytes.
     pub fn decode_bytes(bytes: &[u8]) -> AssetResult<Self> {
         let mut r = ByteReader::open(bytes, TSKEL_MAGIC, ".tskel")?;
-        let jcount = r.read_len(4 + 1 + 64 + 1)?;
+        let jcount = r.read_len(4 + 1 + 1 + 64 + 1)?;
         let mut joints = Vec::with_capacity(jcount);
         for _ in 0..jcount {
             let name = r.read_str()?;
@@ -687,14 +693,14 @@ impl CookedAnimSet {
     /// Decodes a [`CookedAnimSet`] from `.tanim` bytes.
     pub fn decode_bytes(bytes: &[u8]) -> AssetResult<Self> {
         let mut r = ByteReader::open(bytes, TANIM_MAGIC, ".tanim")?;
-        let ccount = r.read_len(21)?;
+        let ccount = r.read_len(22)?;
         let mut clips = Vec::with_capacity(ccount);
         for _ in 0..ccount {
             let name = r.read_str()?;
             let duration_s = r.read_f32()?;
             let ticks_60hz = r.read_u32()?;
             let looping = r.read_bool()?;
-            let mcount = r.read_len(8)?;
+            let mcount = r.read_len(9)?;
             let mut markers = Vec::with_capacity(mcount);
             for _ in 0..mcount {
                 let mname = r.read_str()?;
@@ -854,10 +860,13 @@ impl CookedCollider {
                 hulls,
                 volumetric_error_ratio,
             } => {
-                if hulls.is_empty() {
+                if hulls.is_empty() || hulls.len() > MAX_HULLS {
                     return Err(AssetError::corrupt_cooked(
                         ART,
-                        "CompoundVhacd must contain at least 1 hull",
+                        format!(
+                            "CompoundVhacd must contain 1..={MAX_HULLS} hulls, got {}",
+                            hulls.len()
+                        ),
                     ));
                 }
                 if !volumetric_error_ratio.is_finite() || *volumetric_error_ratio < 0.0 {
@@ -928,6 +937,18 @@ impl CookedCollider {
         }
     }
 
+    /// Returns `true` if this collider shape (`Sphere` or `CapsuleY`) requires uniform absolute
+    /// world scale across all three axes within [`UNIFORM_COLLIDER_SCALE_TOLERANCE`].
+    #[inline]
+    pub const fn requires_uniform_scale(&self) -> bool {
+        matches!(
+            self.shape,
+            CookedColliderShape::PrimitiveFit(
+                PrimitiveColliderShape::Sphere { .. } | PrimitiveColliderShape::CapsuleY { .. }
+            )
+        )
+    }
+
     /// Pre-flight check verifying `world_scale` is finite, non-zero (`|s| >= 1e-6` on all axes),
     /// and compatible with this collider's shape (`Sphere` and `CapsuleY` require uniform absolute
     /// scale within `1e-4`).
@@ -953,14 +974,10 @@ impl CookedCollider {
             )));
         }
 
-        if matches!(
-            self.shape,
-            CookedColliderShape::PrimitiveFit(
-                PrimitiveColliderShape::Sphere { .. } | PrimitiveColliderShape::CapsuleY { .. }
-            )
-        ) && ((ax - ay).abs() > UNIFORM_COLLIDER_SCALE_TOLERANCE
-            || (ax - az).abs() > UNIFORM_COLLIDER_SCALE_TOLERANCE
-            || (ay - az).abs() > UNIFORM_COLLIDER_SCALE_TOLERANCE)
+        if self.requires_uniform_scale()
+            && ((ax - ay).abs() > UNIFORM_COLLIDER_SCALE_TOLERANCE
+                || (ax - az).abs() > UNIFORM_COLLIDER_SCALE_TOLERANCE
+                || (ay - az).abs() > UNIFORM_COLLIDER_SCALE_TOLERANCE)
         {
             return Err(AssetError::invalid_scale(format!(
                 "Sphere/CapsuleY collider requires uniform |world_scale| within {UNIFORM_COLLIDER_SCALE_TOLERANCE}, got [{}, {}, {}]",
@@ -1203,7 +1220,9 @@ impl CookedCollider {
             }
             3 => {
                 let volumetric_error_ratio = r.read_f32()?;
-                let hcount = r.read_len(4)?;
+                // Each valid V-HACD hull encodes a u32 point count (4 B) plus at least 4 points
+                // (4 * 12 B = 48 B) = 52 B minimum, hard-capped at `MAX_HULLS`.
+                let hcount = r.read_len_capped(4 + 4 * 12, MAX_HULLS)?;
                 let mut hulls = Vec::with_capacity(hcount);
                 for _ in 0..hcount {
                     let pcount = r.read_len(12)?;
@@ -2175,6 +2194,17 @@ impl<'a> ByteReader<'a> {
         Ok(count)
     }
 
+    fn read_len_capped(&mut self, min_elem_bytes: usize, max_items: usize) -> AssetResult<usize> {
+        let count = self.read_len(min_elem_bytes)?;
+        if count > max_items {
+            return Err(AssetError::corrupt_cooked(
+                self.artifact,
+                format!("declared count {count} exceeds hard item cap ({max_items})"),
+            ));
+        }
+        Ok(count)
+    }
+
     fn read_f32(&mut self) -> AssetResult<f32> {
         let mut arr = [0u8; 4];
         arr.copy_from_slice(self.take(4)?);
@@ -2219,7 +2249,9 @@ impl<'a> ByteReader<'a> {
     }
 
     fn read_vec_str(&mut self) -> AssetResult<Vec<String>> {
-        let count = self.read_len(4)?;
+        // All cooked string lists hold non-empty UTF-8 symbol names (`4 B` len + `>= 1 B` data)
+        // and are hard-capped at `MAX_STR_VEC_ITEMS` to prevent 6x heap amplification.
+        let count = self.read_len_capped(5, MAX_STR_VEC_ITEMS)?;
         let mut out = Vec::with_capacity(count);
         for _ in 0..count {
             out.push(self.read_str()?);

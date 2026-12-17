@@ -535,7 +535,11 @@ pub fn resolve_entity_at_path(
         layer_components_onto_materialized(&mut materialized, canonical_comps, registry)
             .map_err(|e| e.with_entity_if_absent(&entity.id))?;
 
-        (None, clean_entity_assets)
+        let resolved_standalone_assets = EntityAssetBindings::inherit_from(
+            &EntityAssetBindings::default(),
+            &clean_entity_assets,
+        );
+        (None, resolved_standalone_assets)
     };
 
     Ok(ResolvedEntity {
@@ -670,7 +674,10 @@ pub fn minimize_prefab(
         let clean_assets = if prefab.assets.is_empty() {
             EntityAssetBindings::default()
         } else {
-            prefab.assets.validate_and_canonicalize("/assets")?
+            prefab
+                .assets
+                .validate_and_canonicalize("/assets")?
+                .minimize_against_parent(None)
         };
         let merged_assets =
             EntityAssetBindings::inherit_from(&parent_resolved.assets, &clean_assets);
@@ -697,7 +704,10 @@ pub fn minimize_prefab(
         let clean_assets = if prefab.assets.is_empty() {
             EntityAssetBindings::default()
         } else {
-            prefab.assets.validate_and_canonicalize("/assets")?
+            prefab
+                .assets
+                .validate_and_canonicalize("/assets")?
+                .minimize_against_parent(None)
         };
 
         let (min_components, _) = diff_against_baseline(&materialized, None, registry)?;
@@ -772,7 +782,7 @@ pub fn minimize_entity_at_path(
             components: min_components,
             overrides: ComponentMap::new(),
             removed_components: BTreeSet::new(),
-            assets: resolved.assets,
+            assets: resolved.assets.minimize_against_parent(None),
         })
     }
 }

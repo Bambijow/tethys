@@ -18,8 +18,8 @@ use crate::error::{
 use crate::model::{
     LAYER_SCHEMA_VERSION, MAX_ASSET_PATH_LEN, MAX_SEMANTIC_ID_LEN, PATCH_SCHEMA_VERSION,
     PREFAB_SCHEMA_VERSION, SCENE_SCHEMA_VERSION, validate_and_normalize_material_value,
-    validate_asset_path, validate_asset_symbol_id, validate_prefab_ref, validate_relative_path,
-    validate_semantic_id,
+    validate_asset_cleared_entry, validate_asset_path, validate_asset_symbol_id,
+    validate_prefab_ref, validate_relative_path, validate_semantic_id,
 };
 use crate::registry::ComponentTypeRegistry;
 
@@ -1638,6 +1638,34 @@ fn validate_asset_bindings_object_semantics(
         }
     }
 
+    if !allow_null_material_slots && let Some(Value::Array(cleared)) = obj.get("cleared") {
+        let cleared_base = join_json_pointer(json_path, "cleared");
+        for (idx, item) in cleared.iter().enumerate() {
+            let item_ptr = join_json_pointer_index(&cleared_base, idx);
+            if let Some(entry) = item.as_str() {
+                validate_asset_cleared_entry(entry, &item_ptr)?;
+                let conflicts = if let Some(slot) = entry.strip_prefix("materials:") {
+                    obj.get("materials")
+                        .and_then(Value::as_object)
+                        .and_then(|m| m.get(slot))
+                        .is_some_and(|v| !v.is_null())
+                        || (slot == "*" && obj.get("material").is_some_and(|v| !v.is_null()))
+                } else {
+                    obj.get(entry).is_some_and(|v| !v.is_null())
+                };
+                if conflicts {
+                    return Err(SceneError::new(
+                        SceneErrorCode::ErrInvalidFieldValue,
+                        item_ptr,
+                        format!(
+                            "asset binding '{entry}' cannot be both set and listed in 'cleared'"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -1652,6 +1680,12 @@ fn entity_asset_bindings_def() -> Value {
         "oneOf": [
             { "type": "null" },
             { "type": "string", "minLength": 1, "maxLength": MAX_SEMANTIC_ID_LEN }
+        ]
+    });
+    let nullable_bool = json!({
+        "oneOf": [
+            { "type": "null" },
+            { "type": "boolean" }
         ]
     });
     json!({
@@ -1679,7 +1713,7 @@ fn entity_asset_bindings_def() -> Value {
             "sprite": nullable_asset_path,
             "flipbook": nullable_asset_path,
             "collider_mesh": nullable_asset_path,
-            "use_mesh_collider": { "type": "boolean" },
+            "use_mesh_collider": nullable_bool,
             "collider_flags": {
                 "oneOf": [
                     { "type": "null" },
@@ -1697,6 +1731,15 @@ fn entity_asset_bindings_def() -> Value {
                     { "type": "null" },
                     { "type": "integer", "minimum": 0, "maximum": u32::MAX }
                 ]
+            },
+            "cleared": {
+                "type": "array",
+                "uniqueItems": true,
+                "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_SEMANTIC_ID_LEN + 10
+                }
             }
         }
     })
@@ -1713,6 +1756,12 @@ fn asset_bindings_patch_def() -> Value {
         "oneOf": [
             { "type": "null" },
             { "type": "string", "minLength": 1, "maxLength": MAX_SEMANTIC_ID_LEN }
+        ]
+    });
+    let nullable_bool = json!({
+        "oneOf": [
+            { "type": "null" },
+            { "type": "boolean" }
         ]
     });
     json!({
@@ -1742,7 +1791,7 @@ fn asset_bindings_patch_def() -> Value {
             "sprite": nullable_asset_path,
             "flipbook": nullable_asset_path,
             "collider_mesh": nullable_asset_path,
-            "use_mesh_collider": { "type": "boolean" },
+            "use_mesh_collider": nullable_bool,
             "collider_flags": {
                 "oneOf": [
                     { "type": "null" },

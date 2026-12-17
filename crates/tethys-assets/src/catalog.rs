@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use glam::Vec3;
 use rapier3d::geometry::SharedShape;
 
-use crate::cooked::{CookedCollider, MIN_COLLIDER_AXIS_SCALE};
+use crate::cooked::{CookedCollider, MIN_COLLIDER_AXIS_SCALE, UNIFORM_COLLIDER_SCALE_TOLERANCE};
 use crate::error::{AssetError, AssetResult};
 use crate::manifest::{AssetKind, AssetManifest};
 use crate::options::normalize_and_validate_asset_path;
@@ -124,6 +124,12 @@ impl CatalogEntry {
 
 type ShapeCacheKey = (String, [i32; 3]);
 
+#[derive(Clone, Debug)]
+struct CachedColliderShape {
+    shape: SharedShape,
+    requires_uniform_scale: bool,
+}
+
 /// Immutable-friendly in-memory index of ingested assets with `(content_hash, quantized_scale)`
 /// `Arc<SharedShape>` memoization.
 ///
@@ -135,9 +141,9 @@ pub struct AssetCatalog {
     project_root: Option<PathBuf>,
     catalog_rev: u64,
     assets: BTreeMap<String, CatalogEntry>,
-    by_hash: BTreeMap<String, String>,
+    by_hash: BTreeMap<String, BTreeSet<String>>,
     in_memory_colliders: BTreeMap<String, CookedCollider>,
-    shape_cache: Arc<Mutex<BTreeMap<ShapeCacheKey, SharedShape>>>,
+    shape_cache: Arc<Mutex<BTreeMap<ShapeCacheKey, CachedColliderShape>>>,
 }
 
 impl Default for AssetCatalog {
@@ -220,9 +226,9 @@ impl AssetCatalog {
         &self.assets
     }
 
-    /// Returns a read-only view of the `content_hash -> asset_id` index.
+    /// Returns a read-only view of the `content_hash -> sorted set of asset_ids` index.
     #[inline]
-    pub fn by_hash(&self) -> &BTreeMap<String, String> {
+    pub fn by_hash(&self) -> &BTreeMap<String, BTreeSet<String>> {
         &self.by_hash
     }
 
@@ -248,10 +254,13 @@ impl AssetCatalog {
         if let Some(prev) = self.assets.remove(&asset_id)
             && prev.manifest.content_hash != new_hash
         {
-            self.by_hash.remove(&prev.manifest.content_hash);
+            self.remove_hash_mapping(&prev.manifest.content_hash, &asset_id);
         }
 
-        self.by_hash.insert(new_hash, asset_id.clone());
+        self.by_hash
+            .entry(new_hash)
+            .or_default()
+            .insert(asset_id.clone());
         self.assets.insert(asset_id, entry);
         self.catalog_rev = self.catalog_rev.saturating_add(1);
         Ok(())
@@ -269,22 +278,26 @@ impl AssetCatalog {
     }
 
     /// Removes an asset by path or `"b3_..."` hash, incrementing `catalog_rev`.
+    ///
+    /// When multiple byte-identical assets share the same `content_hash`, removing one asset only
+    /// removes its own `asset_id` from the hash bucket without affecting sibling assets.
     pub fn remove(&mut self, handle_or_path: &str) -> Option<CatalogEntry> {
         let key = self.resolve_asset_id(handle_or_path)?;
         let removed = self.assets.remove(&key)?;
-        self.by_hash.remove(&removed.manifest.content_hash);
+        self.remove_hash_mapping(&removed.manifest.content_hash, &key);
         self.catalog_rev = self.catalog_rev.saturating_add(1);
         Some(removed)
     }
 
     /// Looks up a [`CatalogEntry`] in `< 1 ms` (`O(log N)`) by canonical relative path,
-    /// unnormalized relative path (`./...`, `\`), or `"b3_..."` content hash.
+    /// unnormalized relative path (`./...`, `\`), or `"b3_..."` content hash (resolving
+    /// deterministically to the first lexicographic `asset_id` when multiple assets share a hash).
     pub fn get_entry(&self, handle_or_path: &str) -> Option<&CatalogEntry> {
         if let Some(entry) = self.assets.get(handle_or_path) {
             return Some(entry);
         }
         if handle_or_path.starts_with("b3_")
-            && let Some(asset_id) = self.by_hash.get(handle_or_path)
+            && let Some(asset_id) = self.by_hash.get(handle_or_path).and_then(BTreeSet::first)
         {
             return self.assets.get(asset_id);
         }
@@ -438,7 +451,11 @@ impl AssetCatalog {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(existing) = guard.get(&cache_key) {
-                return Ok(existing.clone());
+                // ALWAYS enforce exact Sphere/CapsuleY uniform scale compatibility BEFORE
+                // returning a cached shape (preventing small-scale quantization buckets from
+                // bypassing non-uniform scale rejection!).
+                check_cached_scale_compatibility(world_scale, existing.requires_uniform_scale)?;
+                return Ok(existing.shape.clone());
             }
         }
 
@@ -451,14 +468,31 @@ impl AssetCatalog {
         // Validate exact caller scale compatibility first (e.g. uniform Sphere/Capsule check),
         // then build at the canonical quantized scale so hit/miss geometry is bit-identical.
         cooked.check_scale_compatibility(world_scale)?;
+        let requires_uniform_scale = cooked.requires_uniform_scale();
         let built = cooked.to_rapier_shared_shape(quantized_vec)?;
 
         let mut guard = self
             .shape_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let shared = guard.entry(cache_key).or_insert_with(|| built).clone();
+        let shared = guard
+            .entry(cache_key)
+            .or_insert_with(|| CachedColliderShape {
+                shape: built,
+                requires_uniform_scale,
+            })
+            .shape
+            .clone();
         Ok(shared)
+    }
+
+    fn remove_hash_mapping(&mut self, content_hash: &str, asset_id: &str) {
+        if let Some(ids) = self.by_hash.get_mut(content_hash) {
+            ids.remove(asset_id);
+            if ids.is_empty() {
+                self.by_hash.remove(content_hash);
+            }
+        }
     }
 
     fn resolve_asset_id(&self, handle_or_path: &str) -> Option<String> {
@@ -466,7 +500,7 @@ impl AssetCatalog {
             return Some(handle_or_path.to_owned());
         }
         if handle_or_path.starts_with("b3_")
-            && let Some(id) = self.by_hash.get(handle_or_path)
+            && let Some(id) = self.by_hash.get(handle_or_path).and_then(BTreeSet::first)
         {
             return Some(id.clone());
         }
@@ -496,6 +530,39 @@ impl AssetCatalog {
         })?;
         CookedCollider::read_from_file(&root.join(norm_tcol))
     }
+}
+
+fn check_cached_scale_compatibility(
+    world_scale: Vec3,
+    requires_uniform_scale: bool,
+) -> AssetResult<()> {
+    if !world_scale.x.is_finite() || !world_scale.y.is_finite() || !world_scale.z.is_finite() {
+        return Err(AssetError::invalid_scale(format!(
+            "world_scale [{}, {}, {}] contains non-finite component(s)",
+            world_scale.x, world_scale.y, world_scale.z
+        )));
+    }
+    let ax = world_scale.x.abs();
+    let ay = world_scale.y.abs();
+    let az = world_scale.z.abs();
+    if ax < MIN_COLLIDER_AXIS_SCALE || ay < MIN_COLLIDER_AXIS_SCALE || az < MIN_COLLIDER_AXIS_SCALE
+    {
+        return Err(AssetError::invalid_scale(format!(
+            "world_scale [{}, {}, {}] has near-zero axis (< {MIN_COLLIDER_AXIS_SCALE})",
+            world_scale.x, world_scale.y, world_scale.z
+        )));
+    }
+    if requires_uniform_scale
+        && ((ax - ay).abs() > UNIFORM_COLLIDER_SCALE_TOLERANCE
+            || (ax - az).abs() > UNIFORM_COLLIDER_SCALE_TOLERANCE
+            || (ay - az).abs() > UNIFORM_COLLIDER_SCALE_TOLERANCE)
+    {
+        return Err(AssetError::invalid_scale(format!(
+            "Sphere/CapsuleY collider requires uniform |world_scale| within {UNIFORM_COLLIDER_SCALE_TOLERANCE}, got [{}, {}, {}]",
+            world_scale.x, world_scale.y, world_scale.z
+        )));
+    }
+    Ok(())
 }
 
 fn format_set_hint(prefix: &str, items: &BTreeSet<String>) -> String {

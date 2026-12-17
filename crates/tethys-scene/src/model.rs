@@ -37,11 +37,6 @@ pub const MAX_ASSET_PATH_LEN: usize = 512;
 /// Deterministic component-name -> field-name -> JSON-value map used by entities and prefabs.
 pub type ComponentMap = BTreeMap<String, BTreeMap<String, serde_json::Value>>;
 
-#[inline]
-const fn is_false(v: &bool) -> bool {
-    !*v
-}
-
 /// Normalizes (`\` -> `/`, strips repeated leading `./`) and validates a file-backed relative
 /// asset path (`mesh`, `collider_mesh`, `sound`, `sprite`, `flipbook`, and path-like material
 /// values).
@@ -169,16 +164,24 @@ pub fn validate_asset_symbol_id(raw: &str, json_path: &str) -> SceneResult<()> {
     Ok(())
 }
 
-/// Returns `true` if a material binding value looks like a file path (contains `/`, `\`, or `.`)
-/// and must therefore undergo [`validate_asset_path`] rather than [`validate_asset_symbol_id`].
+/// Returns `true` if a material binding value looks like a file path (contains `/`, `\`, or
+/// starts with `./` or `../`) and must therefore undergo [`validate_asset_path`] rather than
+/// [`validate_asset_symbol_id`].
+///
+/// Material symbol names containing `.` and `:` (e.g. Blender/glTF names like `"Body:Skin.001"` or
+/// `"Material.001"`) are NOT treated as file paths.
 #[inline]
 pub fn looks_like_material_path(value: &str) -> bool {
-    value.contains('/') || value.contains('\\') || value.contains('.')
+    value.contains('/')
+        || value.contains('\\')
+        || value.starts_with("./")
+        || value.starts_with("../")
 }
 
 /// Validates and normalizes a material value according to Rev 1 scoped validation rules:
-/// path-like values (containing `/`, `\`, or `.`) run [`validate_asset_path`]; plain slot/material
-/// names run [`validate_asset_symbol_id`].
+/// path-like values (containing `/`, `\`, or starting with `./` / `../`) run [`validate_asset_path`];
+/// plain slot/material names (including Blender/glTF names like `"Body:Skin.001"`) run
+/// [`validate_asset_symbol_id`].
 pub fn validate_and_normalize_material_value(raw: &str, json_path: &str) -> SceneResult<String> {
     if looks_like_material_path(raw) {
         validate_asset_path(raw, json_path)
@@ -186,6 +189,42 @@ pub fn validate_and_normalize_material_value(raw: &str, json_path: &str) -> Scen
         validate_asset_symbol_id(raw, json_path)?;
         Ok(raw.to_owned())
     }
+}
+
+/// Valid scalar field names permitted in [`EntityAssetBindings::cleared`] tombstones.
+const CLEARABLE_ASSET_FIELDS: &[&str] = &[
+    "mesh",
+    "anim_clip",
+    "bone_socket",
+    "sound",
+    "sprite",
+    "flipbook",
+    "collider_mesh",
+    "use_mesh_collider",
+    "collider_flags",
+    "collision_groups",
+    "collision_mask",
+];
+
+/// Validates a single tombstone entry inside [`EntityAssetBindings::cleared`].
+///
+/// Accepts either one of the clearable scalar asset binding field names (e.g. `"mesh"`, `"sound"`,
+/// `"use_mesh_collider"`) or a material-slot tombstone `"materials:<slot>"` where `<slot>` passes
+/// [`validate_asset_symbol_id`].
+pub fn validate_asset_cleared_entry(entry: &str, json_path: &str) -> SceneResult<()> {
+    if CLEARABLE_ASSET_FIELDS.contains(&entry) {
+        return Ok(());
+    }
+    if let Some(slot) = entry.strip_prefix("materials:") {
+        return validate_asset_symbol_id(slot, json_path);
+    }
+    Err(SceneError::new(
+        SceneErrorCode::ErrInvalidFieldValue,
+        json_path,
+        format!(
+            "invalid asset binding tombstone '{entry}': expected a clearable field name or 'materials:<slot>'"
+        ),
+    ))
 }
 
 /// Declarative visual, skeletal, audio, sprite, and mesh-collider asset bindings attached to an
@@ -221,9 +260,11 @@ pub struct EntityAssetBindings {
     /// when `use_mesh_collider` is `true` and `collider_mesh` is `None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collider_mesh: Option<String>,
-    /// When `true`, hydrates a Rapier collider from cooked `.tcol` geometry (`collider_mesh` or `mesh`).
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub use_mesh_collider: bool,
+    /// Optional tri-state flag enabling or disabling cooked `.tcol` mesh collider hydration
+    /// (`Some(true)` enables, `Some(false)` explicitly disables even when a parent prefab set
+    /// `Some(true)`, `None` inherits from parent or defaults to `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_mesh_collider: Option<bool>,
     /// Optional cooked collider flags bitmask (`STATIC`, `SENSOR`, `ONE_WAY`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collider_flags: Option<u8>,
@@ -233,6 +274,11 @@ pub struct EntityAssetBindings {
     /// Optional Rapier collision interaction filter mask for cooked mesh colliders.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collision_mask: Option<u32>,
+    /// Explicit inheritance tombstones suppressing inherited prefab fields (e.g. `"mesh"`,
+    /// `"sound"`, `"use_mesh_collider"`) or material slots (e.g. `"materials:*"`,
+    /// `"materials:armor_steel"`). Always empty on fully resolved bindings.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub cleared: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -257,13 +303,15 @@ struct RawEntityAssetBindingsWire {
     #[serde(default)]
     collider_mesh: Option<String>,
     #[serde(default)]
-    use_mesh_collider: bool,
+    use_mesh_collider: Option<bool>,
     #[serde(default)]
     collider_flags: Option<u8>,
     #[serde(default)]
     collision_groups: Option<u32>,
     #[serde(default)]
     collision_mask: Option<u32>,
+    #[serde(default)]
+    cleared: BTreeSet<String>,
 }
 
 impl<'de> Deserialize<'de> for EntityAssetBindings {
@@ -295,12 +343,19 @@ impl<'de> Deserialize<'de> for EntityAssetBindings {
             collider_flags: raw.collider_flags,
             collision_groups: raw.collision_groups,
             collision_mask: raw.collision_mask,
+            cleared: raw.cleared,
         })
     }
 }
 
 impl EntityAssetBindings {
-    /// Returns `true` if no asset bindings or collider overrides are set.
+    /// Returns `true` if cooked mesh collider hydration is explicitly enabled (`Some(true)`).
+    #[inline]
+    pub const fn uses_mesh_collider(&self) -> bool {
+        matches!(self.use_mesh_collider, Some(true))
+    }
+
+    /// Returns `true` if no asset bindings, collider overrides, or inheritance tombstones are set.
     pub fn is_empty(&self) -> bool {
         self.mesh.is_none()
             && self.materials.is_empty()
@@ -310,10 +365,30 @@ impl EntityAssetBindings {
             && self.sprite.is_none()
             && self.flipbook.is_none()
             && self.collider_mesh.is_none()
-            && !self.use_mesh_collider
+            && self.use_mesh_collider.is_none()
             && self.collider_flags.is_none()
             && self.collision_groups.is_none()
             && self.collision_mask.is_none()
+            && self.cleared.is_empty()
+    }
+
+    fn has_field_or_slot_set(&self, entry: &str) -> bool {
+        match entry {
+            "mesh" => self.mesh.is_some(),
+            "anim_clip" => self.anim_clip.is_some(),
+            "bone_socket" => self.bone_socket.is_some(),
+            "sound" => self.sound.is_some(),
+            "sprite" => self.sprite.is_some(),
+            "flipbook" => self.flipbook.is_some(),
+            "collider_mesh" => self.collider_mesh.is_some(),
+            "use_mesh_collider" => self.use_mesh_collider.is_some(),
+            "collider_flags" => self.collider_flags.is_some(),
+            "collision_groups" => self.collision_groups.is_some(),
+            "collision_mask" => self.collision_mask.is_some(),
+            other => other
+                .strip_prefix("materials:")
+                .is_some_and(|slot| self.materials.contains_key(slot)),
+        }
     }
 
     /// Validates all fields using Rev 1 scoped path vs. symbol rules without mutating `self`.
@@ -378,6 +453,19 @@ impl EntityAssetBindings {
             None => None,
         };
 
+        let cleared_base = join_json_pointer(base_path, "cleared");
+        for (idx, entry) in self.cleared.iter().enumerate() {
+            let entry_ptr = join_json_pointer_index(&cleared_base, idx);
+            validate_asset_cleared_entry(entry, &entry_ptr)?;
+            if self.has_field_or_slot_set(entry) {
+                return Err(SceneError::new(
+                    SceneErrorCode::ErrInvalidFieldValue,
+                    entry_ptr,
+                    format!("asset binding '{entry}' cannot be both set and listed in 'cleared'"),
+                ));
+            }
+        }
+
         Ok(Self {
             mesh,
             materials,
@@ -391,104 +479,186 @@ impl EntityAssetBindings {
             collider_flags: self.collider_flags,
             collision_groups: self.collision_groups,
             collision_mask: self.collision_mask,
+            cleared: self.cleared.clone(),
         })
     }
 
-    /// Resolves inherited asset bindings by layering `child` overrides on top of `parent`
-    /// (individual non-empty fields in `child` override `parent`; `materials` map keys merge
-    /// deterministically with `child` winning on matching keys).
+    /// Resolves inherited asset bindings by layering `child` overrides and `cleared` tombstones on
+    /// top of resolved `parent` bindings.
+    ///
+    /// - Explicit values in `child` override `parent` (including `use_mesh_collider: Some(false)`
+    ///   overriding parent's `Some(true)`).
+    /// - Field names or `"materials:<slot>"` entries in `child.cleared` suppress inheritance of
+    ///   that field or material slot from `parent`.
+    /// - The returned resolved bindings always have an empty `cleared` set.
     pub fn inherit_from(parent: &Self, child: &Self) -> Self {
         let mut materials = parent.materials.clone();
+        for entry in &child.cleared {
+            if let Some(slot) = entry.strip_prefix("materials:") {
+                materials.remove(slot);
+            }
+        }
         for (k, v) in &child.materials {
             materials.insert(k.clone(), v.clone());
         }
+
+        let resolve_opt = |field: &str, c: &Option<String>, p: &Option<String>| -> Option<String> {
+            if c.is_some() {
+                c.clone()
+            } else if child.cleared.contains(field) {
+                None
+            } else {
+                p.clone()
+            }
+        };
+        let resolve_copy = |field: &str, c: Option<u8>, p: Option<u8>| -> Option<u8> {
+            if c.is_some() {
+                c
+            } else if child.cleared.contains(field) {
+                None
+            } else {
+                p
+            }
+        };
+        let resolve_u32 = |field: &str, c: Option<u32>, p: Option<u32>| -> Option<u32> {
+            if c.is_some() {
+                c
+            } else if child.cleared.contains(field) {
+                None
+            } else {
+                p
+            }
+        };
+        let use_mesh_collider = if child.use_mesh_collider.is_some() {
+            child.use_mesh_collider
+        } else if child.cleared.contains("use_mesh_collider") {
+            None
+        } else {
+            parent.use_mesh_collider
+        };
+
         Self {
-            mesh: child.mesh.clone().or_else(|| parent.mesh.clone()),
+            mesh: resolve_opt("mesh", &child.mesh, &parent.mesh),
             materials,
-            anim_clip: child.anim_clip.clone().or_else(|| parent.anim_clip.clone()),
-            bone_socket: child
-                .bone_socket
-                .clone()
-                .or_else(|| parent.bone_socket.clone()),
-            sound: child.sound.clone().or_else(|| parent.sound.clone()),
-            sprite: child.sprite.clone().or_else(|| parent.sprite.clone()),
-            flipbook: child.flipbook.clone().or_else(|| parent.flipbook.clone()),
-            collider_mesh: child
-                .collider_mesh
-                .clone()
-                .or_else(|| parent.collider_mesh.clone()),
-            use_mesh_collider: child.use_mesh_collider || parent.use_mesh_collider,
-            collider_flags: child.collider_flags.or(parent.collider_flags),
-            collision_groups: child.collision_groups.or(parent.collision_groups),
-            collision_mask: child.collision_mask.or(parent.collision_mask),
+            anim_clip: resolve_opt("anim_clip", &child.anim_clip, &parent.anim_clip),
+            bone_socket: resolve_opt("bone_socket", &child.bone_socket, &parent.bone_socket),
+            sound: resolve_opt("sound", &child.sound, &parent.sound),
+            sprite: resolve_opt("sprite", &child.sprite, &parent.sprite),
+            flipbook: resolve_opt("flipbook", &child.flipbook, &parent.flipbook),
+            collider_mesh: resolve_opt(
+                "collider_mesh",
+                &child.collider_mesh,
+                &parent.collider_mesh,
+            ),
+            use_mesh_collider,
+            collider_flags: resolve_copy(
+                "collider_flags",
+                child.collider_flags,
+                parent.collider_flags,
+            ),
+            collision_groups: resolve_u32(
+                "collision_groups",
+                child.collision_groups,
+                parent.collision_groups,
+            ),
+            collision_mask: resolve_u32(
+                "collision_mask",
+                child.collision_mask,
+                parent.collision_mask,
+            ),
+            cleared: BTreeSet::new(),
         }
     }
 
-    /// Computes the minimal differential override representation of `resolved` relative to an
-    /// optional `parent` prefab's resolved [`EntityAssetBindings`].
+    /// Computes the minimal differential override representation of resolved `self` relative to an
+    /// optional `parent` prefab's resolved [`EntityAssetBindings`], emitting `cleared` tombstones
+    /// for any inherited field or material slot absent from `self`.
     pub fn minimize_against_parent(&self, parent: Option<&Self>) -> Self {
         let Some(p) = parent else {
-            return self.clone();
+            let mut standalone = self.clone();
+            standalone.cleared.clear();
+            return standalone;
         };
+        let mut cleared = BTreeSet::new();
         let mut materials = BTreeMap::new();
         for (k, v) in &self.materials {
             if p.materials.get(k) != Some(v) {
                 materials.insert(k.clone(), v.clone());
             }
         }
+        for k in p.materials.keys() {
+            if !self.materials.contains_key(k) {
+                cleared.insert(format!("materials:{k}"));
+            }
+        }
+
+        let mut min_opt_str =
+            |field: &str, cur: &Option<String>, par: &Option<String>| -> Option<String> {
+                if cur == par {
+                    None
+                } else if cur.is_some() {
+                    cur.clone()
+                } else {
+                    cleared.insert(field.to_owned());
+                    None
+                }
+            };
+
+        let mesh = min_opt_str("mesh", &self.mesh, &p.mesh);
+        let anim_clip = min_opt_str("anim_clip", &self.anim_clip, &p.anim_clip);
+        let bone_socket = min_opt_str("bone_socket", &self.bone_socket, &p.bone_socket);
+        let sound = min_opt_str("sound", &self.sound, &p.sound);
+        let sprite = min_opt_str("sprite", &self.sprite, &p.sprite);
+        let flipbook = min_opt_str("flipbook", &self.flipbook, &p.flipbook);
+        let collider_mesh = min_opt_str("collider_mesh", &self.collider_mesh, &p.collider_mesh);
+
+        let use_mesh_collider = if self.use_mesh_collider == p.use_mesh_collider {
+            None
+        } else if self.use_mesh_collider.is_some() {
+            self.use_mesh_collider
+        } else {
+            cleared.insert("use_mesh_collider".to_owned());
+            None
+        };
+        let collider_flags = if self.collider_flags == p.collider_flags {
+            None
+        } else if self.collider_flags.is_some() {
+            self.collider_flags
+        } else {
+            cleared.insert("collider_flags".to_owned());
+            None
+        };
+        let collision_groups = if self.collision_groups == p.collision_groups {
+            None
+        } else if self.collision_groups.is_some() {
+            self.collision_groups
+        } else {
+            cleared.insert("collision_groups".to_owned());
+            None
+        };
+        let collision_mask = if self.collision_mask == p.collision_mask {
+            None
+        } else if self.collision_mask.is_some() {
+            self.collision_mask
+        } else {
+            cleared.insert("collision_mask".to_owned());
+            None
+        };
+
         Self {
-            mesh: if self.mesh != p.mesh {
-                self.mesh.clone()
-            } else {
-                None
-            },
+            mesh,
             materials,
-            anim_clip: if self.anim_clip != p.anim_clip {
-                self.anim_clip.clone()
-            } else {
-                None
-            },
-            bone_socket: if self.bone_socket != p.bone_socket {
-                self.bone_socket.clone()
-            } else {
-                None
-            },
-            sound: if self.sound != p.sound {
-                self.sound.clone()
-            } else {
-                None
-            },
-            sprite: if self.sprite != p.sprite {
-                self.sprite.clone()
-            } else {
-                None
-            },
-            flipbook: if self.flipbook != p.flipbook {
-                self.flipbook.clone()
-            } else {
-                None
-            },
-            collider_mesh: if self.collider_mesh != p.collider_mesh {
-                self.collider_mesh.clone()
-            } else {
-                None
-            },
-            use_mesh_collider: self.use_mesh_collider && !p.use_mesh_collider,
-            collider_flags: if self.collider_flags != p.collider_flags {
-                self.collider_flags
-            } else {
-                None
-            },
-            collision_groups: if self.collision_groups != p.collision_groups {
-                self.collision_groups
-            } else {
-                None
-            },
-            collision_mask: if self.collision_mask != p.collision_mask {
-                self.collision_mask
-            } else {
-                None
-            },
+            anim_clip,
+            bone_socket,
+            sound,
+            sprite,
+            flipbook,
+            collider_mesh,
+            use_mesh_collider,
+            collider_flags,
+            collision_groups,
+            collision_mask,
+            cleared,
         }
     }
 }
@@ -1507,5 +1677,31 @@ mod tests {
         let err = bad_sym.validate_and_canonicalize("/assets").unwrap_err();
         assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
         assert_eq!(err.json_path, "/assets/bone_socket");
+
+        // 5. Blender/glTF material symbol names containing `.` and `:` (e.g. `"Body:Skin.001"`,
+        //    `"Material.001"`) MUST NOT be routed to file-path validation!
+        assert!(!looks_like_material_path("Body:Skin.001"));
+        assert!(!looks_like_material_path("Material.001"));
+        assert!(looks_like_material_path("textures/skin.ktx2"));
+        assert!(looks_like_material_path("./skin.ktx2"));
+        assert!(looks_like_material_path("../leak.ktx2"));
+        assert!(looks_like_material_path("textures\\skin.ktx2"));
+
+        let blender_mats = EntityAssetBindings {
+            materials: BTreeMap::from([
+                ("*".to_owned(), "Body:Skin.001".to_owned()),
+                ("Trim.002".to_owned(), "Material.001".to_owned()),
+            ]),
+            ..EntityAssetBindings::default()
+        };
+        let clean_blender = blender_mats.validate_and_canonicalize("/assets").unwrap();
+        assert_eq!(
+            clean_blender.materials.get("*").map(String::as_str),
+            Some("Body:Skin.001")
+        );
+        assert_eq!(
+            clean_blender.materials.get("Trim.002").map(String::as_str),
+            Some("Material.001")
+        );
     }
 }

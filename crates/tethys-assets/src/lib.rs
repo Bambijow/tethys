@@ -37,8 +37,8 @@ pub use cooked::{
     CookedFlipbook, CookedJoint, CookedMesh, CookedMeshLod, CookedSkeleton, CookedSubmesh,
     CookedVertex, FlipbookFrame, FlipbookTag, KTX2_IDENTIFIER, KTX2_SUPERCOMPRESSION_BASIS_LZ,
     KTX2_SUPERCOMPRESSION_NONE, KTX2_SUPERCOMPRESSION_ZSTD, Ktx2HeaderSummary, MAX_COOKED_BYTES,
-    MAX_MESH_LODS, MIN_COLLIDER_AXIS_SCALE, PrimitiveColliderShape, TANIM_MAGIC, TATLAS_MAGIC,
-    TAUDIO_MAGIC, TCOL_MAGIC, TFLIPBOOK_MAGIC, TMESH_MAGIC, TSKEL_MAGIC,
+    MAX_HULLS, MAX_MESH_LODS, MAX_STR_VEC_ITEMS, MIN_COLLIDER_AXIS_SCALE, PrimitiveColliderShape,
+    TANIM_MAGIC, TATLAS_MAGIC, TAUDIO_MAGIC, TCOL_MAGIC, TFLIPBOOK_MAGIC, TMESH_MAGIC, TSKEL_MAGIC,
     UNIFORM_COLLIDER_SCALE_TOLERANCE,
 };
 pub use error::{AssetError, AssetErrorCode, AssetResult};
@@ -781,6 +781,398 @@ mod tests {
             Arc::ptr_eq(&s1.0, &s2.0),
             "memoized SharedShape must share exact underlying Arc allocation across rev bumps"
         );
+    }
+
+    fn dummy_static_manifest(asset_id: &str, content_hash: &str, tmesh_rel: &str) -> AssetManifest {
+        AssetManifest {
+            asset_id: asset_id.to_owned(),
+            content_hash: content_hash.to_owned(),
+            kind: AssetKind::MeshStatic,
+            cook_quality: CookQuality::Final,
+            bounds_m: Some(Bounds3M::from_min_max([0.0, 0.0, 0.0], [1.0, 1.0, 1.0])),
+            pivot: Some("bottom_center".to_owned()),
+            lods: vec![LodSummary {
+                level: 0,
+                triangles: 12,
+            }],
+            collider: None,
+            materials: vec!["wood_oak".to_owned()],
+            skeleton: None,
+            animations: Vec::new(),
+            sprite: None,
+            texture: None,
+            audio: None,
+            cooked_artifacts: BTreeMap::from([("mesh".to_owned(), tmesh_rel.to_owned())]),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_types)]
+    fn fix1_real_store_flush_stat_index_catches_same_mtime_same_len_rewrite() {
+        use std::io::Write;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let dir = TempTestDir::new("fix1_racy_clean_real_flush");
+        let root = dir.path();
+
+        let glb_rel = "props/racy.glb";
+        let glb_abs = root.join(glb_rel);
+        let tmesh_rel = ".tethys/cooked/racy/racy.tmesh";
+        atomic_write_bytes(&root.join(tmesh_rel), b"dummy_tmesh").unwrap();
+
+        let opts = IngestOptions::default();
+        let cache = AssetCache::open(root).unwrap();
+
+        // Write V1 and call the REAL `store()` -> `flush_stat_index()` path (NO `flush_stat_index_at`).
+        // Retry once only if a wall-clock 1-second boundary crossed between writing the asset and
+        // writing `stat-index.json`.
+        let mut orig_mtime = SystemTime::UNIX_EPOCH;
+        for _ in 0..4 {
+            atomic_write_bytes(&glb_abs, b"GLB_V1_PAYLOAD_16").unwrap();
+            let (_, _, key_v1) = cache.compute_lookup_key_for_asset(glb_rel, &opts).unwrap();
+            let manifest_v1 = dummy_static_manifest(glb_rel, &key_v1, tmesh_rel);
+            cache.store(glb_rel, &opts, &manifest_v1).unwrap();
+
+            orig_mtime = std::fs::symlink_metadata(&glb_abs)
+                .unwrap()
+                .modified()
+                .unwrap();
+            let idx_mtime = std::fs::symlink_metadata(cache.stat_index_path())
+                .unwrap()
+                .modified()
+                .unwrap();
+            let orig_sec = orig_mtime.duration_since(UNIX_EPOCH).unwrap().as_secs();
+            let idx_sec = idx_mtime.duration_since(UNIX_EPOCH).unwrap().as_secs();
+            if orig_sec == idx_sec {
+                break;
+            }
+        }
+
+        // Rewrite `props/racy.glb` in-place with DIFFERENT bytes of the EXACT SAME length and
+        // restore the exact original `mtime` via `File::set_modified`.
+        let v2_bytes = b"GLB_V2_PAYLOAD_16";
+        assert_eq!(v2_bytes.len(), b"GLB_V1_PAYLOAD_16".len());
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&glb_abs)
+                .unwrap();
+            f.write_all(v2_bytes).unwrap();
+            f.flush().unwrap();
+            f.set_modified(orig_mtime).unwrap();
+        }
+
+        // 1. Live `AssetCache` instance MUST re-hash and detect the new content (cache MISS for V1).
+        assert!(
+            cache.lookup_fast(glb_rel, &opts, true).unwrap().is_none(),
+            "same-mtime same-length rewrite in racy window must invalidate lookup_fast"
+        );
+        let res = cache.resolve_source_hash_detailed(glb_rel).unwrap();
+        assert!(!res.used_stat_fast_path);
+        assert_eq!(res.source_bytes_hash, blake3_bytes_tag(v2_bytes));
+
+        // 2. Reopened `AssetCache::open(root)` MUST ALSO anchor to `stat-index.json`'s filesystem
+        //    mtime and detect V2 without trusting the stale stat entry!
+        let reopened = AssetCache::open(root).unwrap();
+        assert!(
+            reopened
+                .lookup_fast(glb_rel, &opts, true)
+                .unwrap()
+                .is_none()
+        );
+        let reopened_res = reopened.resolve_source_hash_detailed(glb_rel).unwrap();
+        assert!(!reopened_res.used_stat_fast_path);
+        assert_eq!(reopened_res.source_bytes_hash, blake3_bytes_tag(v2_bytes));
+
+        // 3. Conversely, a genuinely older file (mtime 10 s before `stat-index.json`) MUST take
+        //    the fast path both in-memory and after reopening!
+        let old_rel = "props/old.glb";
+        let old_abs = root.join(old_rel);
+        atomic_write_bytes(&old_abs, b"OLD_STATIC_ASSET").unwrap();
+        let old_time = SystemTime::now() - Duration::from_secs(10);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&old_abs)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let (_, _, old_key) = cache.compute_lookup_key_for_asset(old_rel, &opts).unwrap();
+        let old_manifest = dummy_static_manifest(old_rel, &old_key, tmesh_rel);
+        cache.store(old_rel, &opts, &old_manifest).unwrap();
+
+        let clean_in_mem = cache.resolve_source_hash_detailed(old_rel).unwrap();
+        assert!(clean_in_mem.used_stat_fast_path);
+        let reopened_clean = AssetCache::open(root)
+            .unwrap()
+            .resolve_source_hash_detailed(old_rel)
+            .unwrap();
+        assert!(reopened_clean.used_stat_fast_path);
+    }
+
+    #[test]
+    fn fix2_duplicate_content_assets_isolate_asset_id_and_coexist_in_catalog() {
+        let dir = TempTestDir::new("fix2_duplicate_content");
+        let root = dir.path();
+
+        let crate_a = "props/crate_a.glb";
+        let crate_b = "props/crate_b.glb";
+        let identical_bytes = b"IDENTICAL_GLB_BINARY_BYTES";
+        atomic_write_bytes(&root.join(crate_a), identical_bytes).unwrap();
+        atomic_write_bytes(&root.join(crate_b), identical_bytes).unwrap();
+
+        let tmesh_rel = ".tethys/cooked/shared/crate.tmesh";
+        atomic_write_bytes(&root.join(tmesh_rel), b"shared_cooked_mesh").unwrap();
+
+        let cache = AssetCache::open(root).unwrap();
+        let opts = IngestOptions::default();
+
+        let (_, _, shared_key) = cache.compute_lookup_key_for_asset(crate_a, &opts).unwrap();
+        let manifest_a = dummy_static_manifest(crate_a, &shared_key, tmesh_rel);
+        cache.store(crate_a, &opts, &manifest_a).unwrap();
+
+        // Looking up byte-identical `props/crate_b.glb` hits the content-addressed cache AND
+        // rebinds `manifest.asset_id` to `"props/crate_b.glb"`.
+        let hit_b = cache
+            .lookup_fast(crate_b, &opts, true)
+            .unwrap()
+            .expect("byte-identical crate_b must share cooked cache record");
+        assert_eq!(hit_b.composite_key, shared_key);
+        assert_eq!(hit_b.manifest.asset_id, crate_b);
+        assert_eq!(
+            hit_b
+                .manifest
+                .cooked_artifacts
+                .get("mesh")
+                .map(String::as_str),
+            Some(tmesh_rel)
+        );
+
+        let hit_a = cache
+            .lookup_fast("./props\\crate_a.glb", &opts, true)
+            .unwrap()
+            .expect("crate_a lookup must also succeed with canonical asset_id");
+        assert_eq!(hit_a.manifest.asset_id, crate_a);
+
+        // Both byte-identical manifests coexist in `AssetCatalog` under `by_hash: BTreeMap<String, BTreeSet<String>>`.
+        let mut catalog = AssetCatalog::new(Some(root.to_path_buf()));
+        catalog.upsert(hit_b.manifest.clone()).unwrap();
+        catalog.upsert(hit_a.manifest.clone()).unwrap();
+        assert_eq!(catalog.len(), 2);
+        assert_eq!(catalog.get(crate_a).unwrap().asset_id, crate_a);
+        assert_eq!(catalog.get(crate_b).unwrap().asset_id, crate_b);
+        // Hash lookup resolves deterministically to the first lexicographic asset ID (`crate_a`).
+        assert_eq!(catalog.get(&shared_key).unwrap().asset_id, crate_a);
+        assert_eq!(catalog.by_hash()[&shared_key].len(), 2);
+
+        // Removing `crate_a` MUST NOT delete `crate_b`'s hash mapping!
+        let removed_a = catalog.remove(crate_a).unwrap();
+        assert_eq!(removed_a.manifest.asset_id, crate_a);
+        assert_eq!(catalog.len(), 1);
+        assert!(catalog.get(crate_a).is_none());
+        assert_eq!(catalog.get(crate_b).unwrap().asset_id, crate_b);
+        assert_eq!(
+            catalog.get(&shared_key).unwrap().asset_id,
+            crate_b,
+            "removing crate_a must preserve crate_b's content_hash lookup"
+        );
+
+        // Removing the last remaining asset cleans up the hash bucket completely.
+        catalog.remove(crate_b).unwrap();
+        assert!(catalog.is_empty());
+        assert!(catalog.by_hash().is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_types)]
+    fn fix4_external_gltf_dependency_edit_invalidates_cache_hit() {
+        use std::io::Write;
+        use std::time::{Duration, SystemTime};
+
+        let dir = TempTestDir::new("fix4_gltf_deps");
+        let root = dir.path();
+
+        let gltf_rel = "models/chest.gltf";
+        let bin_rel = "models/chest.bin";
+        let gltf_abs = root.join(gltf_rel);
+        let bin_abs = root.join(bin_rel);
+        let tmesh_rel = ".tethys/cooked/chest/chest.tmesh";
+
+        atomic_write_bytes(
+            &gltf_abs,
+            br#"{"asset":{"version":"2.0"},"buffers":[{"uri":"chest.bin"}]}"#,
+        )
+        .unwrap();
+        atomic_write_bytes(&bin_abs, b"BIN_GEOMETRY_V1!").unwrap();
+        atomic_write_bytes(&root.join(tmesh_rel), b"cooked_chest_mesh").unwrap();
+
+        // Backdate `.gltf` so it is strictly older than `stat-index.json` (would hit stat fast path!).
+        let old_time = SystemTime::now() - Duration::from_secs(10);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&gltf_abs)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let bin_mtime_before = std::fs::symlink_metadata(&bin_abs)
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        let cache = AssetCache::open(root).unwrap();
+        let opts = IngestOptions::default();
+        let (_, _, key) = cache.compute_lookup_key_for_asset(gltf_rel, &opts).unwrap();
+        let manifest = dummy_static_manifest(gltf_rel, &key, tmesh_rel);
+
+        let stored = cache
+            .store_with_deps(gltf_rel, &opts, &manifest, &[bin_rel.to_owned()])
+            .unwrap();
+        assert_eq!(
+            stored.dependency_hashes.get(bin_rel).map(String::as_str),
+            Some(blake3_bytes_tag(b"BIN_GEOMETRY_V1!").as_str())
+        );
+
+        // Unchanged `.gltf` + unchanged `.bin` -> cache HIT!
+        let hit = cache
+            .lookup_fast(gltf_rel, &opts, true)
+            .unwrap()
+            .expect("unchanged .gltf and .bin must hit cache");
+        assert_eq!(hit.manifest.asset_id, gltf_rel);
+
+        // Cross-directory identical `.gltf` with external dependencies must NOT alias `models/chest.gltf`.
+        let other_gltf_rel = "other_models/chest.gltf";
+        atomic_write_bytes(
+            &root.join(other_gltf_rel),
+            br#"{"asset":{"version":"2.0"},"buffers":[{"uri":"chest.bin"}]}"#,
+        )
+        .unwrap();
+        assert!(
+            cache
+                .lookup_fast(other_gltf_rel, &opts, true)
+                .unwrap()
+                .is_none(),
+            "cross-directory .gltf with external dependencies must not alias sibling cache record"
+        );
+
+        // Edit ONLY `models/chest.bin` (same byte length, preserving mtime!) while leaving
+        // `models/chest.gltf` bytes and mtime completely untouched -> MUST invalidate cache hit!
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&bin_abs)
+                .unwrap();
+            f.write_all(b"BIN_GEOMETRY_V2!").unwrap();
+            f.flush().unwrap();
+            f.set_modified(bin_mtime_before).unwrap();
+        }
+        assert!(
+            cache.lookup_fast(gltf_rel, &opts, true).unwrap().is_none(),
+            "editing external .bin dependency must invalidate .gltf cache hit even when .gltf is untouched"
+        );
+
+        // Deleting the external dependency file must also invalidate the cache hit.
+        std::fs::remove_file(&bin_abs).unwrap();
+        assert!(
+            cache.lookup_fast(gltf_rel, &opts, true).unwrap().is_none(),
+            "missing external .bin dependency must invalidate .gltf cache hit"
+        );
+    }
+
+    #[test]
+    fn hardening_cooked_caps_and_catalog_cached_sphere_uniform_scale_guard() {
+        // 1. CompoundVhacd: 10 hulls with only 40 bytes (previously passed `read_len(4)`) must fail
+        //    immediately because each valid hull needs at least 52 bytes (`4 + 4*12`).
+        let mut short_vhacd = Vec::new();
+        short_vhacd.extend_from_slice(&TCOL_MAGIC);
+        short_vhacd.extend_from_slice(&COOKED_FORMAT_VERSION.to_le_bytes());
+        let payload_len = (1 + 4 + 4 + 40) as u64;
+        short_vhacd.extend_from_slice(&payload_len.to_le_bytes());
+        short_vhacd.push(3); // CompoundVhacd tag
+        short_vhacd.extend_from_slice(&0.01_f32.to_le_bytes());
+        short_vhacd.extend_from_slice(&10_u32.to_le_bytes());
+        short_vhacd.extend_from_slice(&[0u8; 40]);
+        assert_eq!(
+            CookedCollider::decode_bytes(&short_vhacd)
+                .unwrap_err()
+                .code(),
+            "ERR_ASSET_CORRUPT_COOKED"
+        );
+
+        // 2. CompoundVhacd exceeding hard `MAX_HULLS` cap (257 hulls with full 52 B each) must reject.
+        let over_hulls = MAX_HULLS + 1;
+        let over_payload = 1 + 4 + 4 + over_hulls * 52;
+        let mut cap_vhacd = Vec::with_capacity(COOKED_HEADER_BYTES + over_payload);
+        cap_vhacd.extend_from_slice(&TCOL_MAGIC);
+        cap_vhacd.extend_from_slice(&COOKED_FORMAT_VERSION.to_le_bytes());
+        cap_vhacd.extend_from_slice(&(over_payload as u64).to_le_bytes());
+        cap_vhacd.push(3);
+        cap_vhacd.extend_from_slice(&0.01_f32.to_le_bytes());
+        cap_vhacd.extend_from_slice(&(over_hulls as u32).to_le_bytes());
+        cap_vhacd.resize(COOKED_HEADER_BYTES + over_payload, 0);
+        assert_eq!(
+            CookedCollider::decode_bytes(&cap_vhacd).unwrap_err().code(),
+            "ERR_ASSET_CORRUPT_COOKED"
+        );
+
+        // 3. `read_vec_str` exceeding `MAX_STR_VEC_ITEMS` (65_537 entries) must reject before alloc.
+        let over_strs = MAX_STR_VEC_ITEMS + 1;
+        let str_payload = 4 + over_strs * 5;
+        let mut str_bomb = Vec::with_capacity(COOKED_HEADER_BYTES + str_payload);
+        str_bomb.extend_from_slice(&TMESH_MAGIC);
+        str_bomb.extend_from_slice(&COOKED_FORMAT_VERSION.to_le_bytes());
+        str_bomb.extend_from_slice(&(str_payload as u64).to_le_bytes());
+        str_bomb.extend_from_slice(&(over_strs as u32).to_le_bytes());
+        str_bomb.resize(COOKED_HEADER_BYTES + str_payload, 0);
+        assert_eq!(
+            CookedMesh::decode_bytes(&str_bomb).unwrap_err().code(),
+            "ERR_ASSET_CORRUPT_COOKED"
+        );
+
+        // 4. AssetCatalog cached Sphere collider MUST still reject non-uniform scales that fall
+        //    into the same small-scale quantization bucket `[1, 1, 1]`!
+        let sphere_hash = "b3_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let mut catalog = AssetCatalog::new(None);
+        catalog
+            .upsert(dummy_static_manifest(
+                "props/orb.glb",
+                sphere_hash,
+                ".tethys/cooked/orb/orb.tmesh",
+            ))
+            .unwrap();
+        catalog.register_in_memory_collider(
+            sphere_hash,
+            CookedCollider {
+                shape: CookedColliderShape::PrimitiveFit(PrimitiveColliderShape::Sphere {
+                    radius: 0.5,
+                    center: [0.0, 0.0, 0.0],
+                }),
+            },
+        );
+
+        // Hydrate at uniform small scale `1e-5` -> quantizes to `[1, 1, 1]` and populates cache.
+        let s1 = catalog
+            .get_or_hydrate_collider("props/orb.glb", Vec3::splat(1e-5))
+            .unwrap();
+        assert_eq!(catalog.cached_shape_count(), 1);
+
+        // Non-uniform `[1e-5, 1.4e-4, 1e-5]` ALSO quantizes to `[1, 1, 1]`, but differs by
+        // `1.3e-4 > UNIFORM_COLLIDER_SCALE_TOLERANCE (1e-4)` -> MUST reject on cache hit!
+        assert_eq!(
+            quantize_world_scale(Vec3::new(1e-5, 1.4e-4, 1e-5)).unwrap(),
+            [1, 1, 1]
+        );
+        let err = catalog
+            .get_or_hydrate_collider("props/orb.glb", Vec3::new(1e-5, 1.4e-4, 1e-5))
+            .unwrap_err();
+        assert_eq!(err.code(), "ERR_ASSET_INVALID_SCALE");
+
+        // Uniform small scale still hits the exact memoized `SharedShape`.
+        let s2 = catalog
+            .get_or_hydrate_collider("props/orb.glb", Vec3::splat(1e-5))
+            .unwrap();
+        assert!(Arc::ptr_eq(&s1.0, &s2.0));
     }
 
     #[test]
