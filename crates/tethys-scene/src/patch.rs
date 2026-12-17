@@ -1421,6 +1421,17 @@ fn exec_update_prefab(
             .with_hint(staged.registry.known_components_hint()));
         }
     }
+    for comp_name in remove_components {
+        if set_components.contains_key(comp_name) {
+            return Err(SceneError::new(
+                SceneErrorCode::ErrInvalidFieldValue,
+                &remove_comps_ptr,
+                format!(
+                    "component '{comp_name}' cannot appear in both 'set_components' and 'remove_components'"
+                ),
+            ));
+        }
+    }
 
     // Resolve `extends` update and verify parent prefab existence / cycle-freedom up front so
     // `extends`-specific failures carry the exact `/ops/<idx>/extends` pointer.
@@ -1472,6 +1483,42 @@ fn exec_update_prefab(
         }
         None => None,
     };
+
+    // Snapshot pre-op resolved parent components for all dependent prefabs and cross-scene
+    // prefab-instance entities so removing an ancestor component cannot silently convert
+    // orphaned field overrides into locally added components filled with schema defaults.
+    let mut before_prefab_parent_comps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (p_path, p_doc) in &staged.prefabs {
+        if let Some(ref parent_ref) = p_doc.extends {
+            if let Some(parent_resolved) =
+                lookup_resolved_prefab(parent_ref, &staged.resolved_prefabs)
+            {
+                before_prefab_parent_comps.insert(
+                    p_path.clone(),
+                    parent_resolved.components.keys().cloned().collect(),
+                );
+            }
+        }
+    }
+
+    let mut before_entity_parent_comps: BTreeMap<(String, String, String), BTreeSet<String>> =
+        BTreeMap::new();
+    for (s_dir, loaded_scene) in &staged.scenes {
+        for (layer_name, layer_doc) in &loaded_scene.layers {
+            for entity_spec in &layer_doc.entities {
+                if let Some(ref prefab_ref) = entity_spec.prefab {
+                    if let Some(parent_resolved) =
+                        lookup_resolved_prefab(prefab_ref, &staged.resolved_prefabs)
+                    {
+                        before_entity_parent_comps.insert(
+                            (s_dir.clone(), layer_name.clone(), entity_spec.id.clone()),
+                            parent_resolved.components.keys().cloned().collect(),
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     // Mutate `staged.prefabs[&target_prefab_path]`.
     {
@@ -1549,6 +1596,37 @@ fn exec_update_prefab(
 
     touched_files.insert(target_prefab_path.clone());
 
+    // Reject orphaned field overrides in dependent prefabs when an ancestor prefab removes a
+    // component (via `remove_components` or changing/clearing `extends`).
+    for (p_path, p_doc) in &staged.prefabs {
+        if p_path == &target_prefab_path {
+            continue;
+        }
+        let Some(ref parent_ref) = p_doc.extends else {
+            continue;
+        };
+        let Some(before_comps) = before_prefab_parent_comps.get(p_path) else {
+            continue;
+        };
+        let after_comps: BTreeSet<&str> =
+            lookup_resolved_prefab(parent_ref, &staged.resolved_prefabs)
+                .map(|r| r.components.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+        for comp_name in before_comps {
+            if !after_comps.contains(comp_name.as_str()) && p_doc.components.contains_key(comp_name)
+            {
+                return Err(SceneError::new(
+                    SceneErrorCode::ErrComponentNotPresent,
+                    join_json_pointer(op_path, "prefab"),
+                    format!(
+                        "update_prefab removed ancestor component '{comp_name}', leaving orphaned field override in dependent prefab '{p_path}'"
+                    ),
+                )
+                .with_file(p_path.clone()));
+            }
+        }
+    }
+
     // Re-minimize all prefabs so differential overrides stay canonical across the prefab hierarchy.
     let prefab_paths: Vec<String> = staged.prefabs.keys().cloned().collect();
     for p_path in prefab_paths {
@@ -1574,14 +1652,41 @@ fn exec_update_prefab(
         }
     }
 
-    // Rev 1 Cross-Scene Blast Radius: validate and re-minimize ALL prefab-instance entities across
-    // EVERY scene in `staged.scenes` (not just the patched or entry scene!).
+    // Rev 1 Cross-Scene Blast Radius: reject orphaned field overrides and validate/re-minimize
+    // ALL prefab-instance entities across EVERY scene in `staged.scenes` (not just the patched or
+    // entry scene!).
     for (s_dir, loaded_scene) in &mut staged.scenes {
         for (layer_name, layer_doc) in &mut loaded_scene.layers {
             let layer_file = canonical_layer_file_path(s_dir, layer_name);
             for entity_spec in &mut layer_doc.entities {
-                if entity_spec.prefab.is_none() {
+                let Some(ref prefab_ref) = entity_spec.prefab else {
                     continue;
+                };
+                if let Some(before_comps) = before_entity_parent_comps.get(&(
+                    s_dir.clone(),
+                    layer_name.clone(),
+                    entity_spec.id.clone(),
+                )) {
+                    let after_comps: BTreeSet<&str> =
+                        lookup_resolved_prefab(prefab_ref, &staged.resolved_prefabs)
+                            .map(|r| r.components.keys().map(String::as_str).collect())
+                            .unwrap_or_default();
+                    for comp_name in before_comps {
+                        if !after_comps.contains(comp_name.as_str())
+                            && entity_spec.overrides.contains_key(comp_name)
+                        {
+                            return Err(SceneError::new(
+                                SceneErrorCode::ErrComponentNotPresent,
+                                join_json_pointer(op_path, "prefab"),
+                                format!(
+                                    "update_prefab removed ancestor component '{comp_name}', leaving orphaned field override on entity '{}' in '{layer_file}'",
+                                    entity_spec.id
+                                ),
+                            )
+                            .with_file(layer_file)
+                            .with_entity(entity_spec.id.clone()));
+                        }
+                    }
                 }
                 let min_entity = minimize_entity_at_path(
                     entity_spec,
@@ -3015,5 +3120,217 @@ include_default_ui_bindings = true
             SceneErrorCode::ErrHierarchyDepthExceeded
         );
         assert_eq!(overflow_reparent.json_path, "/ops/0/parent");
+    }
+
+    #[test]
+    fn update_prefab_rejects_orphaned_field_overrides_in_dependent_prefabs_and_non_entry_scenes() {
+        let mut ws =
+            ProjectWorkspace::load_from_files(&build_multi_scene_workspace_files()).unwrap();
+        let snapshot_files = ws.serialize_canonical_files().unwrap();
+        let snapshot_resolved_prefabs = ws.resolved_prefabs.clone();
+        let snapshot_rev = ws.revision_hash().unwrap();
+
+        // 1. Removing `Health` from `actor_base` while child prefab `goblin` overrides `Health.hp`
+        //    MUST fail with `ERR_COMPONENT_NOT_PRESENT` citing `prefabs/goblin.prefab.json` and
+        //    roll back bit-for-bit!
+        let err = ws
+            .apply_patch_json(
+                &serde_json::to_string(&json!({
+                    "ops": [{
+                        "op": "update_prefab",
+                        "prefab": "prefabs/actor_base.prefab.json",
+                        "remove_components": ["Health"]
+                    }]
+                }))
+                .unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrComponentNotPresent);
+        assert_eq!(err.json_path, "/ops/0/prefab");
+        assert_eq!(err.file.as_deref(), Some("prefabs/goblin.prefab.json"));
+        assert_eq!(ws.serialize_canonical_files().unwrap(), snapshot_files);
+        assert_eq!(ws.resolved_prefabs, snapshot_resolved_prefabs);
+        assert_eq!(ws.revision_hash().unwrap(), snapshot_rev);
+
+        // 2. Give `guard_02` in non-entry scene `scenes/level_02/layers/main.layer.json` field
+        //    overrides on `Health` (inherited through `goblin`) and `Collider` (inherited directly
+        //    from `actor_base`, NOT overridden on `goblin`).
+        ws.apply_patch_json(
+            &serde_json::to_string(&json!({
+                "scene": "scenes/level_02",
+                "ops": [
+                    {
+                        "op": "update_component",
+                        "entity": "guard_02",
+                        "component": "Health",
+                        "fields": { "hp": 80.0 }
+                    },
+                    {
+                        "op": "update_component",
+                        "entity": "guard_02",
+                        "component": "Collider",
+                        "fields": { "friction": 0.9 }
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let post_override_files = ws.serialize_canonical_files().unwrap();
+        let post_override_resolved = ws.resolved_prefabs.clone();
+        let post_override_rev = ws.revision_hash().unwrap();
+
+        // 2a. Removing `Health` directly from `goblin` (even while patch targets entry scene
+        //     `scenes/level_01`) MUST reject `guard_02`'s orphaned override in non-entry scene
+        //     `scenes/level_02/layers/main.layer.json` and roll back bit-for-bit!
+        let err = ws
+            .apply_patch_json(
+                &serde_json::to_string(&json!({
+                    "scene": "scenes/level_01",
+                    "ops": [{
+                        "op": "update_prefab",
+                        "prefab": "prefabs/goblin.prefab.json",
+                        "remove_components": ["Health"]
+                    }]
+                }))
+                .unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrComponentNotPresent);
+        assert_eq!(err.json_path, "/ops/0/prefab");
+        assert_eq!(
+            err.file.as_deref(),
+            Some("scenes/level_02/layers/main.layer.json")
+        );
+        assert_eq!(err.entity.as_deref(), Some("guard_02"));
+        assert_eq!(ws.serialize_canonical_files().unwrap(), post_override_files);
+        assert_eq!(ws.resolved_prefabs, post_override_resolved);
+        assert_eq!(ws.revision_hash().unwrap(), post_override_rev);
+
+        // 2b. Removing `Collider` from ancestor `actor_base` MUST reject `guard_02`'s orphaned
+        //     override in non-entry scene `scenes/level_02/layers/main.layer.json` and roll back!
+        let err = ws
+            .apply_patch_json(
+                &serde_json::to_string(&json!({
+                    "ops": [{
+                        "op": "update_prefab",
+                        "prefab": "prefabs/actor_base.prefab.json",
+                        "remove_components": ["Collider"]
+                    }]
+                }))
+                .unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrComponentNotPresent);
+        assert_eq!(err.json_path, "/ops/0/prefab");
+        assert_eq!(
+            err.file.as_deref(),
+            Some("scenes/level_02/layers/main.layer.json")
+        );
+        assert_eq!(err.entity.as_deref(), Some("guard_02"));
+        assert_eq!(ws.serialize_canonical_files().unwrap(), post_override_files);
+        assert_eq!(ws.resolved_prefabs, post_override_resolved);
+        assert_eq!(ws.revision_hash().unwrap(), post_override_rev);
+
+        // 2c. Clearing `goblin.extends = null` without preserving `Transform3D` MUST reject
+        //     `goblin_01`'s orphaned `Transform3D` override in `level_01` and roll back!
+        let err = ws
+            .apply_patch_json(
+                &serde_json::to_string(&json!({
+                    "ops": [{
+                        "op": "update_prefab",
+                        "prefab": "goblin",
+                        "extends": null
+                    }]
+                }))
+                .unwrap(),
+            )
+            .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrComponentNotPresent);
+        assert_eq!(err.json_path, "/ops/0/prefab");
+        assert_eq!(
+            err.file.as_deref(),
+            Some("scenes/level_01/layers/gameplay.layer.json")
+        );
+        assert_eq!(err.entity.as_deref(), Some("goblin_01"));
+        assert_eq!(ws.serialize_canonical_files().unwrap(), post_override_files);
+        assert_eq!(ws.resolved_prefabs, post_override_resolved);
+        assert_eq!(ws.revision_hash().unwrap(), post_override_rev);
+    }
+
+    #[test]
+    fn update_prefab_rejects_overlapping_set_and_remove_components_with_rollback() {
+        let mut ws =
+            ProjectWorkspace::load_from_files(&build_multi_scene_workspace_files()).unwrap();
+        let snapshot_files = ws.serialize_canonical_files().unwrap();
+        let snapshot_resolved_prefabs = ws.resolved_prefabs.clone();
+        let snapshot_rev = ws.revision_hash().unwrap();
+
+        // 1. JSON path (exercises `SchemaRegistry::validate_scene_patch_semantics`):
+        //    op 0 spawns a valid entity; op 1 puts `"Health"` in both `set_components` and
+        //    `remove_components` -> MUST fail with `ERR_INVALID_FIELD_VALUE` at
+        //    `/ops/1/remove_components` and leave workspace untouched.
+        let json_patch = json!({
+            "scene": "scenes/level_01",
+            "ops": [
+                {
+                    "op": "spawn_entity",
+                    "layer": "gameplay",
+                    "entity": "temp_marker",
+                    "components": { "Transform3D": {} }
+                },
+                {
+                    "op": "update_prefab",
+                    "prefab": "prefabs/goblin.prefab.json",
+                    "set_components": {
+                        "Health": { "hp": 40.0 }
+                    },
+                    "remove_components": ["Health"]
+                }
+            ]
+        });
+        let err = ws
+            .apply_patch_json(&serde_json::to_string(&json_patch).unwrap())
+            .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+        assert_eq!(err.json_path, "/ops/1/remove_components");
+        assert_eq!(ws.serialize_canonical_files().unwrap(), snapshot_files);
+        assert_eq!(ws.resolved_prefabs, snapshot_resolved_prefabs);
+        assert_eq!(ws.revision_hash().unwrap(), snapshot_rev);
+
+        // 2. Direct Rust `apply_patch` path (exercises `exec_update_prefab` directly even for an
+        //    inactive component like `"QuestTag"` that would otherwise mask `ERR_COMPONENT_NOT_PRESENT`).
+        let rust_patch = ScenePatch {
+            schema_version: 1,
+            base_rev: None,
+            scene: Some("scenes/level_01".to_owned()),
+            ops: vec![
+                PatchOp::SpawnEntity {
+                    layer: Some("gameplay".to_owned()),
+                    entity: "temp_marker".to_owned(),
+                    parent: None,
+                    prefab: None,
+                    components: BTreeMap::from([("Transform3D".to_owned(), BTreeMap::new())]),
+                    overrides: BTreeMap::new(),
+                    removed_components: BTreeSet::new(),
+                },
+                PatchOp::UpdatePrefab {
+                    prefab: "prefabs/goblin.prefab.json".to_owned(),
+                    extends: None,
+                    set_components: BTreeMap::from([(
+                        "QuestTag".to_owned(),
+                        BTreeMap::from([("stage".to_owned(), json!(2))]),
+                    )]),
+                    remove_components: BTreeSet::from(["QuestTag".to_owned()]),
+                },
+            ],
+        };
+        let err = ws.apply_patch(&rust_patch).unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+        assert_eq!(err.json_path, "/ops/1/remove_components");
+        assert_eq!(ws.serialize_canonical_files().unwrap(), snapshot_files);
+        assert_eq!(ws.resolved_prefabs, snapshot_resolved_prefabs);
+        assert_eq!(ws.revision_hash().unwrap(), snapshot_rev);
     }
 }

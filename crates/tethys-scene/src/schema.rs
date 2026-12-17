@@ -487,6 +487,26 @@ impl SchemaRegistry {
                         )));
                     }
                 }
+                "update_prefab" => {
+                    if let (Some(Value::Object(set_comps)), Some(Value::Array(remove_comps))) = (
+                        op_obj.get("set_components"),
+                        op_obj.get("remove_components"),
+                    ) {
+                        for comp_val in remove_comps {
+                            if let Some(comp_name) = comp_val.as_str() {
+                                if set_comps.contains_key(comp_name) {
+                                    return Err(SceneError::new(
+                                        SceneErrorCode::ErrInvalidFieldValue,
+                                        join_json_pointer(&op_path, "remove_components"),
+                                        format!(
+                                            "component '{comp_name}' cannot appear in both 'set_components' and 'remove_components'"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -2989,6 +3009,25 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, SceneErrorCode::ErrUnknownField);
         assert_eq!(err.json_path, "/ops/0/set_components/Health/unknown_stat");
+
+        // ScenePatch: contradictory set_components / remove_components overlap -> ERR_INVALID_FIELD_VALUE
+        let patch_overlapping_prefab_comps = json!({
+            "ops": [
+                {
+                    "op": "update_prefab",
+                    "prefab": "goblin",
+                    "set_components": {
+                        "Health": { "hp": 50.0 }
+                    },
+                    "remove_components": ["Health"]
+                }
+            ]
+        });
+        let err = schemas
+            .validate_value(SchemaKind::ScenePatch, &patch_overlapping_prefab_comps)
+            .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+        assert_eq!(err.json_path, "/ops/0/remove_components");
 
         // ScenePatch: directly authored "Parent" component -> ERR_INVALID_FIELD_VALUE
         for (parent_doc, expected_path) in [
