@@ -3,6 +3,7 @@
 //! automatic quality warnings (`RFC-005 §5`), and `< 250`-token semantic manifest emission.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 use std::path::Path;
 
 use base64::Engine as _;
@@ -111,31 +112,29 @@ pub fn ingest_gltf(ctx: &IngestContext, raw_bytes: &[u8]) -> AssetResult<IngestF
     let global_scale = canonicalize_zero_f32(ctx.options.scale_override.unwrap_or(1.0));
     let scene_graph = extract_validated_scene_graph(doc)?;
 
-    // Determine primary skin (if any) to classify `MeshRigged` vs `MeshStatic`.
-    let primary_skin = find_primary_skin(doc, &scene_graph);
-    let kind = if primary_skin.is_some() {
+    // Determine whether this document defines any skins to classify `MeshRigged` vs `MeshStatic`.
+    let has_skins = doc.skins().len() > 0;
+    let kind = if has_skins {
         AssetKind::MeshRigged
     } else {
         AssetKind::MeshStatic
     };
 
-    let (cooked_skeleton, skeleton_manifest, node_to_joint) = if let Some(skin) = primary_skin {
-        let (skel, skel_man, map) =
-            extract_skeleton_and_sockets(doc, &skin, &buffers, &scene_graph, global_scale)?;
-        (Some(skel), Some(skel_man), map)
+    let (cooked_skeleton, skeleton_manifest, node_to_joint, skin_joint_remaps) = if has_skins {
+        let (skel, skel_man, map, remaps) =
+            extract_skeleton_and_sockets(doc, &buffers, &scene_graph, global_scale)?;
+        (Some(skel), Some(skel_man), map, remaps)
     } else {
-        (None, None, BTreeMap::new())
+        (None, None, BTreeMap::new(), Vec::new())
     };
-
-    let joint_count = cooked_skeleton.as_ref().map_or(0_usize, |s| s.joints.len());
 
     let (raw_lod0, materials) = extract_normalized_lod0(
         doc,
         &buffers,
         &scene_graph,
         kind,
-        joint_count,
         &node_to_joint,
+        &skin_joint_remaps,
         global_scale,
     )?;
 
@@ -608,11 +607,97 @@ fn decode_bounded_base64(
     Ok(decoded)
 }
 
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_sandboxed_uri(raw_uri: &str) -> AssetResult<String> {
+    let bytes = raw_uri.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(AssetError::invalid_path(
+                    raw_uri,
+                    "malformed truncated percent-escape in glTF external URI",
+                ));
+            }
+            let (Some(hi), Some(lo)) = (
+                decode_hex_nibble(bytes[i + 1]),
+                decode_hex_nibble(bytes[i + 2]),
+            ) else {
+                return Err(AssetError::invalid_path(
+                    raw_uri,
+                    "malformed non-hex percent-escape in glTF external URI",
+                ));
+            };
+            let decoded_byte = (hi << 4) | lo;
+            if decoded_byte < 0x20 || decoded_byte == 0x7F {
+                return Err(AssetError::invalid_path(
+                    raw_uri,
+                    "percent-encoded NUL or ASCII control byte is forbidden in glTF external URIs",
+                ));
+            }
+            if matches!(decoded_byte, b'.' | b'/' | b'\\' | b':') {
+                return Err(AssetError::invalid_path(
+                    raw_uri,
+                    "percent-encoded traversal, separator, or ':' character is forbidden in glTF external URIs",
+                ));
+            }
+            out.push(decoded_byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+
+    let decoded = String::from_utf8(out).map_err(|_| {
+        AssetError::invalid_path(
+            raw_uri,
+            "percent-decoded glTF external URI is not valid UTF-8",
+        )
+    })?;
+
+    if decoded.bytes().any(|b| b < 0x20 || b == 0x7F) || decoded.chars().any(char::is_control) {
+        return Err(AssetError::invalid_path(
+            raw_uri,
+            "decoded glTF external URI contains forbidden control characters",
+        ));
+    }
+    if decoded.contains('\\') || decoded.contains(':') || decoded.starts_with('/') {
+        return Err(AssetError::invalid_path(
+            raw_uri,
+            "decoded glTF external URI contains forbidden separator, scheme, or absolute prefix",
+        ));
+    }
+    if decoded.split('/').any(|seg| seg == "..") {
+        return Err(AssetError::invalid_path(
+            raw_uri,
+            "decoded glTF external URI contains forbidden '..' traversal",
+        ));
+    }
+
+    Ok(decoded)
+}
+
 fn resolve_sandboxed_gltf_relative_uri(norm_asset_id: &str, raw_uri: &str) -> AssetResult<String> {
     if raw_uri.is_empty() {
         return Err(AssetError::invalid_path(
             raw_uri,
             "glTF external URI must not be empty",
+        ));
+    }
+    if raw_uri.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(AssetError::invalid_path(
+            raw_uri,
+            "NUL and ASCII control bytes are forbidden in glTF external URIs",
         ));
     }
     if raw_uri.contains('\\') {
@@ -639,16 +724,28 @@ fn resolve_sandboxed_gltf_relative_uri(norm_asset_id: &str, raw_uri: &str) -> As
             "query strings and fragments are forbidden in glTF external URIs",
         ));
     }
-    // Reject percent-encoded traversal or path-separator tricks (`%2e`, `%2f`, `%5c`).
-    let lower_uri = raw_uri.to_ascii_lowercase();
-    if lower_uri.contains("%2e") || lower_uri.contains("%2f") || lower_uri.contains("%5c") {
+    if raw_uri.split('/').any(|seg| seg == "..") {
         return Err(AssetError::invalid_path(
             raw_uri,
-            "percent-encoded traversal/separator characters are forbidden in glTF URIs",
+            "parent traversal ('..') is forbidden in glTF external URIs",
+        ));
+    }
+    // Reject percent-encoded traversal, path-separator, or NUL tricks (`%2e`, `%2f`, `%5c`, `%00`)
+    // BEFORE RFC 3986 percent-decoding.
+    let lower_uri = raw_uri.to_ascii_lowercase();
+    if lower_uri.contains("%2e")
+        || lower_uri.contains("%2f")
+        || lower_uri.contains("%5c")
+        || lower_uri.contains("%00")
+    {
+        return Err(AssetError::invalid_path(
+            raw_uri,
+            "percent-encoded traversal, separator, or NUL characters are forbidden in glTF URIs",
         ));
     }
 
-    let clean_sub = normalize_and_validate_asset_path(raw_uri)?;
+    let decoded_uri = percent_decode_sandboxed_uri(raw_uri)?;
+    let clean_sub = normalize_and_validate_asset_path(&decoded_uri)?;
     let joined = match norm_asset_id.rsplit_once('/') {
         Some((parent_dir, _file_name)) if !parent_dir.is_empty() => {
             format!("{parent_dir}/{clean_sub}")
@@ -722,7 +819,13 @@ fn read_sandboxed_external_resource(
         ));
     }
 
-    let bytes = std::fs::read(&full_path).map_err(|err| AssetError::io(&label, err))?;
+    let file = std::fs::File::open(&canon_target).map_err(|err| AssetError::io(&label, err))?;
+    let remaining_cum = MAX_CUMULATIVE_GLTF_BUFFER_BYTES.saturating_sub(*cumulative_bytes);
+    let read_limit = MAX_GLB_BUFFER_BYTES.min(remaining_cum);
+    let mut bytes = Vec::with_capacity((file_len as usize).min(read_limit));
+    file.take((read_limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| AssetError::io(&label, err))?;
     if bytes.len() > MAX_GLB_BUFFER_BYTES {
         return Err(AssetError::memory_limit(
             context,
@@ -1127,89 +1230,110 @@ fn collect_scene_mesh_nodes(
     }
 }
 
-fn find_primary_skin<'a>(
-    doc: &'a gltf::Document,
-    scene_graph: &SceneGraph,
-) -> Option<gltf::Skin<'a>> {
-    for &ni in &scene_graph.active_mesh_nodes {
-        if let Some(node) = doc.nodes().nth(ni)
-            && let Some(skin) = node.skin()
-        {
-            return Some(skin);
-        }
-    }
-    doc.skins().next()
-}
-
 // =============================================================================
 // 3. Skeleton, Sockets, & Compact Hierarchy (`CookedSkeleton` -> `.tskel`)
 // =============================================================================
 
+type ExtractedSkeleton = (
+    CookedSkeleton,
+    SkeletonManifest,
+    BTreeMap<usize, u32>,
+    Vec<Vec<u16>>,
+);
+
 fn extract_skeleton_and_sockets(
     doc: &gltf::Document,
-    skin: &gltf::Skin<'_>,
     buffers: &[Vec<u8>],
     scene_graph: &SceneGraph,
     global_scale: f32,
-) -> AssetResult<(CookedSkeleton, SkeletonManifest, BTreeMap<usize, u32>)> {
-    let skin_joints: Vec<gltf::Node<'_>> = skin.joints().collect();
-    if skin_joints.is_empty() {
-        return Err(AssetError::parse(
-            "gltf",
-            format!("skin #{} contains zero joints", skin.index()),
-        ));
-    }
-
-    let reader = skin.reader(|buf| buffers.get(buf.index()).map(Vec::as_slice));
-    let ibms: Vec<[[f32; 4]; 4]> = match reader.read_inverse_bind_matrices() {
-        Some(iter) => iter.collect(),
-        None => vec![Mat4::IDENTITY.to_cols_array_2d(); skin_joints.len()],
-    };
-    if ibms.len() != skin_joints.len() {
-        return Err(AssetError::parse(
-            "gltf",
-            format!(
-                "skin #{} inverseBindMatrices count ({}) != joints count ({})",
-                skin.index(),
-                ibms.len(),
-                skin_joints.len()
-            ),
-        ));
-    }
-
+) -> AssetResult<ExtractedSkeleton> {
     let mut node_to_joint: BTreeMap<usize, u32> = BTreeMap::new();
-    for (ji, jnode) in skin_joints.iter().enumerate() {
-        if node_to_joint.insert(jnode.index(), ji as u32).is_some() {
+    let mut unified_joint_entries: Vec<(gltf::Node<'_>, [f32; 16])> = Vec::new();
+    let mut skin_joint_remaps: Vec<Vec<u16>> = Vec::with_capacity(doc.skins().len());
+
+    // Build unified skeleton across ALL document skins, preserving `skins[0]`'s joint order first
+    // and appending any additional unique joint nodes from `skins[1..]` deterministically.
+    for skin in doc.skins() {
+        let skin_joints: Vec<gltf::Node<'_>> = skin.joints().collect();
+        if skin_joints.is_empty() {
+            return Err(AssetError::parse(
+                "gltf",
+                format!("skin #{} contains zero joints", skin.index()),
+            ));
+        }
+
+        let reader = skin.reader(|buf| buffers.get(buf.index()).map(Vec::as_slice));
+        let ibms: Vec<[[f32; 4]; 4]> = match reader.read_inverse_bind_matrices() {
+            Some(iter) => iter.collect(),
+            None => vec![Mat4::IDENTITY.to_cols_array_2d(); skin_joints.len()],
+        };
+        if ibms.len() != skin_joints.len() {
             return Err(AssetError::parse(
                 "gltf",
                 format!(
-                    "skin #{} lists duplicate joint node #{}",
+                    "skin #{} inverseBindMatrices count ({}) != joints count ({})",
                     skin.index(),
-                    jnode.index()
+                    ibms.len(),
+                    skin_joints.len()
                 ),
             ));
         }
+
+        let mut seen_in_skin: BTreeSet<usize> = BTreeSet::new();
+        let mut remap: Vec<u16> = Vec::with_capacity(skin_joints.len());
+        for (ji, jnode) in skin_joints.into_iter().enumerate() {
+            let node_idx = jnode.index();
+            if !seen_in_skin.insert(node_idx) {
+                return Err(AssetError::parse(
+                    "gltf",
+                    format!(
+                        "skin #{} lists duplicate joint node #{node_idx}",
+                        skin.index()
+                    ),
+                ));
+            }
+            let ibm = scale_and_canonicalize_ibm(&ibms[ji], global_scale)?;
+            let unified_idx = match node_to_joint.get(&node_idx) {
+                Some(&existing) => existing,
+                None => {
+                    let next = unified_joint_entries.len();
+                    let next_u32 = u32::try_from(next).map_err(|_| {
+                        AssetError::parse("gltf", "unified skeleton joint count overflow")
+                    })?;
+                    node_to_joint.insert(node_idx, next_u32);
+                    unified_joint_entries.push((jnode, ibm));
+                    next_u32
+                }
+            };
+            let unified_u16 = u16::try_from(unified_idx).map_err(|_| {
+                AssetError::parse(
+                    "gltf",
+                    format!("unified joint index {unified_idx} exceeds u16 maximum"),
+                )
+            })?;
+            remap.push(unified_u16);
+        }
+        skin_joint_remaps.push(remap);
     }
 
     let mut used_names: BTreeSet<String> = BTreeSet::new();
-    let mut joints: Vec<CookedJoint> = Vec::with_capacity(skin_joints.len());
+    let mut joints: Vec<CookedJoint> = Vec::with_capacity(unified_joint_entries.len());
 
-    for (ji, jnode) in skin_joints.iter().enumerate() {
+    for (ji, (jnode, ibm)) in unified_joint_entries.iter().enumerate() {
         let name = allocate_unique_joint_name(jnode, ji, &mut used_names)?;
         let parent =
             find_nearest_joint_ancestor(jnode.index(), &scene_graph.parent_of, &node_to_joint);
-        let ibm = scale_and_canonicalize_ibm(&ibms[ji], global_scale)?;
         let is_socket = detect_socket_node(&name, jnode.extras().as_deref());
         joints.push(CookedJoint {
             name,
             parent,
-            inverse_bind_matrix: ibm,
+            inverse_bind_matrix: *ibm,
             is_socket,
         });
     }
 
     // Also attach any explicit non-mesh child socket helper nodes parented under skin joints!
-    for jnode in &skin_joints {
+    for (jnode, _) in &unified_joint_entries {
         collect_extra_child_socket_nodes(
             jnode.index(),
             doc,
@@ -1257,7 +1381,7 @@ fn extract_skeleton_and_sockets(
         skel_manifest.bones = cooked.joints.iter().map(|j| j.name.clone()).collect();
     }
 
-    Ok((cooked, skel_manifest, node_to_joint))
+    Ok((cooked, skel_manifest, node_to_joint, skin_joint_remaps))
 }
 
 fn allocate_unique_joint_name(
@@ -1485,20 +1609,27 @@ fn format_joint_subtree(
 // 4. Mesh Geometry, Unit Normals, MikkTSpace Tangents, & Material Slots
 // =============================================================================
 
+struct MeshInstance<'a> {
+    mesh: gltf::Mesh<'a>,
+    world_xf: Mat4,
+    skin_index: Option<usize>,
+    rigid_joint: Option<u16>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_normalized_lod0(
     doc: &gltf::Document,
     buffers: &[Vec<u8>],
     scene_graph: &SceneGraph,
     kind: AssetKind,
-    joint_count: usize,
     node_to_joint: &BTreeMap<usize, u32>,
+    skin_joint_remaps: &[Vec<u16>],
     global_scale: f32,
 ) -> AssetResult<(CookedMeshLod, Vec<String>)> {
     let scale_mat = Mat4::from_scale(Vec3::splat(global_scale));
 
-    // Build `(mesh, world_transform, rigid_fallback_joint)` instance list.
-    let mut instances: Vec<(gltf::Mesh<'_>, Mat4, Option<u16>)> = Vec::new();
+    // Build mesh instance list preserving each skinned node's actual `skin_index`.
+    let mut instances: Vec<MeshInstance<'_>> = Vec::new();
     if !scene_graph.active_mesh_nodes.is_empty() {
         for &ni in &scene_graph.active_mesh_nodes {
             let node = doc
@@ -1509,31 +1640,62 @@ fn extract_normalized_lod0(
                 continue;
             };
             if kind == AssetKind::MeshRigged {
-                if node.skin().is_some() {
+                if let Some(skin) = node.skin() {
+                    let skin_idx = skin.index();
+                    let fallback_joint = skin_joint_remaps
+                        .get(skin_idx)
+                        .and_then(|m| m.first().copied())
+                        .unwrap_or(0);
                     // glTF 2.0 §3.7.3.3: skinned mesh vertices remain in bind-pose mesh space!
-                    instances.push((mesh, scale_mat, Some(0)));
+                    instances.push(MeshInstance {
+                        mesh,
+                        world_xf: scale_mat,
+                        skin_index: Some(skin_idx),
+                        rigid_joint: Some(fallback_joint),
+                    });
                 } else {
-                    let attached_joint = node_to_joint
+                    let attached_joint_u32 = node_to_joint
                         .get(&ni)
                         .copied()
                         .or_else(|| {
                             find_nearest_joint_ancestor(ni, &scene_graph.parent_of, node_to_joint)
                         })
-                        .unwrap_or(0) as u16;
-                    instances.push((
+                        .unwrap_or(0);
+                    let attached_joint = u16::try_from(attached_joint_u32).map_err(|_| {
+                        AssetError::parse(
+                            "gltf",
+                            format!(
+                                "attached joint index {attached_joint_u32} exceeds u16 maximum"
+                            ),
+                        )
+                    })?;
+                    instances.push(MeshInstance {
                         mesh,
-                        scale_mat * scene_graph.world_matrices[ni],
-                        Some(attached_joint),
-                    ));
+                        world_xf: scale_mat * scene_graph.world_matrices[ni],
+                        skin_index: None,
+                        rigid_joint: Some(attached_joint),
+                    });
                 }
             } else {
-                instances.push((mesh, scale_mat * scene_graph.world_matrices[ni], None));
+                instances.push(MeshInstance {
+                    mesh,
+                    world_xf: scale_mat * scene_graph.world_matrices[ni],
+                    skin_index: None,
+                    rigid_joint: None,
+                });
             }
         }
     } else {
+        let fallback_skin =
+            (kind == AssetKind::MeshRigged && !skin_joint_remaps.is_empty()).then_some(0);
+        let fallback_j = (kind == AssetKind::MeshRigged).then_some(0_u16);
         for mesh in doc.meshes() {
-            let fallback_j = (kind == AssetKind::MeshRigged).then_some(0_u16);
-            instances.push((mesh, scale_mat, fallback_j));
+            instances.push(MeshInstance {
+                mesh,
+                world_xf: scale_mat,
+                skin_index: fallback_skin,
+                rigid_joint: fallback_j,
+            });
         }
     }
 
@@ -1570,16 +1732,23 @@ fn extract_normalized_lod0(
     let mut mat_index_buckets: Vec<Vec<u32>> = Vec::new();
     let mut all_vertices: Vec<CookedVertex> = Vec::new();
 
-    for (mesh, world_xf, rigid_joint) in instances {
-        for prim in mesh.primitives() {
+    for inst in instances {
+        for prim in inst.mesh.primitives() {
             let mat_name = match prim.material().index() {
                 Some(mi) => mat_slot_names[mi].clone(),
                 None => default_mat_name.clone(),
             };
             validate_symbol_identifier(&mat_name)?;
 
-            let (prim_verts, prim_indices) =
-                extract_single_primitive(&prim, buffers, world_xf, kind, joint_count, rigid_joint)?;
+            let (prim_verts, prim_indices) = extract_single_primitive(
+                &prim,
+                buffers,
+                inst.world_xf,
+                kind,
+                inst.skin_index,
+                skin_joint_remaps,
+                inst.rigid_joint,
+            )?;
             if prim_verts.is_empty() || prim_indices.is_empty() {
                 continue;
             }
@@ -1648,12 +1817,14 @@ fn extract_normalized_lod0(
     Ok((lod0, active_materials))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_single_primitive(
     prim: &gltf::Primitive<'_>,
     buffers: &[Vec<u8>],
     world_xf: Mat4,
     kind: AssetKind,
-    joint_count: usize,
+    skin_index: Option<usize>,
+    skin_joint_remaps: &[Vec<u16>],
     rigid_joint: Option<u16>,
 ) -> AssetResult<(Vec<CookedVertex>, Vec<u32>)> {
     let reader = prim.reader(|buf| buffers.get(buf.index()).map(Vec::as_slice));
@@ -1812,63 +1983,74 @@ fn extract_single_primitive(
         None
     };
 
-    // Extract `JOINTS_0` / `WEIGHTS_0` when rigged, validating joint bounds & normalizing `sum == 1.0`.
+    // Extract `JOINTS_0` / `WEIGHTS_0` when rigged, remapping through this instance's own skin
+    // into the unified `CookedSkeleton` joint space & normalizing `sum == 1.0`.
     let skin_attrs: Option<Vec<([u16; 4], [f32; 4])>> = if kind == AssetKind::MeshRigged {
-        let joints_opt: Option<Vec<[u16; 4]>> =
-            reader.read_joints(0).map(|it| it.into_u16().collect());
-        let weights_opt: Option<Vec<[f32; 4]>> =
-            reader.read_weights(0).map(|it| it.into_f32().collect());
+        if let Some(si) = skin_index {
+            let remap = skin_joint_remaps.get(si).ok_or_else(|| {
+                AssetError::parse(
+                    "gltf",
+                    format!("mesh node references out-of-range skin #{si}"),
+                )
+            })?;
+            let skin_joint_len = remap.len();
 
-        match (joints_opt, weights_opt) {
-            (Some(j_vec), Some(w_vec)) => {
-                if j_vec.len() != vcount || w_vec.len() != vcount {
+            let joints_opt: Option<Vec<[u16; 4]>> =
+                reader.read_joints(0).map(|it| it.into_u16().collect());
+            let weights_opt: Option<Vec<[f32; 4]>> =
+                reader.read_weights(0).map(|it| it.into_f32().collect());
+
+            match (joints_opt, weights_opt) {
+                (Some(j_vec), Some(w_vec)) => {
+                    if j_vec.len() != vcount || w_vec.len() != vcount {
+                        return Err(AssetError::parse(
+                            "gltf",
+                            "JOINTS_0 / WEIGHTS_0 count does not match POSITION count",
+                        ));
+                    }
+                    let mut pairs = Vec::with_capacity(vcount);
+                    for vi in 0..vcount {
+                        let rj = j_vec[vi];
+                        let rw = w_vec[vi];
+                        let mut remapped_j = [0_u16; 4];
+                        for k in 0..4 {
+                            if !rw[k].is_finite() {
+                                return Err(AssetError::parse(
+                                    "gltf",
+                                    format!("vertex {vi} WEIGHTS_0 contains NaN or Inf"),
+                                ));
+                            }
+                            if rw[k] > 0.0 {
+                                let local_j = rj[k] as usize;
+                                let Some(&unified_j) = remap.get(local_j) else {
+                                    return Err(AssetError::parse(
+                                        "gltf",
+                                        format!(
+                                            "vertex {vi} JOINTS_0 index {local_j} out of bounds for skin #{si} ({skin_joint_len} joints)"
+                                        ),
+                                    ));
+                                };
+                                remapped_j[k] = unified_j;
+                            }
+                        }
+                        pairs.push(normalize_skin_weights(remapped_j, rw)?);
+                    }
+                    Some(pairs)
+                }
+                (None, None) => {
+                    let fj = rigid_joint.unwrap_or(0);
+                    Some(vec![([fj, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]); vcount])
+                }
+                _ => {
                     return Err(AssetError::parse(
                         "gltf",
-                        "JOINTS_0 / WEIGHTS_0 count does not match POSITION count",
+                        "rigged primitive must provide both JOINTS_0 and WEIGHTS_0 (or neither)",
                     ));
                 }
-                let max_joint = joint_count;
-                let mut pairs = Vec::with_capacity(vcount);
-                for vi in 0..vcount {
-                    let rj = j_vec[vi];
-                    let rw = w_vec[vi];
-                    for k in 0..4 {
-                        if !rw[k].is_finite() {
-                            return Err(AssetError::parse(
-                                "gltf",
-                                format!("vertex {vi} WEIGHTS_0 contains NaN or Inf"),
-                            ));
-                        }
-                        if rw[k] > 0.0 && (rj[k] as usize) >= max_joint {
-                            return Err(AssetError::parse(
-                                "gltf",
-                                format!(
-                                    "vertex {vi} JOINTS_0 index {} out of bounds for {max_joint} joints",
-                                    rj[k]
-                                ),
-                            ));
-                        }
-                    }
-                    let mut clean_j = rj;
-                    for j_slot in &mut clean_j {
-                        if (*j_slot as usize) >= max_joint {
-                            *j_slot = 0;
-                        }
-                    }
-                    pairs.push(normalize_skin_weights(clean_j, rw)?);
-                }
-                Some(pairs)
             }
-            (None, None) => {
-                let fj = rigid_joint.unwrap_or(0);
-                Some(vec![([fj, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]); vcount])
-            }
-            _ => {
-                return Err(AssetError::parse(
-                    "gltf",
-                    "rigged primitive must provide both JOINTS_0 and WEIGHTS_0 (or neither)",
-                ));
-            }
+        } else {
+            let fj = rigid_joint.unwrap_or(0);
+            Some(vec![([fj, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]); vcount])
         }
     } else {
         None
@@ -1996,7 +2178,7 @@ fn extract_animations(
     node_to_joint: &BTreeMap<usize, u32>,
     global_scale: f32,
 ) -> AssetResult<(Option<CookedAnimSet>, Vec<AnimationManifest>)> {
-    if doc.animations().len() == 0 {
+    if doc.animations().len() == 0 || node_to_joint.is_empty() {
         return Ok((None, Vec::new()));
     }
 
@@ -2036,10 +2218,11 @@ fn extract_animations(
         for ch in anim.channels() {
             let target = ch.target();
             let target_node = target.node().index();
-            let joint_index = node_to_joint
-                .get(&target_node)
-                .copied()
-                .unwrap_or(target_node as u32);
+            let Some(&joint_index) = node_to_joint.get(&target_node) else {
+                // Skip non-joint targets (e.g. Blender Armature root, cameras, static mesh nodes)
+                // so they never alias an unrelated `CookedSkeleton::joints` entry.
+                continue;
+            };
 
             let interpolation = match ch.sampler().interpolation() {
                 gltf::animation::Interpolation::Linear => AnimInterpolation::Linear,
@@ -2142,6 +2325,10 @@ fn extract_animations(
             });
         }
 
+        if channels.is_empty() && markers.is_empty() {
+            continue;
+        }
+
         let duration_s = canonicalize_zero_f32(max_time_s.max(0.0));
         let ticks_60hz = (duration_s * 60.0).round() as u32;
         let looping = extras_loop.unwrap_or_else(|| infer_clip_looping(&name));
@@ -2169,6 +2356,10 @@ fn extract_animations(
             looping,
             markers: marker_manifests,
         });
+    }
+
+    if clips.is_empty() {
+        return Ok((None, Vec::new()));
     }
 
     let anim_set = CookedAnimSet { clips };
@@ -3641,5 +3832,448 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(nan_err.code(), "ERR_ASSET_PARSE");
+    }
+
+    #[test]
+    fn non_joint_animation_channel_does_not_alias_skeleton_joint() {
+        let dir = TempDir::new("non_joint_anim_channel");
+
+        // Node 0: "Armature" (non-joint container node!) -> if aliased via raw node index it would
+        // collide with skeleton joint 0 ("root")!
+        // Node 1: "root"  -> skeleton joint 0
+        // Node 2: "spine" -> skeleton joint 1
+        // Node 3: "MeshNode" (skinned mesh node, non-joint)
+        let mut b = GlbBinBuilder::new();
+        let id_mat = Mat4::IDENTITY.to_cols_array();
+        let ibm_acc = b.push_mat4s(&[id_mat; 2]);
+        let pos_acc = b.push_positions(&[[-0.4, 0.0, 0.0], [0.4, 0.0, 0.0], [0.0, 1.2, 0.0]]);
+        let j_acc = b.push_joints_u16(&[[0, 1, 0, 0]; 3]);
+        let w_acc = b.push_vec4(&[[0.5, 0.5, 0.0, 0.0]; 3]);
+        let idx_acc = b.push_indices_u32(&[0, 1, 2]);
+
+        let times_acc = b.push_scalars(&[0.0, 0.5, 1.0]);
+        let arm_trans_acc = b.push_vec3(&[[99.0, 0.0, 0.0], [100.0, 0.0, 0.0], [99.0, 0.0, 0.0]]);
+        let mesh_scale_acc = b.push_vec3(&[[1.0, 1.0, 1.0], [2.0, 2.0, 2.0], [1.0, 1.0, 1.0]]);
+        let spine_rot_acc = b.push_vec4(&[
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.38268343, 0.0, 0.9238795],
+            [0.0, 0.0, 0.0, 1.0],
+        ]);
+
+        let rigged_glb = b.finish_glb(json!({
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [
+                { "name": "Armature", "children": [1, 3] },
+                { "name": "root", "children": [2] },
+                { "name": "spine", "translation": [0.0, 0.6, 0.0] },
+                { "name": "MeshNode", "mesh": 0, "skin": 0 }
+            ],
+            "skins": [{
+                "name": "RigSkin",
+                "skeleton": 1,
+                "joints": [1, 2],
+                "inverseBindMatrices": ibm_acc
+            }],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": {
+                        "POSITION": pos_acc,
+                        "JOINTS_0": j_acc,
+                        "WEIGHTS_0": w_acc
+                    },
+                    "indices": idx_acc
+                }]
+            }],
+            "animations": [
+                {
+                    "name": "walk",
+                    "samplers": [
+                        { "input": times_acc, "output": arm_trans_acc, "interpolation": "LINEAR" },
+                        { "input": times_acc, "output": mesh_scale_acc, "interpolation": "LINEAR" },
+                        { "input": times_acc, "output": spine_rot_acc, "interpolation": "LINEAR" }
+                    ],
+                    "channels": [
+                        { "sampler": 0, "target": { "node": 0, "path": "translation" } },
+                        { "sampler": 1, "target": { "node": 3, "path": "scale" } },
+                        { "sampler": 2, "target": { "node": 2, "path": "rotation" } }
+                    ]
+                },
+                {
+                    "name": "armature_only",
+                    "samplers": [
+                        { "input": times_acc, "output": arm_trans_acc, "interpolation": "LINEAR" }
+                    ],
+                    "channels": [
+                        { "sampler": 0, "target": { "node": 0, "path": "translation" } }
+                    ]
+                }
+            ]
+        }));
+
+        let ctx = IngestContext::new(
+            dir.path(),
+            "characters/armature_anim.glb",
+            "b3_1122334455667788",
+            IngestOptions {
+                fast_preview: true,
+                ..IngestOptions::default()
+            },
+        );
+        let res = ingest_gltf(&ctx, &rigged_glb).unwrap();
+        let skel = res.artifacts.skeleton.as_ref().unwrap();
+        let joint_names: Vec<&str> = skel.joints.iter().map(|j| j.name.as_str()).collect();
+        assert_eq!(joint_names, vec!["root", "spine"]);
+
+        let anims = res.artifacts.animations.as_ref().unwrap();
+        assert_eq!(
+            anims.clips.len(),
+            1,
+            "non-joint-only clip must not emit empty ghost animation clip"
+        );
+        let walk = &anims.clips[0];
+        assert_eq!(walk.name, "walk");
+        assert_eq!(
+            walk.channels.len(),
+            1,
+            "Armature (node 0) and MeshNode (node 3) channels must be skipped"
+        );
+        let track = &walk.channels[0];
+        assert_eq!(
+            track.joint_index, 1,
+            "only real 'spine' joint (index 1) must be emitted; Armature node 0 must NOT alias joint 0"
+        );
+        assert_eq!(track.property, AnimTargetProperty::Rotation);
+        assert!(
+            walk.channels
+                .iter()
+                .all(|ch| (ch.joint_index as usize) < skel.joints.len() && ch.joint_index != 0)
+        );
+
+        // Also verify a static glTF (no skeleton) with a node animation emits zero bogus bone tracks.
+        let mut sb = GlbBinBuilder::new();
+        let spos_acc = sb.push_positions(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        let sidx_acc = sb.push_indices_u32(&[0, 1, 2]);
+        let stimes_acc = sb.push_scalars(&[0.0, 1.0]);
+        let strans_acc = sb.push_vec3(&[[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        let static_anim_glb = sb.finish_glb(json!({
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "name": "SpinningProp", "mesh": 0 }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": spos_acc }, "indices": sidx_acc }] }],
+            "animations": [{
+                "name": "bob",
+                "samplers": [{ "input": stimes_acc, "output": strans_acc, "interpolation": "LINEAR" }],
+                "channels": [{ "sampler": 0, "target": { "node": 0, "path": "translation" } }]
+            }]
+        }));
+        let static_res = ingest_gltf(
+            &IngestContext::new(
+                dir.path(),
+                "props/static_bob.glb",
+                "b3_8877665544332211",
+                IngestOptions {
+                    fast_preview: true,
+                    ..IngestOptions::default()
+                },
+            ),
+            &static_anim_glb,
+        )
+        .unwrap();
+        assert_eq!(static_res.manifest.kind, AssetKind::MeshStatic);
+        assert!(static_res.artifacts.animations.is_none());
+        assert!(static_res.manifest.animations.is_empty());
+        assert!(
+            !static_res
+                .manifest
+                .cooked_artifacts
+                .contains_key("animations")
+        );
+    }
+
+    #[test]
+    fn gltf_external_uri_percent_encoded_space_resolves_safely() {
+        let dir = TempDir::new("percent_encoded_uri");
+        let root = dir.path();
+
+        let mut raw_tri = Vec::new();
+        for p in [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in p {
+                raw_tri.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        atomic_write_bytes(&root.join("sub dir/mesh data.bin"), &raw_tri).unwrap();
+        atomic_write_bytes(&root.join("sub dir/albedo map.png"), b"PNG_STUB").unwrap();
+
+        let make_gltf = |buf_uri: &str, img_uri: Option<&str>| -> Vec<u8> {
+            let mut doc = json!({
+                "asset": { "version": "2.0" },
+                "buffers": [{ "uri": buf_uri, "byteLength": 36 }],
+                "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }],
+                "accessors": [{
+                    "bufferView": 0,
+                    "componentType": 5126,
+                    "count": 3,
+                    "type": "VEC3",
+                    "min": [0.0, 0.0, 0.0],
+                    "max": [1.0, 1.0, 0.0]
+                }],
+                "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+                "scenes": [{ "nodes": [0] }],
+                "nodes": [{ "mesh": 0 }]
+            });
+            if let Some(iu) = img_uri {
+                doc["images"] = json!([{ "uri": iu }]);
+            }
+            serde_json::to_vec(&doc).unwrap()
+        };
+
+        let ctx = IngestContext::new(
+            root,
+            "prop.gltf",
+            "b3_aabbccddeeff0011",
+            IngestOptions {
+                fast_preview: true,
+                ..IngestOptions::default()
+            },
+        );
+
+        let valid_gltf = make_gltf(
+            "sub%20dir/mesh%20data.bin",
+            Some("sub%20dir/albedo%20map.png"),
+        );
+        let res = ingest_gltf(&ctx, &valid_gltf).unwrap();
+        assert_eq!(
+            res.dependency_paths,
+            vec![
+                "sub dir/albedo map.png".to_owned(),
+                "sub dir/mesh data.bin".to_owned(),
+            ]
+        );
+
+        for forbidden_uri in [
+            "%2e%2e/secret.bin",
+            "%2E%2E/secret.bin",
+            "%00bad.bin",
+            "sub%2fsecret.bin",
+            "sub%5csecret.bin",
+            "sub%0abad.bin",
+            "sub%7fbad.bin",
+            "C%3a/evil.bin",
+            "bad%2.bin",
+            "bad%ZZ.bin",
+            "bad%FF.bin",
+            "../secret.bin",
+        ] {
+            let bad_gltf = make_gltf(forbidden_uri, None);
+            let err = ingest_gltf(&ctx, &bad_gltf).unwrap_err();
+            assert_eq!(
+                err.code(),
+                "ERR_ASSET_INVALID_PATH",
+                "malicious/malformed URI '{forbidden_uri}' must fail with ERR_ASSET_INVALID_PATH, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_skin_meshes_remap_joints_to_unified_skeleton() {
+        let dir = TempDir::new("multi_skin_remap");
+
+        let build_multi_skin_glb = |bad_skin0_oob_joint: bool| -> Vec<u8> {
+            let mut b = GlbBinBuilder::new();
+            let id_mat = Mat4::IDENTITY.to_cols_array();
+            // skins[0]: [0: root, 1: spine, 2: head]
+            // skins[1]: [2: head, 1: spine, 0: root, 3: cape_tip] (reversed + extra unique joint)
+            let ibm0_acc = b.push_mat4s(&[id_mat; 3]);
+            let ibm1_acc = b.push_mat4s(&[id_mat; 4]);
+
+            // Mesh 0 (bound to skins[0]) at negative X
+            let pos0_acc =
+                b.push_positions(&[[-1.0, 0.0, 0.0], [-0.2, 0.0, 0.0], [-0.6, 1.0, 0.0]]);
+            let j0 = if bad_skin0_oob_joint {
+                // Local joint 3 is out of bounds for skins[0] (len 3), even though unified skeleton has 4 joints!
+                [[3_u16, 0, 0, 0]; 3]
+            } else {
+                [[0_u16, 1, 0, 0]; 3]
+            };
+            let w0 = if bad_skin0_oob_joint {
+                [[1.0_f32, 0.0, 0.0, 0.0]; 3]
+            } else {
+                [[0.75_f32, 0.25, 0.0, 0.0]; 3]
+            };
+            let j0_acc = b.push_joints_u16(&j0);
+            let w0_acc = b.push_vec4(&w0);
+            let idx0_acc = b.push_indices_u32(&[0, 1, 2]);
+
+            // Mesh 1 (bound to skins[1]) at positive X:
+            // - Triangle A (y in [0.0, 1.0]): local [0, 3] -> unified [2 (head), 3 (cape_tip)], weights [0.6, 0.4]
+            // - Triangle B (y in [1.5, 2.5]): local [2, 1] -> unified [0 (root), 1 (spine)], weights [0.8, 0.2]
+            let pos1_acc = b.push_positions(&[
+                [0.2, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.6, 1.0, 0.0],
+                [0.2, 1.5, 0.0],
+                [1.0, 1.5, 0.0],
+                [0.6, 2.5, 0.0],
+            ]);
+            let j1_acc = b.push_joints_u16(&[
+                [0, 3, 0, 0],
+                [0, 3, 0, 0],
+                [0, 3, 0, 0],
+                [2, 1, 0, 0],
+                [2, 1, 0, 0],
+                [2, 1, 0, 0],
+            ]);
+            let w1_acc = b.push_vec4(&[
+                [0.6, 0.4, 0.0, 0.0],
+                [0.6, 0.4, 0.0, 0.0],
+                [0.6, 0.4, 0.0, 0.0],
+                [0.8, 0.2, 0.0, 0.0],
+                [0.8, 0.2, 0.0, 0.0],
+                [0.8, 0.2, 0.0, 0.0],
+            ]);
+            let idx1_acc = b.push_indices_u32(&[0, 1, 2, 3, 4, 5]);
+
+            b.finish_glb(json!({
+                "scene": 0,
+                "scenes": [{ "nodes": [0, 4, 5] }],
+                "nodes": [
+                    { "name": "root", "children": [1] },
+                    { "name": "spine", "translation": [0.0, 0.5, 0.0], "children": [2, 3] },
+                    { "name": "head", "translation": [0.0, 0.5, 0.0] },
+                    { "name": "cape_tip", "translation": [0.0, -0.3, -0.2] },
+                    { "name": "BodyMeshNode", "mesh": 0, "skin": 0 },
+                    { "name": "CapeMeshNode", "mesh": 1, "skin": 1 }
+                ],
+                "skins": [
+                    {
+                        "name": "BodySkin",
+                        "skeleton": 0,
+                        "joints": [0, 1, 2],
+                        "inverseBindMatrices": ibm0_acc
+                    },
+                    {
+                        "name": "CapeSkinReversed",
+                        "skeleton": 0,
+                        "joints": [2, 1, 0, 3],
+                        "inverseBindMatrices": ibm1_acc
+                    }
+                ],
+                "materials": [
+                    { "name": "body_mat" },
+                    { "name": "cape_mat" }
+                ],
+                "meshes": [
+                    {
+                        "name": "BodyMesh",
+                        "primitives": [{
+                            "attributes": {
+                                "POSITION": pos0_acc,
+                                "JOINTS_0": j0_acc,
+                                "WEIGHTS_0": w0_acc
+                            },
+                            "indices": idx0_acc,
+                            "material": 0
+                        }]
+                    },
+                    {
+                        "name": "CapeMesh",
+                        "primitives": [{
+                            "attributes": {
+                                "POSITION": pos1_acc,
+                                "JOINTS_0": j1_acc,
+                                "WEIGHTS_0": w1_acc
+                            },
+                            "indices": idx1_acc,
+                            "material": 1
+                        }]
+                    }
+                ]
+            }))
+        };
+
+        let ctx = IngestContext::new(
+            dir.path(),
+            "characters/multi_skin.glb",
+            "b3_5566778899aabbcc",
+            IngestOptions {
+                fast_preview: true,
+                ..IngestOptions::default()
+            },
+        );
+        let res = ingest_gltf(&ctx, &build_multi_skin_glb(false)).unwrap();
+
+        let skel = res.artifacts.skeleton.as_ref().unwrap();
+        let joint_names: Vec<&str> = skel.joints.iter().map(|j| j.name.as_str()).collect();
+        assert_eq!(
+            joint_names,
+            vec!["root", "spine", "head", "cape_tip"],
+            "unified skeleton must preserve skins[0] order then append unique joints from skins[1..]"
+        );
+        assert_eq!(
+            skel.joints[3].parent,
+            Some(1),
+            "cape_tip parent must resolve to spine (1)"
+        );
+
+        let lod0 = &res.artifacts.mesh.as_ref().unwrap().lods[0];
+        let body_sub = lod0
+            .submeshes
+            .iter()
+            .find(|s| s.material == "body_mat")
+            .unwrap();
+        let cape_sub = lod0
+            .submeshes
+            .iter()
+            .find(|s| s.material == "cape_mat")
+            .unwrap();
+
+        let body_range = (body_sub.first_index as usize)
+            ..((body_sub.first_index + body_sub.index_count) as usize);
+        for &vi in &lod0.indices[body_range] {
+            let v = &lod0.vertices[vi as usize];
+            assert_eq!(v.joints, Some([0, 1, 0, 0]));
+            let w = v.weights.unwrap();
+            assert!((w[0] - 0.75).abs() < 1e-5);
+            assert!((w[1] - 0.25).abs() < 1e-5);
+        }
+
+        let cape_range = (cape_sub.first_index as usize)
+            ..((cape_sub.first_index + cape_sub.index_count) as usize);
+        let mut saw_tri_a = 0_usize;
+        let mut saw_tri_b = 0_usize;
+        for &vi in &lod0.indices[cape_range] {
+            let v = &lod0.vertices[vi as usize];
+            let w = v.weights.unwrap();
+            if v.pos[1] < 1.25 {
+                // Triangle A: skins[1] local [0, 3] -> unified [2 (head), 3 (cape_tip)]
+                assert_eq!(
+                    v.joints,
+                    Some([2, 3, 0, 0]),
+                    "mesh 2 vertex at {:?} must remap local [0, 3] -> unified [2, 3]",
+                    v.pos
+                );
+                assert!((w[0] - 0.6).abs() < 1e-5);
+                assert!((w[1] - 0.4).abs() < 1e-5);
+                saw_tri_a += 1;
+            } else {
+                // Triangle B: skins[1] local [2, 1] -> unified [0 (root), 1 (spine)]
+                assert_eq!(
+                    v.joints,
+                    Some([0, 1, 0, 0]),
+                    "mesh 2 vertex at {:?} must remap local [2, 1] -> unified [0, 1]",
+                    v.pos
+                );
+                assert!((w[0] - 0.8).abs() < 1e-5);
+                assert!((w[1] - 0.2).abs() < 1e-5);
+                saw_tri_b += 1;
+            }
+        }
+        assert_eq!(saw_tri_a, 3);
+        assert_eq!(saw_tri_b, 3);
+
+        // Out-of-bounds joint index for skins[0] MUST fail with ERR_ASSET_PARSE!
+        let err = ingest_gltf(&ctx, &build_multi_skin_glb(true)).unwrap_err();
+        assert_eq!(err.code(), "ERR_ASSET_PARSE");
     }
 }
