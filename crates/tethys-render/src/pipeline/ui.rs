@@ -1873,19 +1873,11 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn lavapipe_ui_pass_scissor_reset_modal_occlusion_hidpi_and_degenerate_guards() {
-        use crate::rhi::{AdapterPreference, OffscreenTarget, RenderDevice, RenderDeviceConfig};
+        use crate::rhi::OffscreenTarget;
 
-        let require = std::env::var("TETHYS_REQUIRE_LAVAPIPE")
-            .ok()
-            .is_some_and(|v| v == "1");
-        let cfg = RenderDeviceConfig {
-            preference: AdapterPreference::SoftwareFallback,
-            ..RenderDeviceConfig::default()
-        };
-        let dev = match RenderDevice::new_offscreen(cfg) {
-            Ok(d) => d,
-            Err(err) if require => panic!("Lavapipe required: {err}"),
-            Err(_) => return,
+        let Some((_lavapipe_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device()
+        else {
+            return;
         };
 
         let raw_device = dev.device();
@@ -2281,20 +2273,12 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn lavapipe_ui_quad_srgb_and_unorm_targets_match_solid_and_textured() {
-        use crate::rhi::{AdapterPreference, OffscreenTarget, RenderDevice, RenderDeviceConfig};
+        use crate::rhi::OffscreenTarget;
         use tethys_assets::TextureColorSpace;
 
-        let require = std::env::var("TETHYS_REQUIRE_LAVAPIPE")
-            .ok()
-            .is_some_and(|v| v == "1");
-        let cfg = RenderDeviceConfig {
-            preference: AdapterPreference::SoftwareFallback,
-            ..RenderDeviceConfig::default()
-        };
-        let dev = match RenderDevice::new_offscreen(cfg) {
-            Ok(d) => d,
-            Err(err) if require => panic!("Lavapipe required: {err}"),
-            Err(_) => return,
+        let Some((_lavapipe_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device()
+        else {
+            return;
         };
 
         let raw_device = dev.device();

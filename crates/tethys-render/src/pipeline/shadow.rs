@@ -20,7 +20,8 @@ use crate::graph::executor::PassExecutionContext;
 use crate::pipeline::uniforms::{
     GROUP0_SHADOW_PASS_WGSL, GROUP2_SPRITE_INSTANCE_WGSL, MAX_SHADOW_CASCADES, MIN_SHADOW_CASCADES,
     MeshInstanceUniform, SHARED_ABI_WGSL, ShadowCascadePassUniform, ShadowUniforms,
-    SharedPipelineLayouts, SkinningPaletteUniform, SpriteCardGpuInstance,
+    SharedPipelineLayouts, SkinningPaletteUniform, SpriteCardGpuInstance, canon4,
+    mat4_to_canon_cols,
 };
 use crate::presentation::{DirectionalLight, MeshTag, SpriteCardInstance, TextureTag};
 use crate::resource::{RenderProfile, ResourceId, TextureDesc};
@@ -38,27 +39,6 @@ const SPHERE_RADIUS_QUANTIZATION: f32 = 16.0;
 /// Raw WGSL shadow caster body concatenated after [`SHARED_ABI_WGSL`],
 /// [`GROUP0_SHADOW_PASS_WGSL`], and [`GROUP2_SPRITE_INSTANCE_WGSL`].
 pub const SHADOW_CASTER_BODY_WGSL: &str = include_str!("../shaders/shadow_caster.wgsl");
-
-#[inline]
-fn canon4(a: [f32; 4]) -> [f32; 4] {
-    [
-        canonicalize_zero_f32(a[0]),
-        canonicalize_zero_f32(a[1]),
-        canonicalize_zero_f32(a[2]),
-        canonicalize_zero_f32(a[3]),
-    ]
-}
-
-#[inline]
-fn mat4_to_canon_cols(m: Mat4) -> [[f32; 4]; 4] {
-    let cols = m.to_cols_array_2d();
-    [
-        canon4(cols[0]),
-        canon4(cols[1]),
-        canon4(cols[2]),
-        canon4(cols[3]),
-    ]
-}
 
 /// Computed directional Cascaded Shadow Map (`2..=4` cascades) matrices, split depths,
 /// rotation-invariant bounding-sphere extents, and ready-to-upload [`ShadowUniforms`].
@@ -711,13 +691,14 @@ impl CascadedShadowPass {
             // relative to the bound `SkinningPaletteUniform` window is `0`.
             let inst_u =
                 MeshInstanceUniform::from_transform(draw.model, is_skinned, 0, joint_count, false);
+            let mirrored = inst_u.normal_mat_col0[3] < 0.0;
             let instance_offset = self.mesh_instance_packer.push(&inst_u)?;
             self.prepared_mesh_draws.push(PreparedMeshDraw {
                 mesh: draw.mesh,
                 lod_level: draw.lod_level,
                 instance_offset,
                 palette_offset,
-                double_sided: draw.double_sided,
+                double_sided: draw.double_sided || mirrored,
             });
         }
 
@@ -1010,10 +991,8 @@ mod tests {
     use super::*;
     use crate::graph::{ExternalBindings, PassCallback, RenderGraphBuilder, RenderGraphExecutor};
     use crate::presentation::{AlphaMode, BillboardMode};
-    use crate::rhi::{
-        AdapterPreference, RenderDevice, RenderDeviceConfig, padded_bytes_per_row,
-        strip_row_padding,
-    };
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::rhi::{RenderDevice, padded_bytes_per_row, strip_row_padding};
     use crate::scene::camera::{CameraProjectionMode, RenderCamera};
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1043,22 +1022,6 @@ mod tests {
                 guard.waker = Some(cx.waker().clone());
                 Poll::Pending
             }
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn acquire_test_device() -> Option<RenderDevice> {
-        let require = std::env::var("TETHYS_REQUIRE_LAVAPIPE")
-            .ok()
-            .is_some_and(|v| v == "1");
-        let cfg = RenderDeviceConfig {
-            preference: AdapterPreference::SoftwareFallback,
-            ..RenderDeviceConfig::default()
-        };
-        match RenderDevice::new_offscreen(cfg) {
-            Ok(dev) => Some(dev),
-            Err(err) if require => panic!("Lavapipe required: {err}"),
-            Err(_) => None,
         }
     }
 
@@ -1321,7 +1284,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn lavapipe_csm_casts_skinned_mesh_and_backlit_alpha_tested_sprite_card_shadows() {
-        let Some(dev) = acquire_test_device() else {
+        let Some((_lavapipe_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device()
+        else {
             return;
         };
         let raw_device = dev.device();

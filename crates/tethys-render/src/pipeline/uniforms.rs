@@ -88,7 +88,7 @@ pub const BILLBOARD_MODE_CYLINDRICAL_Y: u32 = 1;
 pub const BILLBOARD_MODE_SPHERICAL: u32 = 2;
 
 #[inline]
-fn canon4(a: [f32; 4]) -> [f32; 4] {
+pub(crate) fn canon4(a: [f32; 4]) -> [f32; 4] {
     [
         canonicalize_zero_f32(a[0]),
         canonicalize_zero_f32(a[1]),
@@ -98,7 +98,7 @@ fn canon4(a: [f32; 4]) -> [f32; 4] {
 }
 
 #[inline]
-fn mat4_to_canon_cols(m: Mat4) -> [[f32; 4]; 4] {
+pub(crate) fn mat4_to_canon_cols(m: Mat4) -> [[f32; 4]; 4] {
     let cols = m.to_cols_array_2d();
     [
         canon4(cols[0]),
@@ -1236,24 +1236,7 @@ impl SharedPipelineLayouts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rhi::{AdapterPreference, RenderDevice, RenderDeviceConfig};
     use crate::scene::gpu_assets::{GpuResourceRegistry, GpuVertex, GrowableGpuBuffer};
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn acquire_test_device() -> Option<RenderDevice> {
-        let require = std::env::var("TETHYS_REQUIRE_LAVAPIPE")
-            .ok()
-            .is_some_and(|v| v == "1");
-        let cfg = RenderDeviceConfig {
-            preference: AdapterPreference::SoftwareFallback,
-            ..RenderDeviceConfig::default()
-        };
-        match RenderDevice::new_offscreen(cfg) {
-            Ok(dev) => Some(dev),
-            Err(err) if require => panic!("Lavapipe required: {err}"),
-            Err(_) => None,
-        }
-    }
 
     #[test]
     fn pod_struct_sizes_and_16_byte_wgsl_alignments_match_frozen_abi() {
@@ -1333,7 +1316,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn lavapipe_validates_d2_array_dummy_shadow_shared_layouts_and_wgsl_abi() {
-        let Some(dev) = acquire_test_device() else {
+        let Some((_lavapipe_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device()
+        else {
             return;
         };
         let raw_device = dev.device();

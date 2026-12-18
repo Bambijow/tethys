@@ -27,7 +27,7 @@
 
 use std::collections::BTreeMap;
 
-use tethys_core::math::{Mat3, canonicalize_zero_f32};
+use tethys_core::math::canonicalize_zero_f32;
 use tethys_sim::WorldProfile;
 
 use crate::counters::FrameCounters;
@@ -773,22 +773,15 @@ impl ForwardPlusPipeline {
                 continue;
             }
             let lod = gpu_mesh.lod0();
-            let (is_skinned, joint_palette_offset, joint_count) = if lod.is_skinned {
-                if let Some(pose) = entity.animation_pose {
-                    if pose.joint_count > 0 {
+            let (is_skinned, joint_palette_offset, joint_count) =
+                match (lod.is_skinned, entity.animation_pose) {
+                    (true, Some(pose)) if pose.joint_count > 0 => {
                         (true, pose.joint_palette_offset, pose.joint_count)
-                    } else {
-                        (false, 0, 0)
                     }
-                } else {
-                    (false, 0, 0)
-                }
-            } else {
-                (false, 0, 0)
-            };
+                    _ => (false, 0, 0),
+                };
 
             let model = entity.world_transform.to_mat4();
-            let mirrored = Mat3::from_mat4(model).determinant() < 0.0;
             self.scratch_mesh_shadow_draws.push(MeshShadowDraw {
                 mesh: entity.mesh_handle,
                 lod_level: 0,
@@ -796,7 +789,7 @@ impl ForwardPlusPipeline {
                 is_skinned,
                 joint_palette_offset,
                 joint_count,
-                double_sided: resolved_mat.double_sided || mirrored,
+                double_sided: resolved_mat.double_sided,
             });
         }
 

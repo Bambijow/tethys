@@ -1985,25 +1985,9 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     use crate::resource::{RenderProfile, TextureDesc};
     #[cfg(not(target_arch = "wasm32"))]
-    use crate::rhi::{AdapterPreference, OffscreenTarget, RenderDevice, RenderDeviceConfig};
+    use crate::rhi::{OffscreenTarget, RenderDevice};
     #[cfg(not(target_arch = "wasm32"))]
     use crate::scene::camera::RenderCamera;
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn acquire_test_device() -> Option<RenderDevice> {
-        let require = std::env::var("TETHYS_REQUIRE_LAVAPIPE")
-            .ok()
-            .is_some_and(|v| v == "1");
-        let cfg = RenderDeviceConfig {
-            preference: AdapterPreference::SoftwareFallback,
-            ..RenderDeviceConfig::default()
-        };
-        match RenderDevice::new_offscreen(cfg) {
-            Ok(dev) => Some(dev),
-            Err(err) if require => panic!("Lavapipe required: {err}"),
-            Err(_) => None,
-        }
-    }
 
     /// Simulates IEEE-754 binary16 (`Rgba16Float`) round-to-nearest-even quantization on `f32`.
     fn quantize_to_f16_f32(val: f32) -> f32 {
@@ -2213,7 +2197,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn lavapipe_pure2d_resolves_all_256_palette_bytes_with_zero_delta_on_unorm_and_srgb() {
-        let Some(dev) = acquire_test_device() else {
+        let Some((_lavapipe_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device()
+        else {
             return;
         };
         dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
@@ -2507,7 +2492,8 @@ mod tests {
     #[test]
     fn lavapipe_smokes_3d_pbr_toon_multiskel_mirrored_normals_unified_transparency_and_stale_guards()
      {
-        let Some(dev) = acquire_test_device() else {
+        let Some((_lavapipe_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device()
+        else {
             return;
         };
         dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
@@ -3365,7 +3351,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn lavapipe_mirrored_single_sided_3d_mesh_preserves_winding_and_lighting() {
-        let Some(dev) = acquire_test_device() else {
+        let Some((_lavapipe_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device()
+        else {
             return;
         };
         dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
@@ -3468,7 +3455,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn lavapipe_lighting_buffers_report_reallocation_on_punctual_light_growth() {
-        let Some(dev) = acquire_test_device() else {
+        let Some((_lavapipe_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device()
+        else {
             return;
         };
         dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
@@ -3518,7 +3506,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn lavapipe_billboard_none_negative_scale_sprite_preserves_front_facing_lighting() {
-        let Some(dev) = acquire_test_device() else {
+        let Some((_lavapipe_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device()
+        else {
             return;
         };
         dev.device().push_error_scope(wgpu::ErrorFilter::Validation);

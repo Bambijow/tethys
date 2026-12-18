@@ -2,8 +2,8 @@
 //! non-256-aligned RGBA8 readback, and generation-bounded pool eviction integration tests.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use tethys_render::{
     AdapterPreference, BufferDesc, DEFAULT_POOL_TTL_FRAMES, ExternalBindings, OffscreenTarget,
@@ -29,7 +29,10 @@ fn fs_main() -> @location(0) vec4<f32> {
 }
 "#;
 
-fn acquire_lavapipe_device() -> Option<RenderDevice> {
+static LAVAPIPE_MUTEX: Mutex<()> = Mutex::new(());
+
+fn acquire_lavapipe_device() -> Option<(MutexGuard<'static, ()>, RenderDevice)> {
+    let guard = LAVAPIPE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
     let require_lavapipe = std::env::var("TETHYS_REQUIRE_LAVAPIPE")
         .ok()
         .is_some_and(|v| v == "1");
@@ -40,7 +43,7 @@ fn acquire_lavapipe_device() -> Option<RenderDevice> {
     };
 
     match RenderDevice::new_offscreen(config) {
-        Ok(device) => Some(device),
+        Ok(device) => Some((guard, device)),
         Err(err) => {
             if require_lavapipe {
                 panic!(
@@ -67,7 +70,7 @@ fn rgba_pixel_at(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
 
 #[test]
 fn lavapipe_offscreen_render_graph_reproducible_and_culls_dead_pass() {
-    let Some(device) = acquire_lavapipe_device() else {
+    let Some((_lavapipe_guard, device)) = acquire_lavapipe_device() else {
         return;
     };
 
@@ -390,7 +393,7 @@ fn lavapipe_offscreen_render_graph_reproducible_and_culls_dead_pass() {
 
 #[test]
 fn lavapipe_non_256_aligned_readback_strips_row_padding() {
-    let Some(device) = acquire_lavapipe_device() else {
+    let Some((_lavapipe_guard, device)) = acquire_lavapipe_device() else {
         return;
     };
 
@@ -447,7 +450,7 @@ fn lavapipe_non_256_aligned_readback_strips_row_padding() {
 
 #[test]
 fn executor_pool_evicts_after_ttl_and_on_surface_resize() {
-    let Some(device) = acquire_lavapipe_device() else {
+    let Some((_lavapipe_guard, device)) = acquire_lavapipe_device() else {
         return;
     };
 

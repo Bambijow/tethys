@@ -1885,23 +1885,6 @@ mod tests {
         PunctualLight, PunctualLightKind, SpriteCardInstance, sort_punctual_lights,
         sort_sprite_cards,
     };
-    use crate::rhi::{AdapterPreference, RenderDevice, RenderDeviceConfig};
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn acquire_test_device() -> Option<RenderDevice> {
-        let require = std::env::var("TETHYS_REQUIRE_LAVAPIPE")
-            .ok()
-            .is_some_and(|v| v == "1");
-        let cfg = RenderDeviceConfig {
-            preference: AdapterPreference::SoftwareFallback,
-            ..RenderDeviceConfig::default()
-        };
-        match RenderDevice::new_offscreen(cfg) {
-            Ok(dev) => Some(dev),
-            Err(err) if require => panic!("Lavapipe required: {err}"),
-            Err(_) => None,
-        }
-    }
 
     #[test]
     fn gpu_vertex_layout_is_72_bytes_with_uint16x4_joints() {
@@ -2018,7 +2001,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn registry_uploads_meshes_textures_flipbooks_and_tracks_unload_vram() {
-        let Some(dev) = acquire_test_device() else {
+        let Some((_lavapipe_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device()
+        else {
             return;
         };
         let mut reg = GpuResourceRegistry::new(dev.device(), dev.queue());
@@ -2195,7 +2179,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn skinned_mesh_with_out_of_bounds_weighted_joint_is_rejected() {
-        let Some(dev) = acquire_test_device() else {
+        let Some((_lavapipe_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device()
+        else {
             return;
         };
         let mut reg = GpuResourceRegistry::new(dev.device(), dev.queue());
@@ -2253,7 +2238,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn explicit_with_handle_advances_allocator_preventing_collisions() {
-        let Some(dev) = acquire_test_device() else {
+        let Some((_lavapipe_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device()
+        else {
             return;
         };
         let mut reg = GpuResourceRegistry::new(dev.device(), dev.queue());

@@ -601,18 +601,21 @@ impl ClusterLightCullPass {
             ))
         })?;
 
-        let value = {
+        let result = {
             let mapped = slice.get_mapped_range();
             if mapped.len() < 4 {
-                return Err(RenderError::readback_failed(format!(
+                Err(RenderError::readback_failed(format!(
                     "cluster overflow staging buffer too small: {} bytes",
                     mapped.len()
-                )));
+                )))
+            } else {
+                Ok(u32::from_le_bytes([
+                    mapped[0], mapped[1], mapped[2], mapped[3],
+                ]))
             }
-            u32::from_le_bytes([mapped[0], mapped[1], mapped[2], mapped[3]])
         };
         self.overflow_staging_buffer.unmap();
-        Ok(value)
+        result
     }
 
     /// Opt-in synchronous diagnostic helper reading back the 4-byte GPU `atomic<u32>` cluster
@@ -711,24 +714,7 @@ mod tests {
     };
     use crate::presentation::{PunctualLightKind, RenderEnvironment};
     use crate::resource::RenderProfile;
-    use crate::rhi::{AdapterPreference, RenderDeviceConfig};
     use crate::scene::camera::{CameraProjectionMode, RenderCamera};
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn acquire_test_device() -> Option<RenderDevice> {
-        let require = std::env::var("TETHYS_REQUIRE_LAVAPIPE")
-            .ok()
-            .is_some_and(|v| v == "1");
-        let cfg = RenderDeviceConfig {
-            preference: AdapterPreference::SoftwareFallback,
-            ..RenderDeviceConfig::default()
-        };
-        match RenderDevice::new_offscreen(cfg) {
-            Ok(dev) => Some(dev),
-            Err(err) if require => panic!("Lavapipe required: {err}"),
-            Err(_) => None,
-        }
-    }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn read_storage_buffer_bytes(device: &RenderDevice, src: &wgpu::Buffer, size: u64) -> Vec<u8> {
@@ -923,7 +909,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn lavapipe_cluster_cull_smoke_point_spot_overflow_and_zero_reset() {
-        let Some(dev) = acquire_test_device() else {
+        let Some((_lavapipe_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device()
+        else {
             return;
         };
         let raw_device = dev.device();
