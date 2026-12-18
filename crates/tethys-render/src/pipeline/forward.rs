@@ -229,55 +229,65 @@ impl ForwardFrameLightingBuffers {
     }
 
     /// Uploads [`FrameUniforms`] and [`ShadowUniforms`] in single pre-pass writes.
+    ///
+    /// Returns `true` if any underlying GPU buffer was reallocated; any cached `@group(0)`
+    /// bind group created from this container must be rebuilt when `true` is returned.
     pub fn upload_frame_and_shadows(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frame_uniforms: &FrameUniforms,
         shadow_uniforms: &ShadowUniforms,
-    ) {
-        self.frame_uniform_buffer.write_contiguous(
+    ) -> bool {
+        let frame_reallocated = self.frame_uniform_buffer.write_contiguous(
             device,
             queue,
             bytemuck::bytes_of(frame_uniforms),
         );
-        self.shadow_uniform_buffer.write_contiguous(
+        let shadow_reallocated = self.shadow_uniform_buffer.write_contiguous(
             device,
             queue,
             bytemuck::bytes_of(shadow_uniforms),
         );
+        frame_reallocated || shadow_reallocated
     }
 
     /// Uploads `lights` into the punctual-light storage buffer (maintaining at least 1 dummy slot
     /// when `lights.is_empty()` to satisfy `min_binding_size = 64`).
+    ///
+    /// Returns `true` if the underlying GPU buffer was reallocated; any cached `@group(0)`
+    /// bind group created from this container must be rebuilt when `true` is returned.
     pub fn upload_punctual_lights(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         lights: &[GpuPunctualLight],
-    ) {
+    ) -> bool {
         if lights.is_empty() {
             let zero = GpuPunctualLight::zeroed();
             self.punctual_lights_buffer
-                .write_contiguous(device, queue, bytemuck::bytes_of(&zero));
+                .write_contiguous(device, queue, bytemuck::bytes_of(&zero))
         } else {
             self.punctual_lights_buffer.write_contiguous(
                 device,
                 queue,
                 bytemuck::cast_slice(lights),
-            );
+            )
         }
     }
 
     /// Uploads pre-built [`ClusterMeta`] (`3_456` entries) and flat cluster light indices
     /// (`3_456 * 64` entries) for CPU-driven cluster tests.
+    ///
+    /// Returns `Ok(true)` if any underlying GPU buffer was reallocated; any cached `@group(0)`
+    /// bind group created from this container must be rebuilt when `true` is returned.
     pub fn upload_clusters(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         meta: &[ClusterMeta],
         indices: &[u32],
-    ) -> RenderResult<()> {
+    ) -> RenderResult<bool> {
         if meta.len() != TOTAL_CLUSTERS as usize {
             return Err(RenderError::pipeline(format!(
                 "cluster_meta slice length ({}) must equal TOTAL_CLUSTERS ({TOTAL_CLUSTERS})",
@@ -290,14 +300,15 @@ impl ForwardFrameLightingBuffers {
                 indices.len()
             )));
         }
-        self.cluster_meta_buffer
-            .write_contiguous(device, queue, bytemuck::cast_slice(meta));
-        self.cluster_light_indices_buffer.write_contiguous(
+        let meta_reallocated =
+            self.cluster_meta_buffer
+                .write_contiguous(device, queue, bytemuck::cast_slice(meta));
+        let indices_reallocated = self.cluster_light_indices_buffer.write_contiguous(
             device,
             queue,
             bytemuck::cast_slice(indices),
         );
-        Ok(())
+        Ok(meta_reallocated || indices_reallocated)
     }
 
     /// Borrows these persistent buffers together with `shadow_array_view` and
@@ -411,11 +422,17 @@ struct SpriteTextureGroupKey {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum MeshPipelineVariant {
     OpaqueCullBack,
+    OpaqueCullBackMirrored,
     OpaqueDoubleSided,
+    OpaqueDoubleSidedMirrored,
     MaskCullBack,
+    MaskCullBackMirrored,
     MaskDoubleSided,
+    MaskDoubleSidedMirrored,
     BlendCullBack,
+    BlendCullBackMirrored,
     BlendDoubleSided,
+    BlendDoubleSidedMirrored,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -468,11 +485,17 @@ pub struct ForwardPass {
     empty_group1_bind_group: wgpu::BindGroup,
 
     mesh_opaque_cull_back: wgpu::RenderPipeline,
+    mesh_opaque_cull_back_cw: wgpu::RenderPipeline,
     mesh_opaque_double_sided: wgpu::RenderPipeline,
+    mesh_opaque_double_sided_cw: wgpu::RenderPipeline,
     mesh_mask_cull_back: wgpu::RenderPipeline,
+    mesh_mask_cull_back_cw: wgpu::RenderPipeline,
     mesh_mask_double_sided: wgpu::RenderPipeline,
+    mesh_mask_double_sided_cw: wgpu::RenderPipeline,
     mesh_blend_cull_back: wgpu::RenderPipeline,
+    mesh_blend_cull_back_cw: wgpu::RenderPipeline,
     mesh_blend_double_sided: wgpu::RenderPipeline,
+    mesh_blend_double_sided_cw: wgpu::RenderPipeline,
 
     sprite_opaque: wgpu::RenderPipeline,
     sprite_mask: wgpu::RenderPipeline,
@@ -500,6 +523,7 @@ fn build_mesh_pipeline(
     fs_entry: &str,
     color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
+    front_face: wgpu::FrontFace,
     cull_mode: Option<wgpu::Face>,
     depth_write_enabled: bool,
     blend: Option<wgpu::BlendState>,
@@ -516,7 +540,7 @@ fn build_mesh_pipeline(
         primitive: wgpu::PrimitiveState {
             topology: wgpu::PrimitiveTopology::TriangleList,
             strip_index_format: None,
-            front_face: wgpu::FrontFace::Ccw,
+            front_face,
             cull_mode,
             unclipped_depth: false,
             polygon_mode: wgpu::PolygonMode::Fill,
@@ -667,74 +691,79 @@ impl ForwardPass {
 
         let alpha_blend = Some(wgpu::BlendState::ALPHA_BLENDING);
 
-        let mesh_opaque_cull_back = build_mesh_pipeline(
-            device,
+        let build_mesh_pair = |base_label: &str,
+                               fs_entry: &str,
+                               cull_mode: Option<wgpu::Face>,
+                               depth_write_enabled: bool,
+                               blend: Option<wgpu::BlendState>| {
+            let ccw = build_mesh_pipeline(
+                device,
+                base_label,
+                &mesh_pipeline_layout,
+                &mesh_module,
+                fs_entry,
+                color_format,
+                depth_format,
+                wgpu::FrontFace::Ccw,
+                cull_mode,
+                depth_write_enabled,
+                blend,
+            );
+            let cw_label = format!("{base_label}-cw");
+            let cw = build_mesh_pipeline(
+                device,
+                &cw_label,
+                &mesh_pipeline_layout,
+                &mesh_module,
+                fs_entry,
+                color_format,
+                depth_format,
+                wgpu::FrontFace::Cw,
+                cull_mode,
+                depth_write_enabled,
+                blend,
+            );
+            (ccw, cw)
+        };
+
+        let (mesh_opaque_cull_back, mesh_opaque_cull_back_cw) = build_mesh_pair(
             "tethys-pipe-mesh-opaque-back",
-            &mesh_pipeline_layout,
-            &mesh_module,
             "fs_forward_mesh",
-            color_format,
-            depth_format,
             Some(wgpu::Face::Back),
             true,
             None,
         );
-        let mesh_opaque_double_sided = build_mesh_pipeline(
-            device,
+        let (mesh_opaque_double_sided, mesh_opaque_double_sided_cw) = build_mesh_pair(
             "tethys-pipe-mesh-opaque-2sided",
-            &mesh_pipeline_layout,
-            &mesh_module,
             "fs_forward_mesh",
-            color_format,
-            depth_format,
             None,
             true,
             None,
         );
-        let mesh_mask_cull_back = build_mesh_pipeline(
-            device,
+        let (mesh_mask_cull_back, mesh_mask_cull_back_cw) = build_mesh_pair(
             "tethys-pipe-mesh-mask-back",
-            &mesh_pipeline_layout,
-            &mesh_module,
             "fs_forward_mesh_mask",
-            color_format,
-            depth_format,
             Some(wgpu::Face::Back),
             true,
             None,
         );
-        let mesh_mask_double_sided = build_mesh_pipeline(
-            device,
+        let (mesh_mask_double_sided, mesh_mask_double_sided_cw) = build_mesh_pair(
             "tethys-pipe-mesh-mask-2sided",
-            &mesh_pipeline_layout,
-            &mesh_module,
             "fs_forward_mesh_mask",
-            color_format,
-            depth_format,
             None,
             true,
             None,
         );
-        let mesh_blend_cull_back = build_mesh_pipeline(
-            device,
+        let (mesh_blend_cull_back, mesh_blend_cull_back_cw) = build_mesh_pair(
             "tethys-pipe-mesh-blend-back",
-            &mesh_pipeline_layout,
-            &mesh_module,
             "fs_forward_mesh",
-            color_format,
-            depth_format,
             Some(wgpu::Face::Back),
             false,
             alpha_blend,
         );
-        let mesh_blend_double_sided = build_mesh_pipeline(
-            device,
+        let (mesh_blend_double_sided, mesh_blend_double_sided_cw) = build_mesh_pair(
             "tethys-pipe-mesh-blend-2sided",
-            &mesh_pipeline_layout,
-            &mesh_module,
             "fs_forward_mesh",
-            color_format,
-            depth_format,
             None,
             false,
             alpha_blend,
@@ -806,11 +835,17 @@ impl ForwardPass {
             empty_group1_layout,
             empty_group1_bind_group,
             mesh_opaque_cull_back,
+            mesh_opaque_cull_back_cw,
             mesh_opaque_double_sided,
+            mesh_opaque_double_sided_cw,
             mesh_mask_cull_back,
+            mesh_mask_cull_back_cw,
             mesh_mask_double_sided,
+            mesh_mask_double_sided_cw,
             mesh_blend_cull_back,
+            mesh_blend_cull_back_cw,
             mesh_blend_double_sided,
+            mesh_blend_double_sided_cw,
             sprite_opaque,
             sprite_mask,
             sprite_blend,
@@ -949,6 +984,12 @@ impl ForwardPass {
     /// Stages all frame material, mesh-instance, skinning-palette, and Sprite-Card uniforms in
     /// single pre-pass contiguous uploads, sorts the unified 3D + Sprite-Card transparent queue
     /// back-to-front, and records `forward_plus_pass` onto `encoder`.
+    ///
+    /// # Submission Contract
+    /// Persistent dynamic uniform buffers are staged via `queue.write_buffer` starting at byte
+    /// offset `0`. Call `render()` at most once per `queue.submit(...)` (submit `encoder` before
+    /// recording another `ForwardPass::render` on the same instance so later staging writes do not
+    /// overwrite uniforms referenced by earlier unsubmitted commands).
     pub fn render(
         &mut self,
         device: &wgpu::Device,
@@ -1092,8 +1133,12 @@ impl ForwardPass {
             );
             let mesh_dyn_offset = self.mesh_instance_packer.push(&instance_uniform)?;
 
-            let pipeline =
-                select_mesh_pipeline_variant(resolved_mat.alpha_mode, resolved_mat.double_sided);
+            let mirrored = instance_uniform.normal_mat_col0[3] < 0.0;
+            let pipeline = select_mesh_pipeline_variant(
+                resolved_mat.alpha_mode,
+                resolved_mat.double_sided,
+                mirrored,
+            );
 
             // Representative world center for unified transparent back-to-front sorting.
             let local_center = 0.5
@@ -1549,11 +1594,17 @@ impl ForwardPass {
     fn mesh_pipeline(&self, variant: MeshPipelineVariant) -> &wgpu::RenderPipeline {
         match variant {
             MeshPipelineVariant::OpaqueCullBack => &self.mesh_opaque_cull_back,
+            MeshPipelineVariant::OpaqueCullBackMirrored => &self.mesh_opaque_cull_back_cw,
             MeshPipelineVariant::OpaqueDoubleSided => &self.mesh_opaque_double_sided,
+            MeshPipelineVariant::OpaqueDoubleSidedMirrored => &self.mesh_opaque_double_sided_cw,
             MeshPipelineVariant::MaskCullBack => &self.mesh_mask_cull_back,
+            MeshPipelineVariant::MaskCullBackMirrored => &self.mesh_mask_cull_back_cw,
             MeshPipelineVariant::MaskDoubleSided => &self.mesh_mask_double_sided,
+            MeshPipelineVariant::MaskDoubleSidedMirrored => &self.mesh_mask_double_sided_cw,
             MeshPipelineVariant::BlendCullBack => &self.mesh_blend_cull_back,
+            MeshPipelineVariant::BlendCullBackMirrored => &self.mesh_blend_cull_back_cw,
             MeshPipelineVariant::BlendDoubleSided => &self.mesh_blend_double_sided,
+            MeshPipelineVariant::BlendDoubleSidedMirrored => &self.mesh_blend_double_sided_cw,
         }
     }
 
@@ -1568,14 +1619,24 @@ impl ForwardPass {
 }
 
 #[inline]
-fn select_mesh_pipeline_variant(alpha_mode: AlphaMode, double_sided: bool) -> MeshPipelineVariant {
-    match (alpha_mode, double_sided) {
-        (AlphaMode::Opaque, false) => MeshPipelineVariant::OpaqueCullBack,
-        (AlphaMode::Opaque, true) => MeshPipelineVariant::OpaqueDoubleSided,
-        (AlphaMode::Mask { .. }, false) => MeshPipelineVariant::MaskCullBack,
-        (AlphaMode::Mask { .. }, true) => MeshPipelineVariant::MaskDoubleSided,
-        (AlphaMode::Blend, false) => MeshPipelineVariant::BlendCullBack,
-        (AlphaMode::Blend, true) => MeshPipelineVariant::BlendDoubleSided,
+fn select_mesh_pipeline_variant(
+    alpha_mode: AlphaMode,
+    double_sided: bool,
+    mirrored: bool,
+) -> MeshPipelineVariant {
+    match (alpha_mode, double_sided, mirrored) {
+        (AlphaMode::Opaque, false, false) => MeshPipelineVariant::OpaqueCullBack,
+        (AlphaMode::Opaque, false, true) => MeshPipelineVariant::OpaqueCullBackMirrored,
+        (AlphaMode::Opaque, true, false) => MeshPipelineVariant::OpaqueDoubleSided,
+        (AlphaMode::Opaque, true, true) => MeshPipelineVariant::OpaqueDoubleSidedMirrored,
+        (AlphaMode::Mask { .. }, false, false) => MeshPipelineVariant::MaskCullBack,
+        (AlphaMode::Mask { .. }, false, true) => MeshPipelineVariant::MaskCullBackMirrored,
+        (AlphaMode::Mask { .. }, true, false) => MeshPipelineVariant::MaskDoubleSided,
+        (AlphaMode::Mask { .. }, true, true) => MeshPipelineVariant::MaskDoubleSidedMirrored,
+        (AlphaMode::Blend, false, false) => MeshPipelineVariant::BlendCullBack,
+        (AlphaMode::Blend, false, true) => MeshPipelineVariant::BlendCullBackMirrored,
+        (AlphaMode::Blend, true, false) => MeshPipelineVariant::BlendDoubleSided,
+        (AlphaMode::Blend, true, true) => MeshPipelineVariant::BlendDoubleSidedMirrored,
     }
 }
 
@@ -1775,6 +1836,12 @@ impl TonemapPass {
 
     /// Uploads [`TonemapUniform`] for `(world_profile, target_format, exposure)` and records the
     /// full-screen triangle resolve pass from `hdr_color_view` (`Rgba16Float`) to `target_view`.
+    ///
+    /// # Submission Contract
+    /// The persistent [`TonemapUniform`] buffer is staged via `queue.write_buffer` at byte offset
+    /// `0`. Call `render()` at most once per `queue.submit(...)` (submit `encoder` before
+    /// recording another `TonemapPass::render` on the same instance so later staging writes do not
+    /// overwrite uniforms referenced by earlier unsubmitted commands).
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -3114,6 +3181,470 @@ mod tests {
         assert!(
             validation_err.is_none(),
             "unexpected wgpu validation error in 3D/HD-2D Forward+ smoke test: {validation_err:?}"
+        );
+    }
+
+    #[test]
+    fn select_mesh_pipeline_variant_distinguishes_mirrored_winding() {
+        assert_eq!(
+            select_mesh_pipeline_variant(AlphaMode::Opaque, false, false),
+            MeshPipelineVariant::OpaqueCullBack
+        );
+        assert_eq!(
+            select_mesh_pipeline_variant(AlphaMode::Opaque, false, true),
+            MeshPipelineVariant::OpaqueCullBackMirrored
+        );
+        assert_eq!(
+            select_mesh_pipeline_variant(AlphaMode::Opaque, true, true),
+            MeshPipelineVariant::OpaqueDoubleSidedMirrored
+        );
+        assert_eq!(
+            select_mesh_pipeline_variant(AlphaMode::Mask { cutoff: 0.5 }, false, true),
+            MeshPipelineVariant::MaskCullBackMirrored
+        );
+        assert_eq!(
+            select_mesh_pipeline_variant(AlphaMode::Blend, false, true),
+            MeshPipelineVariant::BlendCullBackMirrored
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    struct OffscreenForwardHarness {
+        dev: RenderDevice,
+        layouts: SharedPipelineLayouts,
+        registry: GpuResourceRegistry,
+        forward_pass: ForwardPass,
+        tonemap_pass: TonemapPass,
+        lighting_buffers: ForwardFrameLightingBuffers,
+        viewport_phys: [u32; 2],
+        _hdr_tex: wgpu::Texture,
+        hdr_view: wgpu::TextureView,
+        _depth_tex: wgpu::Texture,
+        depth_view: wgpu::TextureView,
+        target: OffscreenTarget,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl OffscreenForwardHarness {
+        fn new(dev: RenderDevice, viewport_phys: [u32; 2]) -> Self {
+            let layouts = SharedPipelineLayouts::new(dev.device()).expect("SharedPipelineLayouts");
+            let registry = GpuResourceRegistry::new(dev.device(), dev.queue());
+            let forward_pass = ForwardPass::new(dev.device(), &layouts);
+            let tonemap_pass =
+                TonemapPass::new(dev.device(), &layouts, wgpu::TextureFormat::Rgba8UnormSrgb);
+            let lighting_buffers = ForwardFrameLightingBuffers::new(dev.device());
+
+            let hdr_tex = dev.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("harness-hdr"),
+                size: wgpu::Extent3d {
+                    width: viewport_phys[0],
+                    height: viewport_phys[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: FORWARD_HDR_COLOR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let hdr_view = hdr_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+            let depth_tex = dev.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("harness-depth"),
+                size: wgpu::Extent3d {
+                    width: viewport_phys[0],
+                    height: viewport_phys[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: FORWARD_DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+            let target = OffscreenTarget::new(
+                &dev,
+                viewport_phys[0],
+                viewport_phys[1],
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+            )
+            .expect("offscreen target");
+
+            Self {
+                dev,
+                layouts,
+                registry,
+                forward_pass,
+                tonemap_pass,
+                lighting_buffers,
+                viewport_phys,
+                _hdr_tex: hdr_tex,
+                hdr_view,
+                _depth_tex: depth_tex,
+                depth_view,
+                target,
+            }
+        }
+
+        fn render_frame(
+            &mut self,
+            frame: &PresentationFrame,
+            cam_mats: &CameraMatrices,
+        ) -> Vec<u8> {
+            let fu = FrameUniforms::from_scene(
+                cam_mats,
+                self.viewport_phys,
+                frame.profile,
+                frame.render_profile,
+                self.target.format(),
+                &frame.environment,
+                frame.directional_light.as_ref(),
+                0,
+                false,
+            );
+            let _ = self.lighting_buffers.upload_frame_and_shadows(
+                self.dev.device(),
+                self.dev.queue(),
+                &fu,
+                &ShadowUniforms::disabled(),
+            );
+            let bg0 = self.lighting_buffers.create_bind_group(
+                self.dev.device(),
+                &self.layouts,
+                self.registry.dummy_shadow_array_view(),
+                self.registry.shadow_comparison_sampler(),
+            );
+            let mut encoder =
+                self.dev
+                    .device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("harness-encoder"),
+                    });
+            let mut counters = FrameCounters::default();
+            self.forward_pass
+                .render(
+                    self.dev.device(),
+                    self.dev.queue(),
+                    &mut encoder,
+                    &mut counters,
+                    &ForwardPassRenderParams {
+                        frame,
+                        camera_matrices: cam_mats,
+                        viewport_phys: self.viewport_phys,
+                        registry: &self.registry,
+                        layouts: &self.layouts,
+                        frame_lighting_bind_group: &bg0,
+                        hdr_color_view: &self.hdr_view,
+                        scene_depth_view: &self.depth_view,
+                    },
+                )
+                .expect("forward_pass.render");
+            self.tonemap_pass.render(
+                self.dev.device(),
+                self.dev.queue(),
+                &mut encoder,
+                &mut counters,
+                &self.layouts,
+                &self.registry,
+                &self.hdr_view,
+                self.target.view(),
+                self.target.format(),
+                frame.profile,
+                DEFAULT_SCENE_EXPOSURE,
+            );
+            self.dev.queue().submit(core::iter::once(encoder.finish()));
+            self.target.readback_rgba8(&self.dev).expect("readback")
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lavapipe_mirrored_single_sided_3d_mesh_preserves_winding_and_lighting() {
+        let Some(dev) = acquire_test_device() else {
+            return;
+        };
+        dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let viewport_phys = [64_u32, 64_u32];
+        let mut harness = OffscreenForwardHarness::new(dev, viewport_phys);
+
+        let static_quad = harness
+            .registry
+            .upload_mesh(
+                harness.dev.device(),
+                harness.dev.queue(),
+                "single_sided_quad",
+                &build_quad_mesh(1.2, false),
+            )
+            .expect("upload quad");
+        let mat_single_sided = harness
+            .registry
+            .register_material(RenderMaterial {
+                albedo_color: [0.9, 0.85, 0.8, 1.0],
+                roughness: 0.45,
+                alpha_mode: AlphaMode::Opaque,
+                double_sided: false,
+                shading_model: ShadingModel::Pbr,
+                ..RenderMaterial::default()
+            })
+            .expect("register single-sided material");
+
+        let cam = RenderCamera {
+            position: [0.0, 0.0, 6.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            near: 0.1,
+            far: 50.0,
+            projection: crate::scene::camera::CameraProjectionMode::Orthographic {
+                ortho_height: 6.0,
+                pixels_per_unit: 10.0,
+                pixel_snap: false,
+            },
+        };
+        let cam_mats = cam
+            .compute_camera_matrices(viewport_phys, WorldProfile::Full3D)
+            .expect("ortho 3d cam");
+
+        let build_frame = |model: Mat4| {
+            let mut frame = make_empty_frame(WorldProfile::Full3D, [64.0, 64.0], cam);
+            frame.environment = RenderEnvironment {
+                ambient_color: [1.0, 1.0, 1.0],
+                ambient_intensity: 0.04,
+                clear_color: [0.0, 0.0, 0.0, 1.0],
+            };
+            frame.directional_light = Some(DirectionalLight {
+                direction: [0.0, -0.35, -0.936],
+                color: [1.0, 1.0, 1.0],
+                intensity: 1.5,
+                cast_shadows: false,
+                ..DirectionalLight::default()
+            });
+            let mut entity = make_entity(1, [0.0, 0.0, 0.0], static_quad, mat_single_sided, None);
+            let tf = GlobalTransform3D::from_mat4(model);
+            entity.world_transform = tf;
+            entity.sim_curr_transform = tf;
+            entity.sim_prev_transform = tf;
+            entity.prev_world_transform = tf;
+            frame.entities.push(entity);
+            frame
+        };
+
+        let unmirrored_px = harness.render_frame(&build_frame(Mat4::IDENTITY), &cam_mats);
+        let mirrored_px = harness.render_frame(
+            &build_frame(Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0))),
+            &cam_mats,
+        );
+
+        let unmirrored_center = sample_pixel(&unmirrored_px, 64, 32, 32);
+        let mirrored_center = sample_pixel(&mirrored_px, 64, 32, 32);
+
+        assert!(
+            unmirrored_center[0] > 100 && unmirrored_center[1] > 90 && unmirrored_center[2] > 80,
+            "unmirrored single-sided quad must be brightly lit: {unmirrored_center:?}"
+        );
+        assert!(
+            mirrored_center[0] > 100,
+            "mirrored single-sided quad must not be back-face culled or dark: {mirrored_center:?}"
+        );
+        for channel in 0..3 {
+            assert!(
+                mirrored_center[channel].abs_diff(unmirrored_center[channel]) <= 2,
+                "mirrored quad RGB channel {channel} must match unmirrored within +/-2: mirrored={mirrored_center:?}, unmirrored={unmirrored_center:?}"
+            );
+        }
+
+        let validation_err = pollster::block_on(harness.dev.device().pop_error_scope());
+        assert!(
+            validation_err.is_none(),
+            "unexpected wgpu validation error in mirrored 3D mesh test: {validation_err:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lavapipe_lighting_buffers_report_reallocation_on_punctual_light_growth() {
+        let Some(dev) = acquire_test_device() else {
+            return;
+        };
+        dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let layouts = SharedPipelineLayouts::new(dev.device()).expect("SharedPipelineLayouts");
+        let registry = GpuResourceRegistry::new(dev.device(), dev.queue());
+        let mut lighting_buffers = ForwardFrameLightingBuffers::new(dev.device());
+
+        let one_light = [GpuPunctualLight::zeroed(); 1];
+        let realloc_1 =
+            lighting_buffers.upload_punctual_lights(dev.device(), dev.queue(), &one_light);
+        assert!(
+            !realloc_1,
+            "initial 1-light upload must fit inside initial 1-slot buffer capacity"
+        );
+
+        let sixty_four_lights = [GpuPunctualLight::zeroed(); 64];
+        let realloc_64 =
+            lighting_buffers.upload_punctual_lights(dev.device(), dev.queue(), &sixty_four_lights);
+        assert!(
+            realloc_64,
+            "growing punctual_lights from 1 to 64 lights must reallocate and return true"
+        );
+
+        let realloc_64_second =
+            lighting_buffers.upload_punctual_lights(dev.device(), dev.queue(), &sixty_four_lights);
+        assert!(
+            !realloc_64_second,
+            "subsequent 64-light upload must reuse grown buffer without reallocating"
+        );
+
+        // Verify bind group creation against the reallocated buffer is valid.
+        let _rebuilt_bg0 = lighting_buffers.create_bind_group(
+            dev.device(),
+            &layouts,
+            registry.dummy_shadow_array_view(),
+            registry.shadow_comparison_sampler(),
+        );
+
+        let validation_err = pollster::block_on(dev.device().pop_error_scope());
+        assert!(
+            validation_err.is_none(),
+            "unexpected wgpu validation error in lighting buffer reallocation test: {validation_err:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lavapipe_billboard_none_negative_scale_sprite_preserves_front_facing_lighting() {
+        let Some(dev) = acquire_test_device() else {
+            return;
+        };
+        dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let viewport_phys = [64_u32, 64_u32];
+        let mut harness = OffscreenForwardHarness::new(dev, viewport_phys);
+
+        let tilted_normal_tex = harness
+            .registry
+            .upload_rgba8_texture(
+                harness.dev.device(),
+                harness.dev.queue(),
+                "hd2d_tilted_normal_plus_x",
+                1,
+                1,
+                &[240, 128, 170, 255],
+                TextureColorSpace::Linear,
+                TextureFilter::Nearest,
+            )
+            .expect("upload tilted normal");
+
+        let cam = RenderCamera {
+            position: [0.0, 0.0, 6.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            near: 0.1,
+            far: 50.0,
+            projection: crate::scene::camera::CameraProjectionMode::Orthographic {
+                ortho_height: 6.0,
+                pixels_per_unit: 10.0,
+                pixel_snap: false,
+            },
+        };
+        let cam_mats = cam
+            .compute_camera_matrices(viewport_phys, WorldProfile::Hd2D)
+            .expect("ortho hd2d cam");
+
+        let build_sprite_frame =
+            |model: Mat4, flip_x: bool, normal_texture: Handle<TextureTag>, light_dir: [f32; 3]| {
+                let mut frame = make_empty_frame(WorldProfile::Hd2D, [64.0, 64.0], cam);
+                frame.environment = RenderEnvironment {
+                    ambient_color: [1.0, 1.0, 1.0],
+                    ambient_intensity: 0.02,
+                    clear_color: [0.0, 0.0, 0.0, 1.0],
+                };
+                frame.directional_light = Some(DirectionalLight {
+                    direction: light_dir,
+                    color: [1.0, 1.0, 1.0],
+                    intensity: 1.5,
+                    cast_shadows: false,
+                    ..DirectionalLight::default()
+                });
+                frame.sprite_cards.push(SpriteCardInstance {
+                    sort_id: 1,
+                    world_transform: GlobalTransform3D::from_mat4(model),
+                    size: [2.4, 2.4],
+                    normal_texture,
+                    alpha_mode: AlphaMode::Opaque,
+                    billboard: BillboardMode::None,
+                    flip_x,
+                    lit: true,
+                    receive_shadows: false,
+                    ..SpriteCardInstance::default()
+                });
+                frame
+            };
+
+        let neg_scale_x = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+
+        // 1. Flat default normal under front directional light: negative-scale X must receive
+        //    full front-facing lighting matching unmirrored (NOT inverted/ambient-only dark!).
+        let flat_unmirrored_px = harness.render_frame(
+            &build_sprite_frame(Mat4::IDENTITY, false, Handle::INVALID, [0.0, 0.0, -1.0]),
+            &cam_mats,
+        );
+        let flat_neg_scale_px = harness.render_frame(
+            &build_sprite_frame(neg_scale_x, false, Handle::INVALID, [0.0, 0.0, -1.0]),
+            &cam_mats,
+        );
+        let flat_unmirrored = sample_pixel(&flat_unmirrored_px, 64, 32, 32);
+        let flat_neg_scale = sample_pixel(&flat_neg_scale_px, 64, 32, 32);
+
+        assert!(
+            flat_unmirrored[0] > 150,
+            "unmirrored BillboardMode::None HD-2D sprite must be brightly lit: {flat_unmirrored:?}"
+        );
+        assert!(
+            flat_neg_scale[0] > 150,
+            "scale.x = -1.0 BillboardMode::None HD-2D sprite must stay front-lit, not ambient-only dark: {flat_neg_scale:?}"
+        );
+        for channel in 0..3 {
+            assert!(
+                flat_neg_scale[channel].abs_diff(flat_unmirrored[channel]) <= 2,
+                "flat negative-scale sprite channel {channel} must match unmirrored within +/-2: neg={flat_neg_scale:?}, unmirrored={flat_unmirrored:?}"
+            );
+        }
+
+        // 2. Tilted normal map (+X in tangent space) with light coming from -X (`direction = [+1, 0, -0.35]`):
+        //    `scale.x = -1.0` mirrors right_ws -> -X while preserving front-facing normal +Z,
+        //    matching an unmirrored `flip_x = true` sprite!
+        let flip_x_px = harness.render_frame(
+            &build_sprite_frame(Mat4::IDENTITY, true, tilted_normal_tex, [1.0, 0.0, -0.35]),
+            &cam_mats,
+        );
+        let neg_scale_tilted_px = harness.render_frame(
+            &build_sprite_frame(neg_scale_x, false, tilted_normal_tex, [1.0, 0.0, -0.35]),
+            &cam_mats,
+        );
+        let flip_x_center = sample_pixel(&flip_x_px, 64, 32, 32);
+        let neg_scale_tilted = sample_pixel(&neg_scale_tilted_px, 64, 32, 32);
+
+        assert!(
+            flip_x_center[0] > 150 && neg_scale_tilted[0] > 150,
+            "both flip_x=true ({flip_x_center:?}) and scale.x=-1.0 ({neg_scale_tilted:?}) HD-2D sprites must be brightly lit"
+        );
+        for channel in 0..3 {
+            assert!(
+                neg_scale_tilted[channel].abs_diff(flip_x_center[channel]) <= 2,
+                "scale.x=-1.0 tilted normal channel {channel} must match flip_x=true within +/-2: neg={neg_scale_tilted:?}, flip_x={flip_x_center:?}"
+            );
+        }
+
+        let validation_err = pollster::block_on(harness.dev.device().pop_error_scope());
+        assert!(
+            validation_err.is_none(),
+            "unexpected wgpu validation error in negative-scale BillboardMode::None sprite test: {validation_err:?}"
         );
     }
 }

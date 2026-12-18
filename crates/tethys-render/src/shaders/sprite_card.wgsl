@@ -170,7 +170,6 @@ fn vs_sprite_card(@builtin(vertex_index) vertex_idx: u32) -> SpriteVaryings {
 
     let col0 = sprite.model[0].xyz;
     let col1 = sprite.model[1].xyz;
-    let col2 = sprite.model[2].xyz;
     let origin = sprite.model[3].xyz;
 
     let scale_x = max(length(col0), 1e-6);
@@ -195,7 +194,7 @@ fn vs_sprite_card(@builtin(vertex_index) vertex_idx: u32) -> SpriteVaryings {
     } else {
         right = safe_normalize_or(col0, vec3<f32>(1.0, 0.0, 0.0));
         up = safe_normalize_or(col1, vec3<f32>(0.0, 1.0, 0.0));
-        normal = safe_normalize_or(col2, safe_normalize_or(cross(right, up), vec3<f32>(0.0, 0.0, 1.0)));
+        normal = safe_normalize_or(cross(right, up), vec3<f32>(0.0, 0.0, 1.0));
     }
 
     let eff_w = sprite.size_pivot.x * scale_x;
