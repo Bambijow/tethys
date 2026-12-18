@@ -897,6 +897,58 @@ fn debug_views_webp_post_play_patch_immunity_and_zero_disk_writes() {
         before_patch["structuredContent"]["set_of_mark_entries"]
     );
 
+    // 3b. Post-play `AssetStore` mutation immunity: publishing a new manifest into `AssetStore`
+    //     after `critic.play` must NOT alter the historical `run_id` screenshot or play-time
+    //     `AssetCatalog` snapshot.
+    let rev_before_asset_pub = pool.asset_catalog_snapshot().catalog_rev();
+    let post_play_manifest = tethys_assets::AssetManifest {
+        asset_id: "props/post_play_override.glb".to_owned(),
+        content_hash: "b3_2222222222222222222222222222222222222222222222222222222222222222"
+            .to_owned(),
+        kind: tethys_assets::AssetKind::MeshStatic,
+        cook_quality: tethys_assets::CookQuality::Final,
+        bounds_m: Some(tethys_assets::Bounds3M::from_min_max(
+            [-0.5, -0.5, -0.5],
+            [0.5, 0.5, 0.5],
+        )),
+        pivot: Some("center".to_owned()),
+        lods: Vec::new(),
+        collider: None,
+        materials: Vec::new(),
+        skeleton: None,
+        animations: Vec::new(),
+        sprite: None,
+        texture: None,
+        audio: None,
+        cooked_artifacts: BTreeMap::from([(
+            "mesh".to_owned(),
+            ".tethys/cooked/post_play_override/mesh.tmesh".to_owned(),
+        )]),
+        warnings: Vec::new(),
+    };
+    let rev_after_asset_pub = pool
+        .asset_store()
+        .upsert_manifest(post_play_manifest)
+        .expect("upsert post-play manifest");
+    assert!(rev_after_asset_pub > rev_before_asset_pub);
+
+    let after_asset_pub = call_screenshot_or_skip(
+        &pool,
+        33,
+        json!({
+            "session_id": session_id,
+            "run_id": run_id,
+            "tick": 30,
+            "overlays": ["set_of_mark", "colliders"]
+        }),
+    )
+    .expect("post-asset-upsert historical screenshot");
+    assert_eq!(
+        after_asset_pub["structuredContent"]["image_blake3"],
+        before_patch["structuredContent"]["image_blake3"],
+        "historical run screenshot must remain bit-for-bit identical after post-play AssetStore mutation"
+    );
+
     // 4. Zero disk writes under `root_dir`!
     let disk_after = snapshot_tree(&root_dir);
     assert_eq!(

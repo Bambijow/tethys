@@ -1395,7 +1395,7 @@ fn handle_critic_play(
         };
 
         let report = outcome.report;
-        let run_id = session.insert_run(outcome.recorded_run);
+        let run_id = session.insert_run_with_catalog(outcome.recorded_run, Arc::clone(&catalog));
 
         Ok(json!({
             "run_id": run_id,
@@ -1610,11 +1610,12 @@ fn handle_argus_screenshot(
     let format = parse_screenshot_format(args.format.as_deref())?;
 
     // 2. Acquire `SimSession` lock ONLY long enough to reconstruct the historical `World` at
-    //    `args.tick` and clone immutable play-time snapshot data, then RELEASE the session lock.
+    //    `args.tick` and clone immutable play-time snapshot data (including the play-time
+    //    `Arc<AssetCatalog>`), then RELEASE the session lock.
     let sim_id = SimSessionId(args.session_id.clone());
-    let (scratch_world, scene_snapshot, geometry, scene) =
+    let (scratch_world, scene_snapshot, geometry, scene, catalog) =
         pool.with_session(&sim_id, transport_id, |session, _cancel| {
-            let run = session.get_run(&args.run_id)?;
+            let (run, catalog) = session.get_run_with_catalog(&args.run_id)?;
             let mut scratch_world = run.build_scratch_world()?;
             run.recorder
                 .reconstruct_ecs_at(args.tick, &mut scratch_world)?;
@@ -1623,6 +1624,7 @@ fn handle_argus_screenshot(
                 run.scene_snapshot.clone(),
                 run.geometry.clone(),
                 run.report.scene.clone(),
+                catalog,
             ))
         })?;
 
@@ -1640,7 +1642,6 @@ fn handle_argus_screenshot(
         world_profile,
     )?;
 
-    let catalog = pool.asset_catalog_snapshot();
     let request_data = ScreenshotRequestData {
         tick: args.tick,
         scene: scene.clone(),

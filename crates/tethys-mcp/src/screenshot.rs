@@ -570,43 +570,42 @@ impl OffscreenScreenshotEngine {
                 McpError::Render(Box::new(tethys_render::RenderError::from(
                     tethys_sim::SimError::from(err),
                 )))
-            })? {
+            })? && let Ok(shape_kind) = col.kind()
+            {
                 ecs_collider_entities.insert(entity);
                 ecs_collider_names.insert(label.clone());
 
-                if let Ok(shape_kind) = col.kind() {
-                    let category = classify_collider(col);
-                    let local_shape = collider_to_local_overlay_shape(col, shape_kind);
-                    let scaled_shape = collider_to_scaled_overlay_shape(col, shape_kind, abs_scale);
-                    let world_center = world_mat.transform_point3(Vec3::from_array(col.offset));
+                let category = classify_collider(col);
+                let local_shape = collider_to_local_overlay_shape(col, shape_kind);
+                let scaled_shape = collider_to_scaled_overlay_shape(col, shape_kind, abs_scale);
+                let world_center = world_mat.transform_point3(Vec3::from_array(col.offset));
 
-                    collider_items.push(ColliderOverlayItem {
-                        world_position: canonical_vec3_arr(world_center),
-                        world_rotation: canonical_quat_arr(world_rot),
-                        shape: scaled_shape,
-                        category,
-                    });
+                collider_items.push(ColliderOverlayItem {
+                    world_position: canonical_vec3_arr(world_center),
+                    world_rotation: canonical_quat_arr(world_rot),
+                    shape: scaled_shape,
+                    category,
+                });
 
-                    collider_world_aabb = Some(compute_collider_world_aabb(
-                        world_center,
-                        world_rot,
-                        scaled_shape,
-                    ));
+                collider_world_aabb = Some(compute_collider_world_aabb(
+                    world_center,
+                    world_rot,
+                    scaled_shape,
+                ));
 
-                    if bound_mesh_bounds.is_none() && bound_sprite_bounds.is_none() {
-                        let proxy =
-                            self.get_or_upload_proxy_mesh(local_shape, &mut protected_meshes)?;
-                        aux.mesh_handles.insert(entity, proxy.handle);
-                        aux.material_handles
-                            .insert(entity, self.material_for_category(category));
-                        if col.offset != [0.0, 0.0, 0.0] {
-                            proxy_local_offsets.insert(entity, col.offset);
-                        }
+                if bound_mesh_bounds.is_none() && bound_sprite_bounds.is_none() {
+                    let proxy =
+                        self.get_or_upload_proxy_mesh(local_shape, &mut protected_meshes)?;
+                    aux.mesh_handles.insert(entity, proxy.handle);
+                    aux.material_handles
+                        .insert(entity, self.material_for_category(category));
+                    if col.offset != [0.0, 0.0, 0.0] {
+                        proxy_local_offsets.insert(entity, col.offset);
                     }
                 }
             } else if let Some(summary) = static_by_name.get(label.as_str()) {
-                // Entity has no ECS `Collider` component but has a cooked `.tcol` static summary
-                // captured at play-time.
+                // Entity has no valid ECS `Collider` component but has a cooked `.tcol` static
+                // summary captured at play-time.
                 let summary_shape = summary_to_overlay_shape(summary);
                 let summary_rot = decode_unit_quat(summary.world_rotation);
                 let summary_center = Vec3::from_array(summary.world_position);
@@ -759,7 +758,8 @@ impl OffscreenScreenshotEngine {
     ) -> Option<CachedGpuMesh> {
         let manifest = catalog.get(mesh_id)?;
         let rel_tmesh = manifest.cooked_artifacts.get("mesh")?;
-        let key = format!("tmesh:{}", manifest.content_hash);
+        let norm_rel = normalize_and_validate_asset_path(rel_tmesh).ok()?;
+        let key = format!("tmesh:{}:{}", manifest.content_hash, norm_rel);
 
         if let Some(&cached) = self.mesh_cache.get(&key) {
             touch_lru(&mut self.mesh_lru, &key);
@@ -768,7 +768,6 @@ impl OffscreenScreenshotEngine {
         }
 
         let root = catalog.project_root()?;
-        let norm_rel = normalize_and_validate_asset_path(rel_tmesh).ok()?;
         let full_path = resolve_safe_cooked_path(root, &norm_rel)?;
         let cooked = CookedMesh::read_from_file(&full_path).ok()?;
 
@@ -805,7 +804,8 @@ impl OffscreenScreenshotEngine {
             .cooked_artifacts
             .get("texture")
             .or_else(|| manifest.cooked_artifacts.get("atlas_page_0"))?;
-        let key = format!("ktx2:{}", manifest.content_hash);
+        let norm_rel = normalize_and_validate_asset_path(rel_tex).ok()?;
+        let key = format!("ktx2:{}:{}", manifest.content_hash, norm_rel);
 
         if let Some(&cached) = self.texture_cache.get(&key) {
             touch_lru(&mut self.texture_lru, &key);
@@ -814,7 +814,6 @@ impl OffscreenScreenshotEngine {
         }
 
         let root = catalog.project_root()?;
-        let norm_rel = normalize_and_validate_asset_path(rel_tex).ok()?;
         let full_path = resolve_safe_cooked_path(root, &norm_rel)?;
         let bytes = std::fs::read(&full_path).ok()?;
         let filter = if world_profile == WorldProfile::Pure2D {
@@ -978,6 +977,12 @@ fn resolve_entity_world_mat(world: &World, entity: EntityId) -> McpResult<Option
     Ok(None)
 }
 
+#[inline]
+fn is_significant_velocity(vel: [f32; 3]) -> bool {
+    let speed_sq = vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2];
+    speed_sq.is_finite() && speed_sq >= MIN_VELOCITY_OVERLAY_LEN * MIN_VELOCITY_OVERLAY_LEN
+}
+
 fn resolve_entity_velocity(
     world: &World,
     entity: EntityId,
@@ -987,14 +992,16 @@ fn resolve_entity_velocity(
         McpError::Render(Box::new(tethys_render::RenderError::from(
             tethys_sim::SimError::from(err),
         )))
-    })? {
+    })? && is_significant_velocity(rb.linear_velocity)
+    {
         return Ok(Some(rb.linear_velocity));
     }
     if let Some(cc3) = world.get::<CharacterController3D>(entity).map_err(|err| {
         McpError::Render(Box::new(tethys_render::RenderError::from(
             tethys_sim::SimError::from(err),
         )))
-    })? {
+    })? && is_significant_velocity(cc3.velocity)
+    {
         return Ok(Some(cc3.velocity));
     }
     if let Some(cc2) = world.get::<CharacterController2D>(entity).map_err(|err| {
@@ -1006,7 +1013,9 @@ fn resolve_entity_velocity(
             PhysicsPlane::XY => [cc2.velocity[0], cc2.velocity[1], 0.0],
             PhysicsPlane::XZ => [cc2.velocity[0], 0.0, cc2.velocity[1]],
         };
-        return Ok(Some(mapped));
+        if is_significant_velocity(mapped) {
+            return Ok(Some(mapped));
+        }
     }
     Ok(None)
 }
