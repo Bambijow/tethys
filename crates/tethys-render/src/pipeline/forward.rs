@@ -1,1 +1,3650 @@
-//! Unified Clustered Forward+ shading pass, Sprite-Cards, transparent sorting & tone mapping.
+//! Unified Clustered Forward+ shading pass, 2D/HD-2D Sprite-Cards, unified back-to-front
+//! transparent draw sorting, and format-aware HDR-to-display / `Pure2D` exact-palette resolve.
+//!
+//! All pipelines bind `T1`'s frozen [`SharedPipelineLayouts`] and [`SHARED_ABI_WGSL`] from
+//! [`super::uniforms`], pack per-frame material, mesh-instance, multi-skeleton skinning, and
+//! Sprite-Card uniforms into persistent [`GrowableGpuBuffer`]s using single pre-pass contiguous
+//! uploads (zero per-frame `create_buffer_init` and zero mid-frame offset-`0` overwrites), and
+//! merge all `AlphaMode::Blend` 3D submeshes and Sprite-Cards into one deterministic back-to-front
+//! transparent queue.
+
+use core::num::NonZeroU64;
+use std::collections::BTreeMap;
+
+use tethys_assets::TextureFilter;
+use tethys_core::Handle;
+use tethys_core::math::{Vec3, canonicalize_zero_f32};
+use tethys_sim::WorldProfile;
+
+use crate::counters::FrameCounters;
+use crate::error::{RenderError, RenderResult};
+use crate::graph::PassExecutionContext;
+use crate::pipeline::uniforms::{
+    ClusterMeta, FrameUniforms, GROUP0_FRAME_LIGHTING_WGSL, GROUP0_TONEMAP_WGSL,
+    GROUP1_MATERIAL_WGSL, GROUP2_MESH_INSTANCE_WGSL, GROUP2_SPRITE_INSTANCE_WGSL, GpuPunctualLight,
+    MAX_SKIN_JOINTS, MaterialUniform, MeshInstanceUniform, SHARED_ABI_WGSL, ShadowUniforms,
+    SharedPipelineLayouts, SkinningPaletteUniform, SpriteCardGpuInstance,
+    TOTAL_CLUSTER_LIGHT_INDICES, TOTAL_CLUSTERS, TonemapUniform,
+};
+use crate::presentation::{
+    AlphaMode, BillboardMode, MaterialTag, MeshTag, PresentationFrame, RenderMaterial,
+    SpriteCardInstance, TextureTag,
+};
+use crate::resource::ResourceId;
+use crate::scene::camera::{CameraMatrices, snap_sprite_origin_to_pixel_grid};
+use crate::scene::gpu_assets::{
+    AlignedUniformPacker, GpuResourceRegistry, GpuVertex, GrowableGpuBuffer,
+};
+
+/// Default transient HDR color attachment format produced by [`ForwardPass`] (`Rgba16Float`).
+pub const FORWARD_HDR_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Default transient depth attachment format used by [`ForwardPass`] (`Depth32Float`).
+pub const FORWARD_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+/// Default linear scene exposure multiplier prior to ACES Filmic tonemapping (`1.0`).
+pub const DEFAULT_SCENE_EXPOSURE: f32 = 1.0;
+
+/// Procedural vertex count for a single non-indexed 2D / HD-2D Sprite-Card quad (`6`).
+pub const SPRITE_QUAD_VERTEX_COUNT: u32 = 6;
+
+/// Procedural vertex count for the full-screen tonemap / resolve triangle (`3`).
+pub const TONEMAP_TRIANGLE_VERTEX_COUNT: u32 = 3;
+
+/// Deterministic tie-breaker category tag (`0`) for 3D mesh submeshes in the unified transparent queue.
+pub const TRANSPARENT_SORT_KIND_MESH: u8 = 0;
+
+/// Deterministic tie-breaker category tag (`1`) for 2D/HD-2D Sprite-Cards in the unified transparent queue.
+pub const TRANSPARENT_SORT_KIND_SPRITE: u8 = 1;
+
+const FORWARD_PLUS_BODY_WGSL: &str = include_str!("../shaders/forward_plus.wgsl");
+const SPRITE_CARD_BODY_WGSL: &str = include_str!("../shaders/sprite_card.wgsl");
+const TONEMAP_BODY_WGSL: &str = include_str!("../shaders/tonemap.wgsl");
+
+/// Returns the complete assembled WGSL source for the 3D Mesh Clustered Forward+ shader
+/// (`SHARED_ABI_WGSL` + `@group(0..=2)` headers + `shaders/forward_plus.wgsl`).
+pub fn forward_plus_shader_source() -> String {
+    format!(
+        "{SHARED_ABI_WGSL}\n{GROUP0_FRAME_LIGHTING_WGSL}\n{GROUP1_MATERIAL_WGSL}\n{GROUP2_MESH_INSTANCE_WGSL}\n{FORWARD_PLUS_BODY_WGSL}"
+    )
+}
+
+/// Returns the complete assembled WGSL source for the 2D / HD-2D Sprite-Card Forward+ shader
+/// (`SHARED_ABI_WGSL` + `@group(0)` + `@group(2)` headers + `shaders/sprite_card.wgsl`).
+pub fn sprite_card_shader_source() -> String {
+    format!(
+        "{SHARED_ABI_WGSL}\n{GROUP0_FRAME_LIGHTING_WGSL}\n{GROUP2_SPRITE_INSTANCE_WGSL}\n{SPRITE_CARD_BODY_WGSL}"
+    )
+}
+
+/// Returns the complete assembled WGSL source for the format-aware HDR tonemap & `Pure2D` resolve
+/// shader (`SHARED_ABI_WGSL` + `@group(0)` header + `shaders/tonemap.wgsl`).
+pub fn tonemap_shader_source() -> String {
+    format!("{SHARED_ABI_WGSL}\n{GROUP0_TONEMAP_WGSL}\n{TONEMAP_BODY_WGSL}")
+}
+
+/// Converts a single normalized sRGB channel `s` in `[0.0, 1.0]` to linear light using the exact
+/// piecewise IEC 61966-2-1 inverse transfer function.
+#[inline]
+pub fn srgb_channel_to_linear(s: f32) -> f32 {
+    let x = s.clamp(0.0, 1.0);
+    let lin = if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    };
+    canonicalize_zero_f32(lin)
+}
+
+/// Converts a single linear-light channel `c` in `[0.0, 1.0]` to normalized sRGB using the exact
+/// piecewise IEC 61966-2-1 transfer function (matching `tethys_linear_to_srgb_channel` in WGSL).
+#[inline]
+pub fn linear_channel_to_srgb_iec61966(c: f32) -> f32 {
+    let x = c.clamp(0.0, 1.0);
+    let srgb = if x <= 0.003_130_8 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    };
+    canonicalize_zero_f32(srgb)
+}
+
+/// Decodes an 8-bit sRGB byte (`0..=255`) into linear `f32` light via [`srgb_channel_to_linear`].
+#[inline]
+pub fn srgb_u8_to_linear(byte: u8) -> f32 {
+    srgb_channel_to_linear(f32::from(byte) / 255.0)
+}
+
+/// Encodes a linear `f32` channel into an 8-bit sRGB byte (`0..=255`) via
+/// [`linear_channel_to_srgb_iec61966`] and nearest-integer UNORM8 quantization.
+#[inline]
+pub fn linear_to_srgb_u8_iec61966(linear: f32) -> u8 {
+    let s = linear_channel_to_srgb_iec61966(linear);
+    (s.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8
+}
+
+/// Single entry inside the unified back-to-front `AlphaMode::Blend` draw queue, merging
+/// translucent 3D mesh submeshes and translucent 2D/HD-2D Sprite-Cards.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransparentDrawItem<T> {
+    /// Canonicalized positive view-space depth along camera `-Z` forward (`-view_pos.z`).
+    ///
+    /// Larger values lie further from the camera and sort earlier (back-to-front).
+    pub view_depth: f32,
+    /// Deterministic tie-breaker `(kind_tag, item_key)` (`(0, mesh_key)` for 3D meshes,
+    /// `(1, sort_id)` for Sprite-Cards).
+    pub stable_sort_key: (u8, u64),
+    /// Draw command payload executed in sorted order.
+    pub payload: T,
+}
+
+/// Deterministically sorts `items` in-place from back to front (descending `view_depth` =
+/// descending `-view_pos.z`), breaking ties by ascending `stable_sort_key: (u8, u64)` while
+/// preserving insertion order for identical keys.
+pub fn sort_transparent_draw_items<T>(items: &mut [TransparentDrawItem<T>]) {
+    for item in items.iter_mut() {
+        item.view_depth = canonicalize_zero_f32(item.view_depth);
+    }
+    items.sort_by(|a, b| {
+        b.view_depth
+            .total_cmp(&a.view_depth)
+            .then_with(|| a.stable_sort_key.cmp(&b.stable_sort_key))
+    });
+}
+
+/// Borrowed GPU buffer, shadow-array view, and comparison sampler resources bound at `@group(0)`
+/// (`SharedPipelineLayouts::frame_lighting_layout`) during [`ForwardPass`] execution.
+#[derive(Copy, Clone, Debug)]
+pub struct ForwardLightingResources<'a> {
+    /// Uniform buffer containing [`FrameUniforms`] (`400` B, `@binding(0)`).
+    pub frame_uniform_buffer: &'a wgpu::Buffer,
+    /// Uniform buffer containing [`ShadowUniforms`] (`288` B, `@binding(1)`).
+    pub shadow_uniform_buffer: &'a wgpu::Buffer,
+    /// Read-only storage buffer containing `array<GpuPunctualLight>` (`@binding(2)`).
+    pub punctual_lights_buffer: &'a wgpu::Buffer,
+    /// Read-only storage buffer containing `3_456` [`ClusterMeta`] records (`@binding(3)`).
+    pub cluster_meta_buffer: &'a wgpu::Buffer,
+    /// Read-only storage buffer containing `3_456 * 64` `u32` light indices (`@binding(4)`).
+    pub cluster_light_indices_buffer: &'a wgpu::Buffer,
+    /// 4-layer (or `2..=4` layer) `Depth32Float` `D2Array` shadow view (`@binding(5)`).
+    ///
+    /// When directional shadows are disabled or culled (e.g. `Pure2D` or `directional_light: None`),
+    /// bind [`GpuResourceRegistry::dummy_shadow_array_view`].
+    pub shadow_array_view: &'a wgpu::TextureView,
+    /// `LessEqual` comparison sampler (`@binding(6)`, [`GpuResourceRegistry::shadow_comparison_sampler`]).
+    pub shadow_comparison_sampler: &'a wgpu::Sampler,
+}
+
+/// Persistent GPU buffers backing `@group(0)` (`frame_lighting_layout`) for standalone [`ForwardPass`]
+/// testing or fallback frames when compute cluster culling is inactive.
+#[derive(Debug)]
+pub struct ForwardFrameLightingBuffers {
+    frame_uniform_buffer: GrowableGpuBuffer,
+    shadow_uniform_buffer: GrowableGpuBuffer,
+    punctual_lights_buffer: GrowableGpuBuffer,
+    cluster_meta_buffer: GrowableGpuBuffer,
+    cluster_light_indices_buffer: GrowableGpuBuffer,
+}
+
+impl ForwardFrameLightingBuffers {
+    /// Allocates persistent `@group(0)` uniform and storage buffers sized to `T1`'s frozen ABI minimums.
+    pub fn new(device: &wgpu::Device) -> Self {
+        let frame_uniform_buffer = GrowableGpuBuffer::new(
+            device,
+            "tethys-forward-frame-uniforms",
+            core::mem::size_of::<FrameUniforms>() as u64,
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let shadow_uniform_buffer = GrowableGpuBuffer::new(
+            device,
+            "tethys-forward-shadow-uniforms",
+            core::mem::size_of::<ShadowUniforms>() as u64,
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let punctual_lights_buffer = GrowableGpuBuffer::new(
+            device,
+            "tethys-forward-punctual-lights",
+            core::mem::size_of::<GpuPunctualLight>() as u64,
+            wgpu::BufferUsages::STORAGE,
+        );
+        let cluster_meta_buffer = GrowableGpuBuffer::new(
+            device,
+            "tethys-forward-cluster-meta",
+            u64::from(TOTAL_CLUSTERS) * (core::mem::size_of::<ClusterMeta>() as u64),
+            wgpu::BufferUsages::STORAGE,
+        );
+        let cluster_light_indices_buffer = GrowableGpuBuffer::new(
+            device,
+            "tethys-forward-cluster-light-indices",
+            u64::from(TOTAL_CLUSTER_LIGHT_INDICES) * (core::mem::size_of::<u32>() as u64),
+            wgpu::BufferUsages::STORAGE,
+        );
+        Self {
+            frame_uniform_buffer,
+            shadow_uniform_buffer,
+            punctual_lights_buffer,
+            cluster_meta_buffer,
+            cluster_light_indices_buffer,
+        }
+    }
+
+    /// Uploads [`FrameUniforms`] and [`ShadowUniforms`] in single pre-pass writes.
+    ///
+    /// Returns `true` if any underlying GPU buffer was reallocated; any cached `@group(0)`
+    /// bind group created from this container must be rebuilt when `true` is returned.
+    pub fn upload_frame_and_shadows(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame_uniforms: &FrameUniforms,
+        shadow_uniforms: &ShadowUniforms,
+    ) -> bool {
+        let frame_reallocated = self.frame_uniform_buffer.write_contiguous(
+            device,
+            queue,
+            bytemuck::bytes_of(frame_uniforms),
+        );
+        let shadow_reallocated = self.shadow_uniform_buffer.write_contiguous(
+            device,
+            queue,
+            bytemuck::bytes_of(shadow_uniforms),
+        );
+        frame_reallocated || shadow_reallocated
+    }
+
+    /// Uploads `lights` into the punctual-light storage buffer (maintaining at least 1 dummy slot
+    /// when `lights.is_empty()` to satisfy `min_binding_size = 64`).
+    ///
+    /// Returns `true` if the underlying GPU buffer was reallocated; any cached `@group(0)`
+    /// bind group created from this container must be rebuilt when `true` is returned.
+    pub fn upload_punctual_lights(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        lights: &[GpuPunctualLight],
+    ) -> bool {
+        if lights.is_empty() {
+            let zero = GpuPunctualLight::zeroed();
+            self.punctual_lights_buffer
+                .write_contiguous(device, queue, bytemuck::bytes_of(&zero))
+        } else {
+            self.punctual_lights_buffer.write_contiguous(
+                device,
+                queue,
+                bytemuck::cast_slice(lights),
+            )
+        }
+    }
+
+    /// Uploads pre-built [`ClusterMeta`] (`3_456` entries) and flat cluster light indices
+    /// (`3_456 * 64` entries) for CPU-driven cluster tests.
+    ///
+    /// Returns `Ok(true)` if any underlying GPU buffer was reallocated; any cached `@group(0)`
+    /// bind group created from this container must be rebuilt when `true` is returned.
+    pub fn upload_clusters(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        meta: &[ClusterMeta],
+        indices: &[u32],
+    ) -> RenderResult<bool> {
+        if meta.len() != TOTAL_CLUSTERS as usize {
+            return Err(RenderError::pipeline(format!(
+                "cluster_meta slice length ({}) must equal TOTAL_CLUSTERS ({TOTAL_CLUSTERS})",
+                meta.len()
+            )));
+        }
+        if indices.len() != TOTAL_CLUSTER_LIGHT_INDICES as usize {
+            return Err(RenderError::pipeline(format!(
+                "cluster_light_indices slice length ({}) must equal TOTAL_CLUSTER_LIGHT_INDICES ({TOTAL_CLUSTER_LIGHT_INDICES})",
+                indices.len()
+            )));
+        }
+        let meta_reallocated =
+            self.cluster_meta_buffer
+                .write_contiguous(device, queue, bytemuck::cast_slice(meta));
+        let indices_reallocated = self.cluster_light_indices_buffer.write_contiguous(
+            device,
+            queue,
+            bytemuck::cast_slice(indices),
+        );
+        Ok(meta_reallocated || indices_reallocated)
+    }
+
+    /// Borrows these persistent buffers together with `shadow_array_view` and
+    /// `shadow_comparison_sampler` as [`ForwardLightingResources`].
+    pub fn resources<'a>(
+        &'a self,
+        shadow_array_view: &'a wgpu::TextureView,
+        shadow_comparison_sampler: &'a wgpu::Sampler,
+    ) -> ForwardLightingResources<'a> {
+        ForwardLightingResources {
+            frame_uniform_buffer: self.frame_uniform_buffer.buffer(),
+            shadow_uniform_buffer: self.shadow_uniform_buffer.buffer(),
+            punctual_lights_buffer: self.punctual_lights_buffer.buffer(),
+            cluster_meta_buffer: self.cluster_meta_buffer.buffer(),
+            cluster_light_indices_buffer: self.cluster_light_indices_buffer.buffer(),
+            shadow_array_view,
+            shadow_comparison_sampler,
+        }
+    }
+
+    /// Creates a `@group(0)` `wgpu::BindGroup` matching `layouts.frame_lighting_layout`.
+    pub fn create_bind_group(
+        &self,
+        device: &wgpu::Device,
+        layouts: &SharedPipelineLayouts,
+        shadow_array_view: &wgpu::TextureView,
+        shadow_comparison_sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        let res = self.resources(shadow_array_view, shadow_comparison_sampler);
+        ForwardPass::create_frame_lighting_bind_group(device, layouts, &res)
+    }
+
+    /// Returns total allocated GPU buffer capacity in bytes across all five `@group(0)` buffers.
+    pub const fn capacity_bytes(&self) -> u64 {
+        self.frame_uniform_buffer
+            .capacity()
+            .saturating_add(self.shadow_uniform_buffer.capacity())
+            .saturating_add(self.punctual_lights_buffer.capacity())
+            .saturating_add(self.cluster_meta_buffer.capacity())
+            .saturating_add(self.cluster_light_indices_buffer.capacity())
+    }
+
+    /// Explicitly destroys all owned GPU buffers.
+    pub fn destroy(&self) {
+        self.frame_uniform_buffer.destroy();
+        self.shadow_uniform_buffer.destroy();
+        self.punctual_lights_buffer.destroy();
+        self.cluster_meta_buffer.destroy();
+        self.cluster_light_indices_buffer.destroy();
+    }
+}
+
+use bytemuck::Zeroable as _;
+
+/// Direct encoder execution parameters for [`ForwardPass::render`].
+#[derive(Copy, Clone, Debug)]
+pub struct ForwardPassRenderParams<'a> {
+    /// Immutable extracted presentation frame snapshot.
+    pub frame: &'a PresentationFrame,
+    /// Resolved camera matrices for `viewport_phys` and `frame.profile`.
+    pub camera_matrices: &'a CameraMatrices,
+    /// Physical render target dimensions `[width, height]` in pixels.
+    pub viewport_phys: [u32; 2],
+    /// Uploaded mesh, material, texture, and sampler registry.
+    pub registry: &'a GpuResourceRegistry,
+    /// Frozen shared bind group layouts.
+    pub layouts: &'a SharedPipelineLayouts,
+    /// Pre-built `@group(0)` frame lighting bind group.
+    pub frame_lighting_bind_group: &'a wgpu::BindGroup,
+    /// Destination `Rgba16Float` HDR color attachment view.
+    pub hdr_color_view: &'a wgpu::TextureView,
+    /// Destination `Depth32Float` scene depth attachment view.
+    pub scene_depth_view: &'a wgpu::TextureView,
+}
+
+/// Render-graph callback execution parameters for [`ForwardPass::execute_pass`].
+#[derive(Copy, Clone, Debug)]
+pub struct ForwardPassGraphParams<'a> {
+    /// Immutable extracted presentation frame snapshot.
+    pub frame: &'a PresentationFrame,
+    /// Resolved camera matrices for `viewport_phys` and `frame.profile`.
+    pub camera_matrices: &'a CameraMatrices,
+    /// Physical render target dimensions `[width, height]` in pixels.
+    pub viewport_phys: [u32; 2],
+    /// Uploaded mesh, material, texture, and sampler registry.
+    pub registry: &'a GpuResourceRegistry,
+    /// Frozen shared bind group layouts.
+    pub layouts: &'a SharedPipelineLayouts,
+    /// Pre-built `@group(0)` frame lighting bind group.
+    pub frame_lighting_bind_group: &'a wgpu::BindGroup,
+    /// Render-graph virtual [`ResourceId`] for the `Rgba16Float` HDR color attachment.
+    pub hdr_color_resource: ResourceId,
+    /// Render-graph virtual [`ResourceId`] for the `Depth32Float` scene depth attachment.
+    pub scene_depth_resource: ResourceId,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+enum MaterialLookupKey {
+    DefaultFallback,
+    Registered(Handle<MaterialTag>),
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct SpriteTextureGroupKey {
+    albedo: Handle<TextureTag>,
+    normal: Handle<TextureTag>,
+    emissive: Handle<TextureTag>,
+    use_nearest_sampler: bool,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum MeshPipelineVariant {
+    OpaqueCullBack,
+    OpaqueCullBackMirrored,
+    OpaqueDoubleSided,
+    OpaqueDoubleSidedMirrored,
+    MaskCullBack,
+    MaskCullBackMirrored,
+    MaskDoubleSided,
+    MaskDoubleSidedMirrored,
+    BlendCullBack,
+    BlendCullBackMirrored,
+    BlendDoubleSided,
+    BlendDoubleSidedMirrored,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum SpritePipelineVariant {
+    Opaque,
+    Mask,
+    Blend,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct PreparedMeshSubmeshDraw {
+    pipeline: MeshPipelineVariant,
+    material_bg_index: usize,
+    mesh_handle: Handle<MeshTag>,
+    lod_index: usize,
+    first_index: u32,
+    index_count: u32,
+    mesh_dyn_offset: u32,
+    skin_dyn_offset: u32,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct PreparedSpriteCardDraw {
+    pipeline: SpritePipelineVariant,
+    sprite_bg_index: usize,
+    sprite_dyn_offset: u32,
+}
+
+#[derive(Copy, Clone, Debug)]
+enum TransparentDrawPayload {
+    Mesh(PreparedMeshSubmeshDraw),
+    Sprite(PreparedSpriteCardDraw),
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum ActivePipelineState {
+    None,
+    Mesh(MeshPipelineVariant),
+    Sprite(SpritePipelineVariant),
+}
+
+/// Unified Clustered Forward+ scene shading pass rendering 3D PBR/Toon static and multi-skeleton
+/// skinned meshes, 2D/HD-2D Sprite-Cards, and a single merged back-to-front transparent queue.
+#[derive(Debug)]
+pub struct ForwardPass {
+    color_format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+
+    empty_group1_layout: wgpu::BindGroupLayout,
+    empty_group1_bind_group: wgpu::BindGroup,
+
+    mesh_opaque_cull_back: wgpu::RenderPipeline,
+    mesh_opaque_cull_back_cw: wgpu::RenderPipeline,
+    mesh_opaque_double_sided: wgpu::RenderPipeline,
+    mesh_opaque_double_sided_cw: wgpu::RenderPipeline,
+    mesh_mask_cull_back: wgpu::RenderPipeline,
+    mesh_mask_cull_back_cw: wgpu::RenderPipeline,
+    mesh_mask_double_sided: wgpu::RenderPipeline,
+    mesh_mask_double_sided_cw: wgpu::RenderPipeline,
+    mesh_blend_cull_back: wgpu::RenderPipeline,
+    mesh_blend_cull_back_cw: wgpu::RenderPipeline,
+    mesh_blend_double_sided: wgpu::RenderPipeline,
+    mesh_blend_double_sided_cw: wgpu::RenderPipeline,
+
+    sprite_opaque: wgpu::RenderPipeline,
+    sprite_mask: wgpu::RenderPipeline,
+    sprite_blend: wgpu::RenderPipeline,
+
+    material_buffer: GrowableGpuBuffer,
+    material_packer: AlignedUniformPacker,
+
+    mesh_instance_buffer: GrowableGpuBuffer,
+    mesh_instance_packer: AlignedUniformPacker,
+
+    skinning_buffer: GrowableGpuBuffer,
+    skinning_packer: AlignedUniformPacker,
+
+    sprite_instance_buffer: GrowableGpuBuffer,
+    sprite_instance_packer: AlignedUniformPacker,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_mesh_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    fs_entry: &str,
+    color_format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+    front_face: wgpu::FrontFace,
+    cull_mode: Option<wgpu::Face>,
+    depth_write_enabled: bool,
+    blend: Option<wgpu::BlendState>,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_forward_mesh"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[GpuVertex::desc()],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face,
+            cull_mode,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth_format,
+            depth_write_enabled,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(fs_entry),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview: None,
+        cache: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_sprite_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    fs_entry: &str,
+    color_format: wgpu::TextureFormat,
+    depth_format: wgpu::TextureFormat,
+    depth_write_enabled: bool,
+    blend: Option<wgpu::BlendState>,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_sprite_card"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: depth_format,
+            depth_write_enabled,
+            depth_compare: wgpu::CompareFunction::LessEqual,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(fs_entry),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview: None,
+        cache: None,
+    })
+}
+
+impl ForwardPass {
+    /// Compiles all 3D mesh and 2D/HD-2D Sprite-Card Forward+ pipelines targeting
+    /// [`FORWARD_HDR_COLOR_FORMAT`] (`Rgba16Float`) and [`FORWARD_DEPTH_FORMAT`] (`Depth32Float`).
+    pub fn new(device: &wgpu::Device, layouts: &SharedPipelineLayouts) -> Self {
+        Self::with_formats(
+            device,
+            layouts,
+            FORWARD_HDR_COLOR_FORMAT,
+            FORWARD_DEPTH_FORMAT,
+        )
+    }
+
+    /// Compiles all 3D mesh and 2D/HD-2D Sprite-Card Forward+ pipelines targeting explicit
+    /// `color_format` and `depth_format` attachments, and initializes persistent growable dynamic
+    /// uniform buffers aligned to `layouts.min_uniform_offset_alignment`.
+    pub fn with_formats(
+        device: &wgpu::Device,
+        layouts: &SharedPipelineLayouts,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+    ) -> Self {
+        let mesh_wgsl = forward_plus_shader_source();
+        let mesh_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("tethys-shader-forward-plus-mesh"),
+            source: wgpu::ShaderSource::Wgsl(mesh_wgsl.into()),
+        });
+
+        let sprite_wgsl = sprite_card_shader_source();
+        let sprite_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("tethys-shader-forward-plus-sprite-card"),
+            source: wgpu::ShaderSource::Wgsl(sprite_wgsl.into()),
+        });
+
+        let mesh_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("tethys-pl-forward-plus-mesh"),
+            bind_group_layouts: &[
+                &layouts.frame_lighting_layout,
+                &layouts.material_layout,
+                &layouts.mesh_instance_layout,
+            ],
+            push_constant_ranges: &[],
+        });
+
+        // Empty Group 1 placeholder layout so `sprite_card.wgsl` reuses `GROUP2_SPRITE_INSTANCE_WGSL`
+        // verbatim at `@group(2)` while sharing `@group(0)` (`frame_lighting_layout`) with 3D meshes.
+        let empty_group1_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("tethys-bgl-sprite-empty-group1"),
+                entries: &[],
+            });
+        let empty_group1_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tethys-bg-sprite-empty-group1"),
+            layout: &empty_group1_layout,
+            entries: &[],
+        });
+
+        let sprite_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("tethys-pl-forward-plus-sprite-card"),
+                bind_group_layouts: &[
+                    &layouts.frame_lighting_layout,
+                    &empty_group1_layout,
+                    &layouts.sprite_instance_layout,
+                ],
+                push_constant_ranges: &[],
+            });
+
+        let alpha_blend = Some(wgpu::BlendState::ALPHA_BLENDING);
+
+        let build_mesh_pair = |base_label: &str,
+                               fs_entry: &str,
+                               cull_mode: Option<wgpu::Face>,
+                               depth_write_enabled: bool,
+                               blend: Option<wgpu::BlendState>| {
+            let ccw = build_mesh_pipeline(
+                device,
+                base_label,
+                &mesh_pipeline_layout,
+                &mesh_module,
+                fs_entry,
+                color_format,
+                depth_format,
+                wgpu::FrontFace::Ccw,
+                cull_mode,
+                depth_write_enabled,
+                blend,
+            );
+            let cw_label = format!("{base_label}-cw");
+            let cw = build_mesh_pipeline(
+                device,
+                &cw_label,
+                &mesh_pipeline_layout,
+                &mesh_module,
+                fs_entry,
+                color_format,
+                depth_format,
+                wgpu::FrontFace::Cw,
+                cull_mode,
+                depth_write_enabled,
+                blend,
+            );
+            (ccw, cw)
+        };
+
+        let (mesh_opaque_cull_back, mesh_opaque_cull_back_cw) = build_mesh_pair(
+            "tethys-pipe-mesh-opaque-back",
+            "fs_forward_mesh",
+            Some(wgpu::Face::Back),
+            true,
+            None,
+        );
+        let (mesh_opaque_double_sided, mesh_opaque_double_sided_cw) = build_mesh_pair(
+            "tethys-pipe-mesh-opaque-2sided",
+            "fs_forward_mesh",
+            None,
+            true,
+            None,
+        );
+        let (mesh_mask_cull_back, mesh_mask_cull_back_cw) = build_mesh_pair(
+            "tethys-pipe-mesh-mask-back",
+            "fs_forward_mesh_mask",
+            Some(wgpu::Face::Back),
+            true,
+            None,
+        );
+        let (mesh_mask_double_sided, mesh_mask_double_sided_cw) = build_mesh_pair(
+            "tethys-pipe-mesh-mask-2sided",
+            "fs_forward_mesh_mask",
+            None,
+            true,
+            None,
+        );
+        let (mesh_blend_cull_back, mesh_blend_cull_back_cw) = build_mesh_pair(
+            "tethys-pipe-mesh-blend-back",
+            "fs_forward_mesh",
+            Some(wgpu::Face::Back),
+            false,
+            alpha_blend,
+        );
+        let (mesh_blend_double_sided, mesh_blend_double_sided_cw) = build_mesh_pair(
+            "tethys-pipe-mesh-blend-2sided",
+            "fs_forward_mesh",
+            None,
+            false,
+            alpha_blend,
+        );
+
+        let sprite_opaque = build_sprite_pipeline(
+            device,
+            "tethys-pipe-sprite-opaque",
+            &sprite_pipeline_layout,
+            &sprite_module,
+            "fs_sprite_card",
+            color_format,
+            depth_format,
+            true,
+            None,
+        );
+        let sprite_mask = build_sprite_pipeline(
+            device,
+            "tethys-pipe-sprite-mask",
+            &sprite_pipeline_layout,
+            &sprite_module,
+            "fs_sprite_card_mask",
+            color_format,
+            depth_format,
+            true,
+            None,
+        );
+        let sprite_blend = build_sprite_pipeline(
+            device,
+            "tethys-pipe-sprite-blend",
+            &sprite_pipeline_layout,
+            &sprite_module,
+            "fs_sprite_card",
+            color_format,
+            depth_format,
+            false,
+            alpha_blend,
+        );
+
+        let align = layouts.min_uniform_offset_alignment;
+        let material_buffer = GrowableGpuBuffer::new(
+            device,
+            "tethys-forward-materials-ub",
+            core::mem::size_of::<MaterialUniform>() as u64,
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let mesh_instance_buffer = GrowableGpuBuffer::new(
+            device,
+            "tethys-forward-mesh-instances-ub",
+            core::mem::size_of::<MeshInstanceUniform>() as u64,
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let skinning_buffer = GrowableGpuBuffer::new(
+            device,
+            "tethys-forward-skinning-palettes-ub",
+            core::mem::size_of::<SkinningPaletteUniform>() as u64,
+            wgpu::BufferUsages::UNIFORM,
+        );
+        let sprite_instance_buffer = GrowableGpuBuffer::new(
+            device,
+            "tethys-forward-sprite-instances-ub",
+            core::mem::size_of::<SpriteCardGpuInstance>() as u64,
+            wgpu::BufferUsages::UNIFORM,
+        );
+
+        Self {
+            color_format,
+            depth_format,
+            empty_group1_layout,
+            empty_group1_bind_group,
+            mesh_opaque_cull_back,
+            mesh_opaque_cull_back_cw,
+            mesh_opaque_double_sided,
+            mesh_opaque_double_sided_cw,
+            mesh_mask_cull_back,
+            mesh_mask_cull_back_cw,
+            mesh_mask_double_sided,
+            mesh_mask_double_sided_cw,
+            mesh_blend_cull_back,
+            mesh_blend_cull_back_cw,
+            mesh_blend_double_sided,
+            mesh_blend_double_sided_cw,
+            sprite_opaque,
+            sprite_mask,
+            sprite_blend,
+            material_buffer,
+            material_packer: AlignedUniformPacker::new(align),
+            mesh_instance_buffer,
+            mesh_instance_packer: AlignedUniformPacker::new(align),
+            skinning_buffer,
+            skinning_packer: AlignedUniformPacker::new(align),
+            sprite_instance_buffer,
+            sprite_instance_packer: AlignedUniformPacker::new(align),
+        }
+    }
+
+    /// Returns the target color attachment format configured on this [`ForwardPass`].
+    #[inline]
+    pub const fn color_format(&self) -> wgpu::TextureFormat {
+        self.color_format
+    }
+
+    /// Returns the depth attachment format configured on this [`ForwardPass`].
+    #[inline]
+    pub const fn depth_format(&self) -> wgpu::TextureFormat {
+        self.depth_format
+    }
+
+    /// Returns the empty `@group(1)` placeholder `wgpu::BindGroupLayout` used by Sprite-Card pipelines.
+    #[inline]
+    pub fn sprite_empty_group1_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.empty_group1_layout
+    }
+
+    /// Returns total allocated GPU capacity in bytes across all persistent dynamic uniform buffers
+    /// owned by this [`ForwardPass`].
+    #[inline]
+    pub const fn persistent_buffer_vram_bytes(&self) -> u64 {
+        self.material_buffer
+            .capacity()
+            .saturating_add(self.mesh_instance_buffer.capacity())
+            .saturating_add(self.skinning_buffer.capacity())
+            .saturating_add(self.sprite_instance_buffer.capacity())
+    }
+
+    /// Explicitly destroys all persistent GPU uniform buffers owned by this [`ForwardPass`].
+    pub fn destroy(&self) {
+        self.material_buffer.destroy();
+        self.mesh_instance_buffer.destroy();
+        self.skinning_buffer.destroy();
+        self.sprite_instance_buffer.destroy();
+    }
+
+    /// Creates a `@group(0)` `wgpu::BindGroup` matching `layouts.frame_lighting_layout` from
+    /// [`ForwardLightingResources`].
+    pub fn create_frame_lighting_bind_group(
+        device: &wgpu::Device,
+        layouts: &SharedPipelineLayouts,
+        inputs: &ForwardLightingResources<'_>,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tethys-bg-forward-frame-lighting-group0"),
+            layout: &layouts.frame_lighting_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: inputs.frame_uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: inputs.shadow_uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: inputs.punctual_lights_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: inputs.cluster_meta_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: inputs.cluster_light_indices_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(inputs.shadow_array_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Sampler(inputs.shadow_comparison_sampler),
+                },
+            ],
+        })
+    }
+
+    /// Executes `forward_plus_pass` inside a [`PassExecutionContext`] callback, resolving
+    /// `hdr_color_resource` and `scene_depth_resource` from the render-graph pool.
+    pub fn execute_pass(
+        &mut self,
+        ctx: &mut PassExecutionContext<'_, '_>,
+        params: &ForwardPassGraphParams<'_>,
+    ) -> RenderResult<()> {
+        let hdr_view = ctx.texture_view(params.hdr_color_resource)?;
+        let depth_view = ctx.texture_view(params.scene_depth_resource)?;
+        let device = ctx.device();
+        let queue = ctx.queue();
+        let render_params = ForwardPassRenderParams {
+            frame: params.frame,
+            camera_matrices: params.camera_matrices,
+            viewport_phys: params.viewport_phys,
+            registry: params.registry,
+            layouts: params.layouts,
+            frame_lighting_bind_group: params.frame_lighting_bind_group,
+            hdr_color_view: hdr_view,
+            scene_depth_view: depth_view,
+        };
+        // Split encoder & counters borrows cleanly through `PassExecutionContext`.
+        let mut local_counters = FrameCounters::default();
+        self.render(
+            device,
+            queue,
+            ctx.encoder(),
+            &mut local_counters,
+            &render_params,
+        )?;
+        ctx.counters.draw_calls = ctx
+            .counters
+            .draw_calls
+            .saturating_add(local_counters.draw_calls);
+        ctx.counters.triangles = ctx
+            .counters
+            .triangles
+            .saturating_add(local_counters.triangles);
+        Ok(())
+    }
+
+    /// Stages all frame material, mesh-instance, skinning-palette, and Sprite-Card uniforms in
+    /// single pre-pass contiguous uploads, sorts the unified 3D + Sprite-Card transparent queue
+    /// back-to-front, and records `forward_plus_pass` onto `encoder`.
+    ///
+    /// # Submission Contract
+    /// Persistent dynamic uniform buffers are staged via `queue.write_buffer` starting at byte
+    /// offset `0`. Call `render()` at most once per `queue.submit(...)` (submit `encoder` before
+    /// recording another `ForwardPass::render` on the same instance so later staging writes do not
+    /// overwrite uniforms referenced by earlier unsubmitted commands).
+    pub fn render(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        counters: &mut FrameCounters,
+        params: &ForwardPassRenderParams<'_>,
+    ) -> RenderResult<()> {
+        let frame = params.frame;
+        let registry = params.registry;
+        let layouts = params.layouts;
+        let cam = params.camera_matrices;
+        let is_pure_2d = frame.profile == WorldProfile::Pure2D;
+
+        self.material_packer.clear();
+        self.mesh_instance_packer.clear();
+        self.skinning_packer.clear();
+        self.sprite_instance_packer.clear();
+
+        let mut opaque_meshes: Vec<PreparedMeshSubmeshDraw> = Vec::new();
+        let mut masked_meshes: Vec<PreparedMeshSubmeshDraw> = Vec::new();
+        let mut opaque_sprites: Vec<PreparedSpriteCardDraw> = Vec::new();
+        let mut masked_sprites: Vec<PreparedSpriteCardDraw> = Vec::new();
+        let mut transparent_queue: Vec<TransparentDrawItem<TransparentDrawPayload>> = Vec::new();
+
+        // Track unique materials -> `(material_bg_index, dynamic_aligned_offset, RenderMaterial)`
+        let mut material_slots: BTreeMap<MaterialLookupKey, usize> = BTreeMap::new();
+        let mut staged_materials: Vec<(u32, RenderMaterial)> = Vec::new();
+
+        // Track unique skeleton pose slices `(joint_palette_offset, joint_count)` -> `skin_dyn_offset`
+        let mut skeleton_offsets: BTreeMap<(u32, u16), u32> = BTreeMap::new();
+        let mut identity_skin_offset: Option<u32> = None;
+
+        // 1. Prepare all visible 3D Mesh entities (opaque, mask, and blend).
+        for (entity_seq, entity) in frame.entities.iter().enumerate() {
+            if !entity.visible || !entity.mesh_handle.is_valid() {
+                continue;
+            }
+            let Some(gpu_mesh) = registry.mesh(entity.mesh_handle) else {
+                continue;
+            };
+            let lod_index = 0_usize;
+            let lod = &gpu_mesh.lods[lod_index];
+            if lod.submeshes.is_empty() || lod.index_count == 0 {
+                continue;
+            }
+
+            let (mat_key, resolved_mat) = if entity.material_handle.is_valid() {
+                if let Some(mat) = registry.material(entity.material_handle) {
+                    (MaterialLookupKey::Registered(entity.material_handle), *mat)
+                } else {
+                    (
+                        MaterialLookupKey::DefaultFallback,
+                        RenderMaterial::default(),
+                    )
+                }
+            } else {
+                (
+                    MaterialLookupKey::DefaultFallback,
+                    RenderMaterial::default(),
+                )
+            };
+
+            let material_bg_index = if let Some(&idx) = material_slots.get(&mat_key) {
+                idx
+            } else {
+                let mat_uniform = MaterialUniform::from_material(&resolved_mat);
+                let offset = self.material_packer.push(&mat_uniform)?;
+                let idx = staged_materials.len();
+                staged_materials.push((offset, resolved_mat));
+                material_slots.insert(mat_key, idx);
+                idx
+            };
+
+            // Ensure slot 0 of `skinning_packer` holds the identity palette whenever any 3D mesh draws.
+            let id_offset = match identity_skin_offset {
+                Some(off) => off,
+                None => {
+                    let off = self
+                        .skinning_packer
+                        .push(&SkinningPaletteUniform::identity())?;
+                    identity_skin_offset = Some(off);
+                    off
+                }
+            };
+
+            let (is_skinned_draw, joint_count_u32, skin_dyn_offset) = if lod.is_skinned {
+                if let Some(pose) = entity.animation_pose {
+                    let count_usize = usize::from(pose.joint_count);
+                    if count_usize > MAX_SKIN_JOINTS {
+                        return Err(RenderError::invalid_skeleton(format!(
+                            "entity {:?} animation pose joint_count ({count_usize}) exceeds MAX_SKIN_JOINTS ({MAX_SKIN_JOINTS})",
+                            entity.entity
+                        )));
+                    }
+                    if count_usize == 0 {
+                        (false, 0_u32, id_offset)
+                    } else {
+                        let key = (pose.joint_palette_offset, pose.joint_count);
+                        let dyn_off = if let Some(&cached) = skeleton_offsets.get(&key) {
+                            cached
+                        } else {
+                            let start = pose.joint_palette_offset as usize;
+                            let end = start.checked_add(count_usize).ok_or_else(|| {
+                                RenderError::invalid_skeleton(
+                                    "animation pose joint_palette_offset + joint_count overflowed usize",
+                                )
+                            })?;
+                            if end > frame.joint_palettes.len() {
+                                return Err(RenderError::invalid_skeleton(format!(
+                                    "entity {:?} animation pose slice [{start}..{end}) exceeds frame.joint_palettes length ({})",
+                                    entity.entity,
+                                    frame.joint_palettes.len()
+                                )));
+                            }
+                            let palette = SkinningPaletteUniform::from_joint_slice(
+                                &frame.joint_palettes[start..end],
+                            )?;
+                            let off = self.skinning_packer.push(&palette)?;
+                            skeleton_offsets.insert(key, off);
+                            off
+                        };
+                        (true, u32::from(pose.joint_count), dyn_off)
+                    }
+                } else {
+                    // Skinned mesh with no active animation pose renders in bind pose (identity palette).
+                    (true, MAX_SKIN_JOINTS as u32, id_offset)
+                }
+            } else {
+                // Static mesh: `is_skinned = false` so zero-weight vertices NEVER collapse to origin!
+                (false, 0_u32, id_offset)
+            };
+
+            let model = entity.world_transform.to_mat4();
+            let instance_uniform = MeshInstanceUniform::from_transform(
+                model,
+                is_skinned_draw,
+                0,
+                joint_count_u32,
+                entity.receive_shadows && resolved_mat.receive_shadows,
+            );
+            let mesh_dyn_offset = self.mesh_instance_packer.push(&instance_uniform)?;
+
+            let mirrored = instance_uniform.normal_mat_col0[3] < 0.0;
+            let pipeline = select_mesh_pipeline_variant(
+                resolved_mat.alpha_mode,
+                resolved_mat.double_sided,
+                mirrored,
+            );
+
+            // Representative world center for unified transparent back-to-front sorting.
+            let local_center = 0.5
+                * (Vec3::from_array(gpu_mesh.bounds_min) + Vec3::from_array(gpu_mesh.bounds_max));
+            let world_center = (model * local_center.extend(1.0)).truncate();
+            let view_pos = (cam.view * world_center.extend(1.0)).truncate();
+            let view_depth = canonicalize_zero_f32(-view_pos.z);
+
+            for (submesh_idx, submesh) in lod.submeshes.iter().enumerate() {
+                if submesh.index_count == 0 {
+                    continue;
+                }
+                let draw = PreparedMeshSubmeshDraw {
+                    pipeline,
+                    material_bg_index,
+                    mesh_handle: entity.mesh_handle,
+                    lod_index,
+                    first_index: submesh.first_index,
+                    index_count: submesh.index_count,
+                    mesh_dyn_offset,
+                    skin_dyn_offset,
+                };
+                match resolved_mat.alpha_mode {
+                    AlphaMode::Opaque => opaque_meshes.push(draw),
+                    AlphaMode::Mask { .. } => masked_meshes.push(draw),
+                    AlphaMode::Blend => {
+                        let mesh_sort_id =
+                            ((entity_seq as u64) << 16) | ((submesh_idx as u64) & 0xFFFF);
+                        transparent_queue.push(TransparentDrawItem {
+                            view_depth,
+                            stable_sort_key: (TRANSPARENT_SORT_KIND_MESH, mesh_sort_id),
+                            payload: TransparentDrawPayload::Mesh(draw),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 2. Prepare all 2D / HD-2D Sprite-Cards in deterministic `sort_id` order.
+        let mut sprite_indices: Vec<usize> = (0..frame.sprite_cards.len()).collect();
+        sprite_indices.sort_by_key(|&idx| frame.sprite_cards[idx].sort_id);
+
+        let mut sprite_group_slots: BTreeMap<SpriteTextureGroupKey, usize> = BTreeMap::new();
+        let mut staged_sprite_groups: Vec<SpriteTextureGroupKey> = Vec::new();
+
+        for idx in sprite_indices {
+            let card = &frame.sprite_cards[idx];
+            if card.size[0] <= 0.0 || card.size[1] <= 0.0 {
+                continue;
+            }
+
+            let (snapped_model, world_center) = compute_sprite_model_and_world_center(
+                card,
+                cam,
+                params.viewport_phys,
+                frame.profile,
+            );
+            let gpu_sprite = SpriteCardGpuInstance::from_sprite_card(card, Some(snapped_model));
+            let sprite_dyn_offset = self.sprite_instance_packer.push(&gpu_sprite)?;
+
+            let force_nearest = card.pixel_perfect || is_pure_2d;
+            let tex_prefers_nearest = registry
+                .texture(card.albedo_texture)
+                .is_some_and(|t| t.filter == TextureFilter::Nearest);
+            let use_nearest_sampler = force_nearest || tex_prefers_nearest;
+
+            let tex_key = SpriteTextureGroupKey {
+                albedo: card.albedo_texture,
+                normal: card.normal_texture,
+                emissive: card.emissive_texture,
+                use_nearest_sampler,
+            };
+            let sprite_bg_index = if let Some(&slot) = sprite_group_slots.get(&tex_key) {
+                slot
+            } else {
+                let slot = staged_sprite_groups.len();
+                staged_sprite_groups.push(tex_key);
+                sprite_group_slots.insert(tex_key, slot);
+                slot
+            };
+
+            let pipeline = match card.alpha_mode {
+                AlphaMode::Opaque => SpritePipelineVariant::Opaque,
+                AlphaMode::Mask { .. } => SpritePipelineVariant::Mask,
+                AlphaMode::Blend => SpritePipelineVariant::Blend,
+            };
+            let draw = PreparedSpriteCardDraw {
+                pipeline,
+                sprite_bg_index,
+                sprite_dyn_offset,
+            };
+
+            match card.alpha_mode {
+                AlphaMode::Opaque => opaque_sprites.push(draw),
+                AlphaMode::Mask { .. } => masked_sprites.push(draw),
+                AlphaMode::Blend => {
+                    let view_pos = (cam.view * world_center.extend(1.0)).truncate();
+                    let view_depth = canonicalize_zero_f32(-view_pos.z);
+                    transparent_queue.push(TransparentDrawItem {
+                        view_depth,
+                        stable_sort_key: (TRANSPARENT_SORT_KIND_SPRITE, card.sort_id),
+                        payload: TransparentDrawPayload::Sprite(draw),
+                    });
+                }
+            }
+        }
+
+        // 3. Sort the unified 3D Mesh + Sprite-Card transparent queue strictly back-to-front.
+        sort_transparent_draw_items(&mut transparent_queue);
+
+        // 4. Disjoint pre-pass staging upload: ONE `write_contiguous` call per dynamic buffer
+        //    BEFORE opening `forward_plus_pass` (never overwriting offset 0 mid-pass!).
+        if !self.material_packer.is_empty() {
+            self.material_buffer
+                .write_contiguous(device, queue, self.material_packer.as_bytes());
+        }
+        if !self.mesh_instance_packer.is_empty() {
+            self.mesh_instance_buffer.write_contiguous(
+                device,
+                queue,
+                self.mesh_instance_packer.as_bytes(),
+            );
+        }
+        if !self.skinning_packer.is_empty() {
+            self.skinning_buffer
+                .write_contiguous(device, queue, self.skinning_packer.as_bytes());
+        }
+        if !self.sprite_instance_packer.is_empty() {
+            self.sprite_instance_buffer.write_contiguous(
+                device,
+                queue,
+                self.sprite_instance_packer.as_bytes(),
+            );
+        }
+
+        // 5. Build frame bind groups referencing disjoint sub-ranges of the uploaded buffers.
+        let mat_binding_size = NonZeroU64::new(core::mem::size_of::<MaterialUniform>() as u64);
+        let mut material_bind_groups: Vec<wgpu::BindGroup> =
+            Vec::with_capacity(staged_materials.len());
+        for &(mat_offset, ref mat) in &staged_materials {
+            let sampler = match registry.texture(mat.albedo_texture).map(|t| t.filter) {
+                Some(TextureFilter::Nearest) => registry.nearest_repeat_sampler(),
+                _ => registry.linear_repeat_sampler(),
+            };
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("tethys-bg-forward-material-group1"),
+                layout: &layouts.material_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: self.material_buffer.buffer(),
+                            offset: u64::from(mat_offset),
+                            size: mat_binding_size,
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(
+                            registry.albedo_view_or_white(mat.albedo_texture),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(
+                            registry.normal_view_or_flat(mat.normal_texture),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(
+                            registry.emissive_view_or_white(mat.emissive_texture),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                ],
+            });
+            material_bind_groups.push(bg);
+        }
+
+        let mesh_instance_bg = (!self.mesh_instance_packer.is_empty()).then(|| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("tethys-bg-forward-mesh-instance-group2"),
+                layout: &layouts.mesh_instance_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: self.mesh_instance_buffer.buffer(),
+                            offset: 0,
+                            size: NonZeroU64::new(
+                                core::mem::size_of::<MeshInstanceUniform>() as u64
+                            ),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: self.skinning_buffer.buffer(),
+                            offset: 0,
+                            size: NonZeroU64::new(
+                                core::mem::size_of::<SkinningPaletteUniform>() as u64
+                            ),
+                        }),
+                    },
+                ],
+            })
+        });
+
+        let sprite_binding_size =
+            NonZeroU64::new(core::mem::size_of::<SpriteCardGpuInstance>() as u64);
+        let mut sprite_bind_groups: Vec<wgpu::BindGroup> =
+            Vec::with_capacity(staged_sprite_groups.len());
+        for group_key in &staged_sprite_groups {
+            let sampler = if group_key.use_nearest_sampler {
+                registry.nearest_clamp_sampler()
+            } else {
+                registry.linear_clamp_sampler()
+            };
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("tethys-bg-forward-sprite-instance-group2"),
+                layout: &layouts.sprite_instance_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: self.sprite_instance_buffer.buffer(),
+                            offset: 0,
+                            size: sprite_binding_size,
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(
+                            registry.albedo_view_or_white(group_key.albedo),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(
+                            registry.normal_view_or_flat(group_key.normal),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(
+                            registry.emissive_view_or_black(group_key.emissive),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                ],
+            });
+            sprite_bind_groups.push(bg);
+        }
+
+        // 6. Open `forward_plus_pass` and record opaque -> alpha-masked -> unified transparent draws.
+        let clear = frame.environment.clear_color;
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("forward_plus_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: params.hdr_color_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: f64::from(clear[0]),
+                        g: f64::from(clear[1]),
+                        b: f64::from(clear[2]),
+                        a: f64::from(clear[3]),
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: params.scene_depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+
+        let vp_w = params.viewport_phys[0].max(1);
+        let vp_h = params.viewport_phys[1].max(1);
+        rpass.set_viewport(0.0, 0.0, vp_w as f32, vp_h as f32, 0.0, 1.0);
+        rpass.set_scissor_rect(0, 0, vp_w, vp_h);
+        rpass.set_bind_group(0, params.frame_lighting_bind_group, &[]);
+
+        let mut active_pipe = ActivePipelineState::None;
+        let mut active_material_bg: Option<usize> = None;
+        let mut sprite_empty_group1_bound = false;
+
+        for draw in &opaque_meshes {
+            self.record_mesh_submesh_draw(
+                &mut rpass,
+                counters,
+                registry,
+                &material_bind_groups,
+                mesh_instance_bg.as_ref(),
+                &mut active_pipe,
+                &mut active_material_bg,
+                &mut sprite_empty_group1_bound,
+                draw,
+            );
+        }
+        for draw in &masked_meshes {
+            self.record_mesh_submesh_draw(
+                &mut rpass,
+                counters,
+                registry,
+                &material_bind_groups,
+                mesh_instance_bg.as_ref(),
+                &mut active_pipe,
+                &mut active_material_bg,
+                &mut sprite_empty_group1_bound,
+                draw,
+            );
+        }
+        for draw in &opaque_sprites {
+            self.record_sprite_card_draw(
+                &mut rpass,
+                counters,
+                &sprite_bind_groups,
+                &mut active_pipe,
+                &mut active_material_bg,
+                &mut sprite_empty_group1_bound,
+                draw,
+            );
+        }
+        for draw in &masked_sprites {
+            self.record_sprite_card_draw(
+                &mut rpass,
+                counters,
+                &sprite_bind_groups,
+                &mut active_pipe,
+                &mut active_material_bg,
+                &mut sprite_empty_group1_bound,
+                draw,
+            );
+        }
+
+        // Interleaved unified back-to-front transparent queue (3D meshes + Sprite-Cards).
+        for item in &transparent_queue {
+            match &item.payload {
+                TransparentDrawPayload::Mesh(draw) => {
+                    self.record_mesh_submesh_draw(
+                        &mut rpass,
+                        counters,
+                        registry,
+                        &material_bind_groups,
+                        mesh_instance_bg.as_ref(),
+                        &mut active_pipe,
+                        &mut active_material_bg,
+                        &mut sprite_empty_group1_bound,
+                        draw,
+                    );
+                }
+                TransparentDrawPayload::Sprite(draw) => {
+                    self.record_sprite_card_draw(
+                        &mut rpass,
+                        counters,
+                        &sprite_bind_groups,
+                        &mut active_pipe,
+                        &mut active_material_bg,
+                        &mut sprite_empty_group1_bound,
+                        draw,
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_mesh_submesh_draw<'rp>(
+        &'rp self,
+        rpass: &mut wgpu::RenderPass<'rp>,
+        counters: &mut FrameCounters,
+        registry: &'rp GpuResourceRegistry,
+        material_bind_groups: &'rp [wgpu::BindGroup],
+        mesh_instance_bg: Option<&'rp wgpu::BindGroup>,
+        active_pipe: &mut ActivePipelineState,
+        active_material_bg: &mut Option<usize>,
+        sprite_empty_group1_bound: &mut bool,
+        draw: &PreparedMeshSubmeshDraw,
+    ) {
+        let Some(mesh_bg) = mesh_instance_bg else {
+            return;
+        };
+        let Some(gpu_mesh) = registry.mesh(draw.mesh_handle) else {
+            return;
+        };
+        let lod = &gpu_mesh.lods[draw.lod_index];
+
+        let target_state = ActivePipelineState::Mesh(draw.pipeline);
+        if *active_pipe != target_state {
+            rpass.set_pipeline(self.mesh_pipeline(draw.pipeline));
+            *active_pipe = target_state;
+        }
+        if *active_material_bg != Some(draw.material_bg_index) || *sprite_empty_group1_bound {
+            rpass.set_bind_group(1, &material_bind_groups[draw.material_bg_index], &[]);
+            *active_material_bg = Some(draw.material_bg_index);
+            *sprite_empty_group1_bound = false;
+        }
+        rpass.set_bind_group(2, mesh_bg, &[draw.mesh_dyn_offset, draw.skin_dyn_offset]);
+        rpass.set_vertex_buffer(0, lod.vertex_buffer.slice(..));
+        rpass.set_index_buffer(lod.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        let end_index = draw.first_index.saturating_add(draw.index_count);
+        rpass.draw_indexed(draw.first_index..end_index, 0, 0..1);
+        counters.record_indexed_draw(draw.index_count, 1);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_sprite_card_draw<'rp>(
+        &'rp self,
+        rpass: &mut wgpu::RenderPass<'rp>,
+        counters: &mut FrameCounters,
+        sprite_bind_groups: &'rp [wgpu::BindGroup],
+        active_pipe: &mut ActivePipelineState,
+        active_material_bg: &mut Option<usize>,
+        sprite_empty_group1_bound: &mut bool,
+        draw: &PreparedSpriteCardDraw,
+    ) {
+        let target_state = ActivePipelineState::Sprite(draw.pipeline);
+        if *active_pipe != target_state {
+            rpass.set_pipeline(self.sprite_pipeline(draw.pipeline));
+            *active_pipe = target_state;
+        }
+        if !*sprite_empty_group1_bound {
+            rpass.set_bind_group(1, &self.empty_group1_bind_group, &[]);
+            *sprite_empty_group1_bound = true;
+            *active_material_bg = None;
+        }
+        rpass.set_bind_group(
+            2,
+            &sprite_bind_groups[draw.sprite_bg_index],
+            &[draw.sprite_dyn_offset],
+        );
+        rpass.draw(0..SPRITE_QUAD_VERTEX_COUNT, 0..1);
+        counters.record_draw(SPRITE_QUAD_VERTEX_COUNT, 1);
+    }
+
+    #[inline]
+    fn mesh_pipeline(&self, variant: MeshPipelineVariant) -> &wgpu::RenderPipeline {
+        match variant {
+            MeshPipelineVariant::OpaqueCullBack => &self.mesh_opaque_cull_back,
+            MeshPipelineVariant::OpaqueCullBackMirrored => &self.mesh_opaque_cull_back_cw,
+            MeshPipelineVariant::OpaqueDoubleSided => &self.mesh_opaque_double_sided,
+            MeshPipelineVariant::OpaqueDoubleSidedMirrored => &self.mesh_opaque_double_sided_cw,
+            MeshPipelineVariant::MaskCullBack => &self.mesh_mask_cull_back,
+            MeshPipelineVariant::MaskCullBackMirrored => &self.mesh_mask_cull_back_cw,
+            MeshPipelineVariant::MaskDoubleSided => &self.mesh_mask_double_sided,
+            MeshPipelineVariant::MaskDoubleSidedMirrored => &self.mesh_mask_double_sided_cw,
+            MeshPipelineVariant::BlendCullBack => &self.mesh_blend_cull_back,
+            MeshPipelineVariant::BlendCullBackMirrored => &self.mesh_blend_cull_back_cw,
+            MeshPipelineVariant::BlendDoubleSided => &self.mesh_blend_double_sided,
+            MeshPipelineVariant::BlendDoubleSidedMirrored => &self.mesh_blend_double_sided_cw,
+        }
+    }
+
+    #[inline]
+    fn sprite_pipeline(&self, variant: SpritePipelineVariant) -> &wgpu::RenderPipeline {
+        match variant {
+            SpritePipelineVariant::Opaque => &self.sprite_opaque,
+            SpritePipelineVariant::Mask => &self.sprite_mask,
+            SpritePipelineVariant::Blend => &self.sprite_blend,
+        }
+    }
+}
+
+#[inline]
+fn select_mesh_pipeline_variant(
+    alpha_mode: AlphaMode,
+    double_sided: bool,
+    mirrored: bool,
+) -> MeshPipelineVariant {
+    match (alpha_mode, double_sided, mirrored) {
+        (AlphaMode::Opaque, false, false) => MeshPipelineVariant::OpaqueCullBack,
+        (AlphaMode::Opaque, false, true) => MeshPipelineVariant::OpaqueCullBackMirrored,
+        (AlphaMode::Opaque, true, false) => MeshPipelineVariant::OpaqueDoubleSided,
+        (AlphaMode::Opaque, true, true) => MeshPipelineVariant::OpaqueDoubleSidedMirrored,
+        (AlphaMode::Mask { .. }, false, false) => MeshPipelineVariant::MaskCullBack,
+        (AlphaMode::Mask { .. }, false, true) => MeshPipelineVariant::MaskCullBackMirrored,
+        (AlphaMode::Mask { .. }, true, false) => MeshPipelineVariant::MaskDoubleSided,
+        (AlphaMode::Mask { .. }, true, true) => MeshPipelineVariant::MaskDoubleSidedMirrored,
+        (AlphaMode::Blend, false, false) => MeshPipelineVariant::BlendCullBack,
+        (AlphaMode::Blend, false, true) => MeshPipelineVariant::BlendCullBackMirrored,
+        (AlphaMode::Blend, true, false) => MeshPipelineVariant::BlendDoubleSided,
+        (AlphaMode::Blend, true, true) => MeshPipelineVariant::BlendDoubleSidedMirrored,
+    }
+}
+
+/// Computes a Sprite-Card's effective world transform (applying pixel-grid origin snapping when
+/// `card.pixel_perfect || world_profile == WorldProfile::Pure2D`) together with its geometric
+/// world-space quad center for unified transparent back-to-front sorting.
+pub fn compute_sprite_model_and_world_center(
+    card: &SpriteCardInstance,
+    camera_matrices: &CameraMatrices,
+    viewport_phys: [u32; 2],
+    world_profile: WorldProfile,
+) -> (tethys_core::math::Mat4, Vec3) {
+    let mut model = card.world_transform.to_mat4();
+    let col0 = model.x_axis.truncate();
+    let col1 = model.y_axis.truncate();
+    let scale_x = col0.length().max(1e-6);
+    let scale_y = col1.length().max(1e-6);
+    let eff_size = [card.size[0] * scale_x, card.size[1] * scale_y];
+
+    let mut origin = model.w_axis.truncate();
+    if card.pixel_perfect || world_profile == WorldProfile::Pure2D {
+        origin = snap_sprite_origin_to_pixel_grid(
+            origin,
+            eff_size,
+            card.pivot,
+            camera_matrices.right,
+            camera_matrices.up,
+            camera_matrices.pixels_per_unit,
+            viewport_phys,
+        );
+        model.w_axis = origin.extend(1.0);
+    }
+
+    let (right, up) = match card.billboard {
+        BillboardMode::CylindricalY => {
+            let horiz = Vec3::new(camera_matrices.right.x, 0.0, camera_matrices.right.z);
+            let r = if horiz.length_squared() > 1e-12 {
+                horiz.normalize()
+            } else {
+                Vec3::X
+            };
+            (r, Vec3::Y)
+        }
+        BillboardMode::Spherical => {
+            let r = if camera_matrices.right.length_squared() > 1e-12 {
+                camera_matrices.right.normalize()
+            } else {
+                Vec3::X
+            };
+            let u = if camera_matrices.up.length_squared() > 1e-12 {
+                camera_matrices.up.normalize()
+            } else {
+                Vec3::Y
+            };
+            (r, u)
+        }
+        BillboardMode::None => {
+            let r = if col0.length_squared() > 1e-12 {
+                col0.normalize()
+            } else {
+                Vec3::X
+            };
+            let u = if col1.length_squared() > 1e-12 {
+                col1.normalize()
+            } else {
+                Vec3::Y
+            };
+            (r, u)
+        }
+    };
+
+    let world_center = origin
+        + right * ((0.5 - card.pivot[0]) * eff_size[0])
+        + up * ((0.5 - card.pivot[1]) * eff_size[1]);
+    (model, world_center)
+}
+
+/// Format-aware HDR-to-display ACES Filmic tonemapping and `Pure2D` exact-palette resolve pass.
+///
+/// Automatically caches compiled `wgpu::RenderPipeline`s per output `wgpu::TextureFormat`
+/// (`Rgba8Unorm`, `Rgba8UnormSrgb`, `Bgra8Unorm`, `Bgra8UnormSrgb`, etc.) so a single pipeline
+/// instance can resolve to both linear `*Unorm` and hardware `*Srgb` targets without recreation.
+#[derive(Debug)]
+pub struct TonemapPass {
+    shader_module: wgpu::ShaderModule,
+    pipeline_layout: wgpu::PipelineLayout,
+    pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    uniform_buffer: GrowableGpuBuffer,
+}
+
+impl TonemapPass {
+    /// Compiles `tonemap.wgsl`, creates the initial render pipeline for `initial_target_format`,
+    /// and allocates the persistent [`TonemapUniform`] GPU buffer.
+    pub fn new(
+        device: &wgpu::Device,
+        layouts: &SharedPipelineLayouts,
+        initial_target_format: wgpu::TextureFormat,
+    ) -> Self {
+        let wgsl = tonemap_shader_source();
+        let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("tethys-shader-tonemap"),
+            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("tethys-pl-tonemap"),
+            bind_group_layouts: &[&layouts.tonemap_layout],
+            push_constant_ranges: &[],
+        });
+        let initial_pipe = build_tonemap_pipeline(
+            device,
+            &pipeline_layout,
+            &shader_module,
+            initial_target_format,
+        );
+        let uniform_buffer = GrowableGpuBuffer::new(
+            device,
+            "tethys-tonemap-uniform-ub",
+            core::mem::size_of::<TonemapUniform>() as u64,
+            wgpu::BufferUsages::UNIFORM,
+        );
+
+        Self {
+            shader_module,
+            pipeline_layout,
+            pipelines: vec![(initial_target_format, initial_pipe)],
+            uniform_buffer,
+        }
+    }
+
+    /// Ensures a compiled tonemap `wgpu::RenderPipeline` exists for `target_format`, compiling and
+    /// caching it on first use.
+    pub fn ensure_format(&mut self, device: &wgpu::Device, target_format: wgpu::TextureFormat) {
+        if !self.pipelines.iter().any(|(fmt, _)| *fmt == target_format) {
+            let pipe = build_tonemap_pipeline(
+                device,
+                &self.pipeline_layout,
+                &self.shader_module,
+                target_format,
+            );
+            self.pipelines.push((target_format, pipe));
+        }
+    }
+
+    /// Returns total allocated GPU capacity in bytes of the persistent tonemap uniform buffer.
+    #[inline]
+    pub const fn persistent_buffer_vram_bytes(&self) -> u64 {
+        self.uniform_buffer.capacity()
+    }
+
+    /// Explicitly destroys the persistent tonemap uniform buffer.
+    pub fn destroy(&self) {
+        self.uniform_buffer.destroy();
+    }
+
+    /// Executes `tonemap_pass` inside a [`PassExecutionContext`] callback, reading
+    /// `hdr_color_resource` and resolving into `target_resource`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_pass(
+        &mut self,
+        ctx: &mut PassExecutionContext<'_, '_>,
+        layouts: &SharedPipelineLayouts,
+        registry: &GpuResourceRegistry,
+        hdr_color_resource: ResourceId,
+        target_resource: ResourceId,
+        target_format: wgpu::TextureFormat,
+        world_profile: WorldProfile,
+        exposure: f32,
+    ) -> RenderResult<()> {
+        let hdr_view = ctx.texture_view(hdr_color_resource)?;
+        let target_view = ctx.texture_view(target_resource)?;
+        let device = ctx.device();
+        let queue = ctx.queue();
+        let mut local_counters = FrameCounters::default();
+        self.render(
+            device,
+            queue,
+            ctx.encoder(),
+            &mut local_counters,
+            layouts,
+            registry,
+            hdr_view,
+            target_view,
+            target_format,
+            world_profile,
+            exposure,
+        );
+        ctx.counters.draw_calls = ctx
+            .counters
+            .draw_calls
+            .saturating_add(local_counters.draw_calls);
+        ctx.counters.triangles = ctx
+            .counters
+            .triangles
+            .saturating_add(local_counters.triangles);
+        Ok(())
+    }
+
+    /// Uploads [`TonemapUniform`] for `(world_profile, target_format, exposure)` and records the
+    /// full-screen triangle resolve pass from `hdr_color_view` (`Rgba16Float`) to `target_view`.
+    ///
+    /// # Submission Contract
+    /// The persistent [`TonemapUniform`] buffer is staged via `queue.write_buffer` at byte offset
+    /// `0`. Call `render()` at most once per `queue.submit(...)` (submit `encoder` before
+    /// recording another `TonemapPass::render` on the same instance so later staging writes do not
+    /// overwrite uniforms referenced by earlier unsubmitted commands).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        counters: &mut FrameCounters,
+        layouts: &SharedPipelineLayouts,
+        registry: &GpuResourceRegistry,
+        hdr_color_view: &wgpu::TextureView,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        world_profile: WorldProfile,
+        exposure: f32,
+    ) {
+        self.ensure_format(device, target_format);
+        let uniform = TonemapUniform::new(world_profile, target_format, exposure);
+        self.uniform_buffer
+            .write_contiguous(device, queue, bytemuck::bytes_of(&uniform));
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tethys-bg-tonemap-group0"),
+            layout: &layouts.tonemap_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: self.uniform_buffer.buffer(),
+                        offset: 0,
+                        size: NonZeroU64::new(core::mem::size_of::<TonemapUniform>() as u64),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(hdr_color_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(registry.nearest_clamp_sampler()),
+                },
+            ],
+        });
+
+        let pipeline = self
+            .pipelines
+            .iter()
+            .find(|(fmt, _)| *fmt == target_format)
+            .map(|(_, pipe)| pipe)
+            .expect("ensure_format guarantees cached tonemap pipeline");
+
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("tonemap_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+
+        rpass.set_pipeline(pipeline);
+        rpass.set_bind_group(0, &bind_group, &[]);
+        rpass.draw(0..TONEMAP_TRIANGLE_VERTEX_COUNT, 0..1);
+        counters.record_draw(TONEMAP_TRIANGLE_VERTEX_COUNT, 1);
+    }
+}
+
+fn build_tonemap_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    target_format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("tethys-pipe-tonemap"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_tonemap"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some("fs_tonemap"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview: None,
+        cache: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    use std::collections::BTreeMap;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    use tethys_assets::{
+        CookedMesh, CookedMeshLod, CookedSubmesh, CookedVertex, TextureColorSpace,
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    use tethys_core::math::{Mat4, Quat};
+    #[cfg(not(target_arch = "wasm32"))]
+    use tethys_ecs::EntityId;
+    #[cfg(not(target_arch = "wasm32"))]
+    use tethys_sim::{GlobalTransform3D, PhysicsPlane};
+
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::graph::{
+        ExternalBindings, PassCallback, PassId, RenderGraphBuilder, RenderGraphExecutor,
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::presentation::{
+        AnimationPoseRef, DirectionalLight, ExtractedEntity, PunctualLight, PunctualLightKind,
+        RenderEnvironment, ShadingModel,
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::resource::{RenderProfile, TextureDesc};
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::rhi::{AdapterPreference, OffscreenTarget, RenderDevice, RenderDeviceConfig};
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::scene::camera::RenderCamera;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn acquire_test_device() -> Option<RenderDevice> {
+        let require = std::env::var("TETHYS_REQUIRE_LAVAPIPE")
+            .ok()
+            .is_some_and(|v| v == "1");
+        let cfg = RenderDeviceConfig {
+            preference: AdapterPreference::SoftwareFallback,
+            ..RenderDeviceConfig::default()
+        };
+        match RenderDevice::new_offscreen(cfg) {
+            Ok(dev) => Some(dev),
+            Err(err) if require => panic!("Lavapipe required: {err}"),
+            Err(_) => None,
+        }
+    }
+
+    /// Simulates IEEE-754 binary16 (`Rgba16Float`) round-to-nearest-even quantization on `f32`.
+    fn quantize_to_f16_f32(val: f32) -> f32 {
+        if val == 0.0 {
+            return 0.0;
+        }
+        let bits = val.to_bits();
+        let sign = (bits >> 31) & 1;
+        let exp = ((bits >> 23) & 0xFF) as i32 - 127;
+        let mant = bits & 0x007F_FFFF;
+
+        let f16_bits: u16 = if exp > 15 {
+            ((sign as u16) << 15) | 0x7C00
+        } else if exp < -14 {
+            // Subnormal binary16
+            let shift = (-14 - exp) as u32;
+            if shift > 11 {
+                (sign as u16) << 15
+            } else {
+                let full_mant = mant | 0x0080_0000;
+                let total_shift = 13 + shift;
+                let half_ulp = 1_u32 << (total_shift - 1);
+                let lsb = (full_mant >> total_shift) & 1;
+                let rem = full_mant & ((1_u32 << total_shift) - 1);
+                let rounded = (full_mant >> total_shift)
+                    + u32::from(rem > half_ulp || (rem == half_ulp && lsb == 1));
+                ((sign as u16) << 15) | (rounded as u16)
+            }
+        } else {
+            let f16_exp = ((exp + 15) as u16) << 10;
+            let half_ulp = 1_u32 << 12;
+            let lsb = (mant >> 13) & 1;
+            let rem = mant & 0x1FFF;
+            let mut rounded_mant =
+                (mant >> 13) + u32::from(rem > half_ulp || (rem == half_ulp && lsb == 1));
+            let mut out_exp = f16_exp;
+            if rounded_mant >= 0x400 {
+                rounded_mant = 0;
+                out_exp += 1 << 10;
+            }
+            ((sign as u16) << 15) | out_exp | (rounded_mant as u16)
+        };
+
+        // Decode binary16 back to f32
+        let h_sign = u32::from((f16_bits >> 15) & 1) << 31;
+        let h_exp = (f16_bits >> 10) & 0x1F;
+        let h_mant = u32::from(f16_bits & 0x03FF);
+        if h_exp == 0 {
+            if h_mant == 0 {
+                return f32::from_bits(h_sign);
+            }
+            let val_sub = (h_mant as f32) * 2.0_f32.powi(-24);
+            if h_sign != 0 { -val_sub } else { val_sub }
+        } else {
+            let f32_exp = (u32::from(h_exp) + (127 - 15)) << 23;
+            f32::from_bits(h_sign | f32_exp | (h_mant << 13))
+        }
+    }
+
+    #[test]
+    fn unified_transparent_queue_sorts_interleaved_meshes_and_sprite_cards_back_to_front() {
+        let baseline = vec![
+            TransparentDrawItem {
+                view_depth: 2.5,
+                stable_sort_key: (TRANSPARENT_SORT_KIND_SPRITE, 10),
+                payload: "near_sprite_10",
+            },
+            TransparentDrawItem {
+                view_depth: 12.0,
+                stable_sort_key: (TRANSPARENT_SORT_KIND_SPRITE, 5),
+                payload: "far_sprite_5",
+            },
+            TransparentDrawItem {
+                view_depth: 7.0,
+                stable_sort_key: (TRANSPARENT_SORT_KIND_SPRITE, 1),
+                payload: "mid_tie_sprite_1",
+            },
+            TransparentDrawItem {
+                view_depth: 18.5,
+                stable_sort_key: (TRANSPARENT_SORT_KIND_MESH, 42),
+                payload: "furthest_mesh_42",
+            },
+            TransparentDrawItem {
+                view_depth: 7.0,
+                stable_sort_key: (TRANSPARENT_SORT_KIND_MESH, 99),
+                payload: "mid_tie_mesh_99",
+            },
+            TransparentDrawItem {
+                view_depth: 7.0,
+                stable_sort_key: (TRANSPARENT_SORT_KIND_MESH, 3),
+                payload: "mid_tie_mesh_3",
+            },
+            TransparentDrawItem {
+                view_depth: -0.0,
+                stable_sort_key: (TRANSPARENT_SORT_KIND_SPRITE, 2),
+                payload: "zero_tie_sprite_2",
+            },
+            TransparentDrawItem {
+                view_depth: 0.0,
+                stable_sort_key: (TRANSPARENT_SORT_KIND_MESH, 8),
+                payload: "zero_tie_mesh_8",
+            },
+            TransparentDrawItem {
+                view_depth: -3.0,
+                stable_sort_key: (TRANSPARENT_SORT_KIND_SPRITE, 1),
+                payload: "ortho_behind_eye_sprite",
+            },
+        ];
+
+        let mut forward_order = baseline.clone();
+        sort_transparent_draw_items(&mut forward_order);
+
+        let mut reversed_order = baseline;
+        reversed_order.reverse();
+        sort_transparent_draw_items(&mut reversed_order);
+
+        let labels_a: Vec<&str> = forward_order.iter().map(|i| i.payload).collect();
+        let labels_b: Vec<&str> = reversed_order.iter().map(|i| i.payload).collect();
+        assert_eq!(
+            labels_a, labels_b,
+            "transparent sort must be permutation-invariant"
+        );
+
+        assert_eq!(
+            labels_a,
+            vec![
+                "furthest_mesh_42",        // depth 18.5
+                "far_sprite_5",            // depth 12.0
+                "mid_tie_mesh_3",          // depth 7.0, key (0, 3)
+                "mid_tie_mesh_99",         // depth 7.0, key (0, 99)
+                "mid_tie_sprite_1", // depth 7.0, key (1, 1) -> interleaved after 3D meshes at 7.0
+                "near_sprite_10",   // depth 2.5
+                "zero_tie_mesh_8",  // depth +0.0, key (0, 8)
+                "zero_tie_sprite_2", // depth -0.0 -> canonicalized +0.0, key (1, 2)
+                "ortho_behind_eye_sprite", // depth -3.0
+            ]
+        );
+
+        // Verify `-0.0` was canonicalized to `+0.0`.
+        for item in &forward_order {
+            if item.view_depth == 0.0 {
+                assert_eq!(item.view_depth.to_bits(), 0.0_f32.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn iec_61966_2_1_srgb_round_trip_achieves_zero_byte_delta_across_all_256_values() {
+        let mut gamma22_mismatch_count = 0_u32;
+        for byte in 0_u8..=255_u8 {
+            let lin_f32 = srgb_u8_to_linear(byte);
+            let roundtrip_f32 = linear_to_srgb_u8_iec61966(lin_f32);
+            assert_eq!(
+                roundtrip_f32, byte,
+                "f32 IEC 61966-2-1 round-trip mismatch at byte {byte}: got {roundtrip_f32}"
+            );
+
+            // Also verify through Rgba16Float (IEEE-754 binary16) transient HDR intermediate!
+            let lin_f16 = quantize_to_f16_f32(lin_f32);
+            let roundtrip_f16 = linear_to_srgb_u8_iec61966(lin_f16);
+            assert_eq!(
+                roundtrip_f16, byte,
+                "Rgba16Float -> IEC 61966-2-1 round-trip mismatch at byte {byte}: got {roundtrip_f16}"
+            );
+
+            // Confirm naive pow(c, 1/2.2) WOULD drift on dark palette entries (justifying exact IEC curve).
+            let naive_gamma = (lin_f32.powf(1.0 / 2.2).clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8;
+            if naive_gamma != byte {
+                gamma22_mismatch_count += 1;
+            }
+        }
+        assert!(
+            gamma22_mismatch_count > 10,
+            "naive gamma 2.2 should exhibit byte drift that IEC 61966-2-1 eliminates"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn make_empty_frame(
+        profile: WorldProfile,
+        viewport: [f32; 2],
+        camera: RenderCamera,
+    ) -> PresentationFrame {
+        PresentationFrame {
+            tick: 1,
+            prev_tick: 0,
+            alpha: 1.0,
+            reset_history: true,
+            profile,
+            physics_plane: PhysicsPlane::XY,
+            viewport,
+            entities: Vec::new(),
+            ui_primitives: Vec::new(),
+            audio_commands: Vec::new(),
+            camera,
+            environment: RenderEnvironment::default(),
+            directional_light: None,
+            punctual_lights: Vec::new(),
+            sprite_cards: Vec::new(),
+            joint_palettes: Vec::new(),
+            ui_visuals: BTreeMap::new(),
+            scale_factor: 1.0,
+            render_profile: RenderProfile::IndieStandard,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lavapipe_pure2d_resolves_all_256_palette_bytes_with_zero_delta_on_unorm_and_srgb() {
+        let Some(dev) = acquire_test_device() else {
+            return;
+        };
+        dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let layouts = SharedPipelineLayouts::new(dev.device()).expect("SharedPipelineLayouts");
+        let mut registry = GpuResourceRegistry::new(dev.device(), dev.queue());
+        let mut forward_pass = ForwardPass::new(dev.device(), &layouts);
+        let mut tonemap_pass =
+            TonemapPass::new(dev.device(), &layouts, wgpu::TextureFormat::Rgba8Unorm);
+        let mut lighting_buffers = ForwardFrameLightingBuffers::new(dev.device());
+        let mut executor = RenderGraphExecutor::new();
+
+        // Build a 256x1 sRGB palette strip testing EVERY 0..=255 value across R, G, and B!
+        let mut palette_rgba = Vec::with_capacity(256 * 4);
+        for i in 0_u32..=255 {
+            let r = i as u8;
+            let g = (255 - i) as u8;
+            let b = ((i * 73 + 19) & 0xFF) as u8;
+            palette_rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+        let palette_tex = registry
+            .upload_rgba8_texture(
+                dev.device(),
+                dev.queue(),
+                "pure2d_256_palette",
+                256,
+                1,
+                &palette_rgba,
+                TextureColorSpace::Srgb,
+                TextureFilter::Linear, // Deliberately Linear to prove Pure2D forces Nearest!
+            )
+            .expect("upload 256x1 palette texture");
+
+        // Odd height [256, 3] + fractional sub-texel offsets on BOTH camera AND sprite!
+        let viewport_phys = [256_u32, 3_u32];
+        let ppu = 16.0_f32;
+        let cam = RenderCamera::orthographic_2d(
+            [0.017, -0.029],
+            10.0,
+            4.0,
+            ppu,
+            0.1,
+            50.0,
+            false, // Even with pixel_snap=false, Pure2D forces pixel-grid snapping!
+        );
+
+        let sprite_transform =
+            GlobalTransform3D::from_mat4(Mat4::from_translation(Vec3::new(0.013, 0.021, 0.0)));
+
+        let mut frame = make_empty_frame(
+            WorldProfile::Pure2D,
+            [viewport_phys[0] as f32, viewport_phys[1] as f32],
+            cam,
+        );
+        frame.environment.clear_color = [0.0, 0.0, 0.0, 1.0];
+        frame.sprite_cards.push(SpriteCardInstance {
+            sort_id: 1,
+            world_transform: sprite_transform,
+            size: [256.0 / ppu, 3.0 / ppu],
+            pivot: [0.5, 0.5],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            albedo_texture: palette_tex,
+            alpha_mode: AlphaMode::Opaque,
+            // Leave `lit: true` (SpriteCardInstance::default()) to prove Pure2D unlit override!
+            ..SpriteCardInstance::default()
+        });
+
+        let cam_mats = frame
+            .camera
+            .compute_camera_matrices(viewport_phys, frame.profile)
+            .expect("Pure2D camera matrices");
+
+        // Verify on BOTH `Rgba8Unorm` AND `Rgba8UnormSrgb` using the SAME `ForwardPass` & `TonemapPass`!
+        for target_format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ] {
+            let target =
+                OffscreenTarget::new(&dev, viewport_phys[0], viewport_phys[1], target_format)
+                    .expect("create offscreen target");
+
+            let frame_uniforms = FrameUniforms::from_scene(
+                &cam_mats,
+                viewport_phys,
+                frame.profile,
+                frame.render_profile,
+                target_format,
+                &frame.environment,
+                None,
+                0,
+                false,
+            );
+            lighting_buffers.upload_frame_and_shadows(
+                dev.device(),
+                dev.queue(),
+                &frame_uniforms,
+                &ShadowUniforms::disabled(),
+            );
+            lighting_buffers.upload_punctual_lights(dev.device(), dev.queue(), &[]);
+            let group0_bg = lighting_buffers.create_bind_group(
+                dev.device(),
+                &layouts,
+                registry.dummy_shadow_array_view(),
+                registry.shadow_comparison_sampler(),
+            );
+
+            let mut graph = RenderGraphBuilder::new();
+            let hdr_res = graph
+                .create_transient_texture(TextureDesc::new_2d(
+                    "hdr_color",
+                    viewport_phys[0],
+                    viewport_phys[1],
+                    FORWARD_HDR_COLOR_FORMAT,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                ))
+                .expect("hdr_color");
+            let depth_res = graph
+                .create_transient_texture(TextureDesc::new_2d(
+                    "scene_depth",
+                    viewport_phys[0],
+                    viewport_phys[1],
+                    FORWARD_DEPTH_FORMAT,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT,
+                ))
+                .expect("scene_depth");
+            let out_res = graph
+                .import_external_texture(target.texture_desc("final_out"))
+                .expect("final_out");
+
+            let fwd_id = graph
+                .add_pass("forward_plus_pass", |pb| {
+                    pb.write(hdr_res).write(depth_res);
+                })
+                .expect("add forward_plus_pass");
+            let tm_id = graph
+                .add_pass("tonemap_pass", |pb| {
+                    pb.read(hdr_res).write(out_res);
+                })
+                .expect("add tonemap_pass");
+            graph.pin_output(out_res).expect("pin output");
+            let compiled = graph.compile().expect("compile render graph");
+
+            let mut externals = ExternalBindings::new();
+            externals.bind_offscreen_target(out_res, &target);
+
+            let counters = {
+                let mut callbacks: BTreeMap<PassId, PassCallback<'_>> = BTreeMap::new();
+                let frame_ref = &frame;
+                let cam_ref = &cam_mats;
+                let reg_ref = &registry;
+                let layouts_ref = &layouts;
+                let bg0_ref = &group0_bg;
+                let fwd_ref = &mut forward_pass;
+                let tm_ref = &mut tonemap_pass;
+                callbacks.insert(
+                    fwd_id,
+                    Box::new(move |ctx| {
+                        fwd_ref.execute_pass(
+                            ctx,
+                            &ForwardPassGraphParams {
+                                frame: frame_ref,
+                                camera_matrices: cam_ref,
+                                viewport_phys,
+                                registry: reg_ref,
+                                layouts: layouts_ref,
+                                frame_lighting_bind_group: bg0_ref,
+                                hdr_color_resource: hdr_res,
+                                scene_depth_resource: depth_res,
+                            },
+                        )
+                    }),
+                );
+                callbacks.insert(
+                    tm_id,
+                    Box::new(move |ctx| {
+                        tm_ref.execute_pass(
+                            ctx,
+                            layouts_ref,
+                            reg_ref,
+                            hdr_res,
+                            out_res,
+                            target_format,
+                            frame_ref.profile,
+                            DEFAULT_SCENE_EXPOSURE,
+                        )
+                    }),
+                );
+                executor
+                    .execute(&dev, &compiled, &externals, &mut callbacks)
+                    .expect("execute Pure2D graph")
+            };
+
+            assert_eq!(counters.executed_passes, 2);
+            assert_eq!(counters.draw_calls, 2); // 1 Sprite-Card quad + 1 full-screen tonemap triangle
+            assert_eq!(counters.triangles, 3); // 2 tris + 1 tri
+
+            let readback = target.readback_rgba8(&dev).expect("readback RGBA8");
+            let scope_err = pollster::block_on(dev.device().pop_error_scope());
+            assert!(
+                scope_err.is_none(),
+                "wgpu validation error during Pure2D ({target_format:?}): {scope_err:?}"
+            );
+            dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
+            // Check middle row (`y = 1`) across all 256 columns (`x = 0..256`): MUST have 0 byte delta!
+            let row1_offset = 256 * 4;
+            for x in 0..256 {
+                let expected = &palette_rgba[x * 4..x * 4 + 4];
+                let actual = &readback[row1_offset + x * 4..row1_offset + x * 4 + 4];
+                assert_eq!(
+                    actual, expected,
+                    "Pure2D format {target_format:?} non-zero byte delta at column {x}: actual={actual:?}, expected={expected:?}"
+                );
+            }
+        }
+
+        let validation_err = pollster::block_on(dev.device().pop_error_scope());
+        assert!(
+            validation_err.is_none(),
+            "unexpected wgpu validation error in Pure2D test: {validation_err:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn build_quad_mesh(half_extent: f32, skinned: bool) -> CookedMesh {
+        let make_v = |x: f32, y: f32, u: f32, v: f32| CookedVertex {
+            pos: [x, y, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            tangent: [1.0, 0.0, 0.0, 1.0],
+            uv0: [u, v],
+            joints: skinned.then_some([0, 0, 0, 0]),
+            weights: skinned.then_some([1.0, 0.0, 0.0, 0.0]),
+        };
+        CookedMesh {
+            lods: vec![CookedMeshLod {
+                level: 0,
+                vertices: vec![
+                    make_v(-half_extent, -half_extent, 0.0, 1.0),
+                    make_v(half_extent, -half_extent, 1.0, 1.0),
+                    make_v(half_extent, half_extent, 1.0, 0.0),
+                    make_v(-half_extent, half_extent, 0.0, 0.0),
+                ],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                submeshes: vec![CookedSubmesh {
+                    material: "default".to_owned(),
+                    first_index: 0,
+                    index_count: 6,
+                }],
+            }],
+            materials: vec!["default".to_owned()],
+            bounds_min: [-half_extent, -half_extent, 0.0],
+            bounds_max: [half_extent, half_extent, 0.0],
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn make_entity(
+        index: u32,
+        pos: [f32; 3],
+        mesh_handle: Handle<MeshTag>,
+        material_handle: Handle<MaterialTag>,
+        animation_pose: Option<AnimationPoseRef>,
+    ) -> ExtractedEntity {
+        let tf = GlobalTransform3D::from_mat4(Mat4::from_translation(Vec3::from_array(pos)));
+        ExtractedEntity {
+            entity: EntityId {
+                index,
+                generation: 1,
+            },
+            stable_name: None,
+            sim_prev_transform: tf,
+            sim_curr_transform: tf,
+            world_transform: tf,
+            prev_world_transform: tf,
+            visible: true,
+            cast_shadows: true,
+            receive_shadows: true,
+            mesh_handle,
+            material_handle,
+            flipbook: None,
+            animation_pose,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sample_pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let idx = ((y * width + x) * 4) as usize;
+        [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lavapipe_smokes_3d_pbr_toon_multiskel_mirrored_normals_unified_transparency_and_stale_guards()
+     {
+        let Some(dev) = acquire_test_device() else {
+            return;
+        };
+        dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let layouts = SharedPipelineLayouts::new(dev.device()).expect("SharedPipelineLayouts");
+        let mut registry = GpuResourceRegistry::new(dev.device(), dev.queue());
+        let mut forward_pass = ForwardPass::new(dev.device(), &layouts);
+        let mut tonemap_pass =
+            TonemapPass::new(dev.device(), &layouts, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let mut lighting_buffers = ForwardFrameLightingBuffers::new(dev.device());
+
+        let viewport_phys = [64_u32, 64_u32];
+        let hdr_tex = dev.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("smoke-hdr"),
+            size: wgpu::Extent3d {
+                width: viewport_phys[0],
+                height: viewport_phys[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORWARD_HDR_COLOR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let hdr_view = hdr_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let depth_tex = dev.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("smoke-depth"),
+            size: wgpu::Extent3d {
+                width: viewport_phys[0],
+                height: viewport_phys[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORWARD_DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let target = OffscreenTarget::new(
+            &dev,
+            viewport_phys[0],
+            viewport_phys[1],
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        )
+        .expect("offscreen target");
+
+        let static_quad = registry
+            .upload_mesh(
+                dev.device(),
+                dev.queue(),
+                "static_quad",
+                &build_quad_mesh(0.6, false),
+            )
+            .expect("upload static quad");
+        let skinned_quad = registry
+            .upload_mesh(
+                dev.device(),
+                dev.queue(),
+                "skinned_quad",
+                &build_quad_mesh(0.6, true),
+            )
+            .expect("upload skinned quad");
+
+        let mat_static_pbr = registry
+            .register_material(RenderMaterial {
+                albedo_color: [0.9, 0.9, 0.9, 1.0],
+                roughness: 0.4,
+                shading_model: ShadingModel::Pbr,
+                ..RenderMaterial::default()
+            })
+            .expect("pbr mat");
+        let mat_skinned_toon_a = registry
+            .register_material(RenderMaterial {
+                albedo_color: [1.0, 0.15, 0.15, 1.0],
+                shading_model: ShadingModel::Toon {
+                    bands: 3,
+                    shadow_tint: [0.2, 0.05, 0.05],
+                    specular_step: 0.6,
+                    rim_strength: 0.4,
+                    rim_color: [1.0, 0.8, 0.8],
+                },
+                ..RenderMaterial::default()
+            })
+            .expect("toon mat A");
+        let mat_skinned_toon_b = registry
+            .register_material(RenderMaterial {
+                albedo_color: [0.15, 0.35, 1.0, 1.0],
+                shading_model: ShadingModel::Toon {
+                    bands: 2,
+                    shadow_tint: [0.05, 0.1, 0.3],
+                    specular_step: 0.5,
+                    rim_strength: 0.3,
+                    rim_color: [0.7, 0.9, 1.0],
+                },
+                ..RenderMaterial::default()
+            })
+            .expect("toon mat B");
+
+        let cam = RenderCamera {
+            position: [0.0, 0.0, 6.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            near: 0.1,
+            far: 50.0,
+            projection: crate::scene::camera::CameraProjectionMode::Orthographic {
+                ortho_height: 6.0,
+                pixels_per_unit: 10.0,
+                pixel_snap: false,
+            },
+        };
+        let cam_mats = cam
+            .compute_camera_matrices(viewport_phys, WorldProfile::Full3D)
+            .expect("ortho 3d cam");
+
+        let mat_blend_red = registry
+            .register_material(RenderMaterial {
+                albedo_color: [1.0, 0.0, 0.0, 0.6],
+                alpha_mode: AlphaMode::Blend,
+                double_sided: true,
+                ..RenderMaterial::default()
+            })
+            .expect("blend red");
+
+        let tilted_normal_tex = registry
+            .upload_rgba8_texture(
+                dev.device(),
+                dev.queue(),
+                "tilted_normal_plus_x",
+                1,
+                1,
+                &[240, 128, 170, 255],
+                TextureColorSpace::Linear,
+                TextureFilter::Nearest,
+            )
+            .expect("upload tilted normal");
+
+        let render_frame = |lighting: &mut ForwardFrameLightingBuffers,
+                            fwd: &mut ForwardPass,
+                            tm: &mut TonemapPass,
+                            reg: &GpuResourceRegistry,
+                            frame: &PresentationFrame,
+                            active_punctual: u32|
+         -> Vec<u8> {
+            let fu = FrameUniforms::from_scene(
+                &cam_mats,
+                viewport_phys,
+                frame.profile,
+                frame.render_profile,
+                target.format(),
+                &frame.environment,
+                frame.directional_light.as_ref(),
+                active_punctual,
+                false,
+            );
+            lighting.upload_frame_and_shadows(
+                dev.device(),
+                dev.queue(),
+                &fu,
+                &ShadowUniforms::disabled(),
+            );
+            let bg0 = lighting.create_bind_group(
+                dev.device(),
+                &layouts,
+                reg.dummy_shadow_array_view(),
+                reg.shadow_comparison_sampler(),
+            );
+            let mut encoder =
+                dev.device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("smoke-encoder"),
+                    });
+            let mut counters = FrameCounters::default();
+            fwd.render(
+                dev.device(),
+                dev.queue(),
+                &mut encoder,
+                &mut counters,
+                &ForwardPassRenderParams {
+                    frame,
+                    camera_matrices: &cam_mats,
+                    viewport_phys,
+                    registry: reg,
+                    layouts: &layouts,
+                    frame_lighting_bind_group: &bg0,
+                    hdr_color_view: &hdr_view,
+                    scene_depth_view: &depth_view,
+                },
+            )
+            .expect("forward_pass.render");
+            tm.render(
+                dev.device(),
+                dev.queue(),
+                &mut encoder,
+                &mut counters,
+                &layouts,
+                reg,
+                &hdr_view,
+                target.view(),
+                target.format(),
+                frame.profile,
+                DEFAULT_SCENE_EXPOSURE,
+            );
+            dev.queue().submit(core::iter::once(encoder.finish()));
+            let out = target.readback_rgba8(&dev).expect("readback");
+            let scope_err = pollster::block_on(dev.device().pop_error_scope());
+            assert!(
+                scope_err.is_none(),
+                "wgpu validation error during 3D/HD-2D smoke render: {scope_err:?}"
+            );
+            dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
+            out
+        };
+
+        // --- Sub-test A: Multi-skeleton slicing + static mesh non-collapse + N -> 0 ghost-light guard ---
+        let mut frame_a = make_empty_frame(WorldProfile::Full3D, [64.0, 64.0], cam);
+        frame_a.environment = RenderEnvironment {
+            ambient_color: [1.0, 1.0, 1.0],
+            ambient_intensity: 0.1,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+        };
+        frame_a.directional_light = Some(DirectionalLight {
+            direction: [0.0, -0.5, -0.866],
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            cast_shadows: false,
+            ..DirectionalLight::default()
+        });
+        // Skeleton A shifts to x = -1.8, Skeleton B shifts to x = +1.8; Static mesh sits at y = +1.8!
+        frame_a.joint_palettes = vec![
+            Mat4::from_translation(Vec3::new(-1.8, 0.0, 0.0)),
+            Mat4::from_scale_rotation_translation(
+                Vec3::ONE,
+                Quat::IDENTITY,
+                Vec3::new(1.8, 0.0, 0.0),
+            ),
+        ];
+        frame_a.entities.push(make_entity(
+            1,
+            [0.0, 1.8, 0.0],
+            static_quad,
+            mat_static_pbr,
+            None,
+        ));
+        frame_a.entities.push(make_entity(
+            2,
+            [0.0, 0.0, 0.0],
+            skinned_quad,
+            mat_skinned_toon_a,
+            Some(AnimationPoseRef {
+                clip_hash: 1,
+                normalized_time: 0.0,
+                joint_palette_offset: 0,
+                joint_count: 1,
+            }),
+        ));
+        frame_a.entities.push(make_entity(
+            3,
+            [0.0, 0.0, 0.0],
+            skinned_quad,
+            mat_skinned_toon_b,
+            Some(AnimationPoseRef {
+                clip_hash: 2,
+                normalized_time: 0.0,
+                joint_palette_offset: 1,
+                joint_count: 1,
+            }),
+        ));
+
+        // Populate a bright green punctual light covering all clusters for Frame 1.
+        let green_light = GpuPunctualLight::from_punctual_light(&PunctualLight {
+            id: 1,
+            priority: 10,
+            position: [0.0, 1.8, 0.8],
+            color: [0.0, 1.0, 0.0],
+            intensity: 4.0,
+            range: 1.5,
+            kind: PunctualLightKind::Point,
+        });
+        lighting_buffers.upload_punctual_lights(dev.device(), dev.queue(), &[green_light]);
+        let mut all_meta = vec![ClusterMeta::default(); TOTAL_CLUSTERS as usize];
+        let all_indices = vec![0_u32; TOTAL_CLUSTER_LIGHT_INDICES as usize];
+        for (idx, meta) in all_meta.iter_mut().enumerate() {
+            meta.offset = (idx as u32) * 64;
+            meta.count = 1;
+        }
+        lighting_buffers
+            .upload_clusters(dev.device(), dev.queue(), &all_meta, &all_indices)
+            .expect("upload clusters");
+
+        let px_lit = render_frame(
+            &mut lighting_buffers,
+            &mut forward_pass,
+            &mut tonemap_pass,
+            &registry,
+            &frame_a,
+            1,
+        );
+        // Static mesh at top-center (x=32, y=13) MUST NOT collapse to origin (32, 32)!
+        let top_static_lit = sample_pixel(&px_lit, 64, 32, 13);
+        let center_empty = sample_pixel(&px_lit, 64, 32, 32);
+        let left_skel_a = sample_pixel(&px_lit, 64, 13, 32);
+        let right_skel_b = sample_pixel(&px_lit, 64, 51, 32);
+
+        assert_eq!(center_empty, [0, 0, 0, 255], "origin must stay empty");
+        assert!(
+            u16::from(top_static_lit[1]) > u16::from(top_static_lit[0]) + 20,
+            "green clustered punctual light must illuminate static mesh: {top_static_lit:?}"
+        );
+        assert!(
+            u16::from(left_skel_a[0]) > u16::from(left_skel_a[2]) + 60,
+            "Skeleton A must render red Toon mesh on left: {left_skel_a:?}"
+        );
+        assert!(
+            u16::from(right_skel_b[2]) > u16::from(right_skel_b[0]) + 60,
+            "Skeleton B must render blue Toon mesh on right: {right_skel_b:?}"
+        );
+
+        // Now drop `active_punctual` from `1 -> 0` WITHOUT clearing `cluster_meta` or `punctual_lights`!
+        let px_no_punctual = render_frame(
+            &mut lighting_buffers,
+            &mut forward_pass,
+            &mut tonemap_pass,
+            &registry,
+            &frame_a,
+            0,
+        );
+        let top_static_unlit_green = sample_pixel(&px_no_punctual, 64, 32, 13);
+        assert!(
+            top_static_unlit_green[0].abs_diff(top_static_unlit_green[1]) <= 2,
+            "stale green ghost light MUST vanish when punctual_light_count == 0: {top_static_unlit_green:?}"
+        );
+
+        // --- Sub-test B: Unified transparent interleaving (blended 3D quad vs blended Sprite-Card) ---
+        let mut frame_b1 = make_empty_frame(WorldProfile::Full3D, [64.0, 64.0], cam);
+        frame_b1.environment = RenderEnvironment {
+            ambient_color: [1.0, 1.0, 1.0],
+            ambient_intensity: 1.0,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+        };
+        // Order 1: Red 3D mesh FAR (z = -2.0), Blue Sprite-Card NEAR (z = +1.0) -> Blue dominates!
+        frame_b1.entities.push(make_entity(
+            1,
+            [0.0, 0.0, -2.0],
+            static_quad,
+            mat_blend_red,
+            None,
+        ));
+        let sprite_tf_near =
+            GlobalTransform3D::from_mat4(Mat4::from_translation(Vec3::new(0.0, 0.0, 1.0)));
+        frame_b1.sprite_cards.push(SpriteCardInstance {
+            sort_id: 1,
+            world_transform: sprite_tf_near,
+            size: [1.2, 1.2],
+            tint: [0.0, 0.0, 1.0, 0.6],
+            alpha_mode: AlphaMode::Blend,
+            lit: false,
+            ..SpriteCardInstance::default()
+        });
+        let px_blue_front = render_frame(
+            &mut lighting_buffers,
+            &mut forward_pass,
+            &mut tonemap_pass,
+            &registry,
+            &frame_b1,
+            0,
+        );
+        let c_blue_front = sample_pixel(&px_blue_front, 64, 32, 32);
+
+        // Order 2: Swap depths — Blue Sprite-Card FAR (z = -2.0), Red 3D mesh NEAR (z = +1.0) -> Red dominates!
+        let mut frame_b2 = frame_b1.clone();
+        frame_b2.entities[0].world_transform =
+            GlobalTransform3D::from_mat4(Mat4::from_translation(Vec3::new(0.0, 0.0, 1.0)));
+        frame_b2.sprite_cards[0].world_transform =
+            GlobalTransform3D::from_mat4(Mat4::from_translation(Vec3::new(0.0, 0.0, -2.0)));
+        let px_red_front = render_frame(
+            &mut lighting_buffers,
+            &mut forward_pass,
+            &mut tonemap_pass,
+            &registry,
+            &frame_b2,
+            0,
+        );
+        let c_red_front = sample_pixel(&px_red_front, 64, 32, 32);
+
+        assert!(
+            u16::from(c_blue_front[2]) > u16::from(c_blue_front[0]) + 30,
+            "near blue Sprite-Card must blend over far red 3D mesh: {c_blue_front:?}"
+        );
+        assert!(
+            u16::from(c_red_front[0]) > u16::from(c_red_front[2]) + 30,
+            "near red 3D mesh must blend over far blue Sprite-Card: {c_red_front:?}"
+        );
+
+        // --- Sub-test C: Mirrored Sprite-Card normal-map handedness (`flip_x`) ---
+        let mut eval_sprite_normal = |flip_x: bool, light_travel_x: f32| -> u8 {
+            let mut f = make_empty_frame(WorldProfile::Full3D, [64.0, 64.0], cam);
+            f.environment = RenderEnvironment {
+                ambient_color: [1.0, 1.0, 1.0],
+                ambient_intensity: 0.02,
+                clear_color: [0.0, 0.0, 0.0, 1.0],
+            };
+            f.directional_light = Some(DirectionalLight {
+                direction: [light_travel_x, 0.0, -0.35],
+                color: [1.0, 1.0, 1.0],
+                intensity: 1.2,
+                cast_shadows: false,
+                ..DirectionalLight::default()
+            });
+            f.sprite_cards.push(SpriteCardInstance {
+                sort_id: 1,
+                size: [2.0, 2.0],
+                normal_texture: tilted_normal_tex,
+                alpha_mode: AlphaMode::Opaque,
+                flip_x,
+                lit: true,
+                receive_shadows: false,
+                ..SpriteCardInstance::default()
+            });
+            let px = render_frame(
+                &mut lighting_buffers,
+                &mut forward_pass,
+                &mut tonemap_pass,
+                &registry,
+                &f,
+                0,
+            );
+            sample_pixel(&px, 64, 32, 32)[0]
+        };
+
+        // Light from +X (`travel_x = -1.0` -> `L` points +X): unflipped (+X normal) is bright, flipped (-X normal) is dim.
+        let unflipped_right_light = eval_sprite_normal(false, -1.0);
+        let flipped_right_light = eval_sprite_normal(true, -1.0);
+        // Light from -X (`travel_x = +1.0` -> `L` points -X): flipped (-X normal) is bright and matches unflipped_right_light!
+        let flipped_left_light = eval_sprite_normal(true, 1.0);
+
+        assert!(
+            u16::from(unflipped_right_light) > u16::from(flipped_right_light) + 60,
+            "flip_x must mirror normal X handedness ({unflipped_right_light} vs {flipped_right_light})"
+        );
+        assert!(
+            unflipped_right_light.abs_diff(flipped_left_light) <= 1,
+            "mirrored sprite lit from mirrored side must match unflipped brightness ({unflipped_right_light} vs {flipped_left_light})"
+        );
+
+        // --- Sub-test D: 3x3 PCF CSM shadow reception + `directional_shadow_enabled: 1 -> 0` stale guard ---
+        let shadow_tex = dev.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("smoke-csm-d2array"),
+            size: wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 4,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        // Clear cascade 0 to occluded depth `0.1`, cascades 1..4 to unoccluded `1.0`.
+        {
+            let mut clear_enc =
+                dev.device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("clear-smoke-csm"),
+                    });
+            for layer in 0..4_u32 {
+                let layer_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(wgpu::TextureFormat::Depth32Float),
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    aspect: wgpu::TextureAspect::DepthOnly,
+                    base_array_layer: layer,
+                    array_layer_count: Some(1),
+                    ..Default::default()
+                });
+                let clear_depth = if layer == 0 { 0.1 } else { 1.0 };
+                let _p = clear_enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("clear-csm-layer"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &layer_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(clear_depth),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+            }
+            dev.queue().submit(core::iter::once(clear_enc.finish()));
+        }
+        let shadow_array_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(wgpu::TextureFormat::Depth32Float),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            aspect: wgpu::TextureAspect::DepthOnly,
+            base_array_layer: 0,
+            array_layer_count: Some(4),
+            ..Default::default()
+        });
+
+        let light_vp = Mat4::orthographic_rh(-4.0, 4.0, -4.0, 4.0, -10.0, 10.0).to_cols_array_2d();
+        let active_shadows = ShadowUniforms {
+            cascade_view_proj: [light_vp; 4],
+            cascade_splits: [20.0, 30.0, 40.0, 50.0],
+            shadow_params: [0.01, 0.0005, 1.0 / 8.0, 4.0],
+        };
+
+        let mut frame_d = make_empty_frame(WorldProfile::Full3D, [64.0, 64.0], cam);
+        frame_d.environment = RenderEnvironment {
+            ambient_color: [1.0, 1.0, 1.0],
+            ambient_intensity: 0.08,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+        };
+        frame_d.directional_light = Some(DirectionalLight {
+            direction: [0.0, 0.0, -1.0],
+            color: [1.0, 1.0, 1.0],
+            intensity: 2.0,
+            cast_shadows: true,
+            ..DirectionalLight::default()
+        });
+        frame_d.entities.push(make_entity(
+            1,
+            [0.0, 0.0, 0.0],
+            static_quad,
+            mat_static_pbr,
+            None,
+        ));
+
+        let mut eval_shadow_toggle = |shadow_enabled: bool| -> u8 {
+            let fu = FrameUniforms::from_scene(
+                &cam_mats,
+                viewport_phys,
+                frame_d.profile,
+                frame_d.render_profile,
+                target.format(),
+                &frame_d.environment,
+                frame_d.directional_light.as_ref(),
+                0,
+                shadow_enabled,
+            );
+            // Keep `active_shadows` & occluded `shadow_array_view` bound for BOTH calls to prove
+            // `frame.flags.y != 0u` guards stale shadow matrices/textures when `shadow_enabled == false`!
+            lighting_buffers.upload_frame_and_shadows(
+                dev.device(),
+                dev.queue(),
+                &fu,
+                &active_shadows,
+            );
+            let bg0 = lighting_buffers.create_bind_group(
+                dev.device(),
+                &layouts,
+                &shadow_array_view,
+                registry.shadow_comparison_sampler(),
+            );
+            let mut enc = dev
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("csm-toggle-enc"),
+                });
+            let mut cnt = FrameCounters::default();
+            forward_pass
+                .render(
+                    dev.device(),
+                    dev.queue(),
+                    &mut enc,
+                    &mut cnt,
+                    &ForwardPassRenderParams {
+                        frame: &frame_d,
+                        camera_matrices: &cam_mats,
+                        viewport_phys,
+                        registry: &registry,
+                        layouts: &layouts,
+                        frame_lighting_bind_group: &bg0,
+                        hdr_color_view: &hdr_view,
+                        scene_depth_view: &depth_view,
+                    },
+                )
+                .expect("forward csm toggle");
+            tonemap_pass.render(
+                dev.device(),
+                dev.queue(),
+                &mut enc,
+                &mut cnt,
+                &layouts,
+                &registry,
+                &hdr_view,
+                target.view(),
+                target.format(),
+                frame_d.profile,
+                DEFAULT_SCENE_EXPOSURE,
+            );
+            dev.queue().submit(core::iter::once(enc.finish()));
+            let px = target.readback_rgba8(&dev).expect("readback csm toggle");
+            sample_pixel(&px, 64, 32, 32)[0]
+        };
+
+        let shadowed_luma = eval_shadow_toggle(true);
+        let stale_guarded_unshadowed_luma = eval_shadow_toggle(false);
+        assert!(
+            u16::from(stale_guarded_unshadowed_luma) > u16::from(shadowed_luma) + 60,
+            "CSM shadow must darken surface when enabled ({shadowed_luma}) and stale-guard must skip occluded shadow map when disabled ({stale_guarded_unshadowed_luma})"
+        );
+
+        // --- Sub-test E: AlphaMode::Mask cutout (3D mesh + CylindricalY Sprite-Card) & `flip_y` normal ---
+        // Left texel transparent (alpha = 0), right texel solid green (alpha = 255).
+        let cutout_tex = registry
+            .upload_rgba8_texture(
+                dev.device(),
+                dev.queue(),
+                "cutout_2x1",
+                2,
+                1,
+                &[255, 255, 255, 0, 0, 255, 0, 255],
+                TextureColorSpace::Srgb,
+                TextureFilter::Nearest,
+            )
+            .expect("upload cutout_2x1");
+        let mat_mask = registry
+            .register_material(RenderMaterial {
+                albedo_texture: cutout_tex,
+                alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
+                ..RenderMaterial::default()
+            })
+            .expect("register mask mat");
+
+        let mut frame_e = make_empty_frame(WorldProfile::Full3D, [64.0, 64.0], cam);
+        frame_e.environment = RenderEnvironment {
+            ambient_color: [1.0, 1.0, 1.0],
+            ambient_intensity: 1.0,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+        };
+        frame_e
+            .entities
+            .push(make_entity(1, [0.0, 1.5, 0.0], static_quad, mat_mask, None));
+        frame_e.sprite_cards.push(SpriteCardInstance {
+            sort_id: 1,
+            world_transform: GlobalTransform3D::from_mat4(Mat4::from_translation(Vec3::new(
+                0.0, -1.5, 0.0,
+            ))),
+            size: [1.2, 1.2],
+            albedo_texture: cutout_tex,
+            alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
+            billboard: BillboardMode::CylindricalY,
+            lit: false,
+            ..SpriteCardInstance::default()
+        });
+        let px_mask = render_frame(
+            &mut lighting_buffers,
+            &mut forward_pass,
+            &mut tonemap_pass,
+            &registry,
+            &frame_e,
+            0,
+        );
+        // Mesh at y=16: left half (x=29) discarded -> black; right half (x=35) -> green!
+        assert_eq!(sample_pixel(&px_mask, 64, 29, 16), [0, 0, 0, 255]);
+        assert!(sample_pixel(&px_mask, 64, 35, 16)[1] > 180);
+        // CylindricalY Sprite-Card at y=48: left half (x=29) discarded -> black; right half (x=35) -> green!
+        assert_eq!(sample_pixel(&px_mask, 64, 29, 48), [0, 0, 0, 255]);
+        assert!(sample_pixel(&px_mask, 64, 35, 48)[1] > 180);
+
+        let validation_err = pollster::block_on(dev.device().pop_error_scope());
+        assert!(
+            validation_err.is_none(),
+            "unexpected wgpu validation error in 3D/HD-2D Forward+ smoke test: {validation_err:?}"
+        );
+    }
+
+    #[test]
+    fn select_mesh_pipeline_variant_distinguishes_mirrored_winding() {
+        assert_eq!(
+            select_mesh_pipeline_variant(AlphaMode::Opaque, false, false),
+            MeshPipelineVariant::OpaqueCullBack
+        );
+        assert_eq!(
+            select_mesh_pipeline_variant(AlphaMode::Opaque, false, true),
+            MeshPipelineVariant::OpaqueCullBackMirrored
+        );
+        assert_eq!(
+            select_mesh_pipeline_variant(AlphaMode::Opaque, true, true),
+            MeshPipelineVariant::OpaqueDoubleSidedMirrored
+        );
+        assert_eq!(
+            select_mesh_pipeline_variant(AlphaMode::Mask { cutoff: 0.5 }, false, true),
+            MeshPipelineVariant::MaskCullBackMirrored
+        );
+        assert_eq!(
+            select_mesh_pipeline_variant(AlphaMode::Blend, false, true),
+            MeshPipelineVariant::BlendCullBackMirrored
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    struct OffscreenForwardHarness {
+        dev: RenderDevice,
+        layouts: SharedPipelineLayouts,
+        registry: GpuResourceRegistry,
+        forward_pass: ForwardPass,
+        tonemap_pass: TonemapPass,
+        lighting_buffers: ForwardFrameLightingBuffers,
+        viewport_phys: [u32; 2],
+        _hdr_tex: wgpu::Texture,
+        hdr_view: wgpu::TextureView,
+        _depth_tex: wgpu::Texture,
+        depth_view: wgpu::TextureView,
+        target: OffscreenTarget,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl OffscreenForwardHarness {
+        fn new(dev: RenderDevice, viewport_phys: [u32; 2]) -> Self {
+            let layouts = SharedPipelineLayouts::new(dev.device()).expect("SharedPipelineLayouts");
+            let registry = GpuResourceRegistry::new(dev.device(), dev.queue());
+            let forward_pass = ForwardPass::new(dev.device(), &layouts);
+            let tonemap_pass =
+                TonemapPass::new(dev.device(), &layouts, wgpu::TextureFormat::Rgba8UnormSrgb);
+            let lighting_buffers = ForwardFrameLightingBuffers::new(dev.device());
+
+            let hdr_tex = dev.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("harness-hdr"),
+                size: wgpu::Extent3d {
+                    width: viewport_phys[0],
+                    height: viewport_phys[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: FORWARD_HDR_COLOR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let hdr_view = hdr_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+            let depth_tex = dev.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("harness-depth"),
+                size: wgpu::Extent3d {
+                    width: viewport_phys[0],
+                    height: viewport_phys[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: FORWARD_DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+            let target = OffscreenTarget::new(
+                &dev,
+                viewport_phys[0],
+                viewport_phys[1],
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+            )
+            .expect("offscreen target");
+
+            Self {
+                dev,
+                layouts,
+                registry,
+                forward_pass,
+                tonemap_pass,
+                lighting_buffers,
+                viewport_phys,
+                _hdr_tex: hdr_tex,
+                hdr_view,
+                _depth_tex: depth_tex,
+                depth_view,
+                target,
+            }
+        }
+
+        fn render_frame(
+            &mut self,
+            frame: &PresentationFrame,
+            cam_mats: &CameraMatrices,
+        ) -> Vec<u8> {
+            let fu = FrameUniforms::from_scene(
+                cam_mats,
+                self.viewport_phys,
+                frame.profile,
+                frame.render_profile,
+                self.target.format(),
+                &frame.environment,
+                frame.directional_light.as_ref(),
+                0,
+                false,
+            );
+            let _ = self.lighting_buffers.upload_frame_and_shadows(
+                self.dev.device(),
+                self.dev.queue(),
+                &fu,
+                &ShadowUniforms::disabled(),
+            );
+            let bg0 = self.lighting_buffers.create_bind_group(
+                self.dev.device(),
+                &self.layouts,
+                self.registry.dummy_shadow_array_view(),
+                self.registry.shadow_comparison_sampler(),
+            );
+            let mut encoder =
+                self.dev
+                    .device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("harness-encoder"),
+                    });
+            let mut counters = FrameCounters::default();
+            self.forward_pass
+                .render(
+                    self.dev.device(),
+                    self.dev.queue(),
+                    &mut encoder,
+                    &mut counters,
+                    &ForwardPassRenderParams {
+                        frame,
+                        camera_matrices: cam_mats,
+                        viewport_phys: self.viewport_phys,
+                        registry: &self.registry,
+                        layouts: &self.layouts,
+                        frame_lighting_bind_group: &bg0,
+                        hdr_color_view: &self.hdr_view,
+                        scene_depth_view: &self.depth_view,
+                    },
+                )
+                .expect("forward_pass.render");
+            self.tonemap_pass.render(
+                self.dev.device(),
+                self.dev.queue(),
+                &mut encoder,
+                &mut counters,
+                &self.layouts,
+                &self.registry,
+                &self.hdr_view,
+                self.target.view(),
+                self.target.format(),
+                frame.profile,
+                DEFAULT_SCENE_EXPOSURE,
+            );
+            self.dev.queue().submit(core::iter::once(encoder.finish()));
+            self.target.readback_rgba8(&self.dev).expect("readback")
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lavapipe_mirrored_single_sided_3d_mesh_preserves_winding_and_lighting() {
+        let Some(dev) = acquire_test_device() else {
+            return;
+        };
+        dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let viewport_phys = [64_u32, 64_u32];
+        let mut harness = OffscreenForwardHarness::new(dev, viewport_phys);
+
+        let static_quad = harness
+            .registry
+            .upload_mesh(
+                harness.dev.device(),
+                harness.dev.queue(),
+                "single_sided_quad",
+                &build_quad_mesh(1.2, false),
+            )
+            .expect("upload quad");
+        let mat_single_sided = harness
+            .registry
+            .register_material(RenderMaterial {
+                albedo_color: [0.9, 0.85, 0.8, 1.0],
+                roughness: 0.45,
+                alpha_mode: AlphaMode::Opaque,
+                double_sided: false,
+                shading_model: ShadingModel::Pbr,
+                ..RenderMaterial::default()
+            })
+            .expect("register single-sided material");
+
+        let cam = RenderCamera {
+            position: [0.0, 0.0, 6.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            near: 0.1,
+            far: 50.0,
+            projection: crate::scene::camera::CameraProjectionMode::Orthographic {
+                ortho_height: 6.0,
+                pixels_per_unit: 10.0,
+                pixel_snap: false,
+            },
+        };
+        let cam_mats = cam
+            .compute_camera_matrices(viewport_phys, WorldProfile::Full3D)
+            .expect("ortho 3d cam");
+
+        let build_frame = |model: Mat4| {
+            let mut frame = make_empty_frame(WorldProfile::Full3D, [64.0, 64.0], cam);
+            frame.environment = RenderEnvironment {
+                ambient_color: [1.0, 1.0, 1.0],
+                ambient_intensity: 0.04,
+                clear_color: [0.0, 0.0, 0.0, 1.0],
+            };
+            frame.directional_light = Some(DirectionalLight {
+                direction: [0.0, -0.35, -0.936],
+                color: [1.0, 1.0, 1.0],
+                intensity: 1.5,
+                cast_shadows: false,
+                ..DirectionalLight::default()
+            });
+            let mut entity = make_entity(1, [0.0, 0.0, 0.0], static_quad, mat_single_sided, None);
+            let tf = GlobalTransform3D::from_mat4(model);
+            entity.world_transform = tf;
+            entity.sim_curr_transform = tf;
+            entity.sim_prev_transform = tf;
+            entity.prev_world_transform = tf;
+            frame.entities.push(entity);
+            frame
+        };
+
+        let unmirrored_px = harness.render_frame(&build_frame(Mat4::IDENTITY), &cam_mats);
+        let mirrored_px = harness.render_frame(
+            &build_frame(Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0))),
+            &cam_mats,
+        );
+
+        let unmirrored_center = sample_pixel(&unmirrored_px, 64, 32, 32);
+        let mirrored_center = sample_pixel(&mirrored_px, 64, 32, 32);
+
+        assert!(
+            unmirrored_center[0] > 100 && unmirrored_center[1] > 90 && unmirrored_center[2] > 80,
+            "unmirrored single-sided quad must be brightly lit: {unmirrored_center:?}"
+        );
+        assert!(
+            mirrored_center[0] > 100,
+            "mirrored single-sided quad must not be back-face culled or dark: {mirrored_center:?}"
+        );
+        for channel in 0..3 {
+            assert!(
+                mirrored_center[channel].abs_diff(unmirrored_center[channel]) <= 2,
+                "mirrored quad RGB channel {channel} must match unmirrored within +/-2: mirrored={mirrored_center:?}, unmirrored={unmirrored_center:?}"
+            );
+        }
+
+        let validation_err = pollster::block_on(harness.dev.device().pop_error_scope());
+        assert!(
+            validation_err.is_none(),
+            "unexpected wgpu validation error in mirrored 3D mesh test: {validation_err:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lavapipe_lighting_buffers_report_reallocation_on_punctual_light_growth() {
+        let Some(dev) = acquire_test_device() else {
+            return;
+        };
+        dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let layouts = SharedPipelineLayouts::new(dev.device()).expect("SharedPipelineLayouts");
+        let registry = GpuResourceRegistry::new(dev.device(), dev.queue());
+        let mut lighting_buffers = ForwardFrameLightingBuffers::new(dev.device());
+
+        let one_light = [GpuPunctualLight::zeroed(); 1];
+        let realloc_1 =
+            lighting_buffers.upload_punctual_lights(dev.device(), dev.queue(), &one_light);
+        assert!(
+            !realloc_1,
+            "initial 1-light upload must fit inside initial 1-slot buffer capacity"
+        );
+
+        let sixty_four_lights = [GpuPunctualLight::zeroed(); 64];
+        let realloc_64 =
+            lighting_buffers.upload_punctual_lights(dev.device(), dev.queue(), &sixty_four_lights);
+        assert!(
+            realloc_64,
+            "growing punctual_lights from 1 to 64 lights must reallocate and return true"
+        );
+
+        let realloc_64_second =
+            lighting_buffers.upload_punctual_lights(dev.device(), dev.queue(), &sixty_four_lights);
+        assert!(
+            !realloc_64_second,
+            "subsequent 64-light upload must reuse grown buffer without reallocating"
+        );
+
+        // Verify bind group creation against the reallocated buffer is valid.
+        let _rebuilt_bg0 = lighting_buffers.create_bind_group(
+            dev.device(),
+            &layouts,
+            registry.dummy_shadow_array_view(),
+            registry.shadow_comparison_sampler(),
+        );
+
+        let validation_err = pollster::block_on(dev.device().pop_error_scope());
+        assert!(
+            validation_err.is_none(),
+            "unexpected wgpu validation error in lighting buffer reallocation test: {validation_err:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lavapipe_billboard_none_negative_scale_sprite_preserves_front_facing_lighting() {
+        let Some(dev) = acquire_test_device() else {
+            return;
+        };
+        dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let viewport_phys = [64_u32, 64_u32];
+        let mut harness = OffscreenForwardHarness::new(dev, viewport_phys);
+
+        let tilted_normal_tex = harness
+            .registry
+            .upload_rgba8_texture(
+                harness.dev.device(),
+                harness.dev.queue(),
+                "hd2d_tilted_normal_plus_x",
+                1,
+                1,
+                &[240, 128, 170, 255],
+                TextureColorSpace::Linear,
+                TextureFilter::Nearest,
+            )
+            .expect("upload tilted normal");
+
+        let cam = RenderCamera {
+            position: [0.0, 0.0, 6.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            near: 0.1,
+            far: 50.0,
+            projection: crate::scene::camera::CameraProjectionMode::Orthographic {
+                ortho_height: 6.0,
+                pixels_per_unit: 10.0,
+                pixel_snap: false,
+            },
+        };
+        let cam_mats = cam
+            .compute_camera_matrices(viewport_phys, WorldProfile::Hd2D)
+            .expect("ortho hd2d cam");
+
+        let build_sprite_frame =
+            |model: Mat4, flip_x: bool, normal_texture: Handle<TextureTag>, light_dir: [f32; 3]| {
+                let mut frame = make_empty_frame(WorldProfile::Hd2D, [64.0, 64.0], cam);
+                frame.environment = RenderEnvironment {
+                    ambient_color: [1.0, 1.0, 1.0],
+                    ambient_intensity: 0.02,
+                    clear_color: [0.0, 0.0, 0.0, 1.0],
+                };
+                frame.directional_light = Some(DirectionalLight {
+                    direction: light_dir,
+                    color: [1.0, 1.0, 1.0],
+                    intensity: 1.5,
+                    cast_shadows: false,
+                    ..DirectionalLight::default()
+                });
+                frame.sprite_cards.push(SpriteCardInstance {
+                    sort_id: 1,
+                    world_transform: GlobalTransform3D::from_mat4(model),
+                    size: [2.4, 2.4],
+                    normal_texture,
+                    alpha_mode: AlphaMode::Opaque,
+                    billboard: BillboardMode::None,
+                    flip_x,
+                    lit: true,
+                    receive_shadows: false,
+                    ..SpriteCardInstance::default()
+                });
+                frame
+            };
+
+        let neg_scale_x = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+
+        // 1. Flat default normal under front directional light: negative-scale X must receive
+        //    full front-facing lighting matching unmirrored (NOT inverted/ambient-only dark!).
+        let flat_unmirrored_px = harness.render_frame(
+            &build_sprite_frame(Mat4::IDENTITY, false, Handle::INVALID, [0.0, 0.0, -1.0]),
+            &cam_mats,
+        );
+        let flat_neg_scale_px = harness.render_frame(
+            &build_sprite_frame(neg_scale_x, false, Handle::INVALID, [0.0, 0.0, -1.0]),
+            &cam_mats,
+        );
+        let flat_unmirrored = sample_pixel(&flat_unmirrored_px, 64, 32, 32);
+        let flat_neg_scale = sample_pixel(&flat_neg_scale_px, 64, 32, 32);
+
+        assert!(
+            flat_unmirrored[0] > 150,
+            "unmirrored BillboardMode::None HD-2D sprite must be brightly lit: {flat_unmirrored:?}"
+        );
+        assert!(
+            flat_neg_scale[0] > 150,
+            "scale.x = -1.0 BillboardMode::None HD-2D sprite must stay front-lit, not ambient-only dark: {flat_neg_scale:?}"
+        );
+        for channel in 0..3 {
+            assert!(
+                flat_neg_scale[channel].abs_diff(flat_unmirrored[channel]) <= 2,
+                "flat negative-scale sprite channel {channel} must match unmirrored within +/-2: neg={flat_neg_scale:?}, unmirrored={flat_unmirrored:?}"
+            );
+        }
+
+        // 2. Tilted normal map (+X in tangent space) with light coming from -X (`direction = [+1, 0, -0.35]`):
+        //    `scale.x = -1.0` mirrors right_ws -> -X while preserving front-facing normal +Z,
+        //    matching an unmirrored `flip_x = true` sprite!
+        let flip_x_px = harness.render_frame(
+            &build_sprite_frame(Mat4::IDENTITY, true, tilted_normal_tex, [1.0, 0.0, -0.35]),
+            &cam_mats,
+        );
+        let neg_scale_tilted_px = harness.render_frame(
+            &build_sprite_frame(neg_scale_x, false, tilted_normal_tex, [1.0, 0.0, -0.35]),
+            &cam_mats,
+        );
+        let flip_x_center = sample_pixel(&flip_x_px, 64, 32, 32);
+        let neg_scale_tilted = sample_pixel(&neg_scale_tilted_px, 64, 32, 32);
+
+        assert!(
+            flip_x_center[0] > 150 && neg_scale_tilted[0] > 150,
+            "both flip_x=true ({flip_x_center:?}) and scale.x=-1.0 ({neg_scale_tilted:?}) HD-2D sprites must be brightly lit"
+        );
+        for channel in 0..3 {
+            assert!(
+                neg_scale_tilted[channel].abs_diff(flip_x_center[channel]) <= 2,
+                "scale.x=-1.0 tilted normal channel {channel} must match flip_x=true within +/-2: neg={neg_scale_tilted:?}, flip_x={flip_x_center:?}"
+            );
+        }
+
+        let validation_err = pollster::block_on(harness.dev.device().pop_error_scope());
+        assert!(
+            validation_err.is_none(),
+            "unexpected wgpu validation error in negative-scale BillboardMode::None sprite test: {validation_err:?}"
+        );
+    }
+}
