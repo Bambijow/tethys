@@ -523,23 +523,16 @@ fn count_matching_pixels(
     count
 }
 
-#[test]
-fn ac1_unified_multi_genre_scene_reproducible_and_visual_sanity() {
-    let Some((_lavapipe_guard, device)) = acquire_lavapipe_device() else {
-        return;
-    };
-    device
-        .device()
-        .push_error_scope(wgpu::ErrorFilter::Validation);
+struct Ac1SceneBundle {
+    sim: SimWorld,
+    registry: GpuResourceRegistry,
+    aux: PresentationAuxInputs,
+    cam_mats: CameraMatrices,
+    sun_dir: Vec3,
+    bind_palette: Vec<Mat4>,
+}
 
-    let width = 320_u32;
-    let height = 180_u32;
-    let target_format = wgpu::TextureFormat::Rgba8Unorm;
-    let target =
-        OffscreenTarget::new(&device, width, height, target_format).expect("offscreen target");
-
-    let mut pipeline =
-        ForwardPlusPipeline::new(&device, target_format).expect("init ForwardPlusPipeline");
+fn build_ac1_scene(device: &RenderDevice, width: u32, height: u32) -> Ac1SceneBundle {
     let mut registry = GpuResourceRegistry::new(device.device(), device.queue());
 
     // 1. Build a real `taffy` UiDocument inside a real `SimWorld` (9-slice HUD bar + crisp text).
@@ -939,7 +932,7 @@ fn ac1_unified_multi_genre_scene_reproducible_and_visual_sanity() {
             lit: true,
             ..SpriteCardInstance::default()
         }],
-        joint_palettes: posed_palette.clone(),
+        joint_palettes: posed_palette,
         scale_factor: 1.0,
         render_profile: RenderProfile::IndieStandard,
         ..PresentationAuxInputs::default()
@@ -994,23 +987,56 @@ fn ac1_unified_multi_genre_scene_reproducible_and_visual_sanity() {
         },
     );
 
+    Ac1SceneBundle {
+        sim,
+        registry,
+        aux,
+        cam_mats,
+        sun_dir,
+        bind_palette,
+    }
+}
+
+#[test]
+fn ac1_unified_multi_genre_scene_reproducible_and_visual_sanity() {
+    let Some((_lavapipe_guard, device)) = acquire_lavapipe_device() else {
+        return;
+    };
+    device
+        .device()
+        .push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let width = 320_u32;
+    let height = 180_u32;
+    let target_format = wgpu::TextureFormat::Rgba8Unorm;
+    let target =
+        OffscreenTarget::new(&device, width, height, target_format).expect("offscreen target");
+
+    let mut pipeline =
+        ForwardPlusPipeline::new(&device, target_format).expect("init ForwardPlusPipeline");
+    let scene = build_ac1_scene(&device, width, height);
+    let registry = &scene.registry;
+    let cam_mats = scene.cam_mats;
+    let sun_dir = scene.sun_dir;
+
     // 4. Verify strictly read-only SimWorld extraction preserves `state_hash()` bit-for-bit!
-    let hash_before = sim.state_hash();
+    let hash_before = scene.sim.state_hash();
     let mut extractor = PresentationExtractor::new();
     let frame = extractor
-        .extract_with_aux(&sim, 0.5, &aux)
+        .extract_with_aux(&scene.sim, 0.5, &scene.aux)
         .expect("extract unified PresentationFrame");
-    let hash_after = sim.state_hash();
+    let hash_after = scene.sim.state_hash();
     assert_eq!(
         hash_before, hash_after,
         "PresentationExtractor must never mutate SimWorld state_hash"
     );
 
-    // 5. Render TWICE consecutively on the same Lavapipe software Vulkan backend/driver.
+    // 5. Render TWICE consecutively on the same Lavapipe software Vulkan backend/driver,
+    //    AND once on a freshly created ForwardPlusPipeline + GpuResourceRegistry instance.
     //    Bit-exact reproducibility is verified across repeated runs on the same software
     //    backend/driver (Lavapipe), not across heterogeneous GPU hardware vendors.
     let counters_1 = pipeline
-        .render_offscreen(&device, &registry, &frame, &target)
+        .render_offscreen(&device, registry, &frame, &target)
         .expect("render AC-1 pass 1");
     let pixels_1 = target
         .readback_rgba8(&device)
@@ -1018,7 +1044,7 @@ fn ac1_unified_multi_genre_scene_reproducible_and_visual_sanity() {
     let digest_1 = blake3_rgba8_digest(&pixels_1);
 
     let counters_2 = pipeline
-        .render_offscreen(&device, &registry, &frame, &target)
+        .render_offscreen(&device, registry, &frame, &target)
         .expect("render AC-1 pass 2");
     let pixels_2 = target
         .readback_rgba8(&device)
@@ -1034,6 +1060,34 @@ fn ac1_unified_multi_genre_scene_reproducible_and_visual_sanity() {
         "repeated Lavapipe renders of AC-1 must produce bit-exact BLAKE3 digest"
     );
     assert_eq!(counters_1, counters_2);
+
+    // Fresh pipeline + fresh GpuResourceRegistry reproducibility check (eliminates warm-cache coincidence).
+    let mut fresh_pipeline =
+        ForwardPlusPipeline::new(&device, target_format).expect("init fresh ForwardPlusPipeline");
+    let fresh_scene = build_ac1_scene(&device, width, height);
+    let mut fresh_extractor = PresentationExtractor::new();
+    let fresh_frame = fresh_extractor
+        .extract_with_aux(&fresh_scene.sim, 0.5, &fresh_scene.aux)
+        .expect("extract fresh AC-1 PresentationFrame");
+    let fresh_target = OffscreenTarget::new(&device, width, height, target_format)
+        .expect("fresh offscreen target");
+    let counters_fresh = fresh_pipeline
+        .render_offscreen(&device, &fresh_scene.registry, &fresh_frame, &fresh_target)
+        .expect("render AC-1 fresh pipeline");
+    let pixels_fresh = fresh_target
+        .readback_rgba8(&device)
+        .expect("readback AC-1 fresh pipeline");
+    let digest_fresh = blake3_rgba8_digest(&pixels_fresh);
+
+    assert_eq!(
+        pixels_1, pixels_fresh,
+        "fresh ForwardPlusPipeline + GpuResourceRegistry must produce bit-exact RGBA8 bytes"
+    );
+    assert_eq!(
+        digest_1, digest_fresh,
+        "fresh ForwardPlusPipeline + GpuResourceRegistry must produce bit-exact BLAKE3 digest"
+    );
+    assert_eq!(counters_1, counters_fresh);
 
     // Verify deterministic FrameCounters and exact Render-Graph pass execution.
     assert!(counters_1.draw_calls > 0);
@@ -1083,16 +1137,38 @@ fn ac1_unified_multi_genre_scene_reproducible_and_visual_sanity() {
         "HD-2D Sprite-Card normal-map right bevel ({spr_right_luma:.1}) must be significantly brighter than left bevel ({spr_left_luma:.1})"
     );
 
-    // (d) HD-2D Sprite-Card emissive visor glows brightly.
+    // (d) HD-2D Sprite-Card emissive visor glows brightly with a warm yellow tint,
+    //     and A/B control with emissive_factor = [0, 0, 0] drops significantly.
     let (vis_x, vis_y) =
         project_world_to_pixel(&cam_mats, Vec3::new(1.9, 1.25, 0.1), width, height);
     let vis_rgb = avg_rgb_in_box(&pixels_1, width, height, vis_x, vis_y, 1);
+    let vis_luma = avg_luma_in_box(&pixels_1, width, height, vis_x, vis_y, 1);
     assert!(
-        vis_rgb[0] > 180.0 && vis_rgb[1] > 150.0,
-        "HD-2D Sprite-Card emissive visor at ({vis_x},{vis_y}) must glow brightly: {vis_rgb:?}"
+        vis_rgb[0] > 180.0 && vis_rgb[1] > 150.0 && vis_rgb[0] > vis_rgb[2] + 35.0,
+        "HD-2D Sprite-Card emissive visor at ({vis_x},{vis_y}) must glow with a distinct warm yellow tint: {vis_rgb:?}"
     );
 
-    // (e) HD-2D Sprite-Card casts a measurable dark shadow onto the 3D PBR ground along sun_dir.
+    let mut no_emissive_frame = frame.clone();
+    no_emissive_frame.sprite_cards[0].emissive_factor = [0.0, 0.0, 0.0];
+    pipeline
+        .render_offscreen(&device, registry, &no_emissive_frame, &target)
+        .expect("render AC-1 emissive A/B control");
+    let no_emissive_pixels = target
+        .readback_rgba8(&device)
+        .expect("readback AC-1 emissive A/B control");
+    let no_emissive_vis_rgb = avg_rgb_in_box(&no_emissive_pixels, width, height, vis_x, vis_y, 1);
+    let no_emissive_vis_luma = avg_luma_in_box(&no_emissive_pixels, width, height, vis_x, vis_y, 1);
+    assert!(
+        vis_luma > no_emissive_vis_luma + 25.0,
+        "zeroing emissive_factor must significantly drop visor luma (emissive={vis_luma:.1}, off={no_emissive_vis_luma:.1}, rgb_on={vis_rgb:?}, rgb_off={no_emissive_vis_rgb:?})"
+    );
+    assert!(
+        (vis_rgb[0] - vis_rgb[2]) > (no_emissive_vis_rgb[0] - no_emissive_vis_rgb[2]) + 30.0,
+        "zeroing emissive_factor must remove warm yellow visor tint (rgb_on={vis_rgb:?}, rgb_off={no_emissive_vis_rgb:?})"
+    );
+
+    // (e) HD-2D Sprite-Card casts a measurable dark shadow onto the 3D PBR ground along sun_dir,
+    //     and A/B control with cast_shadows = false brightens the exact shadow hit point by >= 20 luma.
     // Ray from sprite center (1.9, 0.9, 0.1) along sun_dir hits y=0 at t = -0.9 / sun_dir.y.
     let t_shadow = -0.9 / sun_dir.y;
     let shadow_hit = Vec3::new(1.9, 0.9, 0.1) + sun_dir * t_shadow;
@@ -1104,6 +1180,20 @@ fn ac1_unified_multi_genre_scene_reproducible_and_visual_sanity() {
     assert!(
         lit_luma > shadow_luma + 30.0,
         "HD-2D Sprite-Card must cast dark shadow on 3D ground: shadowed ({sh_x},{sh_y}) luma={shadow_luma:.1} vs lit ({lit_x},{lit_y}) luma={lit_luma:.1}"
+    );
+
+    let mut no_shadow_frame = frame.clone();
+    no_shadow_frame.sprite_cards[0].cast_shadows = false;
+    pipeline
+        .render_offscreen(&device, registry, &no_shadow_frame, &target)
+        .expect("render AC-1 shadow A/B control");
+    let no_shadow_pixels = target
+        .readback_rgba8(&device)
+        .expect("readback AC-1 shadow A/B control");
+    let no_shadow_luma = avg_luma_in_box(&no_shadow_pixels, width, height, sh_x, sh_y, 2);
+    assert!(
+        no_shadow_luma >= shadow_luma + 20.0,
+        "disabling cast_shadows on HD-2D Sprite-Card must lift shadow hit luma by >= 20 (with_shadow={shadow_luma:.1}, without_shadow={no_shadow_luma:.1})"
     );
 
     // (f) Semi-transparent blue 3D quad blends visibly over background ground.
@@ -1133,9 +1223,9 @@ fn ac1_unified_multi_genre_scene_reproducible_and_visual_sanity() {
     // 7. Auxiliary GPU skinning deformation check: re-render with bind pose and verify pixels
     //    around the skinned character's upper torso visibly differ!
     let mut bind_frame = frame.clone();
-    bind_frame.joint_palettes = bind_palette;
+    bind_frame.joint_palettes = scene.bind_palette;
     pipeline
-        .render_offscreen(&device, &registry, &bind_frame, &target)
+        .render_offscreen(&device, registry, &bind_frame, &target)
         .expect("render AC-1 bind pose check");
     let bind_pixels = target
         .readback_rgba8(&device)
@@ -1901,6 +1991,7 @@ fn ac3_csm_rotation_stability_backlit_sprite_shadow_and_none_light_skip() {
         .render_offscreen(&device, &registry, &frame_1, &target)
         .expect("render backlit sprite shadow");
     let pixels_1 = target.readback_rgba8(&device).expect("readback frame 1");
+    maybe_dump_png("ac3_csm_backlit_shadow", width, height, &pixels_1);
     let cam_mats_1 = base_cam
         .compute_camera_matrices([width, height], WorldProfile::Full3D)
         .expect("cam mats 1");
@@ -1923,42 +2014,124 @@ fn ac3_csm_rotation_stability_backlit_sprite_shadow_and_none_light_skip() {
         "transparent Sprite-Card border must NOT cast a solid rectangle shadow (border={border_luma_1:.1}, shadow={shadow_luma_1:.1})"
     );
 
-    // Frame 2: Rotate camera by +1.5 deg yaw around look target -> shadow stays stably anchored!
-    let yaw = 1.5_f32.to_radians();
-    let offset = Vec3::from_array(base_cam.position) - Vec3::from_array(base_cam.target);
-    let rotated_pos = Vec3::from_array(base_cam.target) + Quat::from_rotation_y(yaw) * offset;
-    let rotated_cam = RenderCamera {
-        position: rotated_pos.to_array(),
-        ..base_cam
+    // Frame 2: Evaluate CSM rotation stability across multiple small camera yaw rotations
+    // (0.0°, +1.0°, +2.5°), sampling a dense world-space grid across BOTH shadow interior and
+    // shadow edges to verify shadowed-area ratio and world-space edge boundaries stay tightly
+    // bounded under texel-snapped cascade matrices.
+    let measure_shadow_footprint = |pixels: &[u8], cam_mats: &CameraMatrices, threshold: f32| {
+        let grid_n = 21_u32;
+        let mut shadowed_count = 0_u32;
+        for iz in 0..grid_n {
+            let wz = -1.0 + (iz as f32) * 0.1;
+            for ix in 0..grid_n {
+                let wx = -1.0 + (ix as f32) * 0.1;
+                let (px, py) =
+                    project_world_to_pixel(cam_mats, Vec3::new(wx, 0.0, wz), width, height);
+                let [r, g, b, _] = rgba_pixel_at(pixels, width, px, py);
+                let luma = 0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b);
+                if luma < threshold {
+                    shadowed_count += 1;
+                }
+            }
+        }
+        let area_ratio = (shadowed_count as f32) / ((grid_n * grid_n) as f32);
+
+        // Fine 1D world-space edge probes along z = 0.0 and x = 0.0 (step = 0.05 world units).
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_z = f32::INFINITY;
+        let mut max_z = f32::NEG_INFINITY;
+        for i in 0..=40_u32 {
+            let coord = -1.0 + (i as f32) * 0.05;
+            let (px_x, py_x) =
+                project_world_to_pixel(cam_mats, Vec3::new(coord, 0.0, 0.0), width, height);
+            let [rx, gx, bx, _] = rgba_pixel_at(pixels, width, px_x, py_x);
+            let luma_x = 0.2126 * f32::from(rx) + 0.7152 * f32::from(gx) + 0.0722 * f32::from(bx);
+            if luma_x < threshold {
+                min_x = min_x.min(coord);
+                max_x = max_x.max(coord);
+            }
+
+            let (px_z, py_z) =
+                project_world_to_pixel(cam_mats, Vec3::new(0.0, 0.0, coord), width, height);
+            let [rz, gz, bz, _] = rgba_pixel_at(pixels, width, px_z, py_z);
+            let luma_z = 0.2126 * f32::from(rz) + 0.7152 * f32::from(gz) + 0.0722 * f32::from(bz);
+            if luma_z < threshold {
+                min_z = min_z.min(coord);
+                max_z = max_z.max(coord);
+            }
+        }
+        (shadowed_count, area_ratio, [min_x, max_x, min_z, max_z])
     };
-    let mut frame_rot = frame_1.clone();
-    frame_rot.camera = rotated_cam;
-    pipeline
-        .render_offscreen(&device, &registry, &frame_rot, &target)
-        .expect("render +1.5 deg yaw CSM stability frame");
-    let pixels_rot = target.readback_rgba8(&device).expect("readback rot");
-    let cam_mats_rot = rotated_cam
-        .compute_camera_matrices([width, height], WorldProfile::Full3D)
-        .expect("cam mats rot");
-    let (rsh_x, rsh_y) =
-        project_world_to_pixel(&cam_mats_rot, Vec3::new(0.0, 0.0, 0.0), width, height);
-    let (rlit_x, rlit_y) =
-        project_world_to_pixel(&cam_mats_rot, Vec3::new(2.5, 0.0, 0.0), width, height);
-    let shadow_luma_rot = avg_luma_in_box(&pixels_rot, width, height, rsh_x, rsh_y, 2);
-    let lit_luma_rot = avg_luma_in_box(&pixels_rot, width, height, rlit_x, rlit_y, 2);
+
+    let base_threshold = 0.5 * (shadow_luma_1 + lit_luma_1);
+    let (base_count, base_area_ratio, base_edges) =
+        measure_shadow_footprint(&pixels_1, &cam_mats_1, base_threshold);
     assert!(
-        lit_luma_rot > shadow_luma_rot + 45.0,
-        "CSM shadow must stay stably anchored after +1.5 deg yaw (shadow={shadow_luma_rot:.1}, lit={lit_luma_rot:.1})"
+        (0.24..=0.50).contains(&base_area_ratio),
+        "baseline shadow area ratio on 2x2 ground grid must match ~1.2x1.2 cutout footprint (got {base_area_ratio:.3}, count={base_count})"
     );
     assert!(
-        (shadow_luma_rot - shadow_luma_1).abs() < 12.0,
-        "CSM shadow center luma must stay bounded across rotation ({shadow_luma_1:.1} vs {shadow_luma_rot:.1})"
+        (-0.75..=-0.45).contains(&base_edges[0])
+            && (0.45..=0.75).contains(&base_edges[1])
+            && (-0.75..=-0.45).contains(&base_edges[2])
+            && (0.45..=0.75).contains(&base_edges[3]),
+        "baseline world-space shadow edges must match theoretical [-0.6, 0.6]x[-0.6, 0.6] footprint: {base_edges:?}"
     );
+
+    let base_offset = Vec3::from_array(base_cam.position) - Vec3::from_array(base_cam.target);
+    for yaw_deg in [1.0_f32, 2.5_f32] {
+        let rotated_pos = Vec3::from_array(base_cam.target)
+            + Quat::from_rotation_y(yaw_deg.to_radians()) * base_offset;
+        let rotated_cam = RenderCamera {
+            position: rotated_pos.to_array(),
+            ..base_cam
+        };
+        let mut frame_rot = frame_1.clone();
+        frame_rot.camera = rotated_cam;
+        pipeline
+            .render_offscreen(&device, &registry, &frame_rot, &target)
+            .expect("render yaw CSM stability frame");
+        let pixels_rot = target.readback_rgba8(&device).expect("readback rot");
+        let cam_mats_rot = rotated_cam
+            .compute_camera_matrices([width, height], WorldProfile::Full3D)
+            .expect("cam mats rot");
+        let (rsh_x, rsh_y) =
+            project_world_to_pixel(&cam_mats_rot, Vec3::new(0.0, 0.0, 0.0), width, height);
+        let (rlit_x, rlit_y) =
+            project_world_to_pixel(&cam_mats_rot, Vec3::new(2.5, 0.0, 0.0), width, height);
+        let shadow_luma_rot = avg_luma_in_box(&pixels_rot, width, height, rsh_x, rsh_y, 2);
+        let lit_luma_rot = avg_luma_in_box(&pixels_rot, width, height, rlit_x, rlit_y, 2);
+        assert!(
+            lit_luma_rot > shadow_luma_rot + 45.0,
+            "CSM shadow must stay stably anchored at +{yaw_deg} deg yaw (shadow={shadow_luma_rot:.1}, lit={lit_luma_rot:.1})"
+        );
+        assert!(
+            (shadow_luma_rot - shadow_luma_1).abs() < 12.0,
+            "CSM shadow center luma must stay bounded at +{yaw_deg} deg yaw ({shadow_luma_1:.1} vs {shadow_luma_rot:.1})"
+        );
+
+        let rot_threshold = 0.5 * (shadow_luma_rot + lit_luma_rot);
+        let (rot_count, rot_area_ratio, rot_edges) =
+            measure_shadow_footprint(&pixels_rot, &cam_mats_rot, rot_threshold);
+        assert!(
+            (rot_area_ratio - base_area_ratio).abs() <= 0.06,
+            "CSM shadow area ratio must stay tightly bounded at +{yaw_deg} deg yaw (base={base_area_ratio:.3} [{base_count}], rot={rot_area_ratio:.3} [{rot_count}])"
+        );
+        for (axis, (base_e, rot_e)) in ["min_x", "max_x", "min_z", "max_z"]
+            .into_iter()
+            .zip(base_edges.into_iter().zip(rot_edges))
+        {
+            assert!(
+                (rot_e - base_e).abs() <= 0.12,
+                "CSM shadow world-space edge {axis} drifted too far at +{yaw_deg} deg yaw (base={base_e:.2}, rot={rot_e:.2})"
+            );
+        }
+    }
 
     // Frame 3: directional_light: None -> csm_shadow_pass culled cleanly, 4-layer dummy bound, zero errors!
     let mut frame_none = frame_1.clone();
     frame_none.directional_light = None;
-    frame_none.environment.ambient_intensity = 0.4;
     pipeline
         .render_offscreen(&device, &registry, &frame_none, &target)
         .expect("render directional_light: None");
@@ -1977,6 +2150,37 @@ fn ac3_csm_rotation_stability_backlit_sprite_shadow_and_none_light_skip() {
     assert!(
         (shadow_luma_none - lit_luma_none).abs() < 4.0,
         "with directional_light: None, shadow must disappear cleanly ({shadow_luma_none:.1} vs {lit_luma_none:.1})"
+    );
+
+    // Frame 4: Active directional_light with cast_shadows: false + shadow-casting sprite ->
+    // csm_shadow_pass is culled, ground is brightly lit by the sun, and would-be shadow spot
+    // matches lit reference luma (proves directional_shadow_enabled == 0 + 4-layer D2Array dummy).
+    let mut frame_no_shadow = frame_1.clone();
+    if let Some(dir_light) = frame_no_shadow.directional_light.as_mut() {
+        dir_light.cast_shadows = false;
+    }
+    pipeline
+        .render_offscreen(&device, &registry, &frame_no_shadow, &target)
+        .expect("render active directional_light with cast_shadows: false");
+    assert!(
+        pipeline
+            .last_culled_pass_names()
+            .iter()
+            .any(|p| p == PASS_CSM_SHADOW),
+        "directional_light with cast_shadows: false must cull csm_shadow_pass"
+    );
+    let pixels_no_shadow = target
+        .readback_rgba8(&device)
+        .expect("readback cast_shadows: false");
+    let shadow_luma_no_shadow = avg_luma_in_box(&pixels_no_shadow, width, height, sh_x, sh_y, 2);
+    let lit_luma_no_shadow = avg_luma_in_box(&pixels_no_shadow, width, height, lit_x, lit_y, 2);
+    assert!(
+        lit_luma_no_shadow > lit_luma_none + 45.0,
+        "active directional light with cast_shadows: false must brightly light ground vs ambient-only None (sun={lit_luma_no_shadow:.1}, none={lit_luma_none:.1})"
+    );
+    assert!(
+        (shadow_luma_no_shadow - lit_luma_no_shadow).abs() < 4.0,
+        "with directional_light cast_shadows: false, would-be shadow spot must match lit ground ({shadow_luma_no_shadow:.1} vs {lit_luma_no_shadow:.1})"
     );
 
     let validation_err = pollster::block_on(device.device().pop_error_scope());
@@ -2254,9 +2458,23 @@ fn ac3_ui_hazards_scissor_reset_modal_occlusion_9slice_and_hidpi() {
         },
     );
     frame.ui_visuals.insert(
+        hash_ui_node_id("oob_clip"),
+        UiVisualStyle {
+            background_color: [1.0, 0.0, 1.0, 1.0],
+            ..UiVisualStyle::default()
+        },
+    );
+    frame.ui_visuals.insert(
+        hash_ui_node_id("zero_clip"),
+        UiVisualStyle {
+            background_color: [0.0, 1.0, 1.0, 1.0],
+            ..UiVisualStyle::default()
+        },
+    );
+    frame.ui_visuals.insert(
         hash_ui_node_id("degenerate_9slice"),
         UiVisualStyle {
-            background_color: [0.1, 0.6, 0.95, 1.0],
+            background_color: [1.0, 0.65, 0.0, 1.0],
             nine_slice: Some(NineSliceInsets {
                 left: 20.0,
                 right: 20.0,
@@ -2320,6 +2538,39 @@ fn ac3_ui_hazards_scissor_reset_modal_occlusion_9slice_and_hidpi() {
     assert!(
         modal_text_px > 20,
         "TextRun #2 above modal must render visibly (got {modal_text_px} bright pixels)"
+    );
+
+    // 4b. Falsifiable pixel assertions for oob_clip, zero_clip, and degenerate 9-slice:
+    //     - ZERO bright magenta (oob_clip) or bright cyan (zero_clip) pixels anywhere in framebuffer.
+    //     - Degenerate 9-slice amber pixels exist inside (12..24, 120..132) with ZERO spill outside.
+    let leaked_oob_magenta_px =
+        count_matching_pixels(&pixels, width, 0, 0, width, height, |[r, g, b, _]| {
+            r > 180 && g < 50 && b > 180
+        });
+    assert_eq!(
+        leaked_oob_magenta_px, 0,
+        "out-of-bounds clip_rect widget (magenta) must produce ZERO pixels in framebuffer"
+    );
+
+    let leaked_zero_cyan_px =
+        count_matching_pixels(&pixels, width, 0, 0, width, height, |[r, g, b, _]| {
+            r < 50 && g > 180 && b > 180
+        });
+    assert_eq!(
+        leaked_zero_cyan_px, 0,
+        "zero-area clip_rect widget (cyan) must produce ZERO pixels in framebuffer"
+    );
+
+    let is_amber = |[r, g, b, _]: [u8; 4]| r > 200 && g > 120 && b < 40;
+    let amber_inside_9slice = count_matching_pixels(&pixels, width, 12, 120, 24, 132, is_amber);
+    let amber_total_frame = count_matching_pixels(&pixels, width, 0, 0, width, height, is_amber);
+    assert!(
+        amber_inside_9slice > 100,
+        "degenerate 9-slice (w < left+right) must render colored pixels inside (12..24, 120..132), got {amber_inside_9slice}"
+    );
+    assert_eq!(
+        amber_total_frame, amber_inside_9slice,
+        "degenerate 9-slice must have ZERO colored pixels spilling outside (12..24, 120..132) (total={amber_total_frame}, inside={amber_inside_9slice})"
     );
 
     // 5. HiDPI scale_factor = 2.0 on 2x physical target doubles HUD panel pixel footprint cleanly!
