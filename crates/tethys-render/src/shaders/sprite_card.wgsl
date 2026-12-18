@@ -238,13 +238,18 @@ fn shade_sprite_card_surface(
     normal_sample: vec3<f32>,
     emissive_sample: vec3<f32>,
 ) -> vec4<f32> {
-    let emissive = emissive_sample * sprite.emissive_alpha_cutoff.rgb;
-    let is_pure_2d = frame.camera_up.w > 0.5;
-    let is_lit = (sprite.flags.z & SPRITE_LIT_BIT) != 0u;
-
-    // Unlit or Pure2D exact-palette mode: emit `albedo * tint + emissive` with zero distortion.
-    if (is_pure_2d || !is_lit) {
-        return vec4<f32>(base_color.rgb + emissive, clamp(base_color.a, 0.0, 1.0));
+    let debug_view = frame.debug_flags.x;
+    if (debug_view != DEBUG_VIEW_FINAL) {
+        // Alpha-cutout pre-gate: discard fully transparent sprite texels (including non-mask
+        // blend sprites) before debug visualization so transparent quad corners never overwrite
+        // isolated black background or occlude objects behind them. All `textureSample` calls
+        // already executed in uniform control flow prior to entering this helper.
+        if (base_color.a <= 0.001) {
+            discard;
+        }
+        if (debug_view == DEBUG_VIEW_ALBEDO) {
+            return vec4<f32>(base_color.rgb, clamp(base_color.a, 0.0, 1.0));
+        }
     }
 
     let base_geo_n = safe_normalize_or(in.geo_normal_ws, vec3<f32>(0.0, 0.0, 1.0));
@@ -262,10 +267,30 @@ fn shade_sprite_card_surface(
         right_ws * n_ts.x + up_ws * n_ts.y + face_geo_n * n_ts.z,
         face_geo_n,
     );
+    if (debug_view == DEBUG_VIEW_NORMALS) {
+        return vec4<f32>(shading_n * 0.5 + vec3<f32>(0.5), 1.0);
+    }
 
-    let is_ortho = frame.camera_right.w > 0.5;
     let view_pos = (frame.view * vec4<f32>(in.world_pos, 1.0)).xyz;
     let view_depth = -view_pos.z;
+    if (debug_view == DEBUG_VIEW_DEPTH) {
+        let near_z = frame.z_params.x;
+        let far_z = frame.z_params.y;
+        let t = clamp((view_depth - near_z) / max(far_z - near_z, 1e-5), 0.0, 1.0);
+        let vis = 1.0 - t;
+        return vec4<f32>(vis, vis, vis, 1.0);
+    }
+
+    let emissive = emissive_sample * sprite.emissive_alpha_cutoff.rgb;
+    let is_pure_2d = frame.camera_up.w > 0.5;
+    let is_lit = (sprite.flags.z & SPRITE_LIT_BIT) != 0u;
+
+    // Unlit or Pure2D exact-palette mode: emit `albedo * tint + emissive` with zero distortion.
+    if (is_pure_2d || !is_lit) {
+        return vec4<f32>(base_color.rgb + emissive, clamp(base_color.a, 0.0, 1.0));
+    }
+
+    let is_ortho = frame.camera_right.w > 0.5;
 
     let receive_shadows = (sprite.flags.z & SPRITE_RECEIVE_SHADOWS_BIT) != 0u;
     var dir_shadow: f32 = 1.0;

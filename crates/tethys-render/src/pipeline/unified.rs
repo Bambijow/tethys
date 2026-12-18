@@ -51,10 +51,11 @@ use crate::pipeline::ui::UiPassRenderer;
 use crate::pipeline::uniforms::{
     FrameUniforms, MIN_SHADOW_CASCADES, ShadowUniforms, SharedPipelineLayouts,
 };
-use crate::presentation::{PresentationFrame, RenderMaterial};
+use crate::presentation::{PresentationFrame, RenderEnvironment, RenderMaterial};
 use crate::resource::{BufferDesc, TextureDesc};
 use crate::rhi::{OffscreenTarget, RenderDevice};
 use crate::scene::{CameraMatrices, GpuResourceRegistry, GrowableGpuBuffer};
+use crate::screenshot::DebugView;
 
 /// Canonical render-graph pass name for the `16 × 9 × 24` clustered punctual light culling pass.
 pub const PASS_CLUSTER_LIGHT_CULL: &str = "cluster_light_cull_pass";
@@ -302,13 +303,25 @@ impl ForwardPlusPipeline {
         }
 
         // Build and upload FrameUniforms + ShadowUniforms once pre-pass.
+        // Isolate non-Final debug views from sky/environment ambient fill so background and
+        // unlit debug outputs remain deterministic and free of environment bias.
+        let isolated_env = RenderEnvironment {
+            ambient_color: [0.0, 0.0, 0.0],
+            ambient_intensity: 0.0,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+        };
+        let effective_env = if frame.debug_view == DebugView::Final {
+            &frame.environment
+        } else {
+            &isolated_env
+        };
         let frame_uniforms = FrameUniforms::from_scene(
             &camera_matrices,
             viewport_phys,
             frame.profile,
             frame.render_profile,
             target_format,
-            &frame.environment,
+            effective_env,
             if is_pure_2d {
                 None
             } else {
@@ -316,7 +329,8 @@ impl ForwardPlusPipeline {
             },
             active_punctual_count,
             shadows_active,
-        );
+        )
+        .with_debug_view(frame.debug_view);
         if self.frame_uniform_buffer.write_contiguous(
             raw_device,
             raw_queue,
@@ -537,7 +551,7 @@ impl ForwardPlusPipeline {
             callbacks.insert(
                 tonemap_pass_id,
                 Box::new(move |ctx| {
-                    tonemap_pass.execute_pass(
+                    tonemap_pass.execute_pass_with_debug_view(
                         ctx,
                         layouts,
                         registry,
@@ -546,6 +560,7 @@ impl ForwardPlusPipeline {
                         target_format,
                         frame.profile,
                         exposure,
+                        frame.debug_view,
                     )
                 }),
             );

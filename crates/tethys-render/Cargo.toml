@@ -20,6 +20,7 @@ blake3.workspace = true
 bytemuck.workspace = true
 glam.workspace = true
 glyphon = "0.9"
+png = "0.17"
 serde = { version = "1", features = ["derive"] }
 thiserror.workspace = true
 wgpu = "25"
@@ -28,9 +29,6 @@ winit = { version = "0.30", optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 pollster = "0.4"
 wgpu = { version = "25", features = ["spirv"] }
-
-[dev-dependencies]
-png = "0.17"
 
 [lints]
 workspace = true

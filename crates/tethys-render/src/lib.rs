@@ -10,9 +10,6 @@
 
 use {bytemuck as _, glam as _, glyphon as _, tethys_assets as _};
 
-#[cfg(test)]
-use png as _;
-
 pub mod counters;
 pub mod error;
 pub mod graph;
@@ -22,6 +19,7 @@ pub mod presentation;
 pub mod resource;
 pub mod rhi;
 pub mod scene;
+pub mod screenshot;
 
 pub use counters::{FrameBudget, FrameCounters};
 pub use error::{RenderError, RenderErrorCode, RenderResult};
@@ -43,7 +41,8 @@ pub use pipeline::{
     CLUSTER_DISPATCH_Y, CLUSTER_DISPATCH_Z, CLUSTER_GRID_X, CLUSTER_GRID_Y, CLUSTER_GRID_Z,
     CLUSTER_LIGHT_INDICES_BUFFER_BYTES, CLUSTER_META_BUFFER_BYTES, CLUSTER_OVERFLOW_BUFFER_BYTES,
     CLUSTER_WORKGROUP_SIZE_X, CLUSTER_WORKGROUP_SIZE_Y, CLUSTER_WORKGROUP_SIZE_Z, CSM_PSSM_LAMBDA,
-    CascadedShadowPass, ClusterAabb, ClusterLightCullPass, ClusterMeta, DEFAULT_SCENE_EXPOSURE,
+    CascadedShadowPass, ClusterAabb, ClusterLightCullPass, ClusterMeta, DEBUG_VIEW_ALBEDO,
+    DEBUG_VIEW_DEPTH, DEBUG_VIEW_FINAL, DEBUG_VIEW_NORMALS, DEFAULT_SCENE_EXPOSURE,
     DEFAULT_UI_LINE_HEIGHT_RATIO, FORWARD_DEPTH_FORMAT, FORWARD_HDR_COLOR_FORMAT,
     ForwardFrameLightingBuffers, ForwardLightingResources, ForwardPass, ForwardPassGraphParams,
     ForwardPassRenderParams, ForwardPlusPipeline, FrameUniforms, GpuPunctualLight,
@@ -91,4 +90,8 @@ pub use scene::{
     MIN_WEBGPU_UNIFORM_OFFSET_ALIGNMENT, RegisteredFlipbook, RenderCamera, ResolvedFlipbookFrame,
     SKIN_UNIFORM_SCALE_TOLERANCE, compute_skinning_matrices, effective_uniform_offset_alignment,
     snap_sprite_origin_to_pixel_grid, snap_world_origin_to_pixel_grid,
+};
+pub use screenshot::{
+    DebugView, MAX_WEBP_DIMENSION, ScreenshotFormat, encode_png_rgba8, encode_rgba8,
+    encode_webp_lossless_rgba8,
 };

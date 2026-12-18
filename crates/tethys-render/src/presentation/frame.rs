@@ -15,6 +15,7 @@ use tethys_sim::{GlobalTransform3D, PhysicsPlane, UiNodeIndex, UiRect, UiTextSpe
 use crate::error::{RenderError, RenderResult};
 use crate::resource::RenderProfile;
 use crate::scene::camera::{RenderCamera, canonicalize_mat4};
+use crate::screenshot::DebugView;
 
 #[inline]
 fn canon_arr2(a: [f32; 2]) -> [f32; 2] {
@@ -786,6 +787,8 @@ pub struct PresentationAuxInputs {
     pub scale_factor: f32,
     /// Active rendering quality profile (`WebLite` or `IndieStandard`).
     pub render_profile: RenderProfile,
+    /// Visual inspection render mode (`Final`, `Albedo`, `Normals`, or `Depth`).
+    pub debug_view: DebugView,
 }
 
 impl Default for PresentationAuxInputs {
@@ -808,6 +811,7 @@ impl Default for PresentationAuxInputs {
             ui_visuals: BTreeMap::new(),
             scale_factor: 1.0,
             render_profile: RenderProfile::IndieStandard,
+            debug_view: DebugView::Final,
         }
     }
 }
@@ -857,6 +861,8 @@ pub struct PresentationFrame {
     pub scale_factor: f32,
     /// Active rendering quality profile (`WebLite` or `IndieStandard`).
     pub render_profile: RenderProfile,
+    /// Visual inspection render mode (`Final`, `Albedo`, `Normals`, or `Depth`).
+    pub debug_view: DebugView,
 }
 
 impl PresentationFrame {
@@ -923,6 +929,7 @@ mod tests {
         assert!(aux.ui_visuals.is_empty());
         assert_eq!(aux.scale_factor, 1.0);
         assert_eq!(aux.render_profile, RenderProfile::IndieStandard);
+        assert_eq!(aux.debug_view, DebugView::Final);
     }
 
     #[test]
