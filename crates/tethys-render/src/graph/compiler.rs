@@ -72,6 +72,7 @@ impl CompiledRenderGraph {
             culled_passes: u32::try_from(self.culled_pass_ids.len()).unwrap_or(u32::MAX),
             aliased_resource_slots: self.aliased_resource_slots,
             overdraw_ratio: None,
+            cluster_light_overflows: None,
         };
         counters.recompute_vram_total();
         counters
