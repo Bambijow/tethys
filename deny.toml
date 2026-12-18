@@ -24,6 +24,16 @@ unused-allowed-license = "allow"
 allow = ["Unicode-3.0"]
 crate = "unicode-ident"
 
+# Dynamic library loader pulled by `wgpu-hal` / `ash` / `khronos-egl` / `winit`.
+[[licenses.exceptions]]
+allow = ["ISC"]
+crate = "libloading"
+
+# WGSL hexadecimal float parser pulled by `naga` (`wgsl-in`).
+[[licenses.exceptions]]
+allow = ["CC0-1.0"]
+crate = "hexf-parse"
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
