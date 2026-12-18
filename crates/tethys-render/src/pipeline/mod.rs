@@ -4,6 +4,10 @@
 //! [`SharedPipelineLayouts`], and [`SHARED_ABI_WGSL`]). Parallel tasks wire `cluster`, `shadow`,
 //! `forward`, `ui`, and `unified` against this frozen ABI in `T2`–`T5`.
 
+pub mod cluster;
+pub mod forward;
+pub mod shadow;
+pub mod ui;
 pub mod uniforms;
 
 pub use uniforms::{
