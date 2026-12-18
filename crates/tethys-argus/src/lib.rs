@@ -45,8 +45,8 @@ pub use play::{
     Aabb3, AssertionResult, CompareOp, DEFAULT_CANCEL_CHECK_INTERVAL, DEFAULT_MAX_SEEDS_LIMIT,
     DEFAULT_MAX_TICKS_LIMIT, DEFAULT_ROLLBACK_EVERY_N_TICKS, PlayBudgets, PlayInvariant,
     PlayLimits, PlayOutcome, PlayReport, PlayRequest, PlayScenario, PredicateMode,
-    REACH_CONTACT_TOLERANCE_M, RecordedRun, SeedRunReport, TimelineEntry, critic_play,
-    critic_play_with_assets,
+    REACH_CONTACT_TOLERANCE_M, RecordedRun, RecordedSceneSnapshot, SeedRunReport, TimelineEntry,
+    critic_play, critic_play_with_assets,
 };
 pub use recorder::{
     CausalRing, DEFAULT_KEYFRAME_INTERVAL, DEFAULT_MAX_BYTES, DEFAULT_MAX_TICKS,
