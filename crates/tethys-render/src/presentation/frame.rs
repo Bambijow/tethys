@@ -1,4 +1,4 @@
-//! Immutable presentation-plane frame snapshot data contracts (RFC-006 §1).
+//! Immutable presentation-plane frame snapshot data contracts (RFC-006 §1 & §3.1).
 //!
 //! Every floating-point field constructed or normalized through this module canonicalizes
 //! `-0.0 -> +0.0` via [`tethys_core::math::canonicalize_zero_f32`], and all associative maps
@@ -6,10 +6,49 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use tethys_core::Handle;
-use tethys_core::math::canonicalize_zero_f32;
+use tethys_core::math::{Mat4, Vec3, canonicalize_zero_f32};
 use tethys_ecs::EntityId;
 use tethys_sim::{GlobalTransform3D, PhysicsPlane, UiNodeIndex, UiRect, UiTextSpec, WorldProfile};
+
+use crate::error::{RenderError, RenderResult};
+use crate::resource::RenderProfile;
+use crate::scene::camera::{RenderCamera, canonicalize_mat4};
+
+#[inline]
+fn canon_arr2(a: [f32; 2]) -> [f32; 2] {
+    [canonicalize_zero_f32(a[0]), canonicalize_zero_f32(a[1])]
+}
+
+#[inline]
+fn canon_arr3(a: [f32; 3]) -> [f32; 3] {
+    [
+        canonicalize_zero_f32(a[0]),
+        canonicalize_zero_f32(a[1]),
+        canonicalize_zero_f32(a[2]),
+    ]
+}
+
+#[inline]
+fn canon_arr4(a: [f32; 4]) -> [f32; 4] {
+    [
+        canonicalize_zero_f32(a[0]),
+        canonicalize_zero_f32(a[1]),
+        canonicalize_zero_f32(a[2]),
+        canonicalize_zero_f32(a[3]),
+    ]
+}
+
+/// Validates a logical-to-physical UI `scale_factor` (`must be finite and > 0.0`).
+pub fn validate_ui_scale_factor(scale_factor: f32) -> RenderResult<f32> {
+    if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        return Err(RenderError::invalid_resource_desc(format!(
+            "UI scale_factor must be finite and > 0.0, got {scale_factor}"
+        )));
+    }
+    Ok(canonicalize_zero_f32(scale_factor))
+}
 
 /// Phantom marker tag for typed mesh asset handles (`Handle<MeshTag>`).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -30,6 +69,18 @@ pub struct FlipbookTag;
 /// Phantom marker tag for typed animation pose asset handles (`Handle<AnimationPoseTag>`).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct AnimationPoseTag;
+
+/// Phantom marker tag for typed GPU 2D texture handles (`Handle<TextureTag>`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct TextureTag;
+
+/// Phantom marker tag for typed skeletal rig handles (`Handle<SkeletonTag>`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct SkeletonTag;
+
+/// Phantom marker tag for typed 2D/HD-2D sprite atlas handles (`Handle<AtlasTag>`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct AtlasTag;
 
 /// Per-entity flipbook sprite animation state extracted for presentation rendering.
 ///
@@ -55,9 +106,9 @@ pub struct AnimationPoseRef {
     pub clip_hash: u64,
     /// Canonicalized normalized playback time along the clip.
     pub normalized_time: f32,
-    /// Base offset into the frame's joint matrix palette buffer.
+    /// Base offset into the frame's [`PresentationFrame::joint_palettes`] matrix buffer.
     pub joint_palette_offset: u32,
-    /// Number of skinning joints referenced by this pose.
+    /// Number of skinning joints referenced by this pose (`<= MAX_SKIN_JOINTS`).
     pub joint_count: u16,
 }
 
@@ -93,18 +144,550 @@ impl AudioCmd {
     /// Returns a copy of `self` with all floating-point fields canonicalized (`-0.0 -> +0.0`).
     #[inline]
     pub fn canonicalized(mut self) -> Self {
-        self.pos = [
-            canonicalize_zero_f32(self.pos[0]),
-            canonicalize_zero_f32(self.pos[1]),
-            canonicalize_zero_f32(self.pos[2]),
-        ];
+        self.pos = canon_arr3(self.pos);
         self.volume = canonicalize_zero_f32(self.volume);
         self.pitch = canonicalize_zero_f32(self.pitch);
         self
     }
 }
 
+/// Global ambient fill lighting and scene clear-color parameters for a presented frame.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RenderEnvironment {
+    /// Linear RGB ambient sky/fill color `[r, g, b]`.
+    pub ambient_color: [f32; 3],
+    /// Linear ambient radiance multiplier (`>= 0.0`).
+    pub ambient_intensity: f32,
+    /// Linear RGBA clear color `[r, g, b, a]` applied to the scene render target.
+    pub clear_color: [f32; 4],
+}
+
+impl Default for RenderEnvironment {
+    fn default() -> Self {
+        Self {
+            ambient_color: [1.0, 1.0, 1.0],
+            ambient_intensity: 0.15,
+            clear_color: [0.05, 0.05, 0.08, 1.0],
+        }
+    }
+}
+
+impl RenderEnvironment {
+    /// Returns a copy of `self` with `-0.0` canonicalized to `+0.0`.
+    #[inline]
+    pub fn canonicalized(mut self) -> Self {
+        self.ambient_color = canon_arr3(self.ambient_color);
+        self.ambient_intensity = canonicalize_zero_f32(self.ambient_intensity);
+        self.clear_color = canon_arr4(self.clear_color);
+        self
+    }
+}
+
+/// Primary directional sun/key light and Cascaded Shadow Map (CSM) configuration (`2..=4` cascades).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DirectionalLight {
+    /// Normalized world-space direction `[x, y, z]` along which light travels.
+    pub direction: [f32; 3],
+    /// Linear RGB light color `[r, g, b]`.
+    pub color: [f32; 3],
+    /// Linear directional illuminance multiplier (`>= 0.0`).
+    pub intensity: f32,
+    /// Whether this directional light renders cascaded shadow maps.
+    pub cast_shadows: bool,
+    /// Optional explicit cascade count (clamped to `2..=4`; defaults to `2` for
+    /// [`RenderProfile::WebLite`] and `4` for [`RenderProfile::IndieStandard`]).
+    pub cascade_count: Option<u32>,
+    /// Square resolution in texels of each shadow cascade layer (default `1024`).
+    pub shadow_map_size: u32,
+    /// Backward extrusion margin in meters along `-direction` so off-frustum casters remain in range (default `25.0`).
+    pub caster_near_margin: f32,
+    /// World-space shadow receiver offset applied strictly along the geometric face normal.
+    pub normal_bias: f32,
+    /// Constant depth comparison shadow bias.
+    pub constant_bias: f32,
+}
+
+impl Default for DirectionalLight {
+    fn default() -> Self {
+        Self {
+            direction: [0.0, -1.0, 0.0],
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            cast_shadows: true,
+            cascade_count: None,
+            shadow_map_size: 1024,
+            caster_near_margin: 25.0,
+            normal_bias: 0.01,
+            constant_bias: 0.0005,
+        }
+    }
+}
+
+impl DirectionalLight {
+    /// Resolves the effective shadow cascade count in `2..=4` for `profile`.
+    #[inline]
+    pub const fn effective_cascade_count(&self, profile: RenderProfile) -> u32 {
+        let raw = match self.cascade_count {
+            Some(c) => c,
+            None => match profile {
+                RenderProfile::WebLite => 2,
+                RenderProfile::IndieStandard => 4,
+            },
+        };
+        if raw < 2 {
+            2
+        } else if raw > 4 {
+            4
+        } else {
+            raw
+        }
+    }
+
+    /// Returns a copy of `self` with `-0.0` canonicalized to `+0.0`.
+    #[inline]
+    pub fn canonicalized(mut self) -> Self {
+        self.direction = canon_arr3(self.direction);
+        self.color = canon_arr3(self.color);
+        self.intensity = canonicalize_zero_f32(self.intensity);
+        self.caster_near_margin = canonicalize_zero_f32(self.caster_near_margin);
+        self.normal_bias = canonicalize_zero_f32(self.normal_bias);
+        self.constant_bias = canonicalize_zero_f32(self.constant_bias);
+        self
+    }
+}
+
+/// Emission shape for a clustered dynamic [`PunctualLight`].
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PunctualLightKind {
+    /// Omnidirectional point light attenuating smoothly to zero at [`PunctualLight::range`].
+    Point,
+    /// Cone-attenuated spot light oriented along normalized world-space `direction`.
+    Spot {
+        /// Normalized world-space cone axis direction `[x, y, z]`.
+        direction: [f32; 3],
+        /// Cosine of the inner full-intensity cone half-angle (`>= outer_cone_cos`).
+        inner_cone_cos: f32,
+        /// Cosine of the outer zero-intensity cutoff cone half-angle.
+        outer_cone_cos: f32,
+    },
+}
+
+impl PunctualLightKind {
+    /// Returns a copy of `self` with `-0.0` canonicalized to `+0.0`.
+    #[inline]
+    pub fn canonicalized(self) -> Self {
+        match self {
+            Self::Point => Self::Point,
+            Self::Spot {
+                direction,
+                inner_cone_cos,
+                outer_cone_cos,
+            } => Self::Spot {
+                direction: canon_arr3(direction),
+                inner_cone_cos: canonicalize_zero_f32(inner_cone_cos),
+                outer_cone_cos: canonicalize_zero_f32(outer_cone_cos),
+            },
+        }
+    }
+}
+
+/// Dynamic point or spot light evaluated through `16 x 9 x 24` clustered Forward+ culling.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PunctualLight {
+    /// Stable deterministic 64-bit tie-breaker identifier.
+    pub id: u64,
+    /// Importance priority (higher values sort first and survive per-cluster 64-light truncation).
+    pub priority: i32,
+    /// World-space light position `[x, y, z]` in meters.
+    pub position: [f32; 3],
+    /// Linear RGB light color `[r, g, b]`.
+    pub color: [f32; 3],
+    /// Linear luminous intensity multiplier (`>= 0.0`).
+    pub intensity: f32,
+    /// Finite attenuation cutoff radius in meters (`> 0.0`).
+    pub range: f32,
+    /// Point or Spot angular emission distribution.
+    pub kind: PunctualLightKind,
+}
+
+impl PunctualLight {
+    /// Returns a copy of `self` with `-0.0` canonicalized to `+0.0`.
+    #[inline]
+    pub fn canonicalized(mut self) -> Self {
+        self.position = canon_arr3(self.position);
+        self.color = canon_arr3(self.color);
+        self.intensity = canonicalize_zero_f32(self.intensity);
+        self.range = canonicalize_zero_f32(self.range);
+        self.kind = self.kind.canonicalized();
+        self
+    }
+}
+
+/// Deterministically sorts `lights` in-place by descending `priority`, ascending squared distance
+/// to `camera_pos` (canonicalizing `-0.0` prior to [`f32::total_cmp`]), and ascending stable `id`.
+pub fn sort_punctual_lights(lights: &mut [PunctualLight], camera_pos: Vec3) {
+    lights.sort_by(|a, b| {
+        let prio_cmp = b.priority.cmp(&a.priority);
+        if prio_cmp != core::cmp::Ordering::Equal {
+            return prio_cmp;
+        }
+        let dist_a =
+            canonicalize_zero_f32((Vec3::from_array(a.position) - camera_pos).length_squared());
+        let dist_b =
+            canonicalize_zero_f32((Vec3::from_array(b.position) - camera_pos).length_squared());
+        let dist_cmp = dist_a.total_cmp(&dist_b);
+        if dist_cmp != core::cmp::Ordering::Equal {
+            return dist_cmp;
+        }
+        a.id.cmp(&b.id)
+    });
+}
+
+/// Surface direct-lighting shading model for 3D materials in the Unified Forward+ pass.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShadingModel {
+    /// Physically-based metallic-roughness Cook-Torrance GGX shading.
+    #[default]
+    Pbr,
+    /// Stylized cel/toon shading with quantized diffuse bands, shadow tint, stepped specular, and Fresnel rim.
+    Toon {
+        /// Discrete diffuse shading band count (`>= 1`).
+        bands: u32,
+        /// Linear RGB tint applied in shadowed/low-NdotL regions `[r, g, b]`.
+        shadow_tint: [f32; 3],
+        /// Step threshold for quantized specular highlights in `[0.0, 1.0]`.
+        specular_step: f32,
+        /// Fresnel rim highlight multiplier (`>= 0.0`).
+        rim_strength: f32,
+        /// Linear RGB Fresnel rim highlight color `[r, g, b]`.
+        rim_color: [f32; 3],
+    },
+}
+
+impl ShadingModel {
+    /// Returns a copy of `self` with `-0.0` canonicalized to `+0.0`.
+    #[inline]
+    pub fn canonicalized(self) -> Self {
+        match self {
+            Self::Pbr => Self::Pbr,
+            Self::Toon {
+                bands,
+                shadow_tint,
+                specular_step,
+                rim_strength,
+                rim_color,
+            } => Self::Toon {
+                bands,
+                shadow_tint: canon_arr3(shadow_tint),
+                specular_step: canonicalize_zero_f32(specular_step),
+                rim_strength: canonicalize_zero_f32(rim_strength),
+                rim_color: canon_arr3(rim_color),
+            },
+        }
+    }
+}
+
+/// Alpha coverage and transparency mode shared across 3D [`RenderMaterial`]s and 2D/HD-2D [`SpriteCardInstance`]s.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlphaMode {
+    /// Fully opaque geometry (`depth_write_enabled = true`).
+    #[default]
+    Opaque,
+    /// Alpha-tested cutout geometry discarding fragments with `alpha < cutoff` (`depth_write_enabled = true`).
+    Mask {
+        /// Alpha discard threshold in `[0.0, 1.0]`.
+        cutoff: f32,
+    },
+    /// Translucent geometry merged into the unified back-to-front transparent queue (`depth_write_enabled = false`).
+    Blend,
+}
+
+impl AlphaMode {
+    /// Returns a copy of `self` with `-0.0` canonicalized to `+0.0`.
+    #[inline]
+    pub fn canonicalized(self) -> Self {
+        match self {
+            Self::Opaque => Self::Opaque,
+            Self::Mask { cutoff } => Self::Mask {
+                cutoff: canonicalize_zero_f32(cutoff),
+            },
+            Self::Blend => Self::Blend,
+        }
+    }
+}
+
+/// Surface material descriptor stored in [`crate::scene::gpu_assets::GpuResourceRegistry`].
+///
+/// Unset texture handles ([`Handle::INVALID`]) bind the registry's persistent fallback dummy views:
+/// `white_srgb` for `albedo_texture`, `flat_normal` (`[128, 128, 255, 255]`) for `normal_texture`,
+/// and `black_srgb` for `emissive_texture` (or `white_srgb` when `emissive_texture` is unset and
+/// callers rely on `emissive_color` — see [`crate::scene::gpu_assets::GpuResourceRegistry`]).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct RenderMaterial {
+    /// Linear RGBA base color factor `[r, g, b, a]`.
+    pub albedo_color: [f32; 4],
+    /// Optional sRGB albedo texture handle ([`Handle::INVALID`] -> 1x1 `white_srgb`).
+    pub albedo_texture: Handle<TextureTag>,
+    /// Optional linear tangent-space normal map handle ([`Handle::INVALID`] -> 1x1 `flat_normal`).
+    pub normal_texture: Handle<TextureTag>,
+    /// Linear RGB emissive radiance factor `[r, g, b]`.
+    pub emissive_color: [f32; 3],
+    /// Optional sRGB emissive texture handle ([`Handle::INVALID`] -> 1x1 `black_srgb`).
+    pub emissive_texture: Handle<TextureTag>,
+    /// Linear metallic factor in `[0.0, 1.0]`.
+    pub metallic: f32,
+    /// Perceptual roughness factor in `[0.0, 1.0]`.
+    pub roughness: f32,
+    /// Direct shading model (`Pbr` or `Toon`).
+    pub shading_model: ShadingModel,
+    /// Alpha coverage / blending mode (`Opaque`, `Mask`, or `Blend`).
+    pub alpha_mode: AlphaMode,
+    /// Whether meshes using this material render into directional CSM shadow cascades.
+    pub cast_shadows: bool,
+    /// Whether meshes using this material sample directional CSM shadow cascades.
+    pub receive_shadows: bool,
+    /// Whether back-face triangle culling is disabled (`cull_mode: None`).
+    pub double_sided: bool,
+}
+
+impl Default for RenderMaterial {
+    fn default() -> Self {
+        Self {
+            albedo_color: [1.0, 1.0, 1.0, 1.0],
+            albedo_texture: Handle::INVALID,
+            normal_texture: Handle::INVALID,
+            emissive_color: [0.0, 0.0, 0.0],
+            emissive_texture: Handle::INVALID,
+            metallic: 0.0,
+            roughness: 0.5,
+            shading_model: ShadingModel::Pbr,
+            alpha_mode: AlphaMode::Opaque,
+            cast_shadows: true,
+            receive_shadows: true,
+            double_sided: false,
+        }
+    }
+}
+
+impl RenderMaterial {
+    /// Returns a copy of `self` with `-0.0` canonicalized to `+0.0`.
+    #[inline]
+    pub fn canonicalized(mut self) -> Self {
+        self.albedo_color = canon_arr4(self.albedo_color);
+        self.emissive_color = canon_arr3(self.emissive_color);
+        self.metallic = canonicalize_zero_f32(self.metallic);
+        self.roughness = canonicalize_zero_f32(self.roughness);
+        self.shading_model = self.shading_model.canonicalized();
+        self.alpha_mode = self.alpha_mode.canonicalized();
+        self
+    }
+}
+
+/// Camera-facing orientation policy for 2D / HD-2D [`SpriteCardInstance`] quads.
+#[derive(
+    Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BillboardMode {
+    /// Uses the local X/Y axes of [`SpriteCardInstance::world_transform`] directly in 3D space.
+    #[default]
+    None,
+    /// Locks quad `+Y` to world `+Y` while rotating horizontally around `+Y` to face the camera.
+    CylindricalY,
+    /// Aligns quad X/Y axes directly to camera `right` and `up` vectors.
+    Spherical,
+}
+
+/// 2D or HD-2D Sprite-Card draw instance participating in unified 3D depth, clustered lighting,
+/// and two-sided alpha-tested directional shadow casting/receiving.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpriteCardInstance {
+    /// Deterministic tie-breaker and paint/draw sort identifier.
+    pub sort_id: u64,
+    /// World-space card transform (position, rotation for `BillboardMode::None`, and scale).
+    pub world_transform: GlobalTransform3D,
+    /// Unscaled card quad dimensions `[width, height]` in world meters/units.
+    pub size: [f32; 2],
+    /// Normalized local anchor point `[pivot_x, pivot_y]` (`[0.5, 0.5]` = center, `[0.5, 0.0]` = bottom-center).
+    pub pivot: [f32; 2],
+    /// Normalized atlas UV sub-rectangle `[u_min, v_min, u_max, v_max]`.
+    pub uv_rect: [f32; 4],
+    /// Albedo sprite texture handle ([`Handle::INVALID`] -> 1x1 `white_srgb`).
+    pub albedo_texture: Handle<TextureTag>,
+    /// Tangent-space normal map texture handle ([`Handle::INVALID`] -> 1x1 `flat_normal`).
+    pub normal_texture: Handle<TextureTag>,
+    /// Emissive sprite texture handle ([`Handle::INVALID`] -> 1x1 `black_srgb`).
+    pub emissive_texture: Handle<TextureTag>,
+    /// Linear RGBA multiplicative color tint `[r, g, b, a]`.
+    pub tint: [f32; 4],
+    /// Linear RGB emissive radiance multiplier `[r, g, b]`.
+    pub emissive_factor: [f32; 3],
+    /// Alpha coverage / blending mode (`Opaque`, `Mask`, or `Blend`).
+    pub alpha_mode: AlphaMode,
+    /// Billboard alignment mode (`None`, `CylindricalY`, or `Spherical`).
+    pub billboard: BillboardMode,
+    /// Mirrors UVs horizontally (`u` flipped) and negates tangent X handedness when normal-mapped.
+    pub flip_x: bool,
+    /// Mirrors UVs vertically (`v` flipped) and negates bitangent Y handedness when normal-mapped.
+    pub flip_y: bool,
+    /// When `true` (or under [`WorldProfile::Pure2D`]), snaps draw origin to `1.0 / pixels_per_unit`
+    /// and binds `Nearest` texture filtering.
+    pub pixel_perfect: bool,
+    /// Whether this Sprite-Card casts two-sided alpha-tested directional CSM shadows.
+    pub cast_shadows: bool,
+    /// Whether this Sprite-Card receives directional CSM shadows when `lit == true`.
+    pub receive_shadows: bool,
+    /// When `true`, evaluates 3D ambient + directional + clustered punctual lighting; when `false`,
+    /// emits unlit `albedo * tint + emissive`.
+    pub lit: bool,
+}
+
+impl Default for SpriteCardInstance {
+    fn default() -> Self {
+        Self {
+            sort_id: 0,
+            world_transform: GlobalTransform3D::IDENTITY,
+            size: [1.0, 1.0],
+            pivot: [0.5, 0.5],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            albedo_texture: Handle::INVALID,
+            normal_texture: Handle::INVALID,
+            emissive_texture: Handle::INVALID,
+            tint: [1.0, 1.0, 1.0, 1.0],
+            emissive_factor: [1.0, 1.0, 1.0],
+            alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
+            billboard: BillboardMode::None,
+            flip_x: false,
+            flip_y: false,
+            pixel_perfect: false,
+            cast_shadows: true,
+            receive_shadows: true,
+            lit: true,
+        }
+    }
+}
+
+impl SpriteCardInstance {
+    /// Returns a copy of `self` with `-0.0` canonicalized to `+0.0`.
+    #[inline]
+    pub fn canonicalized(mut self) -> Self {
+        self.world_transform.canonicalize();
+        self.size = canon_arr2(self.size);
+        self.pivot = canon_arr2(self.pivot);
+        self.uv_rect = canon_arr4(self.uv_rect);
+        self.tint = canon_arr4(self.tint);
+        self.emissive_factor = canon_arr3(self.emissive_factor);
+        self.alpha_mode = self.alpha_mode.canonicalized();
+        self
+    }
+}
+
+/// Deterministically sorts `cards` in-place by ascending [`SpriteCardInstance::sort_id`].
+///
+/// Uses Rust's stable slice sort so equal `sort_id` entries preserve deterministic insertion order.
+pub fn sort_sprite_cards(cards: &mut [SpriteCardInstance]) {
+    cards.sort_by_key(|card| card.sort_id);
+}
+
+/// 9-slice border insets specified strictly in **logical UI pixels**.
+///
+/// # Logical-to-Physical Scaling Contract
+/// `left`, `right`, `top`, and `bottom` are authored in **logical pixels** matching
+/// [`UiRenderPrimitive::rect`] and converted **once** via [`PresentationFrame::scale_factor`]
+/// (`physical_px = logical_px * scale_factor`) when generating physical UI quad vertices.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NineSliceInsets {
+    /// Left slice border width in **logical pixels** (`>= 0.0`).
+    pub left: f32,
+    /// Right slice border width in **logical pixels** (`>= 0.0`).
+    pub right: f32,
+    /// Top slice border height in **logical pixels** (`>= 0.0`).
+    pub top: f32,
+    /// Bottom slice border height in **logical pixels** (`>= 0.0`).
+    pub bottom: f32,
+}
+
+impl NineSliceInsets {
+    /// Returns a copy of `self` with `-0.0` canonicalized to `+0.0`.
+    #[inline]
+    pub fn canonicalized(mut self) -> Self {
+        self.left = canonicalize_zero_f32(self.left);
+        self.right = canonicalize_zero_f32(self.right);
+        self.top = canonicalize_zero_f32(self.top);
+        self.bottom = canonicalize_zero_f32(self.bottom);
+        self
+    }
+}
+
+/// Presentation-plane visual styling bound to a [`UiRenderPrimitive`] by `node_id_hash`.
+///
+/// # Logical-to-Physical Scaling Contract
+/// [`Self::border_width`], [`Self::nine_slice`], and [`Self::font_size_override`] are all
+/// expressed in **logical UI pixels** and converted **once** via [`PresentationFrame::scale_factor`]
+/// (`default = 1.0`, validated finite and `> 0.0`) into physical framebuffer pixels alongside
+/// [`UiRenderPrimitive::rect`], [`UiRenderPrimitive::clip_rect`], and [`UiTextSpec::font_size`]
+/// before clamping hardware scissor rects and `glyphon::TextBounds`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct UiVisualStyle {
+    /// Linear/sRGB RGBA quad fill color `[r, g, b, a]`.
+    pub background_color: [f32; 4],
+    /// RGBA border stroke color `[r, g, b, a]`.
+    pub border_color: [f32; 4],
+    /// Border thickness in **logical pixels** (`0.0` disables border rendering).
+    pub border_width: f32,
+    /// Optional UI panel/icon texture handle ([`Handle::INVALID`] renders untextured solid quad).
+    pub texture: Handle<TextureTag>,
+    /// Normalized texture UV sub-rectangle `[u_min, v_min, u_max, v_max]`.
+    pub uv_rect: [f32; 4],
+    /// Optional 9-slice border insets in **logical pixels**.
+    pub nine_slice: Option<NineSliceInsets>,
+    /// RGBA text glyph color `[r, g, b, a]` when the node carries [`UiRenderPrimitive::text`].
+    pub text_color: [f32; 4],
+    /// Optional font-size override in **logical pixels** (overrides [`UiTextSpec::font_size`]).
+    pub font_size_override: Option<f32>,
+}
+
+impl Default for UiVisualStyle {
+    fn default() -> Self {
+        Self {
+            background_color: [0.0, 0.0, 0.0, 0.0],
+            border_color: [0.0, 0.0, 0.0, 0.0],
+            border_width: 0.0,
+            texture: Handle::INVALID,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            nine_slice: None,
+            text_color: [1.0, 1.0, 1.0, 1.0],
+            font_size_override: None,
+        }
+    }
+}
+
+impl UiVisualStyle {
+    /// Returns a copy of `self` with `-0.0` canonicalized to `+0.0`.
+    #[inline]
+    pub fn canonicalized(mut self) -> Self {
+        self.background_color = canon_arr4(self.background_color);
+        self.border_color = canon_arr4(self.border_color);
+        self.border_width = canonicalize_zero_f32(self.border_width);
+        self.uv_rect = canon_arr4(self.uv_rect);
+        self.nine_slice = self.nine_slice.map(NineSliceInsets::canonicalized);
+        self.text_color = canon_arr4(self.text_color);
+        self.font_size_override = self.font_size_override.map(canonicalize_zero_f32);
+        self
+    }
+}
+
 /// Immutable, paint-ordered UI primitive extracted from `tethys_sim::UiTree`.
+///
+/// # Logical-to-Physical Scaling Contract
+/// [`Self::rect`], [`Self::clip_rect`], any attached [`UiTextSpec::font_size`], and corresponding
+/// [`UiVisualStyle`] metrics ([`NineSliceInsets`], `border_width`, `font_size_override`) are all
+/// strictly in **logical UI pixels**. The UI pass converts them **once** via
+/// [`PresentationFrame::scale_factor`] (`default = 1.0`, validated finite and `> 0.0`) into
+/// physical framebuffer pixels immediately prior to scissor-rect and `glyphon::TextBounds` clamping.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiRenderPrimitive {
     /// Dense pre-order node index inside `UiTree`.
@@ -113,15 +696,15 @@ pub struct UiRenderPrimitive {
     pub node_id_hash: u64,
     /// Unique document node identifier.
     pub id: String,
-    /// Resolved absolute viewport-space bounding rectangle.
+    /// Resolved absolute bounding rectangle in **logical viewport pixels**.
     pub rect: UiRect,
-    /// Resolved viewport- and ancestor-clipped bounding rectangle.
+    /// Resolved viewport- and ancestor-clipped bounding rectangle in **logical viewport pixels**.
     pub clip_rect: UiRect,
     /// Resolved effective stacking level (`z_index`).
     pub effective_z_index: i32,
     /// Canonical document pre-order paint order (`0..N`).
     pub paint_order: u32,
-    /// Optional text content specification for leaf text rendering.
+    /// Optional text content specification (`font_size` in **logical pixels**) for leaf text rendering.
     pub text: Option<UiTextSpec>,
 }
 
@@ -142,24 +725,33 @@ pub struct ExtractedEntity {
     pub prev_world_transform: GlobalTransform3D,
     /// Whether this entity is visible for presentation rendering.
     pub visible: bool,
+    /// Whether this entity renders into directional CSM shadow cascades (default `true`).
+    pub cast_shadows: bool,
+    /// Whether this entity samples directional CSM shadow cascades (default `true`).
+    pub receive_shadows: bool,
     /// Typed mesh asset handle (`Handle::INVALID` if unspecified).
     pub mesh_handle: Handle<MeshTag>,
     /// Typed material asset handle (`Handle::INVALID` if unspecified).
     pub material_handle: Handle<MaterialTag>,
     /// Optional flipbook sprite animation state.
     pub flipbook: Option<FlipbookRenderState>,
-    /// Optional skeletal/skinning animation pose reference.
+    /// Optional skeletal/skinning animation pose reference (`joint_palette_offset`, `joint_count`).
     pub animation_pose: Option<AnimationPoseRef>,
 }
 
 /// Optional read-only per-tick metadata supplied alongside `&SimWorld` during extraction.
 ///
-/// Allows callers to attach flipbook states, one-shot audio commands, visibility/mesh/material
-/// overrides, and animation poses without mutating the simulation world.
-#[derive(Clone, Debug, Default, PartialEq)]
+/// Allows callers to attach camera/lighting/environment parameters, Sprite-Cards, skeletal joint
+/// palettes, UI visual styles, HiDPI `scale_factor`, flipbook states, one-shot audio commands,
+/// and per-entity overrides without mutating the simulation world.
+#[derive(Clone, Debug, PartialEq)]
 pub struct PresentationAuxInputs {
     /// Per-entity visibility overrides (entities absent from this map default to `true`).
     pub visibility: BTreeMap<EntityId, bool>,
+    /// Per-entity shadow-casting overrides (entities absent from this map default to `true`).
+    pub cast_shadows: BTreeMap<EntityId, bool>,
+    /// Per-entity shadow-receiving overrides (entities absent from this map default to `true`).
+    pub receive_shadows: BTreeMap<EntityId, bool>,
     /// Per-entity mesh handle overrides (entities absent default to [`Handle::INVALID`]).
     pub mesh_handles: BTreeMap<EntityId, Handle<MeshTag>>,
     /// Per-entity material handle overrides (entities absent default to [`Handle::INVALID`]).
@@ -170,6 +762,49 @@ pub struct PresentationAuxInputs {
     pub animation_poses: BTreeMap<EntityId, AnimationPoseRef>,
     /// One-shot audio commands emitted for the current simulation tick.
     pub audio_commands: Vec<AudioCmd>,
+    /// Active presentation camera (defaults to [`RenderCamera::default`]).
+    pub camera: RenderCamera,
+    /// Global ambient fill lighting and scene clear color.
+    pub environment: RenderEnvironment,
+    /// Optional primary directional sun/key light (`None` disables directional lighting and CSM pass).
+    pub directional_light: Option<DirectionalLight>,
+    /// Dynamic point and spot lights evaluated by clustered Forward+ culling.
+    pub punctual_lights: Vec<PunctualLight>,
+    /// 2D and HD-2D Sprite-Card instances rendered in the shared 3D scene depth buffer.
+    pub sprite_cards: Vec<SpriteCardInstance>,
+    /// Packed frame-wide skeletal skinning joint matrices (`world * inverse_bind_matrix`), indexed
+    /// per entity via [`AnimationPoseRef::joint_palette_offset`] and [`AnimationPoseRef::joint_count`].
+    pub joint_palettes: Vec<Mat4>,
+    /// Presentation visual styles keyed by [`UiRenderPrimitive::node_id_hash`].
+    pub ui_visuals: BTreeMap<u64, UiVisualStyle>,
+    /// Logical-to-physical HiDPI UI scale factor (defaults to `1.0`; must be finite and `> 0.0`).
+    pub scale_factor: f32,
+    /// Active rendering quality profile (`WebLite` or `IndieStandard`).
+    pub render_profile: RenderProfile,
+}
+
+impl Default for PresentationAuxInputs {
+    fn default() -> Self {
+        Self {
+            visibility: BTreeMap::new(),
+            cast_shadows: BTreeMap::new(),
+            receive_shadows: BTreeMap::new(),
+            mesh_handles: BTreeMap::new(),
+            material_handles: BTreeMap::new(),
+            flipbooks: BTreeMap::new(),
+            animation_poses: BTreeMap::new(),
+            audio_commands: Vec::new(),
+            camera: RenderCamera::default(),
+            environment: RenderEnvironment::default(),
+            directional_light: None,
+            punctual_lights: Vec::new(),
+            sprite_cards: Vec::new(),
+            joint_palettes: Vec::new(),
+            ui_visuals: BTreeMap::new(),
+            scale_factor: 1.0,
+            render_profile: RenderProfile::IndieStandard,
+        }
+    }
 }
 
 /// Immutable, self-contained presentation snapshot produced by [`super::PresentationExtractor`].
@@ -195,11 +830,42 @@ pub struct PresentationFrame {
     pub ui_primitives: Vec<UiRenderPrimitive>,
     /// One-shot audio commands for this presented frame (empty on same-tick sub-steps).
     pub audio_commands: Vec<AudioCmd>,
+    /// Active presentation camera.
+    pub camera: RenderCamera,
+    /// Global ambient fill lighting and scene clear color.
+    pub environment: RenderEnvironment,
+    /// Optional primary directional sun/key light (`None` culls CSM shadow pass).
+    pub directional_light: Option<DirectionalLight>,
+    /// Dynamic point and spot lights deterministically sorted via [`sort_punctual_lights`].
+    pub punctual_lights: Vec<PunctualLight>,
+    /// 2D and HD-2D Sprite-Cards deterministically sorted via [`sort_sprite_cards`].
+    pub sprite_cards: Vec<SpriteCardInstance>,
+    /// Canonicalized frame-wide skeletal skinning joint matrices (`world * inverse_bind_matrix`).
+    pub joint_palettes: Vec<Mat4>,
+    /// Presentation visual styles keyed by [`UiRenderPrimitive::node_id_hash`].
+    pub ui_visuals: BTreeMap<u64, UiVisualStyle>,
+    /// Logical-to-physical HiDPI UI scale factor (`default = 1.0`, validated finite and `> 0.0`).
+    ///
+    /// Converts logical [`UiRect`], `clip_rect`, [`NineSliceInsets`], `border_width`, and
+    /// `font_size` **once** into physical framebuffer pixels before hardware scissor and
+    /// `glyphon::TextBounds` clamping.
+    pub scale_factor: f32,
+    /// Active rendering quality profile (`WebLite` or `IndieStandard`).
+    pub render_profile: RenderProfile,
+}
+
+impl PresentationFrame {
+    /// Returns a copy of `joint_palettes` with `-0.0` canonicalized to `+0.0`.
+    #[inline]
+    pub(crate) fn canonicalize_joint_palettes(palettes: &[Mat4]) -> Vec<Mat4> {
+        palettes.iter().copied().map(canonicalize_mat4).collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::RenderErrorCode;
 
     #[test]
     fn canonicalizes_negative_zero_in_audio_and_animation_pose() {
@@ -235,13 +901,58 @@ mod tests {
     }
 
     #[test]
-    fn aux_inputs_default_is_empty() {
+    fn aux_inputs_default_is_empty_with_unit_scale_factor() {
         let aux = PresentationAuxInputs::default();
         assert!(aux.visibility.is_empty());
+        assert!(aux.cast_shadows.is_empty());
+        assert!(aux.receive_shadows.is_empty());
         assert!(aux.mesh_handles.is_empty());
         assert!(aux.material_handles.is_empty());
         assert!(aux.flipbooks.is_empty());
         assert!(aux.animation_poses.is_empty());
         assert!(aux.audio_commands.is_empty());
+        assert_eq!(aux.directional_light, None);
+        assert!(aux.punctual_lights.is_empty());
+        assert!(aux.sprite_cards.is_empty());
+        assert!(aux.joint_palettes.is_empty());
+        assert!(aux.ui_visuals.is_empty());
+        assert_eq!(aux.scale_factor, 1.0);
+        assert_eq!(aux.render_profile, RenderProfile::IndieStandard);
+    }
+
+    #[test]
+    fn directional_light_cascade_defaults_and_clamping_plus_ui_scale_validation() {
+        let light = DirectionalLight::default();
+        assert_eq!(light.effective_cascade_count(RenderProfile::WebLite), 2);
+        assert_eq!(
+            light.effective_cascade_count(RenderProfile::IndieStandard),
+            4
+        );
+
+        let clamped_low = DirectionalLight {
+            cascade_count: Some(1),
+            ..light
+        };
+        assert_eq!(
+            clamped_low.effective_cascade_count(RenderProfile::IndieStandard),
+            2
+        );
+
+        let clamped_high = DirectionalLight {
+            cascade_count: Some(8),
+            ..light
+        };
+        assert_eq!(
+            clamped_high.effective_cascade_count(RenderProfile::WebLite),
+            4
+        );
+
+        assert_eq!(validate_ui_scale_factor(2.0).unwrap(), 2.0);
+        for bad in [0.0_f32, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                validate_ui_scale_factor(bad).unwrap_err().error_code(),
+                RenderErrorCode::ErrRenderInvalidResourceDesc
+            );
+        }
     }
 }

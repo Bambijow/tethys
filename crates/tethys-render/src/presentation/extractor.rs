@@ -15,8 +15,9 @@ use tethys_sim::{GlobalTransform3D, SimError, SimWorld, Transform3D, UiRect, UiT
 
 use crate::error::{RenderError, RenderResult};
 use crate::presentation::frame::{
-    AnimationPoseRef, AudioCmd, ExtractedEntity, PresentationAuxInputs, PresentationFrame,
-    UiRenderPrimitive,
+    AnimationPoseRef, AudioCmd, DirectionalLight, ExtractedEntity, PresentationAuxInputs,
+    PresentationFrame, PunctualLight, SpriteCardInstance, UiRenderPrimitive, sort_punctual_lights,
+    sort_sprite_cards, validate_ui_scale_factor,
 };
 
 /// Minimum absolute upper-left 3x3 determinant required for TRS decomposition.
@@ -239,6 +240,7 @@ impl PresentationExtractor {
             )));
         }
         let alpha = canonicalize_zero_f32(alpha);
+        let scale_factor = validate_ui_scale_factor(aux.scale_factor)?;
 
         let new_tick = sim.tick()?;
         let profile_cfg = sim.profile_config()?;
@@ -358,6 +360,8 @@ impl PresentationExtractor {
 
             let stable_name = world.stable_name(entity).map(str::to_owned);
             let visible = aux.visibility.get(&entity).copied().unwrap_or(true);
+            let cast_shadows = aux.cast_shadows.get(&entity).copied().unwrap_or(true);
+            let receive_shadows = aux.receive_shadows.get(&entity).copied().unwrap_or(true);
             let mesh_handle = aux
                 .mesh_handles
                 .get(&entity)
@@ -388,6 +392,8 @@ impl PresentationExtractor {
                 world_transform,
                 prev_world_transform,
                 visible,
+                cast_shadows,
+                receive_shadows,
                 mesh_handle,
                 material_handle,
                 flipbook,
@@ -436,6 +442,32 @@ impl PresentationExtractor {
             .collect();
         ui_primitives.sort_by_key(|prim| (prim.effective_z_index, prim.paint_order));
 
+        let camera = aux.camera.canonicalized();
+        let environment = aux.environment.canonicalized();
+        let directional_light = aux.directional_light.map(DirectionalLight::canonicalized);
+        let mut punctual_lights: Vec<PunctualLight> = aux
+            .punctual_lights
+            .iter()
+            .copied()
+            .map(PunctualLight::canonicalized)
+            .collect();
+        sort_punctual_lights(&mut punctual_lights, Vec3::from_array(camera.position));
+
+        let mut sprite_cards: Vec<SpriteCardInstance> = aux
+            .sprite_cards
+            .iter()
+            .cloned()
+            .map(SpriteCardInstance::canonicalized)
+            .collect();
+        sort_sprite_cards(&mut sprite_cards);
+
+        let joint_palettes = PresentationFrame::canonicalize_joint_palettes(&aux.joint_palettes);
+        let ui_visuals = aux
+            .ui_visuals
+            .iter()
+            .map(|(&hash, style)| (hash, style.canonicalized()))
+            .collect();
+
         Ok(PresentationFrame {
             tick: new_tick,
             prev_tick,
@@ -447,6 +479,15 @@ impl PresentationExtractor {
             entities,
             ui_primitives,
             audio_commands,
+            camera,
+            environment,
+            directional_light,
+            punctual_lights,
+            sprite_cards,
+            joint_palettes,
+            ui_visuals,
+            scale_factor,
+            render_profile: aux.render_profile,
         })
     }
 }

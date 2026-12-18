@@ -24,6 +24,29 @@ unused-allowed-license = "allow"
 allow = ["Unicode-3.0"]
 crate = "unicode-ident"
 
+# Unicode character property tables pulled by `glyphon` -> `cosmic-text` -> `rustybuzz`.
+[[licenses.exceptions]]
+allow = ["Unicode-3.0"]
+crate = "unicode-properties"
+
+# Zero-copy data borrowing primitives (ICU4X project, OSI-approved Unicode-3.0)
+# pulled by `glyphon` -> `cosmic-text` -> `swash` -> `skrifa` -> `read-fonts`.
+[[licenses.exceptions]]
+allow = ["Unicode-3.0"]
+crate = "yoke"
+
+[[licenses.exceptions]]
+allow = ["Unicode-3.0"]
+crate = "yoke-derive"
+
+[[licenses.exceptions]]
+allow = ["Unicode-3.0"]
+crate = "zerofrom"
+
+[[licenses.exceptions]]
+allow = ["Unicode-3.0"]
+crate = "zerofrom-derive"
+
 # Dynamic library loader pulled by `wgpu-hal` / `ash` / `khronos-egl` / `winit`.
 [[licenses.exceptions]]
 allow = ["ISC"]

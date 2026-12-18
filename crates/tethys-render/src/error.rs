@@ -36,6 +36,16 @@ pub enum RenderErrorCode {
     ErrRenderBudgetExceeded,
     /// Upstream error bubbled up from `tethys-sim` (`"ERR_RENDER_SIM_ERROR"`).
     ErrRenderSimError,
+    /// Camera parameters failed finiteness, near/far, FOV, ortho extent, or basis validation (`"ERR_RENDER_INVALID_CAMERA"`).
+    ErrRenderInvalidCamera,
+    /// Uploading or decoding a GPU mesh, texture, atlas, or flipbook failed (`"ERR_RENDER_ASSET_UPLOAD"`).
+    ErrRenderAssetUpload,
+    /// Skeletal hierarchy, joint count, or uniform bone-scale validation failed (`"ERR_RENDER_INVALID_SKELETON"`).
+    ErrRenderInvalidSkeleton,
+    /// Shader module compilation or WGSL validation failed (`"ERR_RENDER_SHADER_COMPILE"`).
+    ErrRenderShaderCompile,
+    /// Render/compute pipeline initialization, adapter limit check, or uniform packing failed (`"ERR_RENDER_PIPELINE"`).
+    ErrRenderPipeline,
 }
 
 impl RenderErrorCode {
@@ -57,6 +67,11 @@ impl RenderErrorCode {
             Self::ErrRenderReadbackFailed => "ERR_RENDER_READBACK_FAILED",
             Self::ErrRenderBudgetExceeded => "ERR_RENDER_BUDGET_EXCEEDED",
             Self::ErrRenderSimError => "ERR_RENDER_SIM_ERROR",
+            Self::ErrRenderInvalidCamera => "ERR_RENDER_INVALID_CAMERA",
+            Self::ErrRenderAssetUpload => "ERR_RENDER_ASSET_UPLOAD",
+            Self::ErrRenderInvalidSkeleton => "ERR_RENDER_INVALID_SKELETON",
+            Self::ErrRenderShaderCompile => "ERR_RENDER_SHADER_COMPILE",
+            Self::ErrRenderPipeline => "ERR_RENDER_PIPELINE",
         }
     }
 }
@@ -174,6 +189,41 @@ pub enum RenderError {
     /// Upstream simulation error bubbled up during presentation extraction.
     #[error("[ERR_RENDER_SIM_ERROR] simulation error: {0}")]
     SimError(#[from] tethys_sim::SimError),
+
+    /// Camera view/projection configuration failed validation.
+    #[error("[ERR_RENDER_INVALID_CAMERA] invalid render camera: {reason}")]
+    InvalidCamera {
+        /// Human-readable explanation of why the camera configuration was rejected.
+        reason: String,
+    },
+
+    /// Uploading or resolving a cooked mesh, texture, atlas, or flipbook failed.
+    #[error("[ERR_RENDER_ASSET_UPLOAD] GPU asset upload failed: {reason}")]
+    AssetUpload {
+        /// Human-readable asset upload or lookup diagnostic.
+        reason: String,
+    },
+
+    /// Skeletal hierarchy, joint bound (`MAX_SKIN_JOINTS`), or bone-scale validation failed.
+    #[error("[ERR_RENDER_INVALID_SKELETON] invalid skeleton or skinning pose: {reason}")]
+    InvalidSkeleton {
+        /// Human-readable skeleton or joint matrix diagnostic.
+        reason: String,
+    },
+
+    /// WGSL shader module validation or compilation failed.
+    #[error("[ERR_RENDER_SHADER_COMPILE] shader compilation failed: {reason}")]
+    ShaderCompile {
+        /// Human-readable shader compilation diagnostic.
+        reason: String,
+    },
+
+    /// Pipeline layout, device limit check, or frame staging failed.
+    #[error("[ERR_RENDER_PIPELINE] render pipeline error: {reason}")]
+    Pipeline {
+        /// Human-readable pipeline diagnostic.
+        reason: String,
+    },
 }
 
 impl RenderError {
@@ -195,6 +245,11 @@ impl RenderError {
             Self::ReadbackFailed { .. } => RenderErrorCode::ErrRenderReadbackFailed,
             Self::BudgetExceeded { .. } => RenderErrorCode::ErrRenderBudgetExceeded,
             Self::SimError(_) => RenderErrorCode::ErrRenderSimError,
+            Self::InvalidCamera { .. } => RenderErrorCode::ErrRenderInvalidCamera,
+            Self::AssetUpload { .. } => RenderErrorCode::ErrRenderAssetUpload,
+            Self::InvalidSkeleton { .. } => RenderErrorCode::ErrRenderInvalidSkeleton,
+            Self::ShaderCompile { .. } => RenderErrorCode::ErrRenderShaderCompile,
+            Self::Pipeline { .. } => RenderErrorCode::ErrRenderPipeline,
         }
     }
 
@@ -294,6 +349,41 @@ impl RenderError {
             metric,
             actual,
             limit,
+        }
+    }
+
+    /// Constructs a [`RenderError::InvalidCamera`] (`ERR_RENDER_INVALID_CAMERA`).
+    pub fn invalid_camera(reason: impl Into<String>) -> Self {
+        Self::InvalidCamera {
+            reason: reason.into(),
+        }
+    }
+
+    /// Constructs a [`RenderError::AssetUpload`] (`ERR_RENDER_ASSET_UPLOAD`).
+    pub fn asset_upload(reason: impl Into<String>) -> Self {
+        Self::AssetUpload {
+            reason: reason.into(),
+        }
+    }
+
+    /// Constructs a [`RenderError::InvalidSkeleton`] (`ERR_RENDER_INVALID_SKELETON`).
+    pub fn invalid_skeleton(reason: impl Into<String>) -> Self {
+        Self::InvalidSkeleton {
+            reason: reason.into(),
+        }
+    }
+
+    /// Constructs a [`RenderError::ShaderCompile`] (`ERR_RENDER_SHADER_COMPILE`).
+    pub fn shader_compile(reason: impl Into<String>) -> Self {
+        Self::ShaderCompile {
+            reason: reason.into(),
+        }
+    }
+
+    /// Constructs a [`RenderError::Pipeline`] (`ERR_RENDER_PIPELINE`).
+    pub fn pipeline(reason: impl Into<String>) -> Self {
+        Self::Pipeline {
+            reason: reason.into(),
         }
     }
 }
@@ -531,6 +621,31 @@ mod tests {
                 RenderErrorCode::ErrRenderSimError,
                 "ERR_RENDER_SIM_ERROR",
             ),
+            (
+                RenderError::invalid_camera("perspective near <= 0"),
+                RenderErrorCode::ErrRenderInvalidCamera,
+                "ERR_RENDER_INVALID_CAMERA",
+            ),
+            (
+                RenderError::asset_upload("unsupported KTX2 supercompression"),
+                RenderErrorCode::ErrRenderAssetUpload,
+                "ERR_RENDER_ASSET_UPLOAD",
+            ),
+            (
+                RenderError::invalid_skeleton("non-uniform bone scale"),
+                RenderErrorCode::ErrRenderInvalidSkeleton,
+                "ERR_RENDER_INVALID_SKELETON",
+            ),
+            (
+                RenderError::shader_compile("WGSL parse error"),
+                RenderErrorCode::ErrRenderShaderCompile,
+                "ERR_RENDER_SHADER_COMPILE",
+            ),
+            (
+                RenderError::pipeline("uniform buffer limit exceeded"),
+                RenderErrorCode::ErrRenderPipeline,
+                "ERR_RENDER_PIPELINE",
+            ),
         ];
 
         let mut seen = BTreeSet::new();
@@ -563,7 +678,7 @@ mod tests {
                 RenderErrorCode::deserialize(deserializer).expect("deserialize unit variant");
             assert_eq!(deserialized, *expected_enum);
         }
-        assert_eq!(seen.len(), 14);
+        assert_eq!(seen.len(), 19);
     }
 
     #[test]

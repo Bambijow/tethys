@@ -33,6 +33,12 @@ pub struct FrameCounters {
     pub aliased_resource_slots: u32,
     /// Optional shaded-pixel-to-viewport overdraw ratio (`None` when overdraw auditing is inactive).
     pub overdraw_ratio: Option<f32>,
+    /// Optional diagnostic count of per-cluster punctual-light saturation events (`> 64` lights in a cluster).
+    ///
+    /// Always `None` during normal non-blocking frame execution (never populated by per-frame
+    /// synchronous `map_async` + `device.poll(Maintain::Wait)`), and populated only when an
+    /// explicit opt-in diagnostic readback is requested.
+    pub cluster_light_overflows: Option<u32>,
 }
 
 impl FrameCounters {
@@ -78,6 +84,12 @@ impl FrameCounters {
         }
     }
 
+    /// Sets the optional opt-in cluster light overflow count (`None` during normal non-blocking frames).
+    #[inline]
+    pub fn set_cluster_light_overflows(&mut self, overflows: Option<u32>) {
+        self.cluster_light_overflows = overflows;
+    }
+
     /// Recomputes [`Self::vram_estimate_bytes`] as
     /// `persistent_vram_bytes.saturating_add(transient_vram_aliased_bytes)`.
     #[inline]
@@ -121,6 +133,14 @@ impl FrameCounters {
             (None, Some(b)) => Some(canonicalize_zero_f32(b)),
             (None, None) => None,
         };
+
+        self.cluster_light_overflows =
+            match (self.cluster_light_overflows, other.cluster_light_overflows) {
+                (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
     }
 }
 
@@ -292,6 +312,12 @@ mod tests {
         assert_eq!(pass_a.culled_passes, 1);
         assert_eq!(pass_a.aliased_resource_slots, 3);
         assert_eq!(pass_a.overdraw_ratio, Some(2.0));
+        assert_eq!(pass_a.cluster_light_overflows, None);
+
+        pass_a.set_cluster_light_overflows(Some(3));
+        pass_b.set_cluster_light_overflows(Some(5));
+        pass_a.merge(&pass_b);
+        assert_eq!(pass_a.cluster_light_overflows, Some(8));
     }
 
     #[test]

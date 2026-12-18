@@ -5,7 +5,10 @@ pub mod frame;
 
 pub use extractor::{PresentationExtractor, decompose_signed_trs, interpolate_global_transform};
 pub use frame::{
-    AnimationPoseRef, AnimationPoseTag, AudioCmd, ExtractedEntity, FlipbookRenderState,
-    FlipbookTag, MaterialTag, MeshTag, PresentationAuxInputs, PresentationFrame, SoundTag,
-    UiRenderPrimitive,
+    AlphaMode, AnimationPoseRef, AnimationPoseTag, AtlasTag, AudioCmd, BillboardMode,
+    DirectionalLight, ExtractedEntity, FlipbookRenderState, FlipbookTag, MaterialTag, MeshTag,
+    NineSliceInsets, PresentationAuxInputs, PresentationFrame, PunctualLight, PunctualLightKind,
+    RenderEnvironment, RenderMaterial, ShadingModel, SkeletonTag, SoundTag, SpriteCardInstance,
+    TextureTag, UiRenderPrimitive, UiVisualStyle, sort_punctual_lights, sort_sprite_cards,
+    validate_ui_scale_factor,
 };
