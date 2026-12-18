@@ -35,7 +35,7 @@ use tethys_core::math::{Mat4, Quat, Vec3, Vec4};
 use tethys_ecs::EntityId;
 use tethys_render::{
     AdapterPreference, AlphaMode, AnimationPoseRef, BillboardMode, CameraMatrices,
-    CameraProjectionMode, DirectionalLight, ForwardPlusPipeline, GpuResourceRegistry,
+    CameraProjectionMode, DebugView, DirectionalLight, ForwardPlusPipeline, GpuResourceRegistry,
     NineSliceInsets, OffscreenTarget, PASS_CLUSTER_LIGHT_CULL, PASS_CSM_SHADOW, PASS_FORWARD_PLUS,
     PASS_TONEMAP_RESOLVE, PASS_UI_OVERLAY, PresentationAuxInputs, PresentationExtractor,
     PresentationFrame, PunctualLight, PunctualLightKind, RenderCamera, RenderDevice,
@@ -478,6 +478,7 @@ fn make_empty_frame(
         sprite_cards: Vec::new(),
         joint_palettes: Vec::new(),
         ui_visuals: BTreeMap::new(),
+        debug_view: DebugView::Final,
         scale_factor: 1.0,
         render_profile: RenderProfile::IndieStandard,
     }
