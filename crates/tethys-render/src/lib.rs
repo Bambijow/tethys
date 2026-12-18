@@ -1,5 +1,5 @@
-//! Presentation-plane rendering foundation, RHI abstractions, and declarative render-graph
-//! primitives for Tethys (RFC-006).
+//! Presentation-plane rendering foundation, RHI abstractions, declarative render-graph
+//! primitives, scene GPU asset registry, and Clustered Forward+ v1 shader ABI for Tethys (RFC-006).
 //!
 //! `tethys-render` is strictly a read-only Presentation Plane consumer: Simulation Plane crates
 //! never depend on `tethys-render`, and all associative containers and frame metrics inside
@@ -8,15 +8,20 @@
 
 #![deny(missing_docs)]
 
-use {bytemuck as _, glam as _, tethys_assets as _};
+use {bytemuck as _, glam as _, glyphon as _, tethys_assets as _};
+
+#[cfg(test)]
+use png as _;
 
 pub mod counters;
 pub mod error;
 pub mod graph;
 pub mod hooks;
+pub mod pipeline;
 pub mod presentation;
 pub mod resource;
 pub mod rhi;
+pub mod scene;
 
 pub use counters::{FrameBudget, FrameCounters};
 pub use error::{RenderError, RenderErrorCode, RenderResult};
@@ -32,11 +37,43 @@ pub use hooks::{
     TemporalUpscaler, UpscalerCapabilities, UpscalerFrameInputs, ZeroBakeRasterStub,
     camera_jitter_for_profile, halton_jitter_2d, halton_sequence,
 };
+pub use pipeline::{
+    ALPHA_MODE_BLEND, ALPHA_MODE_MASK, ALPHA_MODE_OPAQUE, BILLBOARD_MODE_CYLINDRICAL_Y,
+    BILLBOARD_MODE_NONE, BILLBOARD_MODE_SPHERICAL, CLUSTER_CULL_BODY_WGSL, CLUSTER_DISPATCH_X,
+    CLUSTER_DISPATCH_Y, CLUSTER_DISPATCH_Z, CLUSTER_GRID_X, CLUSTER_GRID_Y, CLUSTER_GRID_Z,
+    CLUSTER_LIGHT_INDICES_BUFFER_BYTES, CLUSTER_META_BUFFER_BYTES, CLUSTER_OVERFLOW_BUFFER_BYTES,
+    CLUSTER_WORKGROUP_SIZE_X, CLUSTER_WORKGROUP_SIZE_Y, CLUSTER_WORKGROUP_SIZE_Z, CSM_PSSM_LAMBDA,
+    CascadedShadowPass, ClusterAabb, ClusterLightCullPass, ClusterMeta, DEFAULT_SCENE_EXPOSURE,
+    DEFAULT_UI_LINE_HEIGHT_RATIO, FORWARD_DEPTH_FORMAT, FORWARD_HDR_COLOR_FORMAT,
+    ForwardFrameLightingBuffers, ForwardLightingResources, ForwardPass, ForwardPassGraphParams,
+    ForwardPassRenderParams, ForwardPlusPipeline, FrameUniforms, GpuPunctualLight,
+    MAX_LIGHTS_PER_CLUSTER, MAX_PUNCTUAL_LIGHTS, MAX_SHADOW_CASCADES, MIN_SHADOW_CASCADES,
+    MaterialUniform, MeshInstanceUniform, MeshShadowDraw, PASS_CLUSTER_LIGHT_CULL, PASS_CSM_SHADOW,
+    PASS_FORWARD_PLUS, PASS_TONEMAP_RESOLVE, PASS_UI_OVERLAY, PhysicalScissorRect,
+    SHADOW_CASTER_BODY_WGSL, SHARED_ABI_WGSL, SPRITE_QUAD_VERTEX_COUNT, ShadowCascadeData,
+    ShadowCascadePassUniform, ShadowUniforms, SharedPipelineLayouts, SkinningPaletteUniform,
+    SpriteCardGpuInstance, SpriteShadowDraw, TONEMAP_TRIANGLE_VERTEX_COUNT,
+    TOTAL_CLUSTER_LIGHT_INDICES, TOTAL_CLUSTERS, TRANSPARENT_SORT_KIND_MESH,
+    TRANSPARENT_SORT_KIND_SPRITE, TonemapPass, TonemapUniform, TransparentDrawItem,
+    UI_QUAD_SHADER_WGSL, UiPassPlan, UiPassRenderer, UiQuadBatch, UiQuadGeometry, UiQuadVertex,
+    UiRun, UiTextDrawItem, cluster_cull_wgsl_source, cluster_linear_index, color_mode_for_format,
+    compute_cluster_aabb, compute_cluster_z_bounds, compute_cluster_z_params,
+    compute_cluster_z_slice, compute_physical_scissor_rect, compute_shadow_cascades,
+    compute_sprite_model_and_world_center, create_shadow_array_view, forward_plus_shader_source,
+    generate_nine_slice_quads, linear_channel_to_srgb_iec61966, linear_to_srgb_u8_iec61966,
+    output_needs_srgb_encode_flag, partition_ui_primitives, shadow_caster_wgsl_source,
+    shadow_map_texture_desc, sort_transparent_draw_items, sphere_intersects_aabb,
+    spot_cone_bounding_sphere, spot_intersects_aabb, sprite_card_shader_source,
+    srgb_channel_to_linear, srgb_u8_to_linear, tonemap_shader_source,
+};
 pub use presentation::{
-    AnimationPoseRef, AnimationPoseTag, AudioCmd, ExtractedEntity, FlipbookRenderState,
-    FlipbookTag, MaterialTag, MeshTag, PresentationAuxInputs, PresentationExtractor,
-    PresentationFrame, SoundTag, UiRenderPrimitive, decompose_signed_trs,
-    interpolate_global_transform,
+    AlphaMode, AnimationPoseRef, AnimationPoseTag, AtlasTag, AudioCmd, BillboardMode,
+    DirectionalLight, ExtractedEntity, FlipbookRenderState, FlipbookTag, MaterialTag, MeshTag,
+    NineSliceInsets, PresentationAuxInputs, PresentationExtractor, PresentationFrame,
+    PunctualLight, PunctualLightKind, RenderEnvironment, RenderMaterial, ShadingModel, SkeletonTag,
+    SoundTag, SpriteCardInstance, TextureTag, UiRenderPrimitive, UiVisualStyle,
+    decompose_signed_trs, interpolate_global_transform, sort_punctual_lights, sort_sprite_cards,
+    validate_ui_scale_factor,
 };
 pub use resource::{
     BufferDesc, RenderProfile, ResourceId, ResourceLifetimeKind, TextureDesc, TextureFootprint,
@@ -46,4 +83,12 @@ pub use rhi::{
     AdapterInfoSummary, AdapterPreference, OffscreenTarget, RenderDevice, RenderDeviceConfig,
     SurfaceAcquireOutcome, SurfaceExtentState, SurfaceResizeAction, WindowedSurface,
     blake3_rgba8_digest, padded_bytes_per_row, strip_row_padding,
+};
+pub use scene::{
+    AlignedUniformPacker, CameraMatrices, CameraProjectionMode, DEFAULT_UI_FONT_BYTES,
+    DynamicSlicePacker, GpuMesh, GpuMeshLod, GpuResourceRegistry, GpuSubmesh, GpuTexture,
+    GpuVertex, GrowableGpuBuffer, MAX_SKIN_JOINTS, MIN_GROWABLE_BUFFER_CAPACITY,
+    MIN_WEBGPU_UNIFORM_OFFSET_ALIGNMENT, RegisteredFlipbook, RenderCamera, ResolvedFlipbookFrame,
+    SKIN_UNIFORM_SCALE_TOLERANCE, compute_skinning_matrices, effective_uniform_offset_alignment,
+    snap_sprite_origin_to_pixel_grid, snap_world_origin_to_pixel_grid,
 };

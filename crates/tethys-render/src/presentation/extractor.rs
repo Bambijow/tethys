@@ -15,8 +15,9 @@ use tethys_sim::{GlobalTransform3D, SimError, SimWorld, Transform3D, UiRect, UiT
 
 use crate::error::{RenderError, RenderResult};
 use crate::presentation::frame::{
-    AnimationPoseRef, AudioCmd, ExtractedEntity, PresentationAuxInputs, PresentationFrame,
-    UiRenderPrimitive,
+    AnimationPoseRef, AudioCmd, DirectionalLight, ExtractedEntity, PresentationAuxInputs,
+    PresentationFrame, PunctualLight, SpriteCardInstance, UiRenderPrimitive, sort_punctual_lights,
+    sort_sprite_cards, validate_ui_scale_factor,
 };
 
 /// Minimum absolute upper-left 3x3 determinant required for TRS decomposition.
@@ -239,6 +240,29 @@ impl PresentationExtractor {
             )));
         }
         let alpha = canonicalize_zero_f32(alpha);
+        let scale_factor = validate_ui_scale_factor(aux.scale_factor)?;
+
+        let palette_len = aux.joint_palettes.len();
+        for (&entity, pose) in &aux.animation_poses {
+            let count = pose.joint_count as usize;
+            let offset = pose.joint_palette_offset as usize;
+            if count > crate::scene::skinning::MAX_SKIN_JOINTS {
+                return Err(RenderError::invalid_skeleton(format!(
+                    "entity {entity:?} AnimationPoseRef joint_count ({count}) exceeds MAX_SKIN_JOINTS ({})",
+                    crate::scene::skinning::MAX_SKIN_JOINTS
+                )));
+            }
+            let end = offset.checked_add(count).ok_or_else(|| {
+                RenderError::invalid_skeleton(format!(
+                    "entity {entity:?} AnimationPoseRef joint_palette_offset ({offset}) + joint_count ({count}) overflowed usize"
+                ))
+            })?;
+            if end > palette_len {
+                return Err(RenderError::invalid_skeleton(format!(
+                    "entity {entity:?} AnimationPoseRef slice [{offset}..{end}) exceeds aux.joint_palettes.len() ({palette_len})"
+                )));
+            }
+        }
 
         let new_tick = sim.tick()?;
         let profile_cfg = sim.profile_config()?;
@@ -358,6 +382,8 @@ impl PresentationExtractor {
 
             let stable_name = world.stable_name(entity).map(str::to_owned);
             let visible = aux.visibility.get(&entity).copied().unwrap_or(true);
+            let cast_shadows = aux.cast_shadows.get(&entity).copied().unwrap_or(true);
+            let receive_shadows = aux.receive_shadows.get(&entity).copied().unwrap_or(true);
             let mesh_handle = aux
                 .mesh_handles
                 .get(&entity)
@@ -388,6 +414,8 @@ impl PresentationExtractor {
                 world_transform,
                 prev_world_transform,
                 visible,
+                cast_shadows,
+                receive_shadows,
                 mesh_handle,
                 material_handle,
                 flipbook,
@@ -436,6 +464,32 @@ impl PresentationExtractor {
             .collect();
         ui_primitives.sort_by_key(|prim| (prim.effective_z_index, prim.paint_order));
 
+        let camera = aux.camera.canonicalized();
+        let environment = aux.environment.canonicalized();
+        let directional_light = aux.directional_light.map(DirectionalLight::canonicalized);
+        let mut punctual_lights: Vec<PunctualLight> = aux
+            .punctual_lights
+            .iter()
+            .copied()
+            .map(PunctualLight::canonicalized)
+            .collect();
+        sort_punctual_lights(&mut punctual_lights, Vec3::from_array(camera.position));
+
+        let mut sprite_cards: Vec<SpriteCardInstance> = aux
+            .sprite_cards
+            .iter()
+            .cloned()
+            .map(SpriteCardInstance::canonicalized)
+            .collect();
+        sort_sprite_cards(&mut sprite_cards);
+
+        let joint_palettes = PresentationFrame::canonicalize_joint_palettes(&aux.joint_palettes);
+        let ui_visuals = aux
+            .ui_visuals
+            .iter()
+            .map(|(&hash, style)| (hash, style.canonicalized()))
+            .collect();
+
         Ok(PresentationFrame {
             tick: new_tick,
             prev_tick,
@@ -447,6 +501,15 @@ impl PresentationExtractor {
             entities,
             ui_primitives,
             audio_commands,
+            camera,
+            environment,
+            directional_light,
+            punctual_lights,
+            sprite_cards,
+            joint_palettes,
+            ui_visuals,
+            scale_factor,
+            render_profile: aux.render_profile,
         })
     }
 }
@@ -962,5 +1025,81 @@ mod tests {
                 .map(|t| t.content.as_str()),
             Some("Top")
         );
+    }
+
+    #[test]
+    fn extract_with_aux_rejects_out_of_bounds_animation_pose_ref() {
+        let mut sim = SimWorld::builder().build().expect("build SimWorld");
+        let entity = sim.world_mut().spawn();
+        sim.world_mut()
+            .insert(entity, Transform3D::IDENTITY)
+            .expect("insert transform");
+
+        let mut extractor = PresentationExtractor::new();
+
+        // 1. Slice offset + count exceeds aux.joint_palettes.len().
+        let mut aux_oob = PresentationAuxInputs {
+            joint_palettes: vec![Mat4::IDENTITY; 4],
+            ..PresentationAuxInputs::default()
+        };
+        aux_oob.animation_poses.insert(
+            entity,
+            AnimationPoseRef {
+                clip_hash: 0xABCD,
+                normalized_time: 0.25,
+                joint_palette_offset: 3,
+                joint_count: 2,
+            },
+        );
+        let err = extractor
+            .extract_with_aux(&sim, 0.0, &aux_oob)
+            .expect_err("out-of-bounds AnimationPoseRef must be rejected");
+        assert_eq!(err.error_code(), RenderErrorCode::ErrRenderInvalidSkeleton);
+
+        // 2. joint_count exceeds MAX_SKIN_JOINTS even when joint_palettes is large enough.
+        let mut aux_too_many = PresentationAuxInputs {
+            joint_palettes: vec![Mat4::IDENTITY; crate::scene::skinning::MAX_SKIN_JOINTS + 1],
+            ..PresentationAuxInputs::default()
+        };
+        aux_too_many.animation_poses.insert(
+            entity,
+            AnimationPoseRef {
+                clip_hash: 0x1234,
+                normalized_time: 0.5,
+                joint_palette_offset: 0,
+                joint_count: (crate::scene::skinning::MAX_SKIN_JOINTS + 1) as u16,
+            },
+        );
+        let err = extractor
+            .extract_with_aux(&sim, 0.0, &aux_too_many)
+            .expect_err("AnimationPoseRef exceeding MAX_SKIN_JOINTS must be rejected");
+        assert_eq!(err.error_code(), RenderErrorCode::ErrRenderInvalidSkeleton);
+
+        // 3. Valid in-bounds slice succeeds.
+        let mut aux_ok = PresentationAuxInputs {
+            joint_palettes: vec![Mat4::IDENTITY; 4],
+            ..PresentationAuxInputs::default()
+        };
+        aux_ok.animation_poses.insert(
+            entity,
+            AnimationPoseRef {
+                clip_hash: 0x5678,
+                normalized_time: 0.5,
+                joint_palette_offset: 2,
+                joint_count: 2,
+            },
+        );
+        let frame = extractor
+            .extract_with_aux(&sim, 0.0, &aux_ok)
+            .expect("in-bounds AnimationPoseRef must succeed");
+        assert_eq!(frame.entities.len(), 1);
+        assert_eq!(
+            frame.entities[0]
+                .animation_pose
+                .unwrap()
+                .joint_palette_offset,
+            2
+        );
+        assert_eq!(frame.entities[0].animation_pose.unwrap().joint_count, 2);
     }
 }

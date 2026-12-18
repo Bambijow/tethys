@@ -1,0 +1,59 @@
+//! Unified Clustered Forward+ v1 rendering pipeline modules.
+//!
+//! Orchestrates `uniforms` (single-source GPU structs, constants, cluster Z-slice math,
+//! [`SharedPipelineLayouts`], and [`SHARED_ABI_WGSL`]), `cluster` ([`ClusterLightCullPass`]),
+//! `shadow` ([`CascadedShadowPass`]), `forward` ([`ForwardPass`], [`TonemapPass`]), `ui`
+//! ([`UiPassRenderer`]), and `unified` ([`ForwardPlusPipeline`]).
+
+pub mod cluster;
+pub mod forward;
+pub mod shadow;
+pub mod ui;
+pub mod unified;
+pub mod uniforms;
+
+pub use cluster::{
+    CLUSTER_CULL_BODY_WGSL, CLUSTER_DISPATCH_X, CLUSTER_DISPATCH_Y, CLUSTER_DISPATCH_Z,
+    CLUSTER_LIGHT_INDICES_BUFFER_BYTES, CLUSTER_META_BUFFER_BYTES, CLUSTER_OVERFLOW_BUFFER_BYTES,
+    CLUSTER_WORKGROUP_SIZE_X, CLUSTER_WORKGROUP_SIZE_Y, CLUSTER_WORKGROUP_SIZE_Z, ClusterAabb,
+    ClusterLightCullPass, cluster_cull_wgsl_source, compute_cluster_aabb, sphere_intersects_aabb,
+    spot_cone_bounding_sphere, spot_intersects_aabb,
+};
+pub use forward::{
+    DEFAULT_SCENE_EXPOSURE, FORWARD_DEPTH_FORMAT, FORWARD_HDR_COLOR_FORMAT,
+    ForwardFrameLightingBuffers, ForwardLightingResources, ForwardPass, ForwardPassGraphParams,
+    ForwardPassRenderParams, SPRITE_QUAD_VERTEX_COUNT, TONEMAP_TRIANGLE_VERTEX_COUNT,
+    TRANSPARENT_SORT_KIND_MESH, TRANSPARENT_SORT_KIND_SPRITE, TonemapPass, TransparentDrawItem,
+    compute_sprite_model_and_world_center, forward_plus_shader_source,
+    linear_channel_to_srgb_iec61966, linear_to_srgb_u8_iec61966, sort_transparent_draw_items,
+    sprite_card_shader_source, srgb_channel_to_linear, srgb_u8_to_linear, tonemap_shader_source,
+};
+pub use shadow::{
+    CSM_PSSM_LAMBDA, CascadedShadowPass, MeshShadowDraw, SHADOW_CASTER_BODY_WGSL,
+    ShadowCascadeData, SpriteShadowDraw, compute_shadow_cascades, create_shadow_array_view,
+    shadow_caster_wgsl_source, shadow_map_texture_desc,
+};
+pub use ui::{
+    DEFAULT_UI_LINE_HEIGHT_RATIO, PhysicalScissorRect, UI_QUAD_SHADER_WGSL, UiPassPlan,
+    UiPassRenderer, UiQuadBatch, UiQuadGeometry, UiQuadVertex, UiRun, UiTextDrawItem,
+    color_mode_for_format, compute_physical_scissor_rect, generate_nine_slice_quads,
+    partition_ui_primitives,
+};
+pub use unified::{
+    ForwardPlusPipeline, PASS_CLUSTER_LIGHT_CULL, PASS_CSM_SHADOW, PASS_FORWARD_PLUS,
+    PASS_TONEMAP_RESOLVE, PASS_UI_OVERLAY,
+};
+pub use uniforms::{
+    ALPHA_MODE_BLEND, ALPHA_MODE_MASK, ALPHA_MODE_OPAQUE, BILLBOARD_MODE_CYLINDRICAL_Y,
+    BILLBOARD_MODE_NONE, BILLBOARD_MODE_SPHERICAL, CLUSTER_GRID_X, CLUSTER_GRID_Y, CLUSTER_GRID_Z,
+    ClusterMeta, FrameUniforms, GROUP0_CLUSTER_CULL_WGSL, GROUP0_FRAME_LIGHTING_WGSL,
+    GROUP0_SHADOW_PASS_WGSL, GROUP0_TONEMAP_WGSL, GROUP1_MATERIAL_WGSL, GROUP2_MESH_INSTANCE_WGSL,
+    GROUP2_SPRITE_INSTANCE_WGSL, GpuPunctualLight, MAX_LIGHTS_PER_CLUSTER, MAX_PUNCTUAL_LIGHTS,
+    MAX_SHADOW_CASCADES, MAX_SKIN_JOINTS, MIN_SHADOW_CASCADES, MaterialUniform,
+    MeshInstanceUniform, SHADING_MODEL_PBR, SHADING_MODEL_TOON, SHARED_ABI_WGSL, SPRITE_FLIP_X_BIT,
+    SPRITE_FLIP_Y_BIT, SPRITE_LIT_BIT, SPRITE_PIXEL_PERFECT_BIT, SPRITE_RECEIVE_SHADOWS_BIT,
+    ShadowCascadePassUniform, ShadowUniforms, SharedPipelineLayouts, SkinningPaletteUniform,
+    SpriteCardGpuInstance, TOTAL_CLUSTER_LIGHT_INDICES, TOTAL_CLUSTERS, TonemapUniform,
+    cluster_linear_index, compute_cluster_z_bounds, compute_cluster_z_params,
+    compute_cluster_z_slice, output_needs_srgb_encode_flag,
+};

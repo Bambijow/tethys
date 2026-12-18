@@ -459,6 +459,34 @@ async fn select_surface_adapter(
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+static LAVAPIPE_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Acquires a serialized Lavapipe software fallback [`RenderDevice`] for unit tests.
+///
+/// Holds a global `MutexGuard` for the lifetime of the returned tuple so concurrent test threads
+/// never overlap `vkCreateDevice`/`vkDestroyDevice` inside Mesa Lavapipe. Honors
+/// `TETHYS_REQUIRE_LAVAPIPE=1` by panicking when initialization fails.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn acquire_lavapipe_test_device()
+-> Option<(std::sync::MutexGuard<'static, ()>, RenderDevice)> {
+    let guard = LAVAPIPE_TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let require = std::env::var("TETHYS_REQUIRE_LAVAPIPE")
+        .ok()
+        .is_some_and(|v| v == "1");
+    let cfg = RenderDeviceConfig {
+        preference: AdapterPreference::SoftwareFallback,
+        ..RenderDeviceConfig::default()
+    };
+    match RenderDevice::new_offscreen(cfg) {
+        Ok(dev) => Some((guard, dev)),
+        Err(err) if require => panic!("TETHYS_REQUIRE_LAVAPIPE=1: Lavapipe init failed: {err}"),
+        Err(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

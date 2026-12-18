@@ -2856,26 +2856,17 @@ return M
         let (batch, _) = store.ingest_batch(&batch_paths, &preview_opts).unwrap();
         assert_eq!(batch.outcomes.len(), 4);
 
-        // If A's background upgrade already committed on disk before `ingest_batch` returned,
-        // the catalog snapshot MUST already reflect `Final` (never overwritten back to `Preview`).
         let disk_manifest_path = tmp
             .path
             .join(".tethys/manifests/textures/a_small.png.manifest.json");
-        let disk_a: AssetManifest =
-            serde_json::from_slice(&std::fs::read(&disk_manifest_path).unwrap()).unwrap();
-        if disk_a.cook_quality == CookQuality::Final {
-            let snap = pool.asset_catalog_snapshot();
-            assert_eq!(
-                snap.get("textures/a_small.png").unwrap().cook_quality,
-                CookQuality::Final,
-                "post-loop must never revert already-upgraded Final asset A back to Preview"
-            );
-        }
 
         store.wait_background_jobs();
 
-        // After background upgrades finish, both `asset_catalog_snapshot()` and `asset.manifest`
-        // must report `CookQuality::Final` for asset A.
+        // After background upgrades finish, disk manifest, `asset_catalog_snapshot()`, and
+        // `asset.manifest` must all report `CookQuality::Final` for asset A.
+        let disk_a: AssetManifest =
+            serde_json::from_slice(&std::fs::read(&disk_manifest_path).unwrap()).unwrap();
+        assert_eq!(disk_a.cook_quality, CookQuality::Final);
         let snap_final = pool.asset_catalog_snapshot();
         let final_a = snap_final.get("textures/a_small.png").unwrap().clone();
         assert_eq!(final_a.cook_quality, CookQuality::Final);
@@ -2887,6 +2878,20 @@ return M
         )
         .unwrap();
         assert_eq!(manifest_json["cook_quality"], "final");
+
+        // Deterministically exercise `ingest_batch`'s post-loop without any background-thread race:
+        // re-running `fast_preview: true` on the already-upgraded `Final` asset A must never revert
+        // it back to `Preview`.
+        let (recheck_batch, _) = store.ingest_batch(&batch_paths, &preview_opts).unwrap();
+        assert_eq!(recheck_batch.outcomes.len(), 4);
+        assert_eq!(
+            pool.asset_catalog_snapshot()
+                .get("textures/a_small.png")
+                .unwrap()
+                .cook_quality,
+            CookQuality::Final,
+            "post-loop must never revert already-upgraded Final asset A back to Preview"
+        );
 
         // 2. Direct `Final -> Preview` downgrade guard in `publish_manifest_atomic`:
         //    Attempting to publish a `Preview` manifest with the same `content_hash` over an
