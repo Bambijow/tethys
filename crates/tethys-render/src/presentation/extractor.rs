@@ -242,6 +242,28 @@ impl PresentationExtractor {
         let alpha = canonicalize_zero_f32(alpha);
         let scale_factor = validate_ui_scale_factor(aux.scale_factor)?;
 
+        let palette_len = aux.joint_palettes.len();
+        for (&entity, pose) in &aux.animation_poses {
+            let count = pose.joint_count as usize;
+            let offset = pose.joint_palette_offset as usize;
+            if count > crate::scene::skinning::MAX_SKIN_JOINTS {
+                return Err(RenderError::invalid_skeleton(format!(
+                    "entity {entity:?} AnimationPoseRef joint_count ({count}) exceeds MAX_SKIN_JOINTS ({})",
+                    crate::scene::skinning::MAX_SKIN_JOINTS
+                )));
+            }
+            let end = offset.checked_add(count).ok_or_else(|| {
+                RenderError::invalid_skeleton(format!(
+                    "entity {entity:?} AnimationPoseRef joint_palette_offset ({offset}) + joint_count ({count}) overflowed usize"
+                ))
+            })?;
+            if end > palette_len {
+                return Err(RenderError::invalid_skeleton(format!(
+                    "entity {entity:?} AnimationPoseRef slice [{offset}..{end}) exceeds aux.joint_palettes.len() ({palette_len})"
+                )));
+            }
+        }
+
         let new_tick = sim.tick()?;
         let profile_cfg = sim.profile_config()?;
         let profile = profile_cfg.world_profile()?;
@@ -1003,5 +1025,81 @@ mod tests {
                 .map(|t| t.content.as_str()),
             Some("Top")
         );
+    }
+
+    #[test]
+    fn extract_with_aux_rejects_out_of_bounds_animation_pose_ref() {
+        let mut sim = SimWorld::builder().build().expect("build SimWorld");
+        let entity = sim.world_mut().spawn();
+        sim.world_mut()
+            .insert(entity, Transform3D::IDENTITY)
+            .expect("insert transform");
+
+        let mut extractor = PresentationExtractor::new();
+
+        // 1. Slice offset + count exceeds aux.joint_palettes.len().
+        let mut aux_oob = PresentationAuxInputs {
+            joint_palettes: vec![Mat4::IDENTITY; 4],
+            ..PresentationAuxInputs::default()
+        };
+        aux_oob.animation_poses.insert(
+            entity,
+            AnimationPoseRef {
+                clip_hash: 0xABCD,
+                normalized_time: 0.25,
+                joint_palette_offset: 3,
+                joint_count: 2,
+            },
+        );
+        let err = extractor
+            .extract_with_aux(&sim, 0.0, &aux_oob)
+            .expect_err("out-of-bounds AnimationPoseRef must be rejected");
+        assert_eq!(err.error_code(), RenderErrorCode::ErrRenderInvalidSkeleton);
+
+        // 2. joint_count exceeds MAX_SKIN_JOINTS even when joint_palettes is large enough.
+        let mut aux_too_many = PresentationAuxInputs {
+            joint_palettes: vec![Mat4::IDENTITY; crate::scene::skinning::MAX_SKIN_JOINTS + 1],
+            ..PresentationAuxInputs::default()
+        };
+        aux_too_many.animation_poses.insert(
+            entity,
+            AnimationPoseRef {
+                clip_hash: 0x1234,
+                normalized_time: 0.5,
+                joint_palette_offset: 0,
+                joint_count: (crate::scene::skinning::MAX_SKIN_JOINTS + 1) as u16,
+            },
+        );
+        let err = extractor
+            .extract_with_aux(&sim, 0.0, &aux_too_many)
+            .expect_err("AnimationPoseRef exceeding MAX_SKIN_JOINTS must be rejected");
+        assert_eq!(err.error_code(), RenderErrorCode::ErrRenderInvalidSkeleton);
+
+        // 3. Valid in-bounds slice succeeds.
+        let mut aux_ok = PresentationAuxInputs {
+            joint_palettes: vec![Mat4::IDENTITY; 4],
+            ..PresentationAuxInputs::default()
+        };
+        aux_ok.animation_poses.insert(
+            entity,
+            AnimationPoseRef {
+                clip_hash: 0x5678,
+                normalized_time: 0.5,
+                joint_palette_offset: 2,
+                joint_count: 2,
+            },
+        );
+        let frame = extractor
+            .extract_with_aux(&sim, 0.0, &aux_ok)
+            .expect("in-bounds AnimationPoseRef must succeed");
+        assert_eq!(frame.entities.len(), 1);
+        assert_eq!(
+            frame.entities[0]
+                .animation_pose
+                .unwrap()
+                .joint_palette_offset,
+            2
+        );
+        assert_eq!(frame.entities[0].animation_pose.unwrap().joint_count, 2);
     }
 }

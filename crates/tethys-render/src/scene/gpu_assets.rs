@@ -24,8 +24,8 @@ pub const MIN_GROWABLE_BUFFER_CAPACITY: u64 = 256;
 /// Minimum dynamic uniform buffer offset alignment mandated by WebGPU (`256` bytes).
 pub const MIN_WEBGPU_UNIFORM_OFFSET_ALIGNMENT: u32 = 256;
 
-/// Number of layers in [`GpuResourceRegistry::dummy_shadow_array_view`] (`MAX_SHADOW_CASCADES = 4`).
-const DUMMY_SHADOW_ARRAY_LAYERS: u32 = 4;
+/// Number of layers in [`GpuResourceRegistry::dummy_shadow_array_view`] (`MAX_SHADOW_CASCADES`).
+const DUMMY_SHADOW_ARRAY_LAYERS: u32 = crate::pipeline::uniforms::MAX_SHADOW_CASCADES;
 
 /// Vulkan `VK_FORMAT_R8G8B8A8_UNORM` format code (`37`).
 const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
@@ -597,6 +597,12 @@ impl GenerationalHandleAllocator {
         self.next_index = idx + 1;
         Handle::new(idx, 1).map_err(|err| RenderError::asset_upload(err.to_string()))
     }
+
+    fn advance_past(&mut self, index: Option<u32>) {
+        if let Some(index) = index {
+            self.next_index = self.next_index.max(index.saturating_add(1));
+        }
+    }
 }
 
 /// Deterministic `BTreeMap`-backed GPU resource registry managing uploaded meshes, textures,
@@ -997,7 +1003,21 @@ impl GpuResourceRegistry {
             .map_or(&self.flat_normal.view, |t| &t.view)
     }
 
+    /// Resolves `handle` to its uploaded `wgpu::TextureView`, falling back to [`Self::white_srgb_view`].
+    ///
+    /// Used by [`RenderMaterial`] (glTF semantics: `emissive = emissive_color * sample(emissive_tex)`),
+    /// where default `emissive_color = [0, 0, 0]` stays dark while a non-zero `emissive_color`
+    /// without an emissive map emits cleanly.
+    #[inline]
+    pub fn emissive_view_or_white(&self, handle: Handle<TextureTag>) -> &wgpu::TextureView {
+        self.textures
+            .get(&handle)
+            .map_or(&self.white_srgb.view, |t| &t.view)
+    }
+
     /// Resolves `handle` to its uploaded `wgpu::TextureView`, falling back to [`Self::black_srgb_view`].
+    ///
+    /// Used by [`crate::presentation::SpriteCardInstance`], whose `emissive_factor` defaults to `[1, 1, 1]`.
     #[inline]
     pub fn emissive_view_or_black(&self, handle: Handle<TextureTag>) -> &wgpu::TextureView {
         self.textures
@@ -1078,6 +1098,25 @@ impl GpuResourceRegistry {
                     "mesh '{label}' LOD {} mixes skinned and unskinned vertices",
                     lod.level
                 )));
+            }
+            if is_skinned {
+                for (vertex_idx, vertex) in lod.vertices.iter().enumerate() {
+                    let joints = vertex.joints.unwrap_or([0; 4]);
+                    let weights = vertex.weights.unwrap_or([0.0; 4]);
+                    for k in 0..4 {
+                        if joints[k] as usize >= crate::scene::skinning::MAX_SKIN_JOINTS
+                            && weights[k] != 0.0
+                        {
+                            return Err(RenderError::asset_upload(format!(
+                                "mesh '{label}' LOD {} vertex {vertex_idx} has out-of-bounds joint index {} at slot {k} with non-zero weight {} (MAX_SKIN_JOINTS = {})",
+                                lod.level,
+                                joints[k],
+                                weights[k],
+                                crate::scene::skinning::MAX_SKIN_JOINTS
+                            )));
+                        }
+                    }
+                }
             }
             let vertex_count = u32::try_from(lod.vertices.len()).map_err(|_| {
                 RenderError::asset_upload(format!("mesh '{label}' vertex count overflowed u32"))
@@ -1164,6 +1203,7 @@ impl GpuResourceRegistry {
         };
 
         let _ = self.unload_mesh(handle);
+        self.mesh_alloc.advance_past(handle.index());
         self.uploaded_vram_bytes = self.uploaded_vram_bytes.saturating_add(total_vram);
         self.meshes.insert(handle, gpu_mesh);
         Ok(())
@@ -1292,6 +1332,7 @@ impl GpuResourceRegistry {
         let vram_bytes = estimate_texture_bytes(width, height, 1, 1, 1, format);
 
         let _ = self.unload_texture(handle);
+        self.texture_alloc.advance_past(handle.index());
         self.uploaded_vram_bytes = self.uploaded_vram_bytes.saturating_add(vram_bytes);
         self.textures.insert(
             handle,
@@ -1493,6 +1534,7 @@ impl GpuResourceRegistry {
         );
 
         let _ = self.unload_texture(handle);
+        self.texture_alloc.advance_past(handle.index());
         self.uploaded_vram_bytes = self.uploaded_vram_bytes.saturating_add(vram_bytes);
         self.textures.insert(
             handle,
@@ -1549,6 +1591,7 @@ impl GpuResourceRegistry {
                 "cannot register material under Handle::INVALID",
             ));
         }
+        self.material_alloc.advance_past(handle.index());
         self.materials.insert(handle, material.canonicalized());
         Ok(())
     }
@@ -1595,6 +1638,7 @@ impl GpuResourceRegistry {
                 crate::scene::skinning::MAX_SKIN_JOINTS
             )));
         }
+        self.skeleton_alloc.advance_past(handle.index());
         self.skeletons.insert(handle, skeleton);
         Ok(())
     }
@@ -1631,6 +1675,7 @@ impl GpuResourceRegistry {
         atlas
             .validate()
             .map_err(|err| RenderError::asset_upload(err.to_string()))?;
+        self.atlas_alloc.advance_past(handle.index());
         self.atlases.insert(handle, atlas);
         Ok(())
     }
@@ -1672,6 +1717,7 @@ impl GpuResourceRegistry {
         flipbook
             .validate()
             .map_err(|err| RenderError::asset_upload(err.to_string()))?;
+        self.flipbook_alloc.advance_past(handle.index());
         self.flipbooks.insert(
             handle,
             RegisteredFlipbook {
@@ -2144,5 +2190,124 @@ mod tests {
         assert!(reg.unload_atlas(h_atlas));
         assert_eq!(reg.uploaded_vram_bytes(), 0);
         assert_eq!(reg.estimated_vram_bytes(), base_vram);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn skinned_mesh_with_out_of_bounds_weighted_joint_is_rejected() {
+        let Some(dev) = acquire_test_device() else {
+            return;
+        };
+        let mut reg = GpuResourceRegistry::new(dev.device(), dev.queue());
+
+        let bad_mesh = CookedMesh {
+            lods: vec![CookedMeshLod {
+                level: 0,
+                vertices: vec![
+                    CookedVertex {
+                        pos: [0.0, 0.0, 0.0],
+                        normal: [0.0, 1.0, 0.0],
+                        tangent: [1.0, 0.0, 0.0, 1.0],
+                        uv0: [0.0, 0.0],
+                        joints: Some([200, 0, 0, 0]),
+                        weights: Some([1.0, 0.0, 0.0, 0.0]),
+                    },
+                    CookedVertex {
+                        pos: [1.0, 0.0, 0.0],
+                        normal: [0.0, 1.0, 0.0],
+                        tangent: [1.0, 0.0, 0.0, 1.0],
+                        uv0: [1.0, 0.0],
+                        joints: Some([0, 0, 0, 0]),
+                        weights: Some([1.0, 0.0, 0.0, 0.0]),
+                    },
+                    CookedVertex {
+                        pos: [0.0, 0.0, 1.0],
+                        normal: [0.0, 1.0, 0.0],
+                        tangent: [1.0, 0.0, 0.0, 1.0],
+                        uv0: [0.0, 1.0],
+                        joints: Some([0, 0, 0, 0]),
+                        weights: Some([1.0, 0.0, 0.0, 0.0]),
+                    },
+                ],
+                indices: vec![0, 1, 2],
+                submeshes: vec![CookedSubmesh {
+                    material: "mat0".to_owned(),
+                    first_index: 0,
+                    index_count: 3,
+                }],
+            }],
+            materials: vec!["mat0".to_owned()],
+            bounds_min: [0.0, 0.0, 0.0],
+            bounds_max: [1.0, 0.0, 1.0],
+        };
+
+        let err = reg
+            .upload_mesh(dev.device(), dev.queue(), "bad_skinned_tri", &bad_mesh)
+            .expect_err("skinned mesh with joint index 200 and weight 1.0 must fail");
+        assert_eq!(
+            err.error_code(),
+            crate::error::RenderErrorCode::ErrRenderAssetUpload
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn explicit_with_handle_advances_allocator_preventing_collisions() {
+        let Some(dev) = acquire_test_device() else {
+            return;
+        };
+        let mut reg = GpuResourceRegistry::new(dev.device(), dev.queue());
+
+        let explicit_mat = Handle::<MaterialTag>::new(0, 1).expect("valid handle 0");
+        let mat_a = RenderMaterial {
+            albedo_color: [0.2, 0.4, 0.6, 1.0],
+            ..RenderMaterial::default()
+        };
+        let mat_b = RenderMaterial {
+            albedo_color: [0.9, 0.1, 0.1, 1.0],
+            ..RenderMaterial::default()
+        };
+
+        reg.register_material_with_handle(explicit_mat, mat_a)
+            .expect("register explicit material handle 0");
+        let auto_mat = reg
+            .register_material(mat_b)
+            .expect("auto-allocate material handle");
+
+        assert_ne!(auto_mat, explicit_mat);
+        assert!(auto_mat.index() > explicit_mat.index());
+        assert_eq!(reg.material(explicit_mat), Some(&mat_a));
+        assert_eq!(reg.material(auto_mat), Some(&mat_b));
+
+        // Also test advancing past a higher explicit index.
+        let explicit_tex = Handle::<TextureTag>::new(5, 1).expect("valid handle 5");
+        reg.upload_rgba8_texture_with_handle(
+            explicit_tex,
+            dev.device(),
+            dev.queue(),
+            "explicit_tex",
+            1,
+            1,
+            &[255, 0, 0, 255],
+            TextureColorSpace::Srgb,
+            TextureFilter::Nearest,
+        )
+        .expect("upload explicit texture handle 5");
+        let auto_tex = reg
+            .upload_rgba8_texture(
+                dev.device(),
+                dev.queue(),
+                "auto_tex",
+                1,
+                1,
+                &[0, 255, 0, 255],
+                TextureColorSpace::Srgb,
+                TextureFilter::Nearest,
+            )
+            .expect("auto-allocate texture handle");
+        assert_ne!(auto_tex, explicit_tex);
+        assert!(auto_tex.index() > explicit_tex.index());
+        assert!(reg.texture(explicit_tex).is_some());
+        assert!(reg.texture(auto_tex).is_some());
     }
 }

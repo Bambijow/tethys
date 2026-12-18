@@ -423,8 +423,10 @@ impl AlphaMode {
 ///
 /// Unset texture handles ([`Handle::INVALID`]) bind the registry's persistent fallback dummy views:
 /// `white_srgb` for `albedo_texture`, `flat_normal` (`[128, 128, 255, 255]`) for `normal_texture`,
-/// and `black_srgb` for `emissive_texture` (or `white_srgb` when `emissive_texture` is unset and
-/// callers rely on `emissive_color` — see [`crate::scene::gpu_assets::GpuResourceRegistry`]).
+/// and `white_srgb` for `emissive_texture` via
+/// [`crate::scene::gpu_assets::GpuResourceRegistry::emissive_view_or_white`] (glTF semantics:
+/// `emissive = emissive_color * sample(emissive_tex)`; default `emissive_color = [0, 0, 0]` stays
+/// dark, while non-zero `emissive_color` without an emissive map emits cleanly).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct RenderMaterial {
     /// Linear RGBA base color factor `[r, g, b, a]`.
@@ -435,7 +437,8 @@ pub struct RenderMaterial {
     pub normal_texture: Handle<TextureTag>,
     /// Linear RGB emissive radiance factor `[r, g, b]`.
     pub emissive_color: [f32; 3],
-    /// Optional sRGB emissive texture handle ([`Handle::INVALID`] -> 1x1 `black_srgb`).
+    /// Optional sRGB emissive texture handle ([`Handle::INVALID`] -> 1x1 `white_srgb` via
+    /// [`crate::scene::gpu_assets::GpuResourceRegistry::emissive_view_or_white`]).
     pub emissive_texture: Handle<TextureTag>,
     /// Linear metallic factor in `[0.0, 1.0]`.
     pub metallic: f32,
@@ -519,7 +522,9 @@ pub struct SpriteCardInstance {
     pub albedo_texture: Handle<TextureTag>,
     /// Tangent-space normal map texture handle ([`Handle::INVALID`] -> 1x1 `flat_normal`).
     pub normal_texture: Handle<TextureTag>,
-    /// Emissive sprite texture handle ([`Handle::INVALID`] -> 1x1 `black_srgb`).
+    /// Emissive sprite texture handle ([`Handle::INVALID`] -> 1x1 `black_srgb` via
+    /// [`crate::scene::gpu_assets::GpuResourceRegistry::emissive_view_or_black`], since
+    /// `emissive_factor` defaults to `[1, 1, 1]`).
     pub emissive_texture: Handle<TextureTag>,
     /// Linear RGBA multiplicative color tint `[r, g, b, a]`.
     pub tint: [f32; 4],

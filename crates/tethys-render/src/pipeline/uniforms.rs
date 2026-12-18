@@ -438,6 +438,10 @@ pub struct MeshInstanceUniform {
     /// Column 2 of upper-3x3 inverse-transpose normal matrix `xyz` + `w = 0.0` (`16` B).
     pub normal_mat_col2: [f32; 4],
     /// `[is_skinned (0 | 1), joint_offset, joint_count, receive_shadows (0 | 1)]` (`16` B).
+    ///
+    /// `skin_flags[1]` (`joint_offset`) is relative to the bound 128-slot [`SkinningPaletteUniform`]
+    /// dynamic window (`0` when each skeleton occupies its own aligned `8_192` B dynamic slice;
+    /// invariant `joint_offset + joint_count <= MAX_SKIN_JOINTS`).
     pub skin_flags: [u32; 4],
 }
 
@@ -996,9 +1000,10 @@ pub const GROUP0_TONEMAP_WGSL: &str = r#"
 /// across all Clustered Forward+ v1 passes.
 #[derive(Debug)]
 pub struct SharedPipelineLayouts {
-    /// Group 0 (`VERTEX | FRAGMENT`): `FrameUniforms`, `ShadowUniforms`, read-only punctual lights,
-    /// read-only `ClusterMeta` (`3_456`), read-only light indices (`3_456 * 64`), `Depth32Float`
-    /// `D2Array` shadow texture, and `Comparison` shadow sampler.
+    /// Group 0 (`VERTEX | FRAGMENT` for bindings 0–1; `FRAGMENT` for bindings 2–6): `FrameUniforms`,
+    /// `ShadowUniforms`, read-only punctual lights, read-only `ClusterMeta` (`3_456`), read-only
+    /// light indices (`3_456 * 64`), `Depth32Float` `D2Array` shadow texture, and `Comparison` shadow
+    /// sampler.
     pub frame_lighting_layout: wgpu::BindGroupLayout,
     /// Group 0 Compute (`COMPUTE`): `FrameUniforms`, read-only punctual lights, `read_write`
     /// `ClusterMeta`, `read_write` light indices, and `read_write` 4-byte `atomic<u32>` diagnostic
@@ -1104,12 +1109,17 @@ impl SharedPipelineLayouts {
                 entries: &[
                     uniform_entry(0, vf, false, core::mem::size_of::<FrameUniforms>()),
                     uniform_entry(1, vf, false, core::mem::size_of::<ShadowUniforms>()),
-                    storage_entry(2, vf, true, core::mem::size_of::<GpuPunctualLight>() as u64),
-                    storage_entry(3, vf, true, cluster_meta_bytes),
-                    storage_entry(4, vf, true, cluster_indices_bytes),
+                    storage_entry(
+                        2,
+                        frag,
+                        true,
+                        core::mem::size_of::<GpuPunctualLight>() as u64,
+                    ),
+                    storage_entry(3, frag, true, cluster_meta_bytes),
+                    storage_entry(4, frag, true, cluster_indices_bytes),
                     wgpu::BindGroupLayoutEntry {
                         binding: 5,
-                        visibility: vf,
+                        visibility: frag,
                         ty: wgpu::BindingType::Texture {
                             sample_type: wgpu::TextureSampleType::Depth,
                             view_dimension: wgpu::TextureViewDimension::D2Array,
@@ -1119,7 +1129,7 @@ impl SharedPipelineLayouts {
                     },
                     wgpu::BindGroupLayoutEntry {
                         binding: 6,
-                        visibility: vf,
+                        visibility: frag,
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                         count: None,
                     },
