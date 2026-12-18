@@ -115,7 +115,14 @@ pub trait TemporalUpscaler: Send + Sync {
     fn capabilities(&self) -> UpscalerCapabilities;
 
     /// Returns the sub-pixel camera jitter `[jx, jy]` to apply for `profile` at `frame_index`.
-    fn jitter_for_frame(&self, profile: WorldProfile, frame_index: u64) -> [f32; 2];
+    #[inline]
+    fn jitter_for_frame(&self, profile: WorldProfile, frame_index: u64) -> [f32; 2] {
+        camera_jitter_for_profile(
+            profile,
+            frame_index,
+            self.capabilities().default_jitter_phase_count,
+        )
+    }
 
     /// Validates per-frame resource bindings and prepares internal upscaler frame state.
     fn prepare_frame(&mut self, inputs: &UpscalerFrameInputs) -> RenderResult<()>;
@@ -150,11 +157,6 @@ impl TemporalUpscaler for PassthroughUpscaler {
         }
     }
 
-    #[inline]
-    fn jitter_for_frame(&self, _profile: WorldProfile, _frame_index: u64) -> [f32; 2] {
-        [0.0, 0.0]
-    }
-
     fn prepare_frame(&mut self, inputs: &UpscalerFrameInputs) -> RenderResult<()> {
         if inputs.render_size[0] == 0
             || inputs.render_size[1] == 0
@@ -163,6 +165,12 @@ impl TemporalUpscaler for PassthroughUpscaler {
         {
             return Err(RenderError::invalid_resource_desc(format!(
                 "upscaler render_size ({:?}) and display_size ({:?}) must be non-zero",
+                inputs.render_size, inputs.display_size
+            )));
+        }
+        if inputs.render_size != inputs.display_size {
+            return Err(RenderError::invalid_resource_desc(format!(
+                "passthrough upscaler requires render_size ({:?}) == display_size ({:?})",
                 inputs.render_size, inputs.display_size
             )));
         }
@@ -346,6 +354,19 @@ mod tests {
         };
         assert_eq!(
             upscaler.prepare_frame(&zero_size).unwrap_err().error_code(),
+            RenderErrorCode::ErrRenderInvalidResourceDesc
+        );
+
+        let mismatched_size = UpscalerFrameInputs {
+            render_size: [1280, 720],
+            display_size: [1920, 1080],
+            ..valid_inputs
+        };
+        assert_eq!(
+            upscaler
+                .prepare_frame(&mismatched_size)
+                .unwrap_err()
+                .error_code(),
             RenderErrorCode::ErrRenderInvalidResourceDesc
         );
 

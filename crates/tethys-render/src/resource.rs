@@ -428,6 +428,12 @@ impl TextureDesc {
                         self.label, self.width, self.height, self.depth_or_array_layers
                     )));
                 }
+                if self.mip_level_count != 1 {
+                    return Err(RenderError::invalid_resource_desc(format!(
+                        "1D texture '{}' requires mip_level_count == 1 (got {})",
+                        self.label, self.mip_level_count
+                    )));
+                }
                 if self.format.is_compressed() || self.format.is_depth_stencil_format() {
                     return Err(RenderError::invalid_resource_desc(format!(
                         "1D texture '{}' does not support compressed or depth/stencil format {:?}",
@@ -437,9 +443,9 @@ impl TextureDesc {
             }
             wgpu::TextureDimension::D2 => {}
             wgpu::TextureDimension::D3 => {
-                if self.format.is_depth_stencil_format() {
+                if self.format.is_depth_stencil_format() || self.format.is_compressed() {
                     return Err(RenderError::invalid_resource_desc(format!(
-                        "3D texture '{}' does not support depth/stencil format {:?}",
+                        "3D texture '{}' does not support compressed or depth/stencil format {:?}",
                         self.label, self.format
                     )));
                 }
@@ -463,6 +469,12 @@ impl TextureDesc {
                     self.label, self.sample_count
                 )));
             }
+            if !self.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
+                return Err(RenderError::invalid_resource_desc(format!(
+                    "multisampled texture '{}' (sample_count={}) requires RENDER_ATTACHMENT usage",
+                    self.label, self.sample_count
+                )));
+            }
             if self.usage.intersects(
                 wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::STORAGE_ATOMIC,
             ) {
@@ -473,7 +485,7 @@ impl TextureDesc {
             }
             let format_flags = self
                 .format
-                .guaranteed_format_features(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
+                .guaranteed_format_features(wgpu::Features::empty())
                 .flags;
             if !format_flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4) {
                 return Err(RenderError::invalid_resource_desc(format!(
@@ -564,7 +576,7 @@ pub const fn max_mip_levels(width: u32, height: u32, depth: u32) -> u32 {
 ///
 /// Rejects empty usages, unknown flag bits, `STORAGE_BINDING` on depth/stencil, sRGB, or
 /// compressed formats, `RENDER_ATTACHMENT` on compressed formats (BC/ETC2/EAC/ASTC), and any
-/// format-usage combination disallowed by WebGPU baseline format rules (plus `RG11B10UFLOAT_RENDERABLE`).
+/// format-usage combination disallowed by WebGPU baseline format rules.
 pub fn validate_texture_format_usage(
     format: wgpu::TextureFormat,
     usage: wgpu::TextureUsages,
@@ -608,7 +620,7 @@ pub fn validate_texture_format_usage(
     }
 
     let allowed = format
-        .guaranteed_format_features(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
+        .guaranteed_format_features(wgpu::Features::empty())
         .allowed_usages;
     if !allowed.contains(usage) {
         return Err(RenderError::invalid_resource_desc(format!(
@@ -936,6 +948,22 @@ mod tests {
             assert_eq!(err.code(), "ERR_RENDER_INVALID_RESOURCE_DESC");
         }
 
+        // Baseline WebGPU without optional features disallows RENDER_ATTACHMENT on Rg11b10Ufloat.
+        assert_eq!(
+            validate_texture_format_usage(
+                wgpu::TextureFormat::Rg11b10Ufloat,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            )
+            .expect_err("Rg11b10Ufloat render attachment requires optional feature")
+            .code(),
+            "ERR_RENDER_INVALID_RESOURCE_DESC"
+        );
+        validate_texture_format_usage(
+            wgpu::TextureFormat::Rg11b10Ufloat,
+            wgpu::TextureUsages::TEXTURE_BINDING,
+        )
+        .expect("Rg11b10Ufloat sampling is valid under baseline WebGPU");
+
         // Valid color, HDR, storage, and depth attachments succeed.
         validate_texture_format_usage(
             wgpu::TextureFormat::Rgba16Float,
@@ -1070,6 +1098,20 @@ mod tests {
             .code(),
             "ERR_RENDER_INVALID_RESOURCE_DESC"
         );
+        assert_eq!(
+            TextureDesc::new_2d(
+                "msaa_no_render_attachment",
+                64,
+                64,
+                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureUsages::TEXTURE_BINDING,
+            )
+            .with_sample_count(4)
+            .validate()
+            .unwrap_err()
+            .code(),
+            "ERR_RENDER_INVALID_RESOURCE_DESC"
+        );
         TextureDesc::new_2d(
             "msaa_ok",
             1920,
@@ -1080,6 +1122,39 @@ mod tests {
         .with_sample_count(4)
         .validate()
         .expect("valid 4x MSAA 2D target");
+
+        // WebGPU 1D textures allow at most 1 mip level.
+        assert_eq!(
+            TextureDesc::new_2d(
+                "d1_mips",
+                64,
+                1,
+                wgpu::TextureFormat::Rgba8Unorm,
+                wgpu::TextureUsages::TEXTURE_BINDING,
+            )
+            .with_dimension(wgpu::TextureDimension::D1)
+            .with_mip_level_count(2)
+            .validate()
+            .unwrap_err()
+            .code(),
+            "ERR_RENDER_INVALID_RESOURCE_DESC"
+        );
+
+        // Baseline WebGPU disallows compressed 3D textures.
+        assert_eq!(
+            TextureDesc::new_3d(
+                "d3_compressed",
+                16,
+                16,
+                4,
+                wgpu::TextureFormat::Bc1RgbaUnorm,
+                wgpu::TextureUsages::TEXTURE_BINDING,
+            )
+            .validate()
+            .unwrap_err()
+            .code(),
+            "ERR_RENDER_INVALID_RESOURCE_DESC"
+        );
 
         // Mip chain bounds (64x32 -> max 7 levels: 64,32,16,8,4,2,1).
         assert_eq!(max_mip_levels(64, 32, 1), 7);
