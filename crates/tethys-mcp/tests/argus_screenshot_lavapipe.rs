@@ -958,3 +958,344 @@ fn debug_views_webp_post_play_patch_immunity_and_zero_disk_writes() {
 
     let _ = std::fs::remove_dir_all(&root_dir);
 }
+
+/// Builds a deterministic 2-frame 16x16 `.aseprite` sprite with `albedo`, `normal`, and `emissive`
+/// layers using uncompressed raw RGBA cels (cel_type = 0):
+/// - Frame 0 `albedo` is solid magenta `[240, 32, 208, 255]`
+/// - Frame 1 `albedo` is solid green `[32, 230, 48, 255]`
+/// - `normal` is flat tangent-space normal `[128, 128, 255, 255]`
+/// - `emissive` is subtle magenta glow `[24, 8, 20, 255]`
+fn build_synthetic_aseprite_two_frame_pbr() -> Vec<u8> {
+    let wrap_chunk = |chunk_type: u16, body: &[u8]| -> Vec<u8> {
+        let size = (6 + body.len()) as u32;
+        let mut out = Vec::with_capacity(size as usize);
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&chunk_type.to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    };
+    let push_str = |out: &mut Vec<u8>, s: &str| {
+        out.extend_from_slice(&(s.len() as u16).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    };
+    let make_layer = |name: &str| -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&1_u16.to_le_bytes()); // visible
+        body.extend_from_slice(&0_u16.to_le_bytes()); // image layer
+        body.extend_from_slice(&0_u16.to_le_bytes()); // child level
+        body.extend_from_slice(&0_u16.to_le_bytes());
+        body.extend_from_slice(&0_u16.to_le_bytes());
+        body.extend_from_slice(&0_u16.to_le_bytes());
+        body.push(255); // opacity
+        body.extend_from_slice(&[0u8; 3]);
+        push_str(&mut body, name);
+        wrap_chunk(0x2004, &body)
+    };
+    let make_tags = |tags: &[(&str, u16, u16, u8, u16)]| -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(tags.len() as u16).to_le_bytes());
+        body.extend_from_slice(&[0u8; 8]);
+        for &(name, from, to, dir, repeat) in tags {
+            body.extend_from_slice(&from.to_le_bytes());
+            body.extend_from_slice(&to.to_le_bytes());
+            body.push(dir);
+            body.extend_from_slice(&repeat.to_le_bytes());
+            body.extend_from_slice(&[0u8; 6]);
+            body.extend_from_slice(&[0u8; 3]);
+            body.push(0);
+            push_str(&mut body, name);
+        }
+        wrap_chunk(0x2018, &body)
+    };
+    let make_raw_cel = |layer_idx: u16, w: u16, h: u16, rgba: &[u8]| -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&layer_idx.to_le_bytes());
+        body.extend_from_slice(&0_i16.to_le_bytes());
+        body.extend_from_slice(&0_i16.to_le_bytes());
+        body.push(255);
+        body.extend_from_slice(&0_u16.to_le_bytes()); // cel_type = 0 (Raw Image Data)
+        body.extend_from_slice(&0_i16.to_le_bytes());
+        body.extend_from_slice(&[0u8; 5]);
+        body.extend_from_slice(&w.to_le_bytes());
+        body.extend_from_slice(&h.to_le_bytes());
+        body.extend_from_slice(rgba);
+        wrap_chunk(0x2005, &body)
+    };
+
+    let width: u16 = 16;
+    let height: u16 = 16;
+    let durations: [u16; 2] = [100, 100];
+    let layers = ["albedo", "normal", "emissive"];
+    let mut frames_bytes = Vec::new();
+
+    for (fi, &dur_ms) in durations.iter().enumerate() {
+        let mut chunks = Vec::new();
+        if fi == 0 {
+            for l in layers {
+                chunks.push(make_layer(l));
+            }
+            chunks.push(make_tags(&[("idle", 0, 1, 0, 0)]));
+        }
+        let albedo_px: [u8; 4] = if fi == 0 {
+            [240, 32, 208, 255]
+        } else {
+            [32, 230, 48, 255]
+        };
+        let layer_colors: [[u8; 4]; 3] = [albedo_px, [128, 128, 255, 255], [24, 8, 20, 255]];
+        for (li, color) in layer_colors.into_iter().enumerate() {
+            let mut rgba = Vec::with_capacity(usize::from(width) * usize::from(height) * 4);
+            for _ in 0..(usize::from(width) * usize::from(height)) {
+                rgba.extend_from_slice(&color);
+            }
+            chunks.push(make_raw_cel(li as u16, width, height, &rgba));
+        }
+
+        let chunk_data: Vec<u8> = chunks.iter().flatten().copied().collect();
+        let frame_size = (16 + chunk_data.len()) as u32;
+        frames_bytes.extend_from_slice(&frame_size.to_le_bytes());
+        frames_bytes.extend_from_slice(&0xF1FA_u16.to_le_bytes());
+        frames_bytes.extend_from_slice(&(chunks.len() as u16).to_le_bytes());
+        frames_bytes.extend_from_slice(&dur_ms.to_le_bytes());
+        frames_bytes.extend_from_slice(&[0u8; 2]);
+        frames_bytes.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+        frames_bytes.extend_from_slice(&chunk_data);
+    }
+
+    let mut header = vec![0u8; 128];
+    let total = (128 + frames_bytes.len()) as u32;
+    header[0..4].copy_from_slice(&total.to_le_bytes());
+    header[4..6].copy_from_slice(&0xA5E0_u16.to_le_bytes());
+    header[6..8].copy_from_slice(&(durations.len() as u16).to_le_bytes());
+    header[8..10].copy_from_slice(&width.to_le_bytes());
+    header[10..12].copy_from_slice(&height.to_le_bytes());
+    header[12..14].copy_from_slice(&32_u16.to_le_bytes());
+    header[14..18].copy_from_slice(&1_u32.to_le_bytes());
+    header.extend_from_slice(&frames_bytes);
+    header
+}
+
+#[test]
+fn bound_aseprite_sprite_atlas_renders_albedo_frame_zero() {
+    let _gpu_guard = lock_gpu();
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::SeqCst);
+    let root_dir = std::env::temp_dir().join(format!(
+        "tethys_mcp_aseprite_screenshot_{}_{seq}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root_dir);
+    std::fs::create_dir_all(root_dir.join("sprites")).expect("create temp sprites dir");
+
+    let project_toml = r#"
+schema_version = 1
+name = "mcp_aseprite_sprite_e2e"
+profile = "Full3D"
+physics_plane = "XY"
+gravity = [0.0, 0.0, 0.0]
+entry_scene = "scenes/stage/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+"#;
+
+    let scene_json = r#"{
+        "schema_version": 1,
+        "id": "stage",
+        "camera": {
+            "projection": "perspective",
+            "pos": [0.0, 0.0, 2.2],
+            "target": [0.0, 0.0, 0.0],
+            "up": [0.0, 1.0, 0.0],
+            "fov_deg": 60.0,
+            "near": 0.1,
+            "far": 50.0
+        },
+        "environment": {
+            "ambient_color": [1.0, 1.0, 1.0],
+            "ambient_intensity": 0.65,
+            "clear_color": [0.04, 0.05, 0.08, 1.0],
+            "fog_enabled": false
+        },
+        "layers": ["actors"],
+        "ui": []
+    }"#;
+
+    // Entity `hero_sprite` intentionally has NO Collider component so only the bound sprite card
+    // can produce draw calls and pixels.
+    let actors_layer = r#"{
+        "schema_version": 1,
+        "name": "actors",
+        "entities": [
+            {
+                "id": "hero_sprite",
+                "components": {
+                    "Transform3D": { "pos": [0.0, 0.0, 0.0] }
+                }
+            }
+        ]
+    }"#;
+
+    let files = BTreeMap::from([
+        ("project.toml".to_owned(), project_toml.to_owned()),
+        ("scenes/stage/scene.json".to_owned(), scene_json.to_owned()),
+        (
+            "scenes/stage/layers/actors.layer.json".to_owned(),
+            actors_layer.to_owned(),
+        ),
+    ]);
+    let ws = ProjectWorkspace::load_from_files(&files).expect("load sprite stage workspace");
+    ws.save_to_dir(&root_dir)
+        .expect("save sprite stage workspace");
+    std::fs::write(
+        root_dir.join("sprites/hero.aseprite"),
+        build_synthetic_aseprite_two_frame_pbr(),
+    )
+    .expect("write synthetic .aseprite");
+
+    let base =
+        SharedProjectBase::load_from_dir(&root_dir).expect("load SharedProjectBase from disk");
+    let pool = SessionPool::new(base);
+
+    // 1. Ingest the synthetic `.aseprite` via MCP `asset.ingest`.
+    let ingest_res = call_rpc_tool_raw(
+        &pool,
+        1,
+        "asset.ingest",
+        json!({
+            "paths": ["sprites/hero.aseprite"]
+        }),
+    );
+    assert_eq!(
+        ingest_res["isError"], false,
+        "asset.ingest failed: {ingest_res}"
+    );
+
+    // 2. Fork session, bind `assets: { sprite: "sprites/hero.aseprite" }` onto `hero_sprite`.
+    let fork = call_rpc_tool_raw(&pool, 2, "session.fork", json!({}));
+    assert_eq!(fork["isError"], false, "session.fork failed: {fork}");
+    let session_id = fork["structuredContent"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let patch = call_rpc_tool_raw(
+        &pool,
+        3,
+        "scene.patch",
+        json!({
+            "session_id": session_id,
+            "ops": [
+                {
+                    "op": "update_assets",
+                    "layer": "actors",
+                    "entity": "hero_sprite",
+                    "assets": {
+                        "sprite": "sprites/hero.aseprite"
+                    }
+                }
+            ]
+        }),
+    );
+    assert_eq!(patch["isError"], false, "scene.patch failed: {patch}");
+
+    // 3. Play 1 tick to record the run with the bound sprite asset.
+    let play = call_rpc_tool_raw(
+        &pool,
+        4,
+        "critic.play",
+        json!({
+            "session_id": session_id,
+            "scenario": { "kind": "timeline", "entries": [] },
+            "seeds": [1],
+            "max_ticks": 1
+        }),
+    );
+    assert_eq!(play["isError"], false, "critic.play failed: {play}");
+    let run_id = play["structuredContent"]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 4. Capture `argus.screenshot` at tick = 0 in `debug_view: "final"` and `"albedo"`.
+    let Some(res_final) = call_screenshot_or_skip(
+        &pool,
+        5,
+        json!({
+            "session_id": session_id,
+            "run_id": run_id,
+            "tick": 0,
+            "resolution": [320, 180],
+            "debug_view": "final"
+        }),
+    ) else {
+        let _ = std::fs::remove_dir_all(&root_dir);
+        return;
+    };
+
+    let res_albedo = call_screenshot_or_skip(
+        &pool,
+        6,
+        json!({
+            "session_id": session_id,
+            "run_id": run_id,
+            "tick": 0,
+            "resolution": [320, 180],
+            "debug_view": "albedo"
+        }),
+    )
+    .expect("albedo debug_view screenshot");
+
+    for (label, res) in [("final", &res_final), ("albedo", &res_albedo)] {
+        assert_eq!(res["isError"], false, "{label} screenshot errored: {res}");
+        let draw_calls = res["structuredContent"]["frame_counters"]["draw_calls"]
+            .as_u64()
+            .expect("draw_calls");
+        assert!(
+            draw_calls >= 1,
+            "expected draw_calls >= 1 for bound Aseprite sprite in '{label}' view, got {draw_calls}"
+        );
+    }
+
+    let albedo_png = base64::engine::general_purpose::STANDARD
+        .decode(res_albedo["content"][1]["data"].as_str().unwrap())
+        .expect("decode albedo PNG");
+    let (aw, ah, albedo_rgba) = decode_png_rgba(&albedo_png);
+    assert_eq!((aw, ah), (320, 180));
+
+    let albedo_magenta_px = albedo_rgba
+        .chunks_exact(4)
+        .filter(|px| px[0] >= 180 && px[1] <= 80 && px[2] >= 150)
+        .count();
+    let albedo_green_frame1_px = albedo_rgba
+        .chunks_exact(4)
+        .filter(|px| px[0] <= 80 && px[1] >= 180 && px[2] <= 80)
+        .count();
+    assert!(
+        albedo_magenta_px >= 1_000,
+        "expected >= 1000 magenta frame-0 pixels in albedo view, got {albedo_magenta_px}"
+    );
+    assert_eq!(
+        albedo_green_frame1_px, 0,
+        "frame-1 green pixels must not bleed into frame-0 UV rect (got {albedo_green_frame1_px})"
+    );
+
+    let final_png = base64::engine::general_purpose::STANDARD
+        .decode(res_final["content"][1]["data"].as_str().unwrap())
+        .expect("decode final PNG");
+    let (fw, fh, final_rgba) = decode_png_rgba(&final_png);
+    assert_eq!((fw, fh), (320, 180));
+
+    let final_magenta_px = final_rgba
+        .chunks_exact(4)
+        .filter(|px| {
+            i32::from(px[0]) - i32::from(px[1]) >= 40 && i32::from(px[2]) - i32::from(px[1]) >= 30
+        })
+        .count();
+    assert!(
+        final_magenta_px >= 1_000,
+        "expected >= 1000 visibly magenta sprite pixels in final view, got {final_magenta_px}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root_dir);
+}

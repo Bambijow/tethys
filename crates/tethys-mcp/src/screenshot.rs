@@ -11,7 +11,11 @@ use serde::Deserialize;
 use tethys_argus::{
     ColliderShapeSummary, RecordedSceneSnapshot, SceneColliderSummary, SceneGeometrySummary,
 };
-use tethys_assets::{AssetCatalog, CookedMesh, TextureFilter, normalize_and_validate_asset_path};
+use tethys_assets::{
+    AssetCatalog, AssetKind, AssetManifest, CookedAtlas, CookedMesh, IngestContext, IngestOptions,
+    KTX2_SUPERCOMPRESSION_NONE, KTX2_SUPERCOMPRESSION_ZSTD, Ktx2HeaderSummary, TextureColorSpace,
+    TextureFilter, normalize_and_validate_asset_path,
+};
 use tethys_core::Handle;
 use tethys_core::math::{Mat4, Quat, Vec3, canonicalize_zero_f32};
 use tethys_ecs::{EntityId, World};
@@ -329,6 +333,16 @@ struct CachedGpuTexture {
     height: u32,
 }
 
+#[derive(Copy, Clone, Debug)]
+struct BoundSpriteResources {
+    albedo: CachedGpuTexture,
+    normal_handle: Handle<TextureTag>,
+    emissive_handle: Handle<TextureTag>,
+    uv_rect: [f32; 4],
+    frame_width: u32,
+    frame_height: u32,
+}
+
 /// Lazily initialized offscreen `wgpu` rendering engine owned by [`crate::SessionPool`].
 ///
 /// Maintains a persistent `RenderDevice`, `ForwardPlusPipeline`, bounded content-addressed
@@ -533,22 +547,24 @@ impl OffscreenScreenshotEngine {
 
                 if bound_mesh_bounds.is_none()
                     && let Some(ref sprite_id) = asset_bindings.sprite
-                    && let Some(tex) = self.try_load_bound_texture(
+                    && let Some(sprite) = self.try_load_bound_sprite(
                         &req.catalog,
                         sprite_id,
                         world_profile,
                         &mut protected_textures,
                     )
                 {
-                    let aspect = (tex.width as f32) / (tex.height.max(1) as f32);
+                    let aspect = (sprite.frame_width as f32) / (sprite.frame_height.max(1) as f32);
                     let card_size = [aspect.max(0.1), 1.0];
                     aux.sprite_cards.push(SpriteCardInstance {
                         sort_id: sprite_sort_counter,
                         world_transform: GlobalTransform3D::from_mat4(world_mat),
                         size: card_size,
                         pivot: [0.5, 0.5],
-                        uv_rect: [0.0, 0.0, 1.0, 1.0],
-                        albedo_texture: tex.handle,
+                        uv_rect: sprite.uv_rect,
+                        albedo_texture: sprite.albedo.handle,
+                        normal_texture: sprite.normal_handle,
+                        emissive_texture: sprite.emissive_handle,
                         alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
                         billboard: BillboardMode::None,
                         pixel_perfect: world_profile == WorldProfile::Pure2D,
@@ -784,20 +800,117 @@ impl OffscreenScreenshotEngine {
         Some(cached)
     }
 
-    fn try_load_bound_texture(
+    fn try_load_bound_sprite(
         &mut self,
         catalog: &AssetCatalog,
         sprite_id: &str,
         world_profile: WorldProfile,
         protected_textures: &mut BTreeSet<String>,
-    ) -> Option<CachedGpuTexture> {
+    ) -> Option<BoundSpriteResources> {
         let manifest = catalog.get(sprite_id)?;
-        let rel_tex = manifest
+        let (albedo_role, albedo_rel) = if let Some(rel) = manifest.cooked_artifacts.get("texture")
+        {
+            ("texture", rel)
+        } else {
+            let rel = manifest.cooked_artifacts.get("albedo")?;
+            ("albedo", rel)
+        };
+
+        let mut uncompressed_fallback: Option<BTreeMap<String, Vec<u8>>> = None;
+
+        let albedo = self.try_load_cached_ktx2_artifact(
+            catalog,
+            manifest,
+            albedo_rel,
+            albedo_role,
+            TextureColorSpace::Srgb,
+            world_profile,
+            protected_textures,
+            &mut uncompressed_fallback,
+        )?;
+
+        let normal_handle = manifest
             .cooked_artifacts
-            .get("texture")
-            .or_else(|| manifest.cooked_artifacts.get("atlas_page_0"))?;
+            .get("normal")
+            .and_then(|rel| {
+                self.try_load_cached_ktx2_artifact(
+                    catalog,
+                    manifest,
+                    rel,
+                    "normal",
+                    TextureColorSpace::Linear,
+                    world_profile,
+                    protected_textures,
+                    &mut uncompressed_fallback,
+                )
+            })
+            .map_or(Handle::INVALID, |t| t.handle);
+
+        let emissive_handle = manifest
+            .cooked_artifacts
+            .get("emissive")
+            .and_then(|rel| {
+                self.try_load_cached_ktx2_artifact(
+                    catalog,
+                    manifest,
+                    rel,
+                    "emissive",
+                    TextureColorSpace::Srgb,
+                    world_profile,
+                    protected_textures,
+                    &mut uncompressed_fallback,
+                )
+            })
+            .map_or(Handle::INVALID, |t| t.handle);
+
+        let mut uv_rect = [0.0, 0.0, 1.0, 1.0];
+        let mut frame_width = albedo.width;
+        let mut frame_height = albedo.height;
+        if let Some(atlas_rel) = manifest.cooked_artifacts.get("atlas")
+            && let Ok(norm_atlas) = normalize_and_validate_asset_path(atlas_rel)
+            && let Some(root) = catalog.project_root()
+            && let Some(atlas_path) = resolve_safe_cooked_path(root, &norm_atlas)
+            && let Ok(atlas) = CookedAtlas::read_from_file(&atlas_path)
+            && let Some(frame0) = atlas.sprites.first()
+        {
+            uv_rect = [
+                frame0.uv_min[0],
+                frame0.uv_min[1],
+                frame0.uv_max[0],
+                frame0.uv_max[1],
+            ];
+            frame_width = frame0.w;
+            frame_height = frame0.h;
+        }
+
+        Some(BoundSpriteResources {
+            albedo,
+            normal_handle,
+            emissive_handle,
+            uv_rect,
+            frame_width,
+            frame_height,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_load_cached_ktx2_artifact(
+        &mut self,
+        catalog: &AssetCatalog,
+        manifest: &AssetManifest,
+        rel_tex: &str,
+        role_name: &str,
+        color_space: TextureColorSpace,
+        world_profile: WorldProfile,
+        protected_textures: &mut BTreeSet<String>,
+        uncompressed_fallback: &mut Option<BTreeMap<String, Vec<u8>>>,
+    ) -> Option<CachedGpuTexture> {
         let norm_rel = normalize_and_validate_asset_path(rel_tex).ok()?;
-        let key = format!("ktx2:{}:{}", manifest.content_hash, norm_rel);
+        let cs_tag = match color_space {
+            TextureColorSpace::Srgb => "srgb",
+            TextureColorSpace::Linear => "linear",
+        };
+        let key = format!("ktx2:{}:{}:{}", manifest.content_hash, norm_rel, cs_tag);
 
         if let Some(&cached) = self.texture_cache.get(&key) {
             touch_lru(&mut self.texture_lru, &key);
@@ -808,19 +921,37 @@ impl OffscreenScreenshotEngine {
         let root = catalog.project_root()?;
         let full_path = resolve_safe_cooked_path(root, &norm_rel)?;
         let bytes = std::fs::read(&full_path).ok()?;
+        let header = Ktx2HeaderSummary::parse_bytes(&bytes).ok()?;
+
+        // `GpuResourceRegistry::upload_ktx2_texture` expects uncompressed KTX2
+        // (`supercompressionScheme == 0`). Final-cooked `.ktx2` files use Zstd supercompression
+        // (`supercompressionScheme == 2`), so decode the source asset in-memory with
+        // `fast_preview: true` (zero disk writes) when needed.
+        let ktx2_bytes: &[u8] = if header.supercompression_scheme == KTX2_SUPERCOMPRESSION_NONE {
+            &bytes
+        } else if header.supercompression_scheme == KTX2_SUPERCOMPRESSION_ZSTD {
+            let layers = uncompressed_fallback.get_or_insert_with(|| {
+                decode_uncompressed_ktx2_layers_in_memory(root, manifest).unwrap_or_default()
+            });
+            layers.get(role_name)?.as_slice()
+        } else {
+            return None;
+        };
+
         let filter = if world_profile == WorldProfile::Pure2D {
             TextureFilter::Nearest
         } else {
             TextureFilter::Linear
         };
+        let label = format!("{}:{role_name}", manifest.asset_id);
         let handle = self
             .registry
             .upload_ktx2_texture(
                 self.device.device(),
                 self.device.queue(),
-                &manifest.asset_id,
-                &bytes,
-                None,
+                &label,
+                ktx2_bytes,
+                Some(color_space),
                 filter,
             )
             .ok()?;
@@ -912,6 +1043,36 @@ fn resolve_safe_cooked_path(root: &Path, norm_rel: &str) -> Option<std::path::Pa
         return None;
     }
     Some(canonical_file)
+}
+
+fn decode_uncompressed_ktx2_layers_in_memory(
+    root: &Path,
+    manifest: &AssetManifest,
+) -> Option<BTreeMap<String, Vec<u8>>> {
+    let norm_src = normalize_and_validate_asset_path(&manifest.asset_id).ok()?;
+    let src_path = resolve_safe_cooked_path(root, &norm_src)?;
+    let raw_bytes = std::fs::read(&src_path).ok()?;
+    let ctx = IngestContext::new(
+        root,
+        &manifest.asset_id,
+        &manifest.content_hash,
+        IngestOptions {
+            fast_preview: true,
+            ..IngestOptions::default()
+        },
+    );
+    match manifest.kind {
+        AssetKind::SpriteAtlas => {
+            let res = tethys_assets::ingest::aseprite::ingest_aseprite(&ctx, &raw_bytes).ok()?;
+            Some(res.artifacts.layer_textures_ktx2)
+        }
+        AssetKind::Texture => {
+            let res = tethys_assets::ingest::texture::ingest_texture(&ctx, &raw_bytes).ok()?;
+            let bytes = res.artifacts.texture_ktx2?;
+            Some(BTreeMap::from([("texture".to_owned(), bytes)]))
+        }
+        _ => None,
+    }
 }
 
 fn quantize_extent_i32(v: f32) -> i32 {
