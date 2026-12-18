@@ -1604,7 +1604,7 @@ mod tests {
             .trim_start_matches("event: message\ndata: ")
             .trim_end();
         let parsed_sse: Value = serde_json::from_str(data_json_str).unwrap();
-        assert_eq!(parsed_sse["result"]["tools"].as_array().unwrap().len(), 15);
+        assert_eq!(parsed_sse["result"]["tools"].as_array().unwrap().len(), 16);
 
         let resp4 = read_raw_http_response(&mut reader);
         assert_eq!(resp4.status, 200);

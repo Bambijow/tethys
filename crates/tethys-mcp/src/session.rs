@@ -31,6 +31,7 @@ use tethys_sim::{
 };
 
 use crate::error::{McpError, McpResult};
+use crate::screenshot::OffscreenScreenshotEngine;
 
 /// Default maximum concurrent `SimSession` slots in [`SessionPool`] (`16`).
 pub const DEFAULT_MAX_SESSIONS: usize = 16;
@@ -1274,6 +1275,8 @@ pub struct SessionPool {
     next_session_seq: AtomicU64,
     next_transport_seq: AtomicU64,
     state: Mutex<PoolState>,
+    renderer: Mutex<Option<OffscreenScreenshotEngine>>,
+    renderer_initialized: AtomicBool,
 }
 
 impl fmt::Debug for SessionPool {
@@ -1283,6 +1286,7 @@ impl fmt::Debug for SessionPool {
             .field("max_sessions", &self.max_sessions)
             .field("max_runs_per_session", &self.max_runs_per_session)
             .field("active_sessions", &self.active_sessions())
+            .field("renderer_initialized", &self.has_initialized_renderer())
             .finish()
     }
 }
@@ -1307,7 +1311,54 @@ impl SessionPool {
             next_session_seq: AtomicU64::new(1),
             next_transport_seq: AtomicU64::new(1),
             state: Mutex::new(PoolState::default()),
+            renderer: Mutex::new(None),
+            renderer_initialized: AtomicBool::new(false),
         })
+    }
+
+    /// Returns `true` if the lazy offscreen `wgpu` screenshot engine has been initialized for
+    /// this pool (`false` on all purely headless sessions and failed pre-GPU validations).
+    #[inline]
+    pub fn has_initialized_renderer(&self) -> bool {
+        self.renderer_initialized.load(Ordering::Acquire)
+    }
+
+    /// Acquires the lazy offscreen [`OffscreenScreenshotEngine`], constructing it on first valid
+    /// use, reconfiguring its target to `(width, height)`, and executing `f`.
+    ///
+    /// Callers MUST release any [`SimSession`] lock before invoking this method.
+    pub(crate) fn with_offscreen_renderer<T, F>(
+        &self,
+        width: u32,
+        height: u32,
+        f: F,
+    ) -> McpResult<T>
+    where
+        F: FnOnce(&mut OffscreenScreenshotEngine) -> McpResult<T>,
+    {
+        let mut guard = match self.renderer.lock() {
+            Ok(g) => g,
+            Err(poisoned) => {
+                let mut g = poisoned.into_inner();
+                *g = None;
+                self.renderer_initialized.store(false, Ordering::Release);
+                return Err(McpError::Internal {
+                    reason: "offscreen screenshot renderer mutex was poisoned".to_owned(),
+                });
+            }
+        };
+
+        if guard.is_none() {
+            let engine = OffscreenScreenshotEngine::new(width, height)?;
+            *guard = Some(engine);
+            self.renderer_initialized.store(true, Ordering::Release);
+        }
+
+        let engine = guard.as_mut().ok_or_else(|| McpError::Internal {
+            reason: "offscreen screenshot renderer missing after initialization".to_owned(),
+        })?;
+        engine.ensure_resolution(width, height)?;
+        f(engine)
     }
 
     /// Returns a shared reference to the immutable [`SharedProjectBase`].

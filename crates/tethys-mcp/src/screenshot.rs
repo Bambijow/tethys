@@ -1,0 +1,1226 @@
+//! Lazy offscreen `wgpu` screenshot engine, reconstructed-world overlay & collider-proxy
+//! derivation, content-addressed bounded GPU asset caching, and dynamic resolution
+//! reconfiguration for MCP tool #16 (`argus.screenshot`).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::Path;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use serde::Deserialize;
+use tethys_argus::{
+    ColliderShapeSummary, RecordedSceneSnapshot, SceneColliderSummary, SceneGeometrySummary,
+};
+use tethys_assets::{AssetCatalog, CookedMesh, TextureFilter, normalize_and_validate_asset_path};
+use tethys_core::Handle;
+use tethys_core::math::{Mat4, Quat, Vec3, canonicalize_zero_f32};
+use tethys_ecs::{EntityId, World};
+use tethys_render::{
+    AlphaMode, ArgusOverlayInput, ArgusOverlayKind, BillboardMode, CameraProjectionMode,
+    ColliderOverlayCategory, ColliderOverlayItem, ColliderOverlayShape, DebugView,
+    DirectionalLight, ForwardPlusPipeline, FrameCounters, GpuResourceRegistry, MaterialTag,
+    MeshTag, OffscreenTarget, PresentationAuxInputs, PresentationExtractor, RenderCamera,
+    RenderDevice, RenderDeviceConfig, RenderEnvironment, RenderMaterial, ScreenshotFormat,
+    SetOfMarkTable, SetOfMarkTarget, SpriteCardInstance, TextureTag, VelocityOverlayItem,
+    blake3_rgba8_digest, build_collider_proxy_cooked_mesh, decompose_signed_trs, encode_rgba8,
+};
+use tethys_scene::{CameraProjection, CameraSpec};
+use tethys_sim::{
+    CharacterController2D, CharacterController3D, Collider, ColliderShapeKind,
+    DeterministicMonospaceMetrics, GlobalTransform3D, PhysicsPlane, RigidBody, Transform3D, UiTree,
+    WorldProfile,
+};
+
+use crate::error::{McpError, McpResult};
+
+/// Default offscreen screenshot width in physical pixels (`640`).
+pub const DEFAULT_SCREENSHOT_WIDTH: u32 = 640;
+
+/// Default offscreen screenshot height in physical pixels (`360`).
+pub const DEFAULT_SCREENSHOT_HEIGHT: u32 = 360;
+
+/// Maximum allowed screenshot width or height in physical pixels (`2048`).
+pub const MAX_SCREENSHOT_DIMENSION: u32 = 2048;
+
+/// Maximum number of content-addressed GPU meshes retained in [`OffscreenScreenshotEngine`].
+pub const MAX_CACHED_GPU_MESHES: usize = 128;
+
+/// Maximum number of content-addressed GPU textures retained in [`OffscreenScreenshotEngine`].
+pub const MAX_CACHED_GPU_TEXTURES: usize = 128;
+
+/// Maximum estimated uploaded GPU asset VRAM retained before FIFO/LRU eviction (`128 MiB`).
+pub const MAX_CACHED_VRAM_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Canonical offscreen target pixel format used by [`OffscreenScreenshotEngine`].
+const SCREENSHOT_TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+/// Default fallback half-extent (in meters) used for Set-of-Mark anchor AABBs on entities that
+/// have neither a bound visual asset nor a collider.
+const DEFAULT_ANCHOR_HALF_EXTENT_M: f32 = 0.25;
+
+/// Minimum non-zero linear speed (m/s) required to emit a [`VelocityOverlayItem`].
+const MIN_VELOCITY_OVERLAY_LEN: f32 = 1e-4;
+
+/// Optional per-call camera override fields accepted by `argus.screenshot`.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScreenshotCameraOverride {
+    /// Optional projection override (`"perspective"` or `"orthographic"`).
+    #[serde(default)]
+    pub projection: Option<CameraProjection>,
+    /// Optional world-space eye position `[x, y, z]` in meters.
+    #[serde(default)]
+    pub pos: Option<[f32; 3]>,
+    /// Optional world-space look-at target `[x, y, z]` in meters.
+    #[serde(default)]
+    pub target: Option<[f32; 3]>,
+    /// Optional world-space reference up vector `[x, y, z]`.
+    #[serde(default)]
+    pub up: Option<[f32; 3]>,
+    /// Optional vertical field of view in degrees for perspective projection (`(0, 180)`).
+    #[serde(default)]
+    pub fov_deg: Option<f32>,
+    /// Optional vertical orthographic frustum height in meters (`> 0`).
+    #[serde(default)]
+    pub ortho_height: Option<f32>,
+    /// Optional near clip plane distance in meters (`> 0`).
+    #[serde(default)]
+    pub near: Option<f32>,
+    /// Optional far clip plane distance in meters (`> near`).
+    #[serde(default)]
+    pub far: Option<f32>,
+}
+
+impl ScreenshotCameraOverride {
+    /// Performs fast stateless finiteness and numeric-range validation prior to locking any
+    /// simulation session or initializing any GPU device.
+    pub fn validate_raw(&self) -> McpResult<()> {
+        if let Some(pos) = self.pos
+            && !pos.iter().all(|v| v.is_finite())
+        {
+            return Err(McpError::InvalidParams {
+                reason: "camera.pos values must all be finite".to_owned(),
+            });
+        }
+        if let Some(target) = self.target
+            && !target.iter().all(|v| v.is_finite())
+        {
+            return Err(McpError::InvalidParams {
+                reason: "camera.target values must all be finite".to_owned(),
+            });
+        }
+        if let Some(up) = self.up {
+            if !up.iter().all(|v| v.is_finite()) {
+                return Err(McpError::InvalidParams {
+                    reason: "camera.up values must all be finite".to_owned(),
+                });
+            }
+            let len_sq = up[0] * up[0] + up[1] * up[1] + up[2] * up[2];
+            if !len_sq.is_finite() || len_sq <= 1e-12 {
+                return Err(McpError::InvalidParams {
+                    reason: "camera.up vector must be non-zero".to_owned(),
+                });
+            }
+        }
+        if let Some(fov) = self.fov_deg
+            && (!fov.is_finite() || fov <= 0.0 || fov >= 180.0)
+        {
+            return Err(McpError::InvalidParams {
+                reason: format!("camera.fov_deg ({fov}) must be finite and within (0.0, 180.0)"),
+            });
+        }
+        if let Some(ortho) = self.ortho_height
+            && (!ortho.is_finite() || ortho <= 0.0)
+        {
+            return Err(McpError::InvalidParams {
+                reason: format!("camera.ortho_height ({ortho}) must be finite and > 0.0"),
+            });
+        }
+        if let Some(near) = self.near
+            && (!near.is_finite() || near <= 0.0)
+        {
+            return Err(McpError::InvalidParams {
+                reason: format!("camera.near ({near}) must be finite and > 0.0"),
+            });
+        }
+        if let Some(far) = self.far
+            && (!far.is_finite() || far <= 0.0)
+        {
+            return Err(McpError::InvalidParams {
+                reason: format!("camera.far ({far}) must be finite and > 0.0"),
+            });
+        }
+        if let (Some(near), Some(far)) = (self.near, self.far)
+            && far <= near
+        {
+            return Err(McpError::InvalidParams {
+                reason: format!("camera.far ({far}) must be strictly greater than near ({near})"),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Merges an optional per-call [`ScreenshotCameraOverride`] onto the recorded play-time
+/// [`CameraSpec`], converts it to a [`RenderCamera`], and validates both camera geometry and
+/// projection matrices prior to any GPU initialization.
+pub fn build_and_validate_render_camera(
+    base: &CameraSpec,
+    override_cam: Option<&ScreenshotCameraOverride>,
+    resolution: [u32; 2],
+    world_profile: WorldProfile,
+) -> McpResult<RenderCamera> {
+    let mut spec = base.clone();
+    if let Some(ov) = override_cam {
+        if let Some(proj) = ov.projection {
+            spec.projection = proj;
+        }
+        if let Some(pos) = ov.pos {
+            spec.pos = pos;
+        }
+        if let Some(target) = ov.target {
+            spec.target = target;
+        }
+        if let Some(up) = ov.up {
+            spec.up = up;
+        }
+        if let Some(fov_deg) = ov.fov_deg {
+            spec.fov_deg = Some(fov_deg);
+        }
+        if let Some(ortho_height) = ov.ortho_height {
+            spec.ortho_height = Some(ortho_height);
+        }
+        if let Some(near) = ov.near {
+            spec.near = near;
+        }
+        if let Some(far) = ov.far {
+            spec.far = far;
+        }
+    }
+    spec.canonicalize();
+    spec.validate("/camera")
+        .map_err(|err| McpError::InvalidParams {
+            reason: format!("invalid screenshot camera: {}", err.message),
+        })?;
+
+    let projection = match spec.projection {
+        CameraProjection::Perspective => {
+            let fov_deg = spec.fov_deg.unwrap_or(60.0);
+            if !fov_deg.is_finite() || fov_deg <= 0.0 || fov_deg >= 180.0 {
+                return Err(McpError::InvalidParams {
+                    reason: format!(
+                        "invalid perspective camera fov_deg ({fov_deg}); must be in (0.0, 180.0)"
+                    ),
+                });
+            }
+            CameraProjectionMode::Perspective {
+                fov_y_rad: fov_deg.to_radians(),
+            }
+        }
+        CameraProjection::Orthographic => {
+            let ortho_height = spec.ortho_height.unwrap_or(10.0);
+            if !ortho_height.is_finite() || ortho_height <= 0.0 {
+                return Err(McpError::InvalidParams {
+                    reason: format!(
+                        "invalid orthographic camera ortho_height ({ortho_height}); must be > 0.0"
+                    ),
+                });
+            }
+            let pixels_per_unit = (resolution[1] as f32) / ortho_height;
+            CameraProjectionMode::Orthographic {
+                ortho_height,
+                pixels_per_unit,
+                pixel_snap: world_profile == WorldProfile::Pure2D,
+            }
+        }
+    };
+
+    let render_camera = RenderCamera {
+        position: spec.pos,
+        target: spec.target,
+        up: spec.up,
+        near: spec.near,
+        far: spec.far,
+        projection,
+    }
+    .canonicalized();
+
+    // Validate orthonormal view basis, near/far ordering, and projection matrix construction
+    // strictly BEFORE lazily initializing the offscreen GPU device.
+    render_camera
+        .validate()
+        .and_then(|()| render_camera.compute_camera_matrices(resolution, world_profile))
+        .map_err(|err| McpError::InvalidParams {
+            reason: format!("invalid screenshot camera: {err}"),
+        })?;
+
+    Ok(render_camera)
+}
+
+/// Self-contained reconstructed world + play-time snapshot input handed to
+/// [`OffscreenScreenshotEngine::capture_screenshot`] strictly after releasing any `SimSession`
+/// lock.
+pub struct ScreenshotRequestData {
+    /// Reconstructed simulation tick.
+    pub tick: u64,
+    /// Canonical scene directory recorded on the [`tethys_argus::RecordedRun`].
+    pub scene: String,
+    /// Reconstructed ECS [`World`] at [`Self::tick`].
+    pub world: World,
+    /// Immutable play-time presentation metadata snapshot from [`tethys_argus::RecordedRun`].
+    pub scene_snapshot: RecordedSceneSnapshot,
+    /// Frame-0 scene geometry summary (consulted ONLY for cooked `.tcol` static colliders without
+    /// ECS `Collider` rows; never live `SimSession` state).
+    pub geometry: SceneGeometrySummary,
+    /// Immutable published [`AssetCatalog`] snapshot for content-addressed cooked asset lookup.
+    pub catalog: Arc<AssetCatalog>,
+    /// Validated [`RenderCamera`] merged from play-time scene camera + optional call override.
+    pub camera: RenderCamera,
+    /// Requested output width in physical pixels (`1..=2048`).
+    pub width: u32,
+    /// Requested output height in physical pixels (`1..=2048`).
+    pub height: u32,
+    /// Enabled diagnostic overlay layers.
+    pub overlays: BTreeSet<ArgusOverlayKind>,
+    /// Active visual inspection render mode (`Final`, `Albedo`, `Normals`, `Depth`).
+    pub debug_view: DebugView,
+    /// Encoded output image format (`Png` or `Webp`).
+    pub format: ScreenshotFormat,
+}
+
+/// Completed offscreen screenshot capture returned by [`OffscreenScreenshotEngine`].
+#[derive(Clone, Debug)]
+pub struct ScreenshotCapture {
+    /// Captured image width in pixels.
+    pub width: u32,
+    /// Captured image height in pixels.
+    pub height: u32,
+    /// Encoded output format (`Png` or `Webp`).
+    pub format: ScreenshotFormat,
+    /// Encoded PNG or WebP byte stream.
+    pub encoded_bytes: Vec<u8>,
+    /// Deterministic 64-character lowercase hex BLAKE3 digest of [`Self::encoded_bytes`].
+    pub image_blake3: String,
+    /// Standard base64 encoding of [`Self::encoded_bytes`].
+    pub base64_data: String,
+    /// Active `wgpu` adapter name.
+    pub adapter_name: String,
+    /// Active `wgpu` graphics backend identifier.
+    pub adapter_backend: String,
+    /// Whether the active adapter is a software/CPU rasterizer (e.g. Vulkan Lavapipe).
+    pub adapter_is_software: bool,
+    /// Post-cull Set-of-Mark legend and bounding-box table.
+    pub set_of_mark: SetOfMarkTable,
+    /// Deterministic architectural render-graph frame counters.
+    pub frame_counters: FrameCounters,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct CachedGpuMesh {
+    handle: Handle<MeshTag>,
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+}
+
+#[derive(Copy, Clone, Debug)]
+struct CachedGpuTexture {
+    handle: Handle<TextureTag>,
+    width: u32,
+    height: u32,
+}
+
+/// Lazily initialized offscreen `wgpu` rendering engine owned by [`crate::SessionPool`].
+///
+/// Maintains a persistent `RenderDevice`, `ForwardPlusPipeline`, bounded content-addressed
+/// `GpuResourceRegistry` asset caches, and dynamically resizable `OffscreenTarget`.
+#[derive(Debug)]
+pub struct OffscreenScreenshotEngine {
+    device: RenderDevice,
+    pipeline: ForwardPlusPipeline,
+    registry: GpuResourceRegistry,
+    target: OffscreenTarget,
+
+    mat_default: Handle<MaterialTag>,
+    mat_proxy_static: Handle<MaterialTag>,
+    mat_proxy_dynamic: Handle<MaterialTag>,
+    mat_proxy_trigger: Handle<MaterialTag>,
+
+    mesh_cache: BTreeMap<String, CachedGpuMesh>,
+    mesh_lru: VecDeque<String>,
+    texture_cache: BTreeMap<String, CachedGpuTexture>,
+    texture_lru: VecDeque<String>,
+}
+
+impl OffscreenScreenshotEngine {
+    /// Initializes an offscreen `wgpu` device (hardware GPU or automatic Lavapipe software
+    /// fallback), unified Clustered Forward+ pipeline, built-in proxy materials, and initial
+    /// `width x height` [`OffscreenTarget`].
+    pub fn new(width: u32, height: u32) -> McpResult<Self> {
+        let device = RenderDevice::new_offscreen(RenderDeviceConfig::default())?;
+        let pipeline = ForwardPlusPipeline::new(&device, SCREENSHOT_TARGET_FORMAT)?;
+        let mut registry = GpuResourceRegistry::new(device.device(), device.queue());
+
+        let mat_default = registry.register_material(RenderMaterial {
+            albedo_color: [0.76, 0.79, 0.84, 1.0],
+            metallic: 0.05,
+            roughness: 0.62,
+            ..RenderMaterial::default()
+        })?;
+        let mat_proxy_static = registry.register_material(RenderMaterial {
+            albedo_color: [0.46, 0.54, 0.49, 1.0],
+            metallic: 0.0,
+            roughness: 0.82,
+            ..RenderMaterial::default()
+        })?;
+        let mat_proxy_dynamic = registry.register_material(RenderMaterial {
+            albedo_color: [0.36, 0.65, 0.79, 1.0],
+            metallic: 0.08,
+            roughness: 0.48,
+            ..RenderMaterial::default()
+        })?;
+        let mat_proxy_trigger = registry.register_material(RenderMaterial {
+            albedo_color: [0.85, 0.70, 0.24, 0.45],
+            metallic: 0.0,
+            roughness: 0.40,
+            alpha_mode: AlphaMode::Blend,
+            cast_shadows: false,
+            receive_shadows: false,
+            double_sided: true,
+            ..RenderMaterial::default()
+        })?;
+
+        let target = OffscreenTarget::new(&device, width, height, SCREENSHOT_TARGET_FORMAT)?;
+
+        Ok(Self {
+            device,
+            pipeline,
+            registry,
+            target,
+            mat_default,
+            mat_proxy_static,
+            mat_proxy_dynamic,
+            mat_proxy_trigger,
+            mesh_cache: BTreeMap::new(),
+            mesh_lru: VecDeque::new(),
+            texture_cache: BTreeMap::new(),
+            texture_lru: VecDeque::new(),
+        })
+    }
+
+    /// Reconfigures the internal [`OffscreenTarget`] and evicts pooled transient render-graph
+    /// targets whenever `(width, height)` differs from the currently allocated target dimensions.
+    pub fn ensure_resolution(&mut self, width: u32, height: u32) -> McpResult<()> {
+        if self.target.width() != width || self.target.height() != height {
+            self.target =
+                OffscreenTarget::new(&self.device, width, height, SCREENSHOT_TARGET_FORMAT)?;
+            self.pipeline.on_surface_resize();
+        }
+        Ok(())
+    }
+
+    /// Renders a single frame from reconstructed ECS state + play-time presentation metadata and
+    /// encodes the resulting RGBA8 pixels into PNG or lossless WebP.
+    pub fn capture_screenshot(
+        &mut self,
+        req: &ScreenshotRequestData,
+    ) -> McpResult<ScreenshotCapture> {
+        self.ensure_resolution(req.width, req.height)?;
+
+        let world_profile = req
+            .scene_snapshot
+            .world_profile
+            .world_profile()
+            .map_err(tethys_render::RenderError::from)?;
+        let physics_plane = req
+            .scene_snapshot
+            .world_profile
+            .plane()
+            .map_err(tethys_render::RenderError::from)?;
+
+        let ui_tree = match req.scene_snapshot.ui_document {
+            Some(ref doc) => Some(
+                UiTree::from_document_with_metrics(
+                    doc,
+                    [req.width as f32, req.height as f32],
+                    Arc::new(DeterministicMonospaceMetrics::default()),
+                )
+                .map_err(tethys_render::RenderError::from)?,
+            ),
+            None => None,
+        };
+
+        let env_spec = &req.scene_snapshot.environment;
+        let directional_light = if world_profile == WorldProfile::Pure2D {
+            None
+        } else {
+            let key_dir = Vec3::new(-0.4, -0.8, -0.45).normalize();
+            Some(DirectionalLight {
+                direction: [
+                    canonicalize_zero_f32(key_dir.x),
+                    canonicalize_zero_f32(key_dir.y),
+                    canonicalize_zero_f32(key_dir.z),
+                ],
+                color: [1.0, 0.98, 0.95],
+                intensity: 1.4,
+                cast_shadows: true,
+                ..DirectionalLight::default()
+            })
+        };
+
+        let mut aux = PresentationAuxInputs {
+            camera: req.camera,
+            environment: RenderEnvironment {
+                ambient_color: env_spec.ambient_color,
+                ambient_intensity: env_spec.ambient_intensity,
+                clear_color: env_spec.clear_color,
+            },
+            directional_light,
+            render_profile: self.device.profile(),
+            debug_view: req.debug_view,
+            ..PresentationAuxInputs::default()
+        };
+
+        let mut protected_meshes = BTreeSet::new();
+        let mut protected_textures = BTreeSet::new();
+        let mut collider_items: Vec<ColliderOverlayItem> = Vec::new();
+        let mut velocity_items: Vec<VelocityOverlayItem> = Vec::new();
+        let mut som_targets: Vec<SetOfMarkTarget> = Vec::new();
+        let mut proxy_local_offsets: BTreeMap<EntityId, [f32; 3]> = BTreeMap::new();
+        let mut ecs_collider_entities: BTreeSet<EntityId> = BTreeSet::new();
+        let mut ecs_collider_names: BTreeSet<String> = BTreeSet::new();
+        let mut sprite_sort_counter: u64 = 1;
+
+        let static_by_name: BTreeMap<&str, &SceneColliderSummary> = req
+            .geometry
+            .static_colliders
+            .iter()
+            .map(|s| (s.entity_name.as_str(), s))
+            .collect();
+
+        for entity in req.world.iter_entities() {
+            let Some(world_mat) = resolve_entity_world_mat(&req.world, entity)? else {
+                continue;
+            };
+            let (world_pos, world_rot, world_scale) = decompose_signed_trs(world_mat).unwrap_or((
+                world_mat.w_axis.truncate(),
+                Quat::IDENTITY,
+                Vec3::ONE,
+            ));
+            let abs_scale = Vec3::new(
+                world_scale.x.abs().max(1e-4),
+                world_scale.y.abs().max(1e-4),
+                world_scale.z.abs().max(1e-4),
+            );
+
+            let label = req
+                .world
+                .stable_name(entity)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{}:{}", entity.index, entity.generation));
+
+            let mut bound_mesh_bounds: Option<([f32; 3], [f32; 3])> = None;
+            let mut bound_sprite_bounds: Option<([f32; 3], [f32; 3])> = None;
+
+            if let Some(asset_bindings) = req.scene_snapshot.entity_assets.get(&label) {
+                if let Some(ref mesh_id) = asset_bindings.mesh
+                    && let Some(cached) =
+                        self.try_load_bound_mesh(&req.catalog, mesh_id, &mut protected_meshes)
+                {
+                    aux.mesh_handles.insert(entity, cached.handle);
+                    aux.material_handles.insert(entity, self.mat_default);
+                    bound_mesh_bounds = Some((cached.bounds_min, cached.bounds_max));
+                }
+
+                if bound_mesh_bounds.is_none()
+                    && let Some(ref sprite_id) = asset_bindings.sprite
+                    && let Some(tex) = self.try_load_bound_texture(
+                        &req.catalog,
+                        sprite_id,
+                        world_profile,
+                        &mut protected_textures,
+                    )
+                {
+                    let aspect = (tex.width as f32) / (tex.height.max(1) as f32);
+                    let card_size = [aspect.max(0.1), 1.0];
+                    aux.sprite_cards.push(SpriteCardInstance {
+                        sort_id: sprite_sort_counter,
+                        world_transform: GlobalTransform3D::from_mat4(world_mat),
+                        size: card_size,
+                        pivot: [0.5, 0.5],
+                        uv_rect: [0.0, 0.0, 1.0, 1.0],
+                        albedo_texture: tex.handle,
+                        alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
+                        billboard: BillboardMode::None,
+                        pixel_perfect: world_profile == WorldProfile::Pure2D,
+                        cast_shadows: world_profile != WorldProfile::Pure2D,
+                        receive_shadows: world_profile != WorldProfile::Pure2D,
+                        lit: world_profile != WorldProfile::Pure2D,
+                        ..SpriteCardInstance::default()
+                    });
+                    sprite_sort_counter = sprite_sort_counter.saturating_add(1);
+                    let hw = card_size[0] * 0.5;
+                    let hh = card_size[1] * 0.5;
+                    bound_sprite_bounds = Some(([-hw, -hh, -0.05], [hw, hh, 0.05]));
+                }
+            }
+
+            let mut collider_world_aabb: Option<([f32; 3], [f32; 3])> = None;
+
+            if let Some(col) = req.world.get::<Collider>(entity).map_err(|err| {
+                McpError::Render(Box::new(tethys_render::RenderError::from(
+                    tethys_sim::SimError::from(err),
+                )))
+            })? {
+                ecs_collider_entities.insert(entity);
+                ecs_collider_names.insert(label.clone());
+
+                if let Ok(shape_kind) = col.kind() {
+                    let category = classify_collider(col);
+                    let local_shape = collider_to_local_overlay_shape(col, shape_kind);
+                    let scaled_shape = collider_to_scaled_overlay_shape(col, shape_kind, abs_scale);
+                    let world_center = world_mat.transform_point3(Vec3::from_array(col.offset));
+
+                    collider_items.push(ColliderOverlayItem {
+                        world_position: canonical_vec3_arr(world_center),
+                        world_rotation: canonical_quat_arr(world_rot),
+                        shape: scaled_shape,
+                        category,
+                    });
+
+                    collider_world_aabb = Some(compute_collider_world_aabb(
+                        world_center,
+                        world_rot,
+                        scaled_shape,
+                    ));
+
+                    if bound_mesh_bounds.is_none() && bound_sprite_bounds.is_none() {
+                        let proxy =
+                            self.get_or_upload_proxy_mesh(local_shape, &mut protected_meshes)?;
+                        aux.mesh_handles.insert(entity, proxy.handle);
+                        aux.material_handles
+                            .insert(entity, self.material_for_category(category));
+                        if col.offset != [0.0, 0.0, 0.0] {
+                            proxy_local_offsets.insert(entity, col.offset);
+                        }
+                    }
+                }
+            } else if let Some(summary) = static_by_name.get(label.as_str()) {
+                // Entity has no ECS `Collider` component but has a cooked `.tcol` static summary
+                // captured at play-time.
+                let summary_shape = summary_to_overlay_shape(summary);
+                let summary_rot = decode_unit_quat(summary.world_rotation);
+                let summary_center = Vec3::from_array(summary.world_position);
+                collider_world_aabb = Some(compute_collider_world_aabb(
+                    summary_center,
+                    summary_rot,
+                    summary_shape,
+                ));
+            }
+
+            if let Some(vel) = resolve_entity_velocity(&req.world, entity, physics_plane)? {
+                let speed_sq = vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2];
+                if speed_sq.is_finite()
+                    && speed_sq >= MIN_VELOCITY_OVERLAY_LEN * MIN_VELOCITY_OVERLAY_LEN
+                {
+                    velocity_items.push(VelocityOverlayItem::new(
+                        canonical_vec3_arr(world_pos),
+                        canonical_arr3(vel),
+                    ));
+                }
+            }
+
+            let (aabb_min, aabb_max) = if let Some((lmin, lmax)) = bound_mesh_bounds {
+                transform_local_aabb_to_world(world_mat, lmin, lmax)
+            } else if let Some((lmin, lmax)) = bound_sprite_bounds {
+                transform_local_aabb_to_world(world_mat, lmin, lmax)
+            } else if let Some(caabb) = collider_world_aabb {
+                caabb
+            } else {
+                let d = Vec3::splat(DEFAULT_ANCHOR_HALF_EXTENT_M);
+                (
+                    canonical_vec3_arr(world_pos - d),
+                    canonical_vec3_arr(world_pos + d),
+                )
+            };
+
+            som_targets.push(SetOfMarkTarget {
+                entity_id: entity,
+                label,
+                world_aabb_min: aabb_min,
+                world_aabb_max: aabb_max,
+            });
+        }
+
+        // Fall back to play-time `RecordedRun::geometry.static_colliders` ONLY for cooked `.tcol`
+        // static colliders that have no ECS `Collider` row in `scratch_world`.
+        for summary in &req.geometry.static_colliders {
+            if ecs_collider_entities.contains(&summary.entity_id())
+                || ecs_collider_names.contains(&summary.entity_name)
+            {
+                continue;
+            }
+            let category = if summary.is_sensor {
+                ColliderOverlayCategory::Trigger
+            } else if summary.is_static {
+                ColliderOverlayCategory::Static
+            } else {
+                ColliderOverlayCategory::Dynamic
+            };
+            let shape = summary_to_overlay_shape(summary);
+            collider_items.push(ColliderOverlayItem {
+                world_position: canonical_arr3(summary.world_position),
+                world_rotation: canonical_quat_arr(decode_unit_quat(summary.world_rotation)),
+                shape,
+                category,
+            });
+        }
+
+        let mut extractor = PresentationExtractor::new();
+        let mut frame = extractor.extract_from_world(
+            &req.world,
+            req.tick,
+            world_profile,
+            physics_plane,
+            ui_tree.as_ref(),
+            1.0,
+            &aux,
+        )?;
+
+        if !proxy_local_offsets.is_empty() {
+            for ext in &mut frame.entities {
+                if let Some(&offset) = proxy_local_offsets.get(&ext.entity) {
+                    let shifted = ext.world_transform.to_mat4()
+                        * Mat4::from_translation(Vec3::from_array(offset));
+                    let shifted_gt = GlobalTransform3D::from_mat4(shifted);
+                    ext.world_transform = shifted_gt;
+                    ext.prev_world_transform = shifted_gt;
+                }
+            }
+        }
+
+        let overlay_input = if req.overlays.is_empty() {
+            None
+        } else {
+            Some(ArgusOverlayInput {
+                enabled: req.overlays.clone(),
+                set_of_mark_targets: som_targets,
+                colliders: collider_items,
+                velocities: velocity_items,
+            })
+        };
+
+        let (frame_counters, set_of_mark) = self.pipeline.render_offscreen_with_overlays(
+            &self.device,
+            &self.registry,
+            &frame,
+            &self.target,
+            overlay_input.as_ref(),
+        )?;
+
+        let rgba = self.target.readback_rgba8(&self.device)?;
+        let encoded_bytes = encode_rgba8(req.format, req.width, req.height, &rgba)?;
+        let digest = blake3_rgba8_digest(&encoded_bytes);
+        let image_blake3 = encode_hex_lower_32(&digest);
+        let base64_data = base64::engine::general_purpose::STANDARD.encode(&encoded_bytes);
+
+        let adapter_info = self.device.adapter_info();
+        Ok(ScreenshotCapture {
+            width: req.width,
+            height: req.height,
+            format: req.format,
+            encoded_bytes,
+            image_blake3,
+            base64_data,
+            adapter_name: adapter_info.name.clone(),
+            adapter_backend: adapter_info.backend.to_str().to_owned(),
+            adapter_is_software: adapter_info.is_software,
+            set_of_mark,
+            frame_counters,
+        })
+    }
+
+    #[inline]
+    const fn material_for_category(
+        &self,
+        category: ColliderOverlayCategory,
+    ) -> Handle<MaterialTag> {
+        match category {
+            ColliderOverlayCategory::Static => self.mat_proxy_static,
+            ColliderOverlayCategory::Dynamic => self.mat_proxy_dynamic,
+            ColliderOverlayCategory::Trigger => self.mat_proxy_trigger,
+        }
+    }
+
+    fn try_load_bound_mesh(
+        &mut self,
+        catalog: &AssetCatalog,
+        mesh_id: &str,
+        protected_meshes: &mut BTreeSet<String>,
+    ) -> Option<CachedGpuMesh> {
+        let manifest = catalog.get(mesh_id)?;
+        let rel_tmesh = manifest.cooked_artifacts.get("mesh")?;
+        let key = format!("tmesh:{}", manifest.content_hash);
+
+        if let Some(&cached) = self.mesh_cache.get(&key) {
+            touch_lru(&mut self.mesh_lru, &key);
+            protected_meshes.insert(key);
+            return Some(cached);
+        }
+
+        let root = catalog.project_root()?;
+        let norm_rel = normalize_and_validate_asset_path(rel_tmesh).ok()?;
+        let full_path = resolve_safe_cooked_path(root, &norm_rel)?;
+        let cooked = CookedMesh::read_from_file(&full_path).ok()?;
+
+        let handle = self
+            .registry
+            .upload_mesh(
+                self.device.device(),
+                self.device.queue(),
+                &manifest.asset_id,
+                &cooked,
+            )
+            .ok()?;
+        let cached = CachedGpuMesh {
+            handle,
+            bounds_min: cooked.bounds_min,
+            bounds_max: cooked.bounds_max,
+        };
+        self.mesh_cache.insert(key.clone(), cached);
+        self.mesh_lru.push_back(key.clone());
+        protected_meshes.insert(key);
+        self.evict_meshes_if_needed(protected_meshes);
+        Some(cached)
+    }
+
+    fn try_load_bound_texture(
+        &mut self,
+        catalog: &AssetCatalog,
+        sprite_id: &str,
+        world_profile: WorldProfile,
+        protected_textures: &mut BTreeSet<String>,
+    ) -> Option<CachedGpuTexture> {
+        let manifest = catalog.get(sprite_id)?;
+        let rel_tex = manifest
+            .cooked_artifacts
+            .get("texture")
+            .or_else(|| manifest.cooked_artifacts.get("atlas_page_0"))?;
+        let key = format!("ktx2:{}", manifest.content_hash);
+
+        if let Some(&cached) = self.texture_cache.get(&key) {
+            touch_lru(&mut self.texture_lru, &key);
+            protected_textures.insert(key);
+            return Some(cached);
+        }
+
+        let root = catalog.project_root()?;
+        let norm_rel = normalize_and_validate_asset_path(rel_tex).ok()?;
+        let full_path = resolve_safe_cooked_path(root, &norm_rel)?;
+        let bytes = std::fs::read(&full_path).ok()?;
+        let filter = if world_profile == WorldProfile::Pure2D {
+            TextureFilter::Nearest
+        } else {
+            TextureFilter::Linear
+        };
+        let handle = self
+            .registry
+            .upload_ktx2_texture(
+                self.device.device(),
+                self.device.queue(),
+                &manifest.asset_id,
+                &bytes,
+                None,
+                filter,
+            )
+            .ok()?;
+        let tex_meta = self.registry.texture(handle)?;
+        let cached = CachedGpuTexture {
+            handle,
+            width: tex_meta.width,
+            height: tex_meta.height,
+        };
+        self.texture_cache.insert(key.clone(), cached);
+        self.texture_lru.push_back(key.clone());
+        protected_textures.insert(key);
+        self.evict_textures_if_needed(protected_textures);
+        Some(cached)
+    }
+
+    fn get_or_upload_proxy_mesh(
+        &mut self,
+        shape: ColliderOverlayShape,
+        protected_meshes: &mut BTreeSet<String>,
+    ) -> McpResult<CachedGpuMesh> {
+        let key = proxy_shape_cache_key(shape);
+        if let Some(&cached) = self.mesh_cache.get(&key) {
+            touch_lru(&mut self.mesh_lru, &key);
+            protected_meshes.insert(key);
+            return Ok(cached);
+        }
+
+        let cooked = build_collider_proxy_cooked_mesh(shape);
+        let handle =
+            self.registry
+                .upload_mesh(self.device.device(), self.device.queue(), &key, &cooked)?;
+        let cached = CachedGpuMesh {
+            handle,
+            bounds_min: cooked.bounds_min,
+            bounds_max: cooked.bounds_max,
+        };
+        self.mesh_cache.insert(key.clone(), cached);
+        self.mesh_lru.push_back(key.clone());
+        protected_meshes.insert(key);
+        self.evict_meshes_if_needed(protected_meshes);
+        Ok(cached)
+    }
+
+    fn evict_meshes_if_needed(&mut self, protected: &BTreeSet<String>) {
+        while self.mesh_cache.len() > MAX_CACHED_GPU_MESHES
+            || self.registry.uploaded_vram_bytes() > MAX_CACHED_VRAM_BYTES
+        {
+            let Some(pos) = self.mesh_lru.iter().position(|k| !protected.contains(k)) else {
+                break;
+            };
+            if let Some(evict_key) = self.mesh_lru.remove(pos)
+                && let Some(entry) = self.mesh_cache.remove(&evict_key)
+            {
+                let _ = self.registry.unload_mesh(entry.handle);
+            }
+        }
+    }
+
+    fn evict_textures_if_needed(&mut self, protected: &BTreeSet<String>) {
+        while self.texture_cache.len() > MAX_CACHED_GPU_TEXTURES
+            || self.registry.uploaded_vram_bytes() > MAX_CACHED_VRAM_BYTES
+        {
+            let Some(pos) = self.texture_lru.iter().position(|k| !protected.contains(k)) else {
+                break;
+            };
+            if let Some(evict_key) = self.texture_lru.remove(pos)
+                && let Some(entry) = self.texture_cache.remove(&evict_key)
+            {
+                let _ = self.registry.unload_texture(entry.handle);
+            }
+        }
+    }
+}
+
+fn touch_lru(lru: &mut VecDeque<String>, key: &str) {
+    if let Some(pos) = lru.iter().position(|k| k == key)
+        && let Some(moved) = lru.remove(pos)
+    {
+        lru.push_back(moved);
+    }
+}
+
+fn resolve_safe_cooked_path(root: &Path, norm_rel: &str) -> Option<std::path::PathBuf> {
+    let candidate = root.join(norm_rel);
+    let canonical_root = std::fs::canonicalize(root).ok()?;
+    let canonical_file = std::fs::canonicalize(&candidate).ok()?;
+    if !canonical_file.starts_with(&canonical_root) {
+        return None;
+    }
+    Some(canonical_file)
+}
+
+fn quantize_extent_i32(v: f32) -> i32 {
+    if !v.is_finite() {
+        return 0;
+    }
+    (f64::from(v.clamp(-100_000.0, 100_000.0)) * 10_000.0).round() as i32
+}
+
+fn proxy_shape_cache_key(shape: ColliderOverlayShape) -> String {
+    match shape {
+        ColliderOverlayShape::Cuboid { half_extents } => format!(
+            "proxy:cuboid:{}:{}:{}",
+            quantize_extent_i32(half_extents[0]),
+            quantize_extent_i32(half_extents[1]),
+            quantize_extent_i32(half_extents[2]),
+        ),
+        ColliderOverlayShape::Ball { radius } => {
+            format!("proxy:ball:{}", quantize_extent_i32(radius))
+        }
+        ColliderOverlayShape::CapsuleY {
+            half_height,
+            radius,
+        } => format!(
+            "proxy:caps_y:{}:{}",
+            quantize_extent_i32(half_height),
+            quantize_extent_i32(radius),
+        ),
+        ColliderOverlayShape::CapsuleX {
+            half_height,
+            radius,
+        } => format!(
+            "proxy:caps_x:{}:{}",
+            quantize_extent_i32(half_height),
+            quantize_extent_i32(radius),
+        ),
+    }
+}
+
+fn resolve_entity_world_mat(world: &World, entity: EntityId) -> McpResult<Option<Mat4>> {
+    if let Some(gt) = world.get::<GlobalTransform3D>(entity).map_err(|err| {
+        McpError::Render(Box::new(tethys_render::RenderError::from(
+            tethys_sim::SimError::from(err),
+        )))
+    })? {
+        return Ok(Some(gt.to_mat4()));
+    }
+    if let Some(tf) = world.get::<Transform3D>(entity).map_err(|err| {
+        McpError::Render(Box::new(tethys_render::RenderError::from(
+            tethys_sim::SimError::from(err),
+        )))
+    })? {
+        return Ok(Some(tf.to_mat4()));
+    }
+    Ok(None)
+}
+
+fn resolve_entity_velocity(
+    world: &World,
+    entity: EntityId,
+    plane: PhysicsPlane,
+) -> McpResult<Option<[f32; 3]>> {
+    if let Some(rb) = world.get::<RigidBody>(entity).map_err(|err| {
+        McpError::Render(Box::new(tethys_render::RenderError::from(
+            tethys_sim::SimError::from(err),
+        )))
+    })? {
+        return Ok(Some(rb.linear_velocity));
+    }
+    if let Some(cc3) = world.get::<CharacterController3D>(entity).map_err(|err| {
+        McpError::Render(Box::new(tethys_render::RenderError::from(
+            tethys_sim::SimError::from(err),
+        )))
+    })? {
+        return Ok(Some(cc3.velocity));
+    }
+    if let Some(cc2) = world.get::<CharacterController2D>(entity).map_err(|err| {
+        McpError::Render(Box::new(tethys_render::RenderError::from(
+            tethys_sim::SimError::from(err),
+        )))
+    })? {
+        let mapped = match plane {
+            PhysicsPlane::XY => [cc2.velocity[0], cc2.velocity[1], 0.0],
+            PhysicsPlane::XZ => [cc2.velocity[0], 0.0, cc2.velocity[1]],
+        };
+        return Ok(Some(mapped));
+    }
+    Ok(None)
+}
+
+#[inline]
+const fn classify_collider(col: &Collider) -> ColliderOverlayCategory {
+    // Check `SENSOR` BEFORE `STATIC` so static trigger zones still highlight yellow!
+    if col.is_sensor() {
+        ColliderOverlayCategory::Trigger
+    } else if col.is_static() {
+        ColliderOverlayCategory::Static
+    } else {
+        ColliderOverlayCategory::Dynamic
+    }
+}
+
+fn collider_to_local_overlay_shape(
+    col: &Collider,
+    kind: ColliderShapeKind,
+) -> ColliderOverlayShape {
+    match kind {
+        ColliderShapeKind::Cuboid => ColliderOverlayShape::Cuboid {
+            half_extents: canonical_arr3(col.half_extents),
+        },
+        ColliderShapeKind::Ball => ColliderOverlayShape::Ball {
+            radius: canonicalize_zero_f32(col.ball_radius()),
+        },
+        ColliderShapeKind::CapsuleY => ColliderOverlayShape::CapsuleY {
+            half_height: canonicalize_zero_f32(col.capsule_half_height()),
+            radius: canonicalize_zero_f32(col.capsule_radius()),
+        },
+        ColliderShapeKind::CapsuleX => ColliderOverlayShape::CapsuleX {
+            half_height: canonicalize_zero_f32(col.capsule_half_height()),
+            radius: canonicalize_zero_f32(col.capsule_radius()),
+        },
+    }
+}
+
+fn collider_to_scaled_overlay_shape(
+    col: &Collider,
+    kind: ColliderShapeKind,
+    abs_scale: Vec3,
+) -> ColliderOverlayShape {
+    match kind {
+        ColliderShapeKind::Cuboid => ColliderOverlayShape::Cuboid {
+            half_extents: [
+                canonicalize_zero_f32(col.half_extents[0] * abs_scale.x),
+                canonicalize_zero_f32(col.half_extents[1] * abs_scale.y),
+                canonicalize_zero_f32(col.half_extents[2] * abs_scale.z),
+            ],
+        },
+        ColliderShapeKind::Ball => {
+            let max_s = abs_scale.x.max(abs_scale.y).max(abs_scale.z);
+            ColliderOverlayShape::Ball {
+                radius: canonicalize_zero_f32(col.ball_radius() * max_s),
+            }
+        }
+        ColliderShapeKind::CapsuleY => {
+            let radial_s = abs_scale.x.max(abs_scale.z);
+            ColliderOverlayShape::CapsuleY {
+                half_height: canonicalize_zero_f32(col.capsule_half_height() * abs_scale.y),
+                radius: canonicalize_zero_f32(col.capsule_radius() * radial_s),
+            }
+        }
+        ColliderShapeKind::CapsuleX => {
+            let radial_s = abs_scale.y.max(abs_scale.z);
+            ColliderOverlayShape::CapsuleX {
+                half_height: canonicalize_zero_f32(col.capsule_half_height() * abs_scale.x),
+                radius: canonicalize_zero_f32(col.capsule_radius() * radial_s),
+            }
+        }
+    }
+}
+
+fn summary_to_overlay_shape(summary: &SceneColliderSummary) -> ColliderOverlayShape {
+    match summary.shape {
+        ColliderShapeSummary::Cuboid => ColliderOverlayShape::Cuboid {
+            half_extents: canonical_arr3(summary.half_extents),
+        },
+        ColliderShapeSummary::Ball => ColliderOverlayShape::Ball {
+            radius: canonicalize_zero_f32(summary.half_extents[0]),
+        },
+        ColliderShapeSummary::CapsuleY => ColliderOverlayShape::CapsuleY {
+            half_height: canonicalize_zero_f32(summary.half_extents[1]),
+            radius: canonicalize_zero_f32(summary.half_extents[0]),
+        },
+        ColliderShapeSummary::CapsuleX => ColliderOverlayShape::CapsuleX {
+            half_height: canonicalize_zero_f32(summary.half_extents[0]),
+            radius: canonicalize_zero_f32(summary.half_extents[1]),
+        },
+    }
+}
+
+fn transform_local_aabb_to_world(
+    world_mat: Mat4,
+    lmin: [f32; 3],
+    lmax: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
+    let xs = [lmin[0], lmax[0]];
+    let ys = [lmin[1], lmax[1]];
+    let zs = [lmin[2], lmax[2]];
+    let mut wmin = Vec3::splat(f32::INFINITY);
+    let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+    for &x in &xs {
+        for &y in &ys {
+            for &z in &zs {
+                let p = world_mat.transform_point3(Vec3::new(x, y, z));
+                wmin = wmin.min(p);
+                wmax = wmax.max(p);
+            }
+        }
+    }
+    (canonical_vec3_arr(wmin), canonical_vec3_arr(wmax))
+}
+
+fn compute_collider_world_aabb(
+    world_center: Vec3,
+    world_rot: Quat,
+    shape: ColliderOverlayShape,
+) -> ([f32; 3], [f32; 3]) {
+    match shape {
+        ColliderOverlayShape::Cuboid { half_extents } => {
+            let hx = half_extents[0].abs();
+            let hy = half_extents[1].abs();
+            let hz = half_extents[2].abs();
+            let mut wmin = Vec3::splat(f32::INFINITY);
+            let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+            for sx in [-hx, hx] {
+                for sy in [-hy, hy] {
+                    for sz in [-hz, hz] {
+                        let p = world_center + (world_rot * Vec3::new(sx, sy, sz));
+                        wmin = wmin.min(p);
+                        wmax = wmax.max(p);
+                    }
+                }
+            }
+            (canonical_vec3_arr(wmin), canonical_vec3_arr(wmax))
+        }
+        ColliderOverlayShape::Ball { radius } => {
+            let r = Vec3::splat(radius.abs());
+            (
+                canonical_vec3_arr(world_center - r),
+                canonical_vec3_arr(world_center + r),
+            )
+        }
+        ColliderOverlayShape::CapsuleY {
+            half_height,
+            radius,
+        } => {
+            let axis = world_rot * Vec3::new(0.0, half_height.abs(), 0.0);
+            let a = world_center - axis;
+            let b = world_center + axis;
+            let r = Vec3::splat(radius.abs());
+            (
+                canonical_vec3_arr(a.min(b) - r),
+                canonical_vec3_arr(a.max(b) + r),
+            )
+        }
+        ColliderOverlayShape::CapsuleX {
+            half_height,
+            radius,
+        } => {
+            let axis = world_rot * Vec3::new(half_height.abs(), 0.0, 0.0);
+            let a = world_center - axis;
+            let b = world_center + axis;
+            let r = Vec3::splat(radius.abs());
+            (
+                canonical_vec3_arr(a.min(b) - r),
+                canonical_vec3_arr(a.max(b) + r),
+            )
+        }
+    }
+}
+
+fn decode_unit_quat(raw: [f32; 4]) -> Quat {
+    let q = Quat::from_xyzw(raw[0], raw[1], raw[2], raw[3]);
+    let len_sq = q.length_squared();
+    if len_sq.is_finite() && len_sq > 1e-12 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+#[inline]
+fn canonical_arr3(v: [f32; 3]) -> [f32; 3] {
+    [
+        canonicalize_zero_f32(v[0]),
+        canonicalize_zero_f32(v[1]),
+        canonicalize_zero_f32(v[2]),
+    ]
+}
+
+#[inline]
+fn canonical_vec3_arr(v: Vec3) -> [f32; 3] {
+    canonical_arr3([v.x, v.y, v.z])
+}
+
+#[inline]
+fn canonical_quat_arr(q: Quat) -> [f32; 4] {
+    [
+        canonicalize_zero_f32(q.x),
+        canonicalize_zero_f32(q.y),
+        canonicalize_zero_f32(q.z),
+        canonicalize_zero_f32(q.w),
+    ]
+}
+
+fn encode_hex_lower_32(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}

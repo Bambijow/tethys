@@ -9,7 +9,9 @@ use serde_json::{Map, Value, json};
 use crate::TETHYS_MCP_VERSION;
 use crate::error::McpError;
 use crate::session::{SessionPool, TransportSessionId};
-use crate::tools::{call_tool, is_known_tool, list_tool_definitions};
+use crate::tools::{
+    ToolCallOutput, call_tool_with_attachments, is_known_tool, list_tool_definitions,
+};
 
 /// Default MCP protocol version implemented by `tethys-mcp` (`"2025-03-26"`).
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -26,7 +28,7 @@ pub enum DispatchOutcome {
     Notification,
 }
 
-/// MCP `CallToolResult` content block.
+/// Backward-compatible MCP text content block (`{"type": "text", "text": "..."}`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolTextContent {
     /// Content block discriminant (`"text"`).
@@ -36,11 +38,41 @@ pub struct ToolTextContent {
     pub text: String,
 }
 
+/// MCP `CallToolResult` content block supporting UTF-8 text and base64-encoded image attachments.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolContent {
+    /// UTF-8 text content block (`{"type": "text", "text": "..."}`).
+    Text {
+        /// Compact JSON representation of the tool output or structured diagnostic.
+        text: String,
+    },
+    /// Base64-encoded image content block (`{"type": "image", "data": "...", "mimeType": "..."}`).
+    Image {
+        /// Standard base64-encoded image payload.
+        data: String,
+        /// IANA MIME type for the encoded image (e.g. `"image/png"` or `"image/webp"`).
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
+}
+
+impl ToolContent {
+    /// Returns the text payload if this block is [`Self::Text`].
+    #[inline]
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text { text } => Some(text.as_str()),
+            Self::Image { .. } => None,
+        }
+    }
+}
+
 /// MCP `CallToolResult` returned by `tools/call`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CallToolResult {
-    /// Text content array for backward-compatible MCP clients.
-    pub content: Vec<ToolTextContent>,
+    /// Ordered content blocks (`text` plus optional multimodal `image` attachment).
+    pub content: Vec<ToolContent>,
     /// Structured JSON payload matching the tool's output or structured error object.
     #[serde(rename = "structuredContent")]
     pub structured_content: Value,
@@ -54,10 +86,28 @@ impl CallToolResult {
     pub fn success(structured: Value) -> Self {
         let compact = serde_json::to_string(&structured).unwrap_or_else(|_| "{}".to_owned());
         Self {
-            content: vec![ToolTextContent {
-                kind: "text".to_owned(),
-                text: compact,
-            }],
+            content: vec![ToolContent::Text { text: compact }],
+            structured_content: structured,
+            is_error: false,
+        }
+    }
+
+    /// Builds a successful multimodal [`CallToolResult`] pairing `structured` JSON in `content[0]`
+    /// with a base64-encoded MCP `image` block in `content[1]`.
+    pub fn success_with_image(
+        structured: Value,
+        mime_type: impl Into<String>,
+        base64_data: impl Into<String>,
+    ) -> Self {
+        let compact = serde_json::to_string(&structured).unwrap_or_else(|_| "{}".to_owned());
+        Self {
+            content: vec![
+                ToolContent::Text { text: compact },
+                ToolContent::Image {
+                    data: base64_data.into(),
+                    mime_type: mime_type.into(),
+                },
+            ],
             structured_content: structured,
             is_error: false,
         }
@@ -68,10 +118,7 @@ impl CallToolResult {
         let structured = err.to_structured_json();
         let compact = serde_json::to_string(&structured).unwrap_or_else(|_| "{}".to_owned());
         Self {
-            content: vec![ToolTextContent {
-                kind: "text".to_owned(),
-                text: compact,
-            }],
+            content: vec![ToolContent::Text { text: compact }],
             structured_content: structured,
             is_error: true,
         }
@@ -320,8 +367,15 @@ fn handle_tools_call(
         }
     };
 
-    let call_result = match call_tool(pool, transport_id, &name, arguments) {
-        Ok(structured) => CallToolResult::success(structured),
+    let call_result = match call_tool_with_attachments(pool, transport_id, &name, arguments) {
+        Ok(ToolCallOutput {
+            structured,
+            image: Some(att),
+        }) => CallToolResult::success_with_image(structured, att.mime_type, att.base64_data),
+        Ok(ToolCallOutput {
+            structured,
+            image: None,
+        }) => CallToolResult::success(structured),
         Err(tool_err) => CallToolResult::error(&tool_err),
     };
 
@@ -468,7 +522,7 @@ mod tests {
             panic!("expected tools/list response");
         };
         let tools_arr = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools_arr.len(), 15);
+        assert_eq!(tools_arr.len(), 16);
 
         let expected_names = [
             "project.info",
@@ -483,6 +537,7 @@ mod tests {
             "argus.diff_entity",
             "argus.trace_input",
             "argus.diagnose_failure",
+            "argus.screenshot",
             "asset.ingest",
             "asset.manifest",
             "asset.search",
@@ -941,7 +996,9 @@ return M
                 "hot_reload_ms": q,
                 "ticks_per_sec": quantize_1e3(q * 1_234.567_89),
             }));
-            let wire_text = &call_res.content[0].text;
+            let wire_text = call_res.content[0]
+                .as_text()
+                .expect("content[0] must be text");
             assert_eq!(
                 &serde_json::to_string(&call_res.structured_content).unwrap(),
                 wire_text

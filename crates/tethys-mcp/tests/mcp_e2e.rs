@@ -447,7 +447,7 @@ fn exit_gate_m1_streamable_http_and_sse_e2e() {
     );
     assert_eq!(list_resp.status, 200);
     let tools = list_rpc["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 15, "must expose all 15 MCP tools");
+    assert_eq!(tools.len(), 16, "must expose all 16 MCP tools");
 
     // 3. `project.info` (JSON response).
     let (err, info) = call_tool_http(addr, token, &mcp_sid, 3, "project.info", json!({}), false);

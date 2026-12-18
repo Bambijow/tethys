@@ -1,5 +1,5 @@
-//! All 15 Model Context Protocol (MCP) tools, JSON Schema `inputSchema` definitions,
-//! and tool execution handlers for Tethys, Open-Argus, and `tethys-assets`.
+//! All 16 Model Context Protocol (MCP) tools, JSON Schema `inputSchema` definitions,
+//! and tool execution handlers for Tethys, Open-Argus, `tethys-render`, and `tethys-assets`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -18,6 +18,7 @@ use tethys_assets::{
     normalize_and_validate_asset_path,
 };
 use tethys_core::math::{Mat4, Quat, Vec3, canonicalize_zero_f32};
+use tethys_render::{ArgusOverlayKind, DebugView, ScreenshotFormat};
 use tethys_scene::{
     PATCH_SCHEMA_VERSION, ProjectProfile, ResolvedEntity, SceneError, SceneErrorCode, ScenePatch,
     SchemaKind, resolve_entity,
@@ -26,6 +27,10 @@ use tethys_script::ScriptPhase;
 
 use crate::error::{McpError, McpResult};
 use crate::measure_wall_time_ms;
+use crate::screenshot::{
+    DEFAULT_SCREENSHOT_HEIGHT, DEFAULT_SCREENSHOT_WIDTH, MAX_SCREENSHOT_DIMENSION,
+    ScreenshotCameraOverride, ScreenshotRequestData, build_and_validate_render_camera,
+};
 use crate::session::{SessionPool, SimSession, SimSessionId, TransportSessionId};
 
 /// Default row limit for `scene.query` (`100`).
@@ -46,7 +51,54 @@ pub struct ToolDefinition {
     pub input_schema: Value,
 }
 
-/// Returns `true` if `name` is one of the 15 registered Tethys MCP tools.
+/// Base64-encoded multimodal image attachment returned alongside a tool's structured JSON payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolImageAttachment {
+    /// IANA image MIME type (e.g. `"image/png"` or `"image/webp"`).
+    pub mime_type: String,
+    /// Standard base64-encoded image bytes.
+    pub base64_data: String,
+}
+
+/// Complete MCP tool execution result pairing `structured` JSON with an optional multimodal image
+/// attachment (emitted as `content[1]` in `CallToolResult`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolCallOutput {
+    /// Structured JSON payload (`structuredContent` and compact JSON text in `content[0]`).
+    pub structured: Value,
+    /// Optional base64-encoded image attachment returned by multimodal tools such as
+    /// `argus.screenshot`.
+    pub image: Option<ToolImageAttachment>,
+}
+
+impl ToolCallOutput {
+    /// Constructs a text/JSON-only tool output with no image attachment.
+    #[inline]
+    pub fn json_only(structured: Value) -> Self {
+        Self {
+            structured,
+            image: None,
+        }
+    }
+
+    /// Constructs a multimodal tool output carrying `structured` JSON plus an image attachment.
+    #[inline]
+    pub fn with_image(
+        structured: Value,
+        mime_type: impl Into<String>,
+        base64_data: impl Into<String>,
+    ) -> Self {
+        Self {
+            structured,
+            image: Some(ToolImageAttachment {
+                mime_type: mime_type.into(),
+                base64_data: base64_data.into(),
+            }),
+        }
+    }
+}
+
+/// Returns `true` if `name` is one of the 16 registered Tethys MCP tools.
 pub fn is_known_tool(name: &str) -> bool {
     matches!(
         name,
@@ -62,13 +114,14 @@ pub fn is_known_tool(name: &str) -> bool {
             | "argus.diff_entity"
             | "argus.trace_input"
             | "argus.diagnose_failure"
+            | "argus.screenshot"
             | "asset.ingest"
             | "asset.manifest"
             | "asset.search"
     )
 }
 
-/// Returns all 15 Tethys MCP tool definitions in deterministic catalog order.
+/// Returns all 16 Tethys MCP tool definitions in deterministic catalog order.
 pub fn list_tool_definitions() -> Vec<ToolDefinition> {
     let vec3_schema = json!({
         "type": "array",
@@ -302,6 +355,66 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
             }),
         },
         ToolDefinition {
+            name: "argus.screenshot".to_owned(),
+            description: "Lazily wake an offscreen wgpu renderer (hardware GPU or Lavapipe fallback) to render a deterministic single-frame PNG or lossless WebP capture of a recorded playtest run at an exact tick with optional Set-of-Mark, collider wireframe, velocity vector overlays, and DebugView modes.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["session_id", "run_id", "tick"],
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "run_id": { "type": "string" },
+                    "tick": { "type": "integer", "minimum": 0 },
+                    "camera": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "projection": {
+                                "type": "string",
+                                "enum": ["perspective", "orthographic"]
+                            },
+                            "pos": vec3_schema,
+                            "target": vec3_schema,
+                            "up": vec3_schema,
+                            "fov_deg": { "type": "number" },
+                            "ortho_height": { "type": "number" },
+                            "near": { "type": "number" },
+                            "far": { "type": "number" }
+                        }
+                    },
+                    "resolution": {
+                        "type": "array",
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "items": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": MAX_SCREENSHOT_DIMENSION
+                        },
+                        "default": [DEFAULT_SCREENSHOT_WIDTH, DEFAULT_SCREENSHOT_HEIGHT]
+                    },
+                    "overlays": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["set_of_mark", "colliders", "velocities"]
+                        },
+                        "default": []
+                    },
+                    "debug_view": {
+                        "type": "string",
+                        "enum": ["final", "albedo", "normals", "depth"],
+                        "default": "final"
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["png", "webp"],
+                        "default": "png"
+                    }
+                }
+            }),
+        },
+        ToolDefinition {
             name: "asset.ingest".to_owned(),
             description: "Quarantine and cook one or more relative source assets (.glb/.gltf, .aseprite, .png/.ktx2, .wav/.ogg) in parallel on rayon without blocking active SimSessions, atomically publishing updated manifests to AssetCatalog.".to_owned(),
             input_schema: json!({
@@ -397,13 +510,14 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Invokes a named MCP tool against `pool` under optional `transport_id` lease ownership.
-pub fn call_tool(
+/// Invokes a named MCP tool against `pool` under optional `transport_id` lease ownership,
+/// returning structured JSON plus any optional multimodal image attachment.
+pub fn call_tool_with_attachments(
     pool: &Arc<SessionPool>,
     transport_id: Option<&TransportSessionId>,
     name: &str,
     arguments: Value,
-) -> McpResult<Value> {
+) -> McpResult<ToolCallOutput> {
     if !is_known_tool(name) {
         return Err(McpError::UnknownTool {
             tool: name.to_owned(),
@@ -421,25 +535,58 @@ pub fn call_tool(
     };
 
     match name {
-        "project.info" => handle_project_info(pool, args_obj),
-        "session.fork" => handle_session_fork(pool, transport_id, args_obj),
-        "session.close" => handle_session_close(pool, transport_id, args_obj),
-        "scene.query" => handle_scene_query(pool, transport_id, args_obj),
-        "scene.inspect" => handle_scene_inspect(pool, transport_id, args_obj),
-        "scene.patch" => handle_scene_patch(pool, transport_id, args_obj),
-        "script.put" => handle_script_put(pool, transport_id, args_obj),
-        "critic.check" => handle_critic_check(pool, transport_id, args_obj),
-        "critic.play" => handle_critic_play(pool, transport_id, args_obj),
-        "argus.diff_entity" => handle_argus_diff_entity(pool, transport_id, args_obj),
-        "argus.trace_input" => handle_argus_trace_input(pool, transport_id, args_obj),
-        "argus.diagnose_failure" => handle_argus_diagnose_failure(pool, transport_id, args_obj),
-        "asset.ingest" => handle_asset_ingest(pool, args_obj),
-        "asset.manifest" => handle_asset_manifest(pool, args_obj),
-        "asset.search" => handle_asset_search(pool, args_obj),
+        "project.info" => handle_project_info(pool, args_obj).map(ToolCallOutput::json_only),
+        "session.fork" => {
+            handle_session_fork(pool, transport_id, args_obj).map(ToolCallOutput::json_only)
+        }
+        "session.close" => {
+            handle_session_close(pool, transport_id, args_obj).map(ToolCallOutput::json_only)
+        }
+        "scene.query" => {
+            handle_scene_query(pool, transport_id, args_obj).map(ToolCallOutput::json_only)
+        }
+        "scene.inspect" => {
+            handle_scene_inspect(pool, transport_id, args_obj).map(ToolCallOutput::json_only)
+        }
+        "scene.patch" => {
+            handle_scene_patch(pool, transport_id, args_obj).map(ToolCallOutput::json_only)
+        }
+        "script.put" => {
+            handle_script_put(pool, transport_id, args_obj).map(ToolCallOutput::json_only)
+        }
+        "critic.check" => {
+            handle_critic_check(pool, transport_id, args_obj).map(ToolCallOutput::json_only)
+        }
+        "critic.play" => {
+            handle_critic_play(pool, transport_id, args_obj).map(ToolCallOutput::json_only)
+        }
+        "argus.diff_entity" => {
+            handle_argus_diff_entity(pool, transport_id, args_obj).map(ToolCallOutput::json_only)
+        }
+        "argus.trace_input" => {
+            handle_argus_trace_input(pool, transport_id, args_obj).map(ToolCallOutput::json_only)
+        }
+        "argus.diagnose_failure" => handle_argus_diagnose_failure(pool, transport_id, args_obj)
+            .map(ToolCallOutput::json_only),
+        "argus.screenshot" => handle_argus_screenshot(pool, transport_id, args_obj),
+        "asset.ingest" => handle_asset_ingest(pool, args_obj).map(ToolCallOutput::json_only),
+        "asset.manifest" => handle_asset_manifest(pool, args_obj).map(ToolCallOutput::json_only),
+        "asset.search" => handle_asset_search(pool, args_obj).map(ToolCallOutput::json_only),
         _ => Err(McpError::UnknownTool {
             tool: name.to_owned(),
         }),
     }
+}
+
+/// Invokes a named MCP tool against `pool` under optional `transport_id` lease ownership,
+/// returning its structured JSON payload.
+pub fn call_tool(
+    pool: &Arc<SessionPool>,
+    transport_id: Option<&TransportSessionId>,
+    name: &str,
+    arguments: Value,
+) -> McpResult<Value> {
+    call_tool_with_attachments(pool, transport_id, name, arguments).map(|out| out.structured)
 }
 
 fn parse_tool_args<T: for<'de> Deserialize<'de>>(tool_name: &str, raw: Value) -> McpResult<T> {
@@ -1359,7 +1506,203 @@ fn handle_argus_diagnose_failure(
 }
 
 // =============================================================================
-// 13. `asset.ingest`
+// 13. `argus.screenshot`
+// =============================================================================
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArgusScreenshotArgs {
+    session_id: String,
+    run_id: String,
+    tick: u64,
+    #[serde(default)]
+    camera: Option<ScreenshotCameraOverride>,
+    #[serde(default)]
+    resolution: Option<[u32; 2]>,
+    #[serde(default)]
+    overlays: Option<Vec<String>>,
+    #[serde(default)]
+    debug_view: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+fn parse_screenshot_overlays(raw: Option<Vec<String>>) -> McpResult<BTreeSet<ArgusOverlayKind>> {
+    let mut out = BTreeSet::new();
+    let Some(items) = raw else {
+        return Ok(out);
+    };
+    for item in items {
+        let kind = match item.as_str() {
+            "set_of_mark" => ArgusOverlayKind::SetOfMark,
+            "colliders" => ArgusOverlayKind::Colliders,
+            "velocities" => ArgusOverlayKind::Velocities,
+            other => {
+                return Err(McpError::InvalidParams {
+                    reason: format!(
+                        "invalid argus.screenshot overlay '{other}' (expected 'set_of_mark', 'colliders', or 'velocities')"
+                    ),
+                });
+            }
+        };
+        out.insert(kind);
+    }
+    Ok(out)
+}
+
+fn parse_screenshot_debug_view(raw: Option<&str>) -> McpResult<DebugView> {
+    match raw {
+        None | Some("final") => Ok(DebugView::Final),
+        Some("albedo") => Ok(DebugView::Albedo),
+        Some("normals") => Ok(DebugView::Normals),
+        Some("depth") => Ok(DebugView::Depth),
+        Some(deferred @ ("motion_vectors" | "reactive_mask" | "overdraw" | "gi_probes")) => {
+            Err(McpError::InvalidParams {
+                reason: format!(
+                    "argus.screenshot debug_view '{deferred}' is deferred and not supported in v1 (expected 'final', 'albedo', 'normals', or 'depth')"
+                ),
+            })
+        }
+        Some(other) => Err(McpError::InvalidParams {
+            reason: format!(
+                "invalid argus.screenshot debug_view '{other}' (expected 'final', 'albedo', 'normals', or 'depth')"
+            ),
+        }),
+    }
+}
+
+fn parse_screenshot_format(raw: Option<&str>) -> McpResult<ScreenshotFormat> {
+    match raw {
+        None | Some("png") => Ok(ScreenshotFormat::Png),
+        Some("webp") => Ok(ScreenshotFormat::Webp),
+        Some(other) => Err(McpError::InvalidParams {
+            reason: format!("invalid argus.screenshot format '{other}' (expected 'png' or 'webp')"),
+        }),
+    }
+}
+
+fn handle_argus_screenshot(
+    pool: &Arc<SessionPool>,
+    transport_id: Option<&TransportSessionId>,
+    raw: Value,
+) -> McpResult<ToolCallOutput> {
+    // 1. Validate all input parameters strictly BEFORE acquiring any session or GPU lock.
+    let args: ArgusScreenshotArgs = parse_tool_args("argus.screenshot", raw)?;
+    let [width, height] = args
+        .resolution
+        .unwrap_or([DEFAULT_SCREENSHOT_WIDTH, DEFAULT_SCREENSHOT_HEIGHT]);
+    if width == 0
+        || height == 0
+        || width > MAX_SCREENSHOT_DIMENSION
+        || height > MAX_SCREENSHOT_DIMENSION
+    {
+        return Err(McpError::InvalidParams {
+            reason: format!(
+                "argus.screenshot resolution [{width}, {height}] out of supported range 1..={MAX_SCREENSHOT_DIMENSION}"
+            ),
+        });
+    }
+    if let Some(ref cam_ov) = args.camera {
+        cam_ov.validate_raw()?;
+    }
+    let overlays = parse_screenshot_overlays(args.overlays)?;
+    let debug_view = parse_screenshot_debug_view(args.debug_view.as_deref())?;
+    let format = parse_screenshot_format(args.format.as_deref())?;
+
+    // 2. Acquire `SimSession` lock ONLY long enough to reconstruct the historical `World` at
+    //    `args.tick` and clone immutable play-time snapshot data, then RELEASE the session lock.
+    let sim_id = SimSessionId(args.session_id.clone());
+    let (scratch_world, scene_snapshot, geometry, scene) =
+        pool.with_session(&sim_id, transport_id, |session, _cancel| {
+            let run = session.get_run(&args.run_id)?;
+            let mut scratch_world = run.build_scratch_world()?;
+            run.recorder
+                .reconstruct_ecs_at(args.tick, &mut scratch_world)?;
+            Ok((
+                scratch_world,
+                run.scene_snapshot.clone(),
+                run.geometry.clone(),
+                run.report.scene.clone(),
+            ))
+        })?;
+
+    // 3. Validate merged camera + projection matrices strictly BEFORE initializing `wgpu`.
+    let world_profile = scene_snapshot
+        .world_profile
+        .world_profile()
+        .map_err(|err| McpError::InvalidParams {
+            reason: format!("invalid recorded world_profile: {err}"),
+        })?;
+    let camera = build_and_validate_render_camera(
+        &scene_snapshot.camera,
+        args.camera.as_ref(),
+        [width, height],
+        world_profile,
+    )?;
+
+    let catalog = pool.asset_catalog_snapshot();
+    let request_data = ScreenshotRequestData {
+        tick: args.tick,
+        scene: scene.clone(),
+        world: scratch_world,
+        scene_snapshot,
+        geometry,
+        catalog,
+        camera,
+        width,
+        height,
+        overlays: overlays.clone(),
+        debug_view,
+        format,
+    };
+
+    // 4. Lazily acquire/initialize the offscreen `wgpu` engine (with NO `SimSession` lock held)
+    //    and render the deterministic single-frame capture.
+    let capture = pool.with_offscreen_renderer(width, height, |engine| {
+        engine.capture_screenshot(&request_data)
+    })?;
+
+    let mut overlay_names: Vec<&'static str> = overlays.iter().map(|k| k.as_str()).collect();
+    overlay_names.sort_unstable();
+
+    let structured = json!({
+        "session_id": args.session_id,
+        "run_id": args.run_id,
+        "tick": args.tick,
+        "scene": scene,
+        "width": capture.width,
+        "height": capture.height,
+        "format": capture.format.as_str(),
+        "mime_type": capture.format.mime_type(),
+        "byte_len": capture.encoded_bytes.len(),
+        "image_blake3": capture.image_blake3,
+        "debug_view": debug_view.as_str(),
+        "overlays": overlay_names,
+        "adapter": {
+            "name": capture.adapter_name,
+            "backend": capture.adapter_backend,
+            "is_software": capture.adapter_is_software,
+        },
+        "set_of_mark": capture.set_of_mark.mapping,
+        "set_of_mark_entries": capture.set_of_mark.entries,
+        "frame_counters": {
+            "draw_calls": capture.frame_counters.draw_calls,
+            "triangles": capture.frame_counters.triangles,
+            "vram_estimate_bytes": capture.frame_counters.vram_estimate_bytes,
+            "executed_passes": capture.frame_counters.executed_passes,
+            "culled_passes": capture.frame_counters.culled_passes,
+        }
+    });
+
+    Ok(ToolCallOutput::with_image(
+        structured,
+        capture.format.mime_type(),
+        capture.base64_data,
+    ))
+}
+
+// =============================================================================
+// 14. `asset.ingest`
 // =============================================================================
 
 #[derive(Default, Deserialize)]
@@ -2010,9 +2353,9 @@ den = 60
     }
 
     #[test]
-    fn tools_list_exposes_all_15_mcp_tools_with_valid_schemas() {
+    fn tools_list_exposes_all_16_mcp_tools_with_valid_schemas() {
         let defs = list_tool_definitions();
-        assert_eq!(defs.len(), 15);
+        assert_eq!(defs.len(), 16);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(
             names,
@@ -2029,6 +2372,7 @@ den = 60
                 "argus.diff_entity",
                 "argus.trace_input",
                 "argus.diagnose_failure",
+                "argus.screenshot",
                 "asset.ingest",
                 "asset.manifest",
                 "asset.search",
@@ -2052,7 +2396,7 @@ den = 60
         assert!(base.project_root.is_some());
         let pool = SessionPool::new(base);
 
-        // 0. Verify JSON-RPC `tools/list` returns 15 tools.
+        // 0. Verify JSON-RPC `tools/list` returns 16 tools.
         let DispatchOutcome::Response(list_rpc) = dispatch_json_rpc_value(
             &pool,
             None,
@@ -2060,7 +2404,7 @@ den = 60
         ) else {
             panic!("expected tools/list response");
         };
-        assert_eq!(list_rpc["result"]["tools"].as_array().unwrap().len(), 15);
+        assert_eq!(list_rpc["result"]["tools"].as_array().unwrap().len(), 16);
 
         // 1. Path traversal in `asset.ingest` maps cleanly to `ERR_ASSET_INVALID_PATH` (`-32015`).
         let bad_err = call_tool(
