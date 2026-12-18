@@ -1589,4 +1589,162 @@ mod tests {
             "unexpected wgpu validation error in shadow caster test: {validation_err:?}"
         );
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lavapipe_cylindrical_y_sprite_shadow_caster_uses_camera_parallel_basis() {
+        let Some((_lavapipe_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device()
+        else {
+            return;
+        };
+        let raw_device = dev.device();
+        raw_device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let layouts = SharedPipelineLayouts::new(raw_device).expect("create layouts");
+        let registry = GpuResourceRegistry::new(raw_device, dev.queue());
+        let mut shadow_pass = CascadedShadowPass::new(raw_device, &layouts);
+
+        // Orthographic camera looking along -Z from (0, 0, 5) with camera_right = (+1, 0, 0).
+        // Both x = 0.0 (centered) and x = 5.0 (large lateral offset) lie well inside cascade 0.
+        let cam = RenderCamera {
+            position: [0.0, 0.0, 5.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            near: 0.5,
+            far: 20.0,
+            projection: CameraProjectionMode::Orthographic {
+                ortho_height: 16.0,
+                pixels_per_unit: 16.0,
+                pixel_snap: false,
+            },
+        };
+        let cam_mats = cam
+            .compute_camera_matrices([640, 360], WorldProfile::Full3D)
+            .expect("camera");
+
+        // Directional light shining along +Z (parallel to view axis): a camera-parallel
+        // CylindricalY quad stays perpendicular to the light regardless of X offset, whereas a
+        // per-sprite (camera_pos.xz - origin.xz) basis would rotate by atan2(5, 3) ≈ 59° and
+        // shrink its projected shadow-map width by nearly 50%.
+        let shadow_size = 256u32;
+        let dir_light = DirectionalLight {
+            direction: [0.0, 0.0, 1.0],
+            color: [1.0, 1.0, 1.0],
+            intensity: 2.0,
+            cast_shadows: true,
+            cascade_count: Some(2),
+            shadow_map_size: shadow_size,
+            caster_near_margin: 15.0,
+            normal_bias: 0.01,
+            constant_bias: 0.0005,
+        };
+        let cascades = compute_shadow_cascades(
+            &cam_mats,
+            Some(&dir_light),
+            RenderProfile::WebLite,
+            shadow_size,
+        );
+        assert!(cascades.enabled);
+
+        let shadow_tex = raw_device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test-csm-cylindrical-parity-shadow-map"),
+            size: wgpu::Extent3d {
+                width: shadow_size,
+                height: shadow_size,
+                depth_or_array_layers: 2,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+
+        let measure_footprint = |shadow_pass: &mut CascadedShadowPass,
+                                 x_offset: f32|
+         -> (u32, u32) {
+            let sprite_card = SpriteCardInstance {
+                world_transform: GlobalTransform3D::from_mat4(Mat4::from_translation(Vec3::new(
+                    x_offset, 0.0, 2.0,
+                ))),
+                size: [3.0, 3.0],
+                pivot: [0.5, 0.5],
+                albedo_texture: Handle::INVALID,
+                alpha_mode: AlphaMode::Opaque,
+                billboard: BillboardMode::CylindricalY,
+                pixel_perfect: false,
+                cast_shadows: true,
+                ..SpriteCardInstance::default()
+            };
+            let draws = vec![SpriteShadowDraw {
+                card: sprite_card,
+                model_override: None,
+            }];
+            shadow_pass
+                .prepare(
+                    raw_device,
+                    dev.queue(),
+                    &cam_mats,
+                    &cascades,
+                    &[],
+                    &[],
+                    &draws,
+                    &registry,
+                )
+                .expect("prepare cylindrical sprite shadow");
+
+            let mut encoder = raw_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test-cylindrical-shadow-enc"),
+            });
+            let mut counters = FrameCounters::default();
+            shadow_pass.record_cascades(&mut encoder, &shadow_tex, &registry, &mut counters);
+            dev.queue().submit(core::iter::once(encoder.finish()));
+
+            let depth = read_depth32_layer(&dev, &shadow_tex, shadow_size, 0);
+            let mut min_x = u32::MAX;
+            let mut max_x = 0u32;
+            let mut min_y = u32::MAX;
+            let mut max_y = 0u32;
+            for y in 0..shadow_size {
+                for x in 0..shadow_size {
+                    if depth[(y * shadow_size + x) as usize] < 0.999 {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            assert!(
+                min_x <= max_x && min_y <= max_y,
+                "CylindricalY Sprite-Card at x={x_offset} must write non-1.0 shadow depths"
+            );
+            (max_x - min_x + 1, max_y - min_y + 1)
+        };
+
+        let (center_w, center_h) = measure_footprint(&mut shadow_pass, 0.0);
+        let (offset_w, offset_h) = measure_footprint(&mut shadow_pass, 5.0);
+
+        assert!(
+            center_w >= 10 && offset_w >= 10,
+            "expected substantial shadow footprint width, got center={center_w}, offset={offset_w}"
+        );
+        assert!(
+            center_w.abs_diff(offset_w) <= 1,
+            "CylindricalY shadow caster must stay camera-parallel across lateral offset x=5.0 vs x=0.0: center_w={center_w}, offset_w={offset_w}"
+        );
+        assert!(
+            center_h.abs_diff(offset_h) <= 1,
+            "CylindricalY shadow caster height must match across lateral offset x=5.0 vs x=0.0: center_h={center_h}, offset_h={offset_h}"
+        );
+
+        let validation_err = pollster::block_on(raw_device.pop_error_scope());
+        assert!(
+            validation_err.is_none(),
+            "unexpected wgpu validation error in CylindricalY parity test: {validation_err:?}"
+        );
+    }
 }

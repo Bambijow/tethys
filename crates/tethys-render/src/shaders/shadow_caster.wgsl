@@ -25,19 +25,22 @@ struct SpriteShadowOut {
 fn vs_mesh_shadow(v: GpuVertexInput) -> @builtin(position) vec4<f32> {
     var local_pos = vec4<f32>(v.pos, 1.0);
     if (instance.skin_flags.x != 0u) {
-        let joint_offset = instance.skin_flags.y;
-        let max_idx = MAX_SKIN_JOINTS - 1u;
-        let j0 = min(joint_offset + v.joints.x, max_idx);
-        let j1 = min(joint_offset + v.joints.y, max_idx);
-        let j2 = min(joint_offset + v.joints.z, max_idx);
-        let j3 = min(joint_offset + v.joints.w, max_idx);
+        let w_sum = v.weights.x + v.weights.y + v.weights.z + v.weights.w;
+        if (w_sum > 1e-6) {
+            let nw = v.weights / w_sum;
+            let joint_offset = instance.skin_flags.y;
+            let max_idx = MAX_SKIN_JOINTS - 1u;
+            let j0 = min(joint_offset + v.joints.x, max_idx);
+            let j1 = min(joint_offset + v.joints.y, max_idx);
+            let j2 = min(joint_offset + v.joints.z, max_idx);
+            let j3 = min(joint_offset + v.joints.w, max_idx);
 
-        let skinned =
-            (skinning.joints[j0] * local_pos) * v.weights.x +
-            (skinning.joints[j1] * local_pos) * v.weights.y +
-            (skinning.joints[j2] * local_pos) * v.weights.z +
-            (skinning.joints[j3] * local_pos) * v.weights.w;
-        local_pos = vec4<f32>(skinned.xyz, 1.0);
+            let skin_mat = skinning.joints[j0] * nw.x
+                + skinning.joints[j1] * nw.y
+                + skinning.joints[j2] * nw.z
+                + skinning.joints[j3] * nw.w;
+            local_pos = skin_mat * local_pos;
+        }
     }
 
     let world_pos = instance.model * local_pos;
@@ -62,8 +65,8 @@ fn vs_sprite_shadow(@builtin(vertex_index) vid: u32) -> SpriteShadowOut {
     let local_xy = (corner - pivot) * size;
 
     let origin = sprite.model[3].xyz;
-    let scale_x = length(sprite.model[0].xyz);
-    let scale_y = length(sprite.model[1].xyz);
+    let scale_x = max(length(sprite.model[0].xyz), 1e-6);
+    let scale_y = max(length(sprite.model[1].xyz), 1e-6);
     let billboard_mode = sprite.flags.x;
 
     var world_pos: vec3<f32>;
@@ -72,24 +75,13 @@ fn vs_sprite_shadow(@builtin(vertex_index) vid: u32) -> SpriteShadowOut {
         let basis_up = shadow_pass.camera_up.xyz * scale_y;
         world_pos = origin + basis_right * local_xy.x + basis_up * local_xy.y;
     } else if (billboard_mode == BILLBOARD_MODE_CYLINDRICAL_Y) {
-        let up_axis = vec3<f32>(0.0, 1.0, 0.0);
-        let to_cam_xz = vec3<f32>(
-            shadow_pass.camera_pos.x - origin.x,
-            0.0,
-            shadow_pass.camera_pos.z - origin.z,
-        );
-        var cyl_right: vec3<f32>;
-        if (dot(to_cam_xz, to_cam_xz) > 1e-10) {
-            let facing = normalize(to_cam_xz);
-            cyl_right = normalize(cross(up_axis, facing));
-        } else {
-            let cam_r_xz = vec3<f32>(shadow_pass.camera_right.x, 0.0, shadow_pass.camera_right.z);
-            if (dot(cam_r_xz, cam_r_xz) > 1e-10) {
-                cyl_right = normalize(cam_r_xz);
-            } else {
-                cyl_right = vec3<f32>(1.0, 0.0, 0.0);
-            }
+        let cr = vec3<f32>(shadow_pass.camera_right.x, 0.0, shadow_pass.camera_right.z);
+        let cr_len_sq = dot(cr, cr);
+        var cyl_right = vec3<f32>(1.0, 0.0, 0.0);
+        if (cr_len_sq > 1e-12) {
+            cyl_right = cr * inverseSqrt(cr_len_sq);
         }
+        let up_axis = vec3<f32>(0.0, 1.0, 0.0);
         world_pos = origin + (cyl_right * scale_x) * local_xy.x + (up_axis * scale_y) * local_xy.y;
     } else {
         world_pos = (sprite.model * vec4<f32>(local_xy.x, local_xy.y, 0.0, 1.0)).xyz;
