@@ -475,273 +475,276 @@ impl ForwardPlusPipeline {
         let needs_atlas_trim = prepared_ui.is_some()
             || (overlay_active && self.argus_overlay_pass.prepared_text_count() > 0);
 
-        // Build and compile the declarative per-frame render graph.
-        let mut builder = RenderGraphBuilder::new();
+        // Wrap render-graph construction, compilation, and execution in a fallible closure so
+        // `self.ui_pass.trim_text_atlas()` ALWAYS runs on both success and every early-return
+        // error path after `prepare_ui_pass` / `argus_overlay_pass.prepare`.
+        let graph_result = (|| -> RenderResult<_> {
+            let mut builder = RenderGraphBuilder::new();
 
-        let cluster_meta_res = builder.import_external_buffer(BufferDesc::new(
-            "tethys-cluster-meta-storage",
-            CLUSTER_META_BUFFER_BYTES,
-            wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-        ))?;
-        let cluster_indices_res = builder.import_external_buffer(BufferDesc::new(
-            "tethys-cluster-light-indices-storage",
-            CLUSTER_LIGHT_INDICES_BUFFER_BYTES,
-            wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-        ))?;
+            let cluster_meta_res = builder.import_external_buffer(BufferDesc::new(
+                "tethys-cluster-meta-storage",
+                CLUSTER_META_BUFFER_BYTES,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+            ))?;
+            let cluster_indices_res = builder.import_external_buffer(BufferDesc::new(
+                "tethys-cluster-light-indices-storage",
+                CLUSTER_LIGHT_INDICES_BUFFER_BYTES,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+            ))?;
 
-        let shadow_map_desc = if shadows_active {
-            shadow_map_texture_desc(cascades.shadow_map_size, cascades.cascade_count)
-        } else {
-            shadow_map_texture_desc(1, MIN_SHADOW_CASCADES)
-        };
-        let shadow_map_res = builder.create_transient_texture(shadow_map_desc)?;
+            let shadow_map_desc = if shadows_active {
+                shadow_map_texture_desc(cascades.shadow_map_size, cascades.cascade_count)
+            } else {
+                shadow_map_texture_desc(1, MIN_SHADOW_CASCADES)
+            };
+            let shadow_map_res = builder.create_transient_texture(shadow_map_desc)?;
 
-        let hdr_color_res = builder.create_transient_texture(TextureDesc::new_2d(
-            "tethys-forward-hdr-color",
-            target_width,
-            target_height,
-            FORWARD_HDR_COLOR_FORMAT,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        ))?;
-        let scene_depth_res = builder.create_transient_texture(TextureDesc::new_2d(
-            "tethys-forward-scene-depth",
-            target_width,
-            target_height,
-            FORWARD_DEPTH_FORMAT,
-            wgpu::TextureUsages::RENDER_ATTACHMENT,
-        ))?;
+            let hdr_color_res = builder.create_transient_texture(TextureDesc::new_2d(
+                "tethys-forward-hdr-color",
+                target_width,
+                target_height,
+                FORWARD_HDR_COLOR_FORMAT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            ))?;
+            let scene_depth_res = builder.create_transient_texture(TextureDesc::new_2d(
+                "tethys-forward-scene-depth",
+                target_width,
+                target_height,
+                FORWARD_DEPTH_FORMAT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ))?;
 
-        let final_output_res = builder.import_external_texture(TextureDesc::new_2d(
-            "tethys-final-output",
-            target_width,
-            target_height,
-            target_format,
-            wgpu::TextureUsages::RENDER_ATTACHMENT,
-        ))?;
-        builder.pin_output(final_output_res)?;
+            let final_output_res = builder.import_external_texture(TextureDesc::new_2d(
+                "tethys-final-output",
+                target_width,
+                target_height,
+                target_format,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            ))?;
+            builder.pin_output(final_output_res)?;
 
-        // Declare optional passes without side effects so dead-pass culling eliminates them
-        // whenever `forward_plus_pass` omits the corresponding read edge.
-        let cluster_cull_pass_id = builder.add_pass(PASS_CLUSTER_LIGHT_CULL, |p| {
-            p.write(cluster_meta_res).write(cluster_indices_res);
-        })?;
-        let csm_shadow_pass_id = builder.add_pass(PASS_CSM_SHADOW, |p| {
-            p.write(shadow_map_res);
-        })?;
-        let forward_pass_id = builder.add_pass(PASS_FORWARD_PLUS, |p| {
-            p.write(hdr_color_res).write(scene_depth_res);
-            if cluster_cull_active {
-                p.read(cluster_meta_res).read(cluster_indices_res);
-            }
-            if shadows_active {
-                p.read(shadow_map_res);
-            }
-        })?;
-        let tonemap_pass_id = builder.add_pass(PASS_TONEMAP_RESOLVE, |p| {
-            p.read(hdr_color_res).write(final_output_res);
-        })?;
-        let ui_pass_id = if prepared_ui.is_some() {
-            Some(builder.add_pass(PASS_UI_OVERLAY, |p| {
-                p.read_write(final_output_res).after(tonemap_pass_id);
-            })?)
-        } else {
-            None
-        };
-        let argus_overlay_pass_id = if overlay_active {
-            let predecessor = ui_pass_id.unwrap_or(tonemap_pass_id);
-            Some(builder.add_pass(PASS_ARGUS_OVERLAY, |p| {
-                p.read_write(final_output_res).after(predecessor);
-            })?)
-        } else {
-            None
-        };
-
-        let compiled = match builder.compile() {
-            Ok(compiled) => compiled,
-            Err(err) => {
-                if needs_atlas_trim {
-                    self.ui_pass.trim_text_atlas();
+            // Declare optional passes without side effects so dead-pass culling eliminates them
+            // whenever `forward_plus_pass` omits the corresponding read edge.
+            let cluster_cull_pass_id = builder.add_pass(PASS_CLUSTER_LIGHT_CULL, |p| {
+                p.write(cluster_meta_res).write(cluster_indices_res);
+            })?;
+            let csm_shadow_pass_id = builder.add_pass(PASS_CSM_SHADOW, |p| {
+                p.write(shadow_map_res);
+            })?;
+            let forward_pass_id = builder.add_pass(PASS_FORWARD_PLUS, |p| {
+                p.write(hdr_color_res).write(scene_depth_res);
+                if cluster_cull_active {
+                    p.read(cluster_meta_res).read(cluster_indices_res);
                 }
-                return Err(err);
-            }
-        };
+                if shadows_active {
+                    p.read(shadow_map_res);
+                }
+            })?;
+            let tonemap_pass_id = builder.add_pass(PASS_TONEMAP_RESOLVE, |p| {
+                p.read(hdr_color_res).write(final_output_res);
+            })?;
+            let ui_pass_id = if prepared_ui.is_some() {
+                Some(builder.add_pass(PASS_UI_OVERLAY, |p| {
+                    p.read_write(final_output_res).after(tonemap_pass_id);
+                })?)
+            } else {
+                None
+            };
+            let argus_overlay_pass_id = if overlay_active {
+                let predecessor = ui_pass_id.unwrap_or(tonemap_pass_id);
+                Some(builder.add_pass(PASS_ARGUS_OVERLAY, |p| {
+                    p.read_write(final_output_res).after(predecessor);
+                })?)
+            } else {
+                None
+            };
 
-        // Snapshot cloned buffer handles prior to disjoint field borrows across pass callbacks.
-        let lights_buf_handle = self.cluster_cull_pass.lights_buffer().clone();
-        let cluster_meta_buf_handle = self.cluster_cull_pass.cluster_meta_buffer().clone();
-        let cluster_indices_buf_handle = self
-            .cluster_cull_pass
-            .cluster_light_indices_buffer()
-            .clone();
+            let compiled = builder.compile()?;
 
-        let mut externals = ExternalBindings::new();
-        externals.bind_texture(final_output_res, target_texture, target_view);
-        externals.bind_buffer(cluster_meta_res, &cluster_meta_buf_handle);
-        externals.bind_buffer(cluster_indices_res, &cluster_indices_buf_handle);
+            // Snapshot cloned buffer handles prior to disjoint field borrows across pass callbacks.
+            let lights_buf_handle = self.cluster_cull_pass.lights_buffer().clone();
+            let cluster_meta_buf_handle = self.cluster_cull_pass.cluster_meta_buffer().clone();
+            let cluster_indices_buf_handle = self
+                .cluster_cull_pass
+                .cluster_light_indices_buffer()
+                .clone();
 
-        let exposure = self.exposure;
-        let cascade_count = cascades.cascade_count;
+            let mut externals = ExternalBindings::new();
+            externals.bind_texture(final_output_res, target_texture, target_view);
+            externals.bind_buffer(cluster_meta_res, &cluster_meta_buf_handle);
+            externals.bind_buffer(cluster_indices_res, &cluster_indices_buf_handle);
 
-        let counters = {
-            let layouts = &self.layouts;
-            let frame_uniform_buf = self.frame_uniform_buffer.buffer();
-            let shadow_uniform_buf = self.shadow_uniform_buffer.buffer();
-            let lights_buf_ref = &lights_buf_handle;
-            let cluster_meta_ref = &cluster_meta_buf_handle;
-            let cluster_indices_ref = &cluster_indices_buf_handle;
-            let cluster_cull_pass = &mut self.cluster_cull_pass;
-            let shadow_pass = &self.shadow_pass;
-            let forward_pass = &mut self.forward_pass;
-            let tonemap_pass = &mut self.tonemap_pass;
-            let ui_pass = &self.ui_pass;
-            let argus_overlay_pass = &self.argus_overlay_pass;
-            let prepared_ui_ref = prepared_ui.as_ref();
-            let dummy_group0 = self
-                .cached_dummy_group0
-                .as_ref()
-                .map(|cached| &cached.bind_group);
+            let exposure = self.exposure;
+            let cascade_count = cascades.cascade_count;
 
-            let mut callbacks: BTreeMap<PassId, PassCallback<'_>> = BTreeMap::new();
+            let counters = {
+                let layouts = &self.layouts;
+                let frame_uniform_buf = self.frame_uniform_buffer.buffer();
+                let shadow_uniform_buf = self.shadow_uniform_buffer.buffer();
+                let lights_buf_ref = &lights_buf_handle;
+                let cluster_meta_ref = &cluster_meta_buf_handle;
+                let cluster_indices_ref = &cluster_indices_buf_handle;
+                let cluster_cull_pass = &mut self.cluster_cull_pass;
+                let shadow_pass = &self.shadow_pass;
+                let forward_pass = &mut self.forward_pass;
+                let tonemap_pass = &mut self.tonemap_pass;
+                let ui_pass = &self.ui_pass;
+                let argus_overlay_pass = &self.argus_overlay_pass;
+                let prepared_ui_ref = prepared_ui.as_ref();
+                let dummy_group0 = self
+                    .cached_dummy_group0
+                    .as_ref()
+                    .map(|cached| &cached.bind_group);
 
-            if cluster_cull_active {
+                let mut callbacks: BTreeMap<PassId, PassCallback<'_>> = BTreeMap::new();
+
+                if cluster_cull_active {
+                    callbacks.insert(
+                        cluster_cull_pass_id,
+                        Box::new(move |ctx| {
+                            cluster_cull_pass.execute_in_graph(ctx, frame_uniform_buf)
+                        }),
+                    );
+                }
+
+                if shadows_active {
+                    callbacks.insert(
+                        csm_shadow_pass_id,
+                        Box::new(move |ctx| {
+                            shadow_pass.execute_in_graph(ctx, shadow_map_res, registry)
+                        }),
+                    );
+                }
+
                 callbacks.insert(
-                    cluster_cull_pass_id,
-                    Box::new(move |ctx| cluster_cull_pass.execute_in_graph(ctx, frame_uniform_buf)),
-                );
-            }
-
-            if shadows_active {
-                callbacks.insert(
-                    csm_shadow_pass_id,
+                    forward_pass_id,
                     Box::new(move |ctx| {
-                        shadow_pass.execute_in_graph(ctx, shadow_map_res, registry)
+                        if shadows_active {
+                            let shadow_tex = ctx.texture(shadow_map_res)?;
+                            let shadow_array_view =
+                                create_shadow_array_view(shadow_tex, cascade_count);
+                            let lighting_res = ForwardLightingResources {
+                                frame_uniform_buffer: frame_uniform_buf,
+                                shadow_uniform_buffer: shadow_uniform_buf,
+                                punctual_lights_buffer: lights_buf_ref,
+                                cluster_meta_buffer: cluster_meta_ref,
+                                cluster_light_indices_buffer: cluster_indices_ref,
+                                shadow_array_view: &shadow_array_view,
+                                shadow_comparison_sampler: registry.shadow_comparison_sampler(),
+                            };
+                            let active_group0 = ForwardPass::create_frame_lighting_bind_group(
+                                ctx.device(),
+                                layouts,
+                                &lighting_res,
+                            );
+                            let params = ForwardPassGraphParams {
+                                frame,
+                                camera_matrices: &camera_matrices,
+                                viewport_phys,
+                                registry,
+                                layouts,
+                                frame_lighting_bind_group: &active_group0,
+                                hdr_color_resource: hdr_color_res,
+                                scene_depth_resource: scene_depth_res,
+                            };
+                            forward_pass.execute_pass(ctx, &params)
+                        } else {
+                            let dummy_bg = dummy_group0.ok_or_else(|| {
+                                RenderError::pipeline(
+                                    "dummy-shadow @group(0) bind group was not initialized",
+                                )
+                            })?;
+                            let params = ForwardPassGraphParams {
+                                frame,
+                                camera_matrices: &camera_matrices,
+                                viewport_phys,
+                                registry,
+                                layouts,
+                                frame_lighting_bind_group: dummy_bg,
+                                hdr_color_resource: hdr_color_res,
+                                scene_depth_resource: scene_depth_res,
+                            };
+                            forward_pass.execute_pass(ctx, &params)
+                        }
                     }),
                 );
-            }
 
-            callbacks.insert(
-                forward_pass_id,
-                Box::new(move |ctx| {
-                    if shadows_active {
-                        let shadow_tex = ctx.texture(shadow_map_res)?;
-                        let shadow_array_view = create_shadow_array_view(shadow_tex, cascade_count);
-                        let lighting_res = ForwardLightingResources {
-                            frame_uniform_buffer: frame_uniform_buf,
-                            shadow_uniform_buffer: shadow_uniform_buf,
-                            punctual_lights_buffer: lights_buf_ref,
-                            cluster_meta_buffer: cluster_meta_ref,
-                            cluster_light_indices_buffer: cluster_indices_ref,
-                            shadow_array_view: &shadow_array_view,
-                            shadow_comparison_sampler: registry.shadow_comparison_sampler(),
-                        };
-                        let active_group0 = ForwardPass::create_frame_lighting_bind_group(
-                            ctx.device(),
+                callbacks.insert(
+                    tonemap_pass_id,
+                    Box::new(move |ctx| {
+                        tonemap_pass.execute_pass_with_debug_view(
+                            ctx,
                             layouts,
-                            &lighting_res,
-                        );
-                        let params = ForwardPassGraphParams {
-                            frame,
-                            camera_matrices: &camera_matrices,
-                            viewport_phys,
                             registry,
-                            layouts,
-                            frame_lighting_bind_group: &active_group0,
-                            hdr_color_resource: hdr_color_res,
-                            scene_depth_resource: scene_depth_res,
-                        };
-                        forward_pass.execute_pass(ctx, &params)
-                    } else {
-                        let dummy_bg = dummy_group0.ok_or_else(|| {
-                            RenderError::pipeline(
-                                "dummy-shadow @group(0) bind group was not initialized",
-                            )
-                        })?;
-                        let params = ForwardPassGraphParams {
-                            frame,
-                            camera_matrices: &camera_matrices,
-                            viewport_phys,
-                            registry,
-                            layouts,
-                            frame_lighting_bind_group: dummy_bg,
-                            hdr_color_resource: hdr_color_res,
-                            scene_depth_resource: scene_depth_res,
-                        };
-                        forward_pass.execute_pass(ctx, &params)
-                    }
-                }),
-            );
-
-            callbacks.insert(
-                tonemap_pass_id,
-                Box::new(move |ctx| {
-                    tonemap_pass.execute_pass_with_debug_view(
-                        ctx,
-                        layouts,
-                        registry,
-                        hdr_color_res,
-                        final_output_res,
-                        target_format,
-                        frame.profile,
-                        exposure,
-                        frame.debug_view,
-                    )
-                }),
-            );
-
-            if let (Some(ui_id), Some(prepared)) = (ui_pass_id, prepared_ui_ref) {
-                callbacks.insert(
-                    ui_id,
-                    Box::new(move |ctx| {
-                        let out_view = ctx.texture_view(final_output_res)?;
-                        let mut pass_counters = FrameCounters::default();
-                        ui_pass.encode_prepared_ui_pass(
-                            prepared,
-                            ctx.encoder(),
-                            &mut pass_counters,
-                            out_view,
-                            target_width,
-                            target_height,
-                        )?;
-                        ctx.counters.merge(&pass_counters);
-                        Ok(())
+                            hdr_color_res,
+                            final_output_res,
+                            target_format,
+                            frame.profile,
+                            exposure,
+                            frame.debug_view,
+                        )
                     }),
                 );
-            }
 
-            if let Some(overlay_id) = argus_overlay_pass_id {
-                callbacks.insert(
-                    overlay_id,
-                    Box::new(move |ctx| {
-                        let out_view = ctx.texture_view(final_output_res)?;
-                        let mut pass_counters = FrameCounters::default();
-                        argus_overlay_pass.encode_prepared(
-                            ui_pass,
-                            ctx.encoder(),
-                            &mut pass_counters,
-                            out_view,
-                            target_width,
-                            target_height,
-                        )?;
-                        ctx.counters.merge(&pass_counters);
-                        Ok(())
-                    }),
-                );
-            }
+                if let (Some(ui_id), Some(prepared)) = (ui_pass_id, prepared_ui_ref) {
+                    callbacks.insert(
+                        ui_id,
+                        Box::new(move |ctx| {
+                            let out_view = ctx.texture_view(final_output_res)?;
+                            let mut pass_counters = FrameCounters::default();
+                            ui_pass.encode_prepared_ui_pass(
+                                prepared,
+                                ctx.encoder(),
+                                &mut pass_counters,
+                                out_view,
+                                target_width,
+                                target_height,
+                            )?;
+                            ctx.counters.merge(&pass_counters);
+                            Ok(())
+                        }),
+                    );
+                }
 
-            self.executor
-                .execute(device, &compiled, &externals, &mut callbacks)
-        };
+                if let Some(overlay_id) = argus_overlay_pass_id {
+                    callbacks.insert(
+                        overlay_id,
+                        Box::new(move |ctx| {
+                            let out_view = ctx.texture_view(final_output_res)?;
+                            let mut pass_counters = FrameCounters::default();
+                            argus_overlay_pass.encode_prepared(
+                                ui_pass,
+                                ctx.encoder(),
+                                &mut pass_counters,
+                                out_view,
+                                target_width,
+                                target_height,
+                            )?;
+                            ctx.counters.merge(&pass_counters);
+                            Ok(())
+                        }),
+                    );
+                }
+
+                self.executor
+                    .execute(device, &compiled, &externals, &mut callbacks)?
+            };
+
+            Ok((counters, compiled))
+        })();
 
         // Trim the shared `glyphon::TextAtlas` ONCE per frame strictly after command submission
-        // so both `PASS_UI_OVERLAY` and `PASS_ARGUS_OVERLAY` glyphs stay resident through GPU execution.
+        // (or on any graph build/compile/execute error) so both `PASS_UI_OVERLAY` and
+        // `PASS_ARGUS_OVERLAY` glyphs stay resident through GPU execution.
         if needs_atlas_trim {
             self.ui_pass.trim_text_atlas();
         }
-        let mut counters = counters?;
+        let (mut counters, compiled) = graph_result?;
+        let cascade_count = cascades.cascade_count;
 
         // Account for persistent pipeline + registry VRAM after pass execution (capturing any
         // first-frame `GrowableGpuBuffer` growth inside sub-passes) without double-counting

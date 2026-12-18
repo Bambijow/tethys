@@ -669,12 +669,14 @@ fn build_cuboid_cooked_vertices(
     let mut indices = Vec::with_capacity(36);
 
     type FaceSpec = ([[f32; 3]; 4], [f32; 3], [f32; 4]);
+    // Top-left UV origin (`v=0` at top, `v=1` at bottom) with `+u` pointing right gives
+    // `cross(N, T) = -dP/dv`, so MikkTSpace handedness `tangent.w` is `-1.0` on all 6 faces.
     let faces: [FaceSpec; 6] = [
         // +Z front
         (
             [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]],
             [0.0, 0.0, 1.0],
-            [1.0, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, -1.0],
         ),
         // -Z back
         (
@@ -685,13 +687,13 @@ fn build_cuboid_cooked_vertices(
                 [hx, hy, -hz],
             ],
             [0.0, 0.0, -1.0],
-            [-1.0, 0.0, 0.0, 1.0],
+            [-1.0, 0.0, 0.0, -1.0],
         ),
         // +X right
         (
             [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]],
             [1.0, 0.0, 0.0],
-            [0.0, 0.0, -1.0, 1.0],
+            [0.0, 0.0, -1.0, -1.0],
         ),
         // -X left
         (
@@ -702,13 +704,13 @@ fn build_cuboid_cooked_vertices(
                 [-hx, hy, -hz],
             ],
             [-1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 1.0],
+            [0.0, 0.0, 1.0, -1.0],
         ),
         // +Y top
         (
             [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]],
             [0.0, 1.0, 0.0],
-            [1.0, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, -1.0],
         ),
         // -Y bottom
         (
@@ -719,7 +721,7 @@ fn build_cuboid_cooked_vertices(
                 [-hx, -hy, hz],
             ],
             [0.0, -1.0, 0.0],
-            [1.0, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, -1.0],
         ),
     ];
 
@@ -1275,57 +1277,34 @@ fn emit_collider_wireframe(
                 let (s0, c0) = a0.sin_cos();
                 let (s1, c1) = a1.sin_cos();
 
-                // Top hemisphere (+Y)
-                push_world_segment(
-                    vertices,
-                    indices,
-                    (
-                        cap_world(Vec3::new(radius * c0, half_height + radius * s0, 0.0)),
-                        cap_world(Vec3::new(radius * c1, half_height + radius * s1, 0.0)),
-                    ),
-                    view_proj,
-                    viewport,
-                    DEFAULT_OVERLAY_STROKE_WIDTH_PX,
-                    color,
-                )?;
-                push_world_segment(
-                    vertices,
-                    indices,
-                    (
-                        cap_world(Vec3::new(0.0, half_height + radius * s0, radius * c0)),
-                        cap_world(Vec3::new(0.0, half_height + radius * s1, radius * c1)),
-                    ),
-                    view_proj,
-                    viewport,
-                    DEFAULT_OVERLAY_STROKE_WIDTH_PX,
-                    color,
-                )?;
-
-                // Bottom hemisphere (-Y)
-                push_world_segment(
-                    vertices,
-                    indices,
-                    (
-                        cap_world(Vec3::new(radius * c0, -half_height - radius * s0, 0.0)),
-                        cap_world(Vec3::new(radius * c1, -half_height - radius * s1, 0.0)),
-                    ),
-                    view_proj,
-                    viewport,
-                    DEFAULT_OVERLAY_STROKE_WIDTH_PX,
-                    color,
-                )?;
-                push_world_segment(
-                    vertices,
-                    indices,
-                    (
-                        cap_world(Vec3::new(0.0, -half_height - radius * s0, radius * c0)),
-                        cap_world(Vec3::new(0.0, -half_height - radius * s1, radius * c1)),
-                    ),
-                    view_proj,
-                    viewport,
-                    DEFAULT_OVERLAY_STROKE_WIDTH_PX,
-                    color,
-                )?;
+                for sign in [1.0_f32, -1.0_f32] {
+                    let y0 = sign * (half_height + radius * s0);
+                    let y1 = sign * (half_height + radius * s1);
+                    push_world_segment(
+                        vertices,
+                        indices,
+                        (
+                            cap_world(Vec3::new(radius * c0, y0, 0.0)),
+                            cap_world(Vec3::new(radius * c1, y1, 0.0)),
+                        ),
+                        view_proj,
+                        viewport,
+                        DEFAULT_OVERLAY_STROKE_WIDTH_PX,
+                        color,
+                    )?;
+                    push_world_segment(
+                        vertices,
+                        indices,
+                        (
+                            cap_world(Vec3::new(0.0, y0, radius * c0)),
+                            cap_world(Vec3::new(0.0, y1, radius * c1)),
+                        ),
+                        view_proj,
+                        viewport,
+                        DEFAULT_OVERLAY_STROKE_WIDTH_PX,
+                        color,
+                    )?;
+                }
             }
 
             // 4 connecting cylindrical struts along ±X and ±Z
@@ -1385,6 +1364,9 @@ fn emit_velocity_arrow(
 
     let visual_len = (speed * 0.25).clamp(0.25, 4.0);
     let tip = origin + (vel / speed) * visual_len;
+    let clip_tip = view_proj * Vec4::new(tip.x, tip.y, tip.z, 1.0);
+    let tip_survived_near_clip =
+        clip_tip.is_finite() && clip_tip.z >= 0.0 && clip_tip.w >= NEAR_CLIP_W_EPS;
     let Some((s0, s1)) =
         project_world_segment_to_screen(origin.to_array(), tip.to_array(), view_proj, viewport)
     else {
@@ -1401,7 +1383,13 @@ fn emit_velocity_arrow(
         viewport,
     )?;
 
-    // Screen-space arrowhead wings anchored at the projected tip.
+    // Draw screen-space arrowhead wings ONLY when the unclipped tip survived near-plane clipping
+    // (`t_max == 1.0`) so a vector piercing through the near plane never draws a false arrowhead
+    // at the clip boundary.
+    if !tip_survived_near_clip {
+        return Ok(());
+    }
+
     let p0 = Vec2::from_array(s0);
     let p1 = Vec2::from_array(s1);
     let dir = p1 - p0;
@@ -2171,10 +2159,15 @@ mod tests {
                     n.dot(t).abs() < 1e-4,
                     "tangent must be orthogonal to normal for {shape:?}: n={n:?}, t={t:?}"
                 );
-                assert_eq!(v.tangent[3], 1.0);
+                assert!(
+                    v.tangent[3].abs() == 1.0,
+                    "tangent handedness must be ±1.0 for {shape:?}: {}",
+                    v.tangent[3]
+                );
             }
 
-            // Verify every triangle has strictly outward CCW winding relative to its vertex normals.
+            // Verify every triangle has strictly outward CCW winding relative to its vertex normals
+            // and consistent MikkTSpace tangent handedness (`cross(N, T) * tangent.w` aligns with `dP/dv`).
             for tri in idxs.chunks_exact(3) {
                 let v0 = gpu_verts[tri[0] as usize];
                 let v1 = gpu_verts[tri[1] as usize];
@@ -2190,7 +2183,56 @@ mod tests {
                     face_n.dot(avg_n) > 0.0,
                     "triangle winding must be outward CCW for {shape:?}"
                 );
+
+                let uv0 = Vec2::from_array(v0.uv0);
+                let uv1 = Vec2::from_array(v1.uv0);
+                let uv2 = Vec2::from_array(v2.uv0);
+                let duv1 = uv1 - uv0;
+                let duv2 = uv2 - uv0;
+                let det = duv1.x * duv2.y - duv1.y * duv2.x;
+                if det.abs() > 1e-6 {
+                    let dp_dv = ((p2 - p0) * duv1.x - (p1 - p0) * duv2.x) / det;
+                    for v in [v0, v1, v2] {
+                        let n = Vec3::from_array(v.normal);
+                        let t = Vec3::new(v.tangent[0], v.tangent[1], v.tangent[2]);
+                        let bitangent = n.cross(t) * v.tangent[3];
+                        assert!(
+                            bitangent.dot(dp_dv) > 0.0,
+                            "tangent handedness must match UV bitangent for {shape:?}"
+                        );
+                    }
+                }
             }
         }
+    }
+
+    #[test]
+    fn emit_velocity_arrow_omits_arrowhead_when_tip_clipped_by_near_plane() {
+        let viewport = [320, 240];
+        let vp = test_perspective_view_proj(viewport);
+
+        // 1. Fully in front of near plane (origin at z=-3, velocity pointing -X): shaft + 2 wings = 3 quads.
+        let mut verts = DynamicSlicePacker::new();
+        let mut idxs = DynamicSlicePacker::new();
+        let visible_arrow = VelocityOverlayItem::new([0.0, 0.0, -3.0], [-4.0, 0.0, 0.0]);
+        emit_velocity_arrow(&mut verts, &mut idxs, &visible_arrow, vp, viewport)
+            .expect("emit visible arrow");
+        assert_eq!(verts.len(), 12, "shaft + 2 arrowhead wings = 12 vertices");
+        assert_eq!(idxs.len(), 18, "shaft + 2 arrowhead wings = 18 indices");
+
+        // 2. Origin in front of near plane (x=0.2, z=-1.0), velocity pointing +Z (visual_len=2.0 ->
+        //    tip at z=+1.0 behind near plane): only the clipped shaft quad should be emitted, with
+        //    NO false arrowhead at the clip boundary.
+        verts.clear();
+        idxs.clear();
+        let piercing_arrow = VelocityOverlayItem::new([0.2, 0.0, -1.0], [0.0, 0.0, 8.0]);
+        emit_velocity_arrow(&mut verts, &mut idxs, &piercing_arrow, vp, viewport)
+            .expect("emit near-plane piercing arrow");
+        assert_eq!(
+            verts.len(),
+            4,
+            "near-plane clipped tip must emit shaft only (no false arrowhead)"
+        );
+        assert_eq!(idxs.len(), 6);
     }
 }

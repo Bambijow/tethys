@@ -566,11 +566,8 @@ impl OffscreenScreenshotEngine {
 
             let mut collider_world_aabb: Option<([f32; 3], [f32; 3])> = None;
 
-            if let Some(col) = req.world.get::<Collider>(entity).map_err(|err| {
-                McpError::Render(Box::new(tethys_render::RenderError::from(
-                    tethys_sim::SimError::from(err),
-                )))
-            })? && let Ok(shape_kind) = col.kind()
+            if let Some(col) = req.world.get::<Collider>(entity).map_err(map_ecs_err)?
+                && let Ok(shape_kind) = col.kind()
             {
                 ecs_collider_entities.insert(entity);
                 ecs_collider_names.insert(label.clone());
@@ -617,15 +614,10 @@ impl OffscreenScreenshotEngine {
             }
 
             if let Some(vel) = resolve_entity_velocity(&req.world, entity, physics_plane)? {
-                let speed_sq = vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2];
-                if speed_sq.is_finite()
-                    && speed_sq >= MIN_VELOCITY_OVERLAY_LEN * MIN_VELOCITY_OVERLAY_LEN
-                {
-                    velocity_items.push(VelocityOverlayItem::new(
-                        canonical_vec3_arr(world_pos),
-                        canonical_arr3(vel),
-                    ));
-                }
+                velocity_items.push(VelocityOverlayItem::new(
+                    canonical_vec3_arr(world_pos),
+                    canonical_arr3(vel),
+                ));
             }
 
             let (aabb_min, aabb_max) = if let Some((lmin, lmax)) = bound_mesh_bounds {
@@ -959,19 +951,19 @@ fn proxy_shape_cache_key(shape: ColliderOverlayShape) -> String {
     }
 }
 
+#[inline]
+fn map_ecs_err<E: Into<tethys_sim::SimError>>(err: E) -> McpError {
+    McpError::Render(Box::new(tethys_render::RenderError::from(err.into())))
+}
+
 fn resolve_entity_world_mat(world: &World, entity: EntityId) -> McpResult<Option<Mat4>> {
-    if let Some(gt) = world.get::<GlobalTransform3D>(entity).map_err(|err| {
-        McpError::Render(Box::new(tethys_render::RenderError::from(
-            tethys_sim::SimError::from(err),
-        )))
-    })? {
+    if let Some(gt) = world
+        .get::<GlobalTransform3D>(entity)
+        .map_err(map_ecs_err)?
+    {
         return Ok(Some(gt.to_mat4()));
     }
-    if let Some(tf) = world.get::<Transform3D>(entity).map_err(|err| {
-        McpError::Render(Box::new(tethys_render::RenderError::from(
-            tethys_sim::SimError::from(err),
-        )))
-    })? {
+    if let Some(tf) = world.get::<Transform3D>(entity).map_err(map_ecs_err)? {
         return Ok(Some(tf.to_mat4()));
     }
     Ok(None)
@@ -988,27 +980,22 @@ fn resolve_entity_velocity(
     entity: EntityId,
     plane: PhysicsPlane,
 ) -> McpResult<Option<[f32; 3]>> {
-    if let Some(rb) = world.get::<RigidBody>(entity).map_err(|err| {
-        McpError::Render(Box::new(tethys_render::RenderError::from(
-            tethys_sim::SimError::from(err),
-        )))
-    })? && is_significant_velocity(rb.linear_velocity)
+    if let Some(rb) = world.get::<RigidBody>(entity).map_err(map_ecs_err)?
+        && is_significant_velocity(rb.linear_velocity)
     {
         return Ok(Some(rb.linear_velocity));
     }
-    if let Some(cc3) = world.get::<CharacterController3D>(entity).map_err(|err| {
-        McpError::Render(Box::new(tethys_render::RenderError::from(
-            tethys_sim::SimError::from(err),
-        )))
-    })? && is_significant_velocity(cc3.velocity)
+    if let Some(cc3) = world
+        .get::<CharacterController3D>(entity)
+        .map_err(map_ecs_err)?
+        && is_significant_velocity(cc3.velocity)
     {
         return Ok(Some(cc3.velocity));
     }
-    if let Some(cc2) = world.get::<CharacterController2D>(entity).map_err(|err| {
-        McpError::Render(Box::new(tethys_render::RenderError::from(
-            tethys_sim::SimError::from(err),
-        )))
-    })? {
+    if let Some(cc2) = world
+        .get::<CharacterController2D>(entity)
+        .map_err(map_ecs_err)?
+    {
         let mapped = match plane {
             PhysicsPlane::XY => [cc2.velocity[0], cc2.velocity[1], 0.0],
             PhysicsPlane::XZ => [cc2.velocity[0], 0.0, cc2.velocity[1]],
