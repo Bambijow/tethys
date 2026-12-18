@@ -4,6 +4,7 @@
 pub mod aliasing;
 pub mod builder;
 pub mod compiler;
+pub mod executor;
 
 pub use aliasing::{
     PhysicalSlotDesc, PhysicalSlotKind, ResourceLifetimeInterval, TransientResourceHandoff,
@@ -13,6 +14,10 @@ pub use builder::{
     PhysicalSlotId, RenderGraphBuilder, ResourceAccessMode,
 };
 pub use compiler::{CompiledPass, CompiledRenderGraph, compile_graph};
+pub use executor::{
+    DEFAULT_POOL_TTL_FRAMES, ExternalBindings, PassCallback, PassExecutionContext,
+    RenderGraphExecutor,
+};
 
 #[cfg(test)]
 mod tests {
