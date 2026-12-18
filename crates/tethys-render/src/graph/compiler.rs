@@ -269,7 +269,6 @@ struct ResourceUsageBuckets {
 }
 
 struct DeferredReaderAttachment {
-    resource_idx: usize,
     writer_chain: Vec<(PassId, ResourceAccessMode)>,
     pure_readers: Vec<PassId>,
 }
@@ -358,13 +357,21 @@ fn build_resource_dependency_edges(
                 // initial pure-Write producer `writer_chain[0]`.
                 let initial_producer = writer_chain[0].0;
                 for &reader in &bucket.pure_readers {
+                    if explicit_reaches(explicit_reachable, reader, initial_producer) {
+                        return Err(RenderError::graph_unproduced_read(format!(
+                            "pass '{}' ({reader}) reads transient resource '{}' ({}) before its initial pure Write producer '{}' ({initial_producer})",
+                            passes[reader.as_usize()].name,
+                            resource_node.label(),
+                            resource_node.id,
+                            passes[initial_producer.as_usize()].name,
+                        )));
+                    }
                     add_dependency_edge(predecessors, successors, initial_producer, reader);
                 }
             }
 
             if resource_node.is_external() || writer_chain.len() > 1 {
                 deferred_reader_attachments.push(DeferredReaderAttachment {
-                    resource_idx: res_idx,
                     writer_chain,
                     pure_readers: bucket.pure_readers,
                 });
@@ -373,15 +380,14 @@ fn build_resource_dependency_edges(
     }
 
     if !deferred_reader_attachments.is_empty() {
-        let mut base_topo = kahn_topological_sort(passes, predecessors, successors)?;
-        let mut known_reachable =
-            compute_transitive_reachability(passes.len(), &base_topo, successors);
+        // Compute all deferred reader placements from a single reachability snapshot taken BEFORE
+        // adding any deferred reader edges so scheduling is independent of resource creation order.
+        let base_topo = kahn_topological_sort(passes, predecessors, successors)?;
+        let known_reachable = compute_transitive_reachability(passes.len(), &base_topo, successors);
 
+        let mut deferred_edges: Vec<(PassId, PassId)> = Vec::new();
         for attachment in deferred_reader_attachments {
-            let resource_node = &resources[attachment.resource_idx];
             let last_writer = attachment.writer_chain[attachment.writer_chain.len() - 1].0;
-            let mut added_any = false;
-
             for reader in attachment.pure_readers {
                 let first_writer_after_reader =
                     attachment.writer_chain.iter().position(|&(writer_id, _)| {
@@ -389,41 +395,15 @@ fn build_resource_dependency_edges(
                     });
 
                 match first_writer_after_reader {
-                    None => {
-                        if add_dependency_edge(predecessors, successors, last_writer, reader) {
-                            added_any = true;
-                        }
-                    }
-                    Some(0) => {
-                        if resource_node.is_transient()
-                            && add_dependency_edge(
-                                predecessors,
-                                successors,
-                                attachment.writer_chain[0].0,
-                                reader,
-                            )
-                        {
-                            added_any = true;
-                        }
-                    }
-                    Some(idx) => {
-                        if add_dependency_edge(
-                            predecessors,
-                            successors,
-                            attachment.writer_chain[idx - 1].0,
-                            reader,
-                        ) {
-                            added_any = true;
-                        }
-                    }
+                    None => deferred_edges.push((last_writer, reader)),
+                    Some(0) => {}
+                    Some(idx) => deferred_edges.push((attachment.writer_chain[idx - 1].0, reader)),
                 }
             }
+        }
 
-            if added_any {
-                base_topo = kahn_topological_sort(passes, predecessors, successors)?;
-                known_reachable =
-                    compute_transitive_reachability(passes.len(), &base_topo, successors);
-            }
+        for (from, to) in deferred_edges {
+            add_dependency_edge(predecessors, successors, from, to);
         }
     }
 
@@ -489,36 +469,36 @@ fn assemble_writer_chain(
 
     if pure_writers.len() == 1 {
         let w0 = pure_writers[0];
-        if resource_node.is_transient() {
-            let mut chain = Vec::with_capacity(1 + read_writers.len());
-            chain.push((w0, ResourceAccessMode::Write));
-            for &rw in read_writers {
-                chain.push((rw, ResourceAccessMode::ReadWrite));
-            }
-            return Ok(chain);
-        }
-
-        let any_rw_before_w0 = read_writers
+        if let Some(&rw_before) = read_writers
             .iter()
-            .any(|&rw| explicit_reaches(explicit_reachable, rw, w0));
-        if !any_rw_before_w0 {
+            .find(|&&rw| explicit_reaches(explicit_reachable, rw, w0))
+        {
+            if resource_node.is_transient() {
+                return Err(RenderError::graph_unproduced_read(format!(
+                    "pass '{}' ({rw_before}) read-writes transient resource '{}' ({}) before its pure Write producer '{}' ({w0})",
+                    passes[rw_before.as_usize()].name,
+                    resource_node.label(),
+                    resource_node.id,
+                    passes[w0.as_usize()].name,
+                )));
+            }
+            if read_writers
+                .iter()
+                .all(|&rw| explicit_reaches(explicit_reachable, rw, w0))
+            {
+                let mut chain = Vec::with_capacity(1 + read_writers.len());
+                for &rw in read_writers {
+                    chain.push((rw, ResourceAccessMode::ReadWrite));
+                }
+                chain.push((w0, ResourceAccessMode::Write));
+                return Ok(chain);
+            }
+        } else {
             let mut chain = Vec::with_capacity(1 + read_writers.len());
             chain.push((w0, ResourceAccessMode::Write));
             for &rw in read_writers {
                 chain.push((rw, ResourceAccessMode::ReadWrite));
             }
-            return Ok(chain);
-        }
-
-        let all_rw_before_w0 = read_writers
-            .iter()
-            .all(|&rw| explicit_reaches(explicit_reachable, rw, w0));
-        if all_rw_before_w0 {
-            let mut chain = Vec::with_capacity(1 + read_writers.len());
-            for &rw in read_writers {
-                chain.push((rw, ResourceAccessMode::ReadWrite));
-            }
-            chain.push((w0, ResourceAccessMode::Write));
             return Ok(chain);
         }
     }
@@ -581,13 +561,10 @@ fn add_dependency_edge(
     successors: &mut [BTreeSet<PassId>],
     from: PassId,
     to: PassId,
-) -> bool {
+) {
     if from != to {
-        let inserted = predecessors[to.as_usize()].insert(from);
+        predecessors[to.as_usize()].insert(from);
         successors[from.as_usize()].insert(to);
-        inserted
-    } else {
-        false
     }
 }
 

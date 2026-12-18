@@ -155,6 +155,9 @@ pub(crate) struct AliasingAllocation {
     pub(crate) aliased_resource_slots: u32,
 }
 
+const CPU_MAPPABLE_BUFFER_USAGES: wgpu::BufferUsages =
+    wgpu::BufferUsages::MAP_READ.union(wgpu::BufferUsages::MAP_WRITE);
+
 #[inline]
 fn can_alias_texture_usage(footprint: &TextureFootprint, union_usage: wgpu::TextureUsages) -> bool {
     if footprint.sample_count > 1 {
@@ -228,118 +231,86 @@ pub(crate) fn allocate_transient_slots(
 
     for (first_use, last_use, res_id) in candidates {
         let node = &resources[res_id.as_usize()];
-        match &node.desc {
+        let (chosen_slot, new_kind) = match &node.desc {
             GraphResourceDesc::Texture(tex_desc) => {
                 let candidate_fp = tex_desc.footprint();
-                let chosen_slot = select_texture_slot(
+                let chosen = select_texture_slot(
                     &physical_slots,
                     &slot_last_use,
                     &candidate_fp,
                     tex_desc.usage,
                     first_use,
                 );
-
-                if let Some(slot_idx) = chosen_slot {
-                    let slot = &mut physical_slots[slot_idx];
-                    if let PhysicalSlotKind::Texture { usage, .. } = &mut slot.kind {
-                        *usage |= tex_desc.usage;
-                    }
-                    slot.assigned_resources.push(res_id);
-                    slot_last_use[slot_idx] = last_use;
-                    let slot_id = slot.slot_id;
-                    resource_to_slot.insert(res_id, slot_id);
-                    compiled_passes[first_use].first_write_discards.push(
-                        TransientResourceHandoff {
-                            resource: res_id,
-                            physical_slot: slot_id,
-                            first_write_discard: true,
-                            is_reused_slot: true,
-                        },
-                    );
-                } else {
-                    let raw_slot = u32::try_from(physical_slots.len()).map_err(|_| {
-                        RenderError::graph_invalid_resource(
-                            "render graph exceeded u32::MAX physical transient slots",
-                        )
-                    })?;
-                    let slot_id = PhysicalSlotId::new(raw_slot);
-                    let estimated_bytes = candidate_fp.estimated_bytes();
-                    physical_slots.push(PhysicalSlotDesc {
-                        slot_id,
-                        kind: PhysicalSlotKind::Texture {
-                            footprint: candidate_fp,
-                            usage: tex_desc.usage,
-                        },
-                        estimated_bytes,
-                        assigned_resources: vec![res_id],
-                    });
-                    slot_last_use.push(last_use);
-                    resource_to_slot.insert(res_id, slot_id);
-                    compiled_passes[first_use].first_write_discards.push(
-                        TransientResourceHandoff {
-                            resource: res_id,
-                            physical_slot: slot_id,
-                            first_write_discard: true,
-                            is_reused_slot: false,
-                        },
-                    );
+                if let Some(slot_idx) = chosen
+                    && let PhysicalSlotKind::Texture { usage, .. } =
+                        &mut physical_slots[slot_idx].kind
+                {
+                    *usage |= tex_desc.usage;
                 }
+                (
+                    chosen,
+                    PhysicalSlotKind::Texture {
+                        footprint: candidate_fp,
+                        usage: tex_desc.usage,
+                    },
+                )
             }
             GraphResourceDesc::Buffer(buf_desc) => {
-                let chosen_slot = select_buffer_slot(
+                let chosen = select_buffer_slot(
                     &physical_slots,
                     &slot_last_use,
                     buf_desc.size,
                     buf_desc.usage,
                     first_use,
                 );
-
-                if let Some(slot_idx) = chosen_slot {
-                    let slot = &mut physical_slots[slot_idx];
-                    if let PhysicalSlotKind::Buffer { usage, .. } = &mut slot.kind {
-                        *usage |= buf_desc.usage;
-                    }
-                    slot.assigned_resources.push(res_id);
-                    slot_last_use[slot_idx] = last_use;
-                    let slot_id = slot.slot_id;
-                    resource_to_slot.insert(res_id, slot_id);
-                    compiled_passes[first_use].first_write_discards.push(
-                        TransientResourceHandoff {
-                            resource: res_id,
-                            physical_slot: slot_id,
-                            first_write_discard: true,
-                            is_reused_slot: true,
-                        },
-                    );
-                } else {
-                    let raw_slot = u32::try_from(physical_slots.len()).map_err(|_| {
-                        RenderError::graph_invalid_resource(
-                            "render graph exceeded u32::MAX physical transient slots",
-                        )
-                    })?;
-                    let slot_id = PhysicalSlotId::new(raw_slot);
-                    physical_slots.push(PhysicalSlotDesc {
-                        slot_id,
-                        kind: PhysicalSlotKind::Buffer {
-                            size: buf_desc.size,
-                            usage: buf_desc.usage,
-                        },
-                        estimated_bytes: buf_desc.size,
-                        assigned_resources: vec![res_id],
-                    });
-                    slot_last_use.push(last_use);
-                    resource_to_slot.insert(res_id, slot_id);
-                    compiled_passes[first_use].first_write_discards.push(
-                        TransientResourceHandoff {
-                            resource: res_id,
-                            physical_slot: slot_id,
-                            first_write_discard: true,
-                            is_reused_slot: false,
-                        },
-                    );
+                if let Some(slot_idx) = chosen
+                    && let PhysicalSlotKind::Buffer { usage, .. } =
+                        &mut physical_slots[slot_idx].kind
+                {
+                    *usage |= buf_desc.usage;
                 }
+                (
+                    chosen,
+                    PhysicalSlotKind::Buffer {
+                        size: buf_desc.size,
+                        usage: buf_desc.usage,
+                    },
+                )
             }
-        }
+        };
+
+        let (slot_id, is_reused_slot) = if let Some(slot_idx) = chosen_slot {
+            let slot = &mut physical_slots[slot_idx];
+            slot.assigned_resources.push(res_id);
+            slot_last_use[slot_idx] = last_use;
+            (slot.slot_id, true)
+        } else {
+            let raw_slot = u32::try_from(physical_slots.len()).map_err(|_| {
+                RenderError::graph_invalid_resource(
+                    "render graph exceeded u32::MAX physical transient slots",
+                )
+            })?;
+            let slot_id = PhysicalSlotId::new(raw_slot);
+            let estimated_bytes = new_kind.estimated_bytes();
+            physical_slots.push(PhysicalSlotDesc {
+                slot_id,
+                kind: new_kind,
+                estimated_bytes,
+                assigned_resources: vec![res_id],
+            });
+            slot_last_use.push(last_use);
+            (slot_id, false)
+        };
+
+        resource_to_slot.insert(res_id, slot_id);
+        compiled_passes[first_use]
+            .first_write_discards
+            .push(TransientResourceHandoff {
+                resource: res_id,
+                physical_slot: slot_id,
+                first_write_discard: true,
+                is_reused_slot,
+            });
     }
 
     for pass in compiled_passes.iter_mut() {
@@ -407,6 +378,11 @@ fn select_buffer_slot(
     candidate_usage: wgpu::BufferUsages,
     candidate_first_use: usize,
 ) -> Option<usize> {
+    // Never alias CPU-mappable transient buffers across physical slots so post-submit CPU reads
+    // or writes cannot race with later GPU passes reusing the same backing allocation.
+    if candidate_usage.intersects(CPU_MAPPABLE_BUFFER_USAGES) {
+        return None;
+    }
     let mut first_compatible = None;
     for (slot_idx, slot) in physical_slots.iter().enumerate() {
         if slot_last_use[slot_idx] >= candidate_first_use {
@@ -415,6 +391,9 @@ fn select_buffer_slot(
         let PhysicalSlotKind::Buffer { size, usage } = &slot.kind else {
             continue;
         };
+        if usage.intersects(CPU_MAPPABLE_BUFFER_USAGES) {
+            continue;
+        }
         if *size != candidate_size {
             continue;
         }

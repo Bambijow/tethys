@@ -222,8 +222,12 @@ struct PooledBufferEntry {
 /// `(descriptor, per_key_index)` keys, stamps each active entry with the current `frame_generation`,
 /// and destroys stale entries once `frame_generation - last_used_generation > ttl_frames` or
 /// immediately upon [`Self::on_surface_resize`] / [`Self::evict_all`].
+///
+/// Tracks the owning `wgpu::Device` and automatically invokes [`Self::evict_all`] if executed on
+/// a different [`RenderDevice`] so pooled GPU handles are never shared across devices.
 #[derive(Debug)]
 pub struct RenderGraphExecutor {
+    owning_device: Option<wgpu::Device>,
     texture_pool: BTreeMap<(TexturePoolKey, usize), PooledTextureEntry>,
     buffer_pool: BTreeMap<(BufferPoolKey, usize), PooledBufferEntry>,
     frame_generation: u64,
@@ -253,6 +257,7 @@ impl RenderGraphExecutor {
     #[inline]
     pub fn with_ttl_frames(ttl_frames: u64) -> Self {
         Self {
+            owning_device: None,
             texture_pool: BTreeMap::new(),
             buffer_pool: BTreeMap::new(),
             frame_generation: 0,
@@ -300,6 +305,7 @@ impl RenderGraphExecutor {
         for (_, entry) in buffers {
             entry.buffer.destroy();
         }
+        self.owning_device = None;
     }
 
     /// Evicts and destroys all pooled transient resources immediately in response to a swapchain
@@ -330,6 +336,17 @@ impl RenderGraphExecutor {
         callbacks: &mut BTreeMap<PassId, PassCallback<'_>>,
     ) -> RenderResult<FrameCounters> {
         validate_execution_inputs(compiled, externals, callbacks)?;
+
+        if self
+            .owning_device
+            .as_ref()
+            .is_some_and(|owner| owner != device.device())
+        {
+            self.evict_all();
+        }
+        if self.owning_device.is_none() {
+            self.owning_device = Some(device.device().clone());
+        }
 
         self.frame_generation = self.frame_generation.saturating_add(1);
         let current_gen = self.frame_generation;
@@ -532,6 +549,10 @@ impl RenderGraphExecutor {
             if let Some(entry) = self.buffer_pool.remove(&key) {
                 entry.buffer.destroy();
             }
+        }
+
+        if self.texture_pool.is_empty() && self.buffer_pool.is_empty() {
+            self.owning_device = None;
         }
     }
 }

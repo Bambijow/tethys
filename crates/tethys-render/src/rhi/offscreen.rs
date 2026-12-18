@@ -243,14 +243,16 @@ impl OffscreenTarget {
     /// maps it for CPU reading, strips row padding, unmaps the staging buffer, and returns
     /// tightly-packed RGBA8 bytes (`width * height * 4`).
     ///
+    /// # Format support
+    /// - `Rgba8Unorm` and `Rgba8UnormSrgb` are returned directly in `(R, G, B, A)` byte order.
+    /// - `Bgra8Unorm` and `Bgra8UnormSrgb` are swizzled `(B, G, R, A) -> (R, G, B, A)` so callers
+    ///   always receive honest RGBA8 bytes.
+    /// - All other texture formats are rejected with
+    ///   [`crate::error::RenderErrorCode::ErrRenderReadbackFailed`].
+    ///
     /// Available on all targets (native and `wasm32-unknown-unknown`).
     pub async fn readback_rgba8_async(&self, device: &RenderDevice) -> RenderResult<Vec<u8>> {
-        if self.bytes_per_pixel != 4 {
-            return Err(RenderError::readback_failed(format!(
-                "readback_rgba8_async requires a 4-byte-per-pixel format, got {:?} ({} B/px)",
-                self.format, self.bytes_per_pixel
-            )));
-        }
+        let needs_bgra_swizzle = validate_rgba8_readback_format(self.format)?;
 
         let mut encoder = device
             .device()
@@ -297,9 +299,12 @@ impl OffscreenTarget {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            device.device().poll(wgpu::PollType::Wait).map_err(|err| {
-                RenderError::readback_failed(format!("device poll during readback failed: {err}"))
-            })?;
+            if let Err(err) = device.device().poll(wgpu::PollType::Wait) {
+                self.staging_buffer.unmap();
+                return Err(RenderError::readback_failed(format!(
+                    "device poll during readback failed: {err}"
+                )));
+            }
         }
 
         let map_result = BufferMapFuture { state: map_state }.await;
@@ -319,16 +324,40 @@ impl OffscreenTarget {
         };
         self.staging_buffer.unmap();
 
-        stripped
+        let mut pixels = stripped?;
+        if needs_bgra_swizzle {
+            swizzle_bgra8_to_rgba8(&mut pixels);
+        }
+        Ok(pixels)
     }
 
     /// Synchronously reads back tightly-packed RGBA8 bytes (`width * height * 4`) using
     /// `pollster::block_on`.
     ///
+    /// Accepts `Rgba8Unorm`/`Rgba8UnormSrgb` directly, swizzles `Bgra8Unorm`/`Bgra8UnormSrgb`
+    /// into RGBA8 byte order, and rejects other formats with
+    /// [`crate::error::RenderErrorCode::ErrRenderReadbackFailed`].
+    ///
     /// Strictly gated to native (non-`wasm32`) targets.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn readback_rgba8(&self, device: &RenderDevice) -> RenderResult<Vec<u8>> {
         pollster::block_on(self.readback_rgba8_async(device))
+    }
+}
+
+fn validate_rgba8_readback_format(format: wgpu::TextureFormat) -> RenderResult<bool> {
+    match format {
+        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => Ok(false),
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => Ok(true),
+        other => Err(RenderError::readback_failed(format!(
+            "readback_rgba8_async only supports Rgba8Unorm, Rgba8UnormSrgb, Bgra8Unorm, and Bgra8UnormSrgb (got {other:?})"
+        ))),
+    }
+}
+
+fn swizzle_bgra8_to_rgba8(pixels: &mut [u8]) {
+    for px in pixels.chunks_exact_mut(4) {
+        px.swap(0, 2);
     }
 }
 
@@ -416,5 +445,31 @@ mod tests {
             zero_err.error_code(),
             RenderErrorCode::ErrRenderReadbackFailed
         );
+    }
+
+    #[test]
+    fn rgba8_readback_format_validation_and_bgra_swizzle_are_honest() {
+        assert!(!validate_rgba8_readback_format(wgpu::TextureFormat::Rgba8Unorm).unwrap());
+        assert!(!validate_rgba8_readback_format(wgpu::TextureFormat::Rgba8UnormSrgb).unwrap());
+        assert!(validate_rgba8_readback_format(wgpu::TextureFormat::Bgra8Unorm).unwrap());
+        assert!(validate_rgba8_readback_format(wgpu::TextureFormat::Bgra8UnormSrgb).unwrap());
+
+        for unsupported in [
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureFormat::R32Float,
+            wgpu::TextureFormat::Rgb10a2Unorm,
+            wgpu::TextureFormat::Rgba8Uint,
+        ] {
+            let err = validate_rgba8_readback_format(unsupported)
+                .expect_err("non-RGBA8/BGRA8 format must fail");
+            assert_eq!(err.error_code(), RenderErrorCode::ErrRenderReadbackFailed);
+        }
+
+        let mut bgra_pixels = vec![
+            10, 20, 30, 255, // (B=10, G=20, R=30, A=255)
+            0, 128, 255, 64, // (B=0, G=128, R=255, A=64)
+        ];
+        swizzle_bgra8_to_rgba8(&mut bgra_pixels);
+        assert_eq!(bgra_pixels, vec![30, 20, 10, 255, 255, 128, 0, 64]);
     }
 }

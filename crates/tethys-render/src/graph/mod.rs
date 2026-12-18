@@ -1024,4 +1024,246 @@ mod tests {
             compiled.resource_to_slot[&late_scratch]
         );
     }
+
+    #[test]
+    fn deferred_reader_scheduling_is_independent_of_resource_creation_order() {
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+
+        // Ambiguous mutual external read/write: swapping resource creation order must yield the
+        // exact same explicit cycle error rather than silently flipping pass order.
+        for swap_resources in [false, true] {
+            let mut builder = RenderGraphBuilder::new();
+            let (r1, r2) = if swap_resources {
+                let r2 = builder
+                    .import_external_texture(rgba16f_desc("r2", usage))
+                    .unwrap();
+                let r1 = builder
+                    .import_external_texture(rgba16f_desc("r1", usage))
+                    .unwrap();
+                (r1, r2)
+            } else {
+                let r1 = builder
+                    .import_external_texture(rgba16f_desc("r1", usage))
+                    .unwrap();
+                let r2 = builder
+                    .import_external_texture(rgba16f_desc("r2", usage))
+                    .unwrap();
+                (r1, r2)
+            };
+
+            builder
+                .add_pass("pass_a", |p| {
+                    p.write(r1).read(r2);
+                })
+                .unwrap();
+            builder
+                .add_pass("pass_b", |p| {
+                    p.read(r1).write(r2);
+                })
+                .unwrap();
+            builder.pin_output(r1).unwrap();
+            builder.pin_output(r2).unwrap();
+
+            let err = builder.compile().unwrap_err();
+            assert_eq!(
+                err.error_code(),
+                RenderErrorCode::ErrRenderGraphCycle,
+                "swap_resources={swap_resources} must fail with explicit cycle"
+            );
+        }
+
+        // Explicitly disambiguated via `.after(...)`: both resource creation orders must yield the
+        // identical compiled pass schedule.
+        let mut schedules = Vec::new();
+        for swap_resources in [false, true] {
+            let mut builder = RenderGraphBuilder::new();
+            let (r1, r2) = if swap_resources {
+                let r2 = builder
+                    .import_external_texture(rgba16f_desc("r2", usage))
+                    .unwrap();
+                let r1 = builder
+                    .import_external_texture(rgba16f_desc("r1", usage))
+                    .unwrap();
+                (r1, r2)
+            } else {
+                let r1 = builder
+                    .import_external_texture(rgba16f_desc("r1", usage))
+                    .unwrap();
+                let r2 = builder
+                    .import_external_texture(rgba16f_desc("r2", usage))
+                    .unwrap();
+                (r1, r2)
+            };
+
+            let pass_a = builder
+                .add_pass("pass_a", |p| {
+                    p.write(r1).read(r2);
+                })
+                .unwrap();
+            builder
+                .add_pass("pass_b", |p| {
+                    p.read(r1).write(r2).after(pass_a);
+                })
+                .unwrap();
+            builder.pin_output(r1).unwrap();
+            builder.pin_output(r2).unwrap();
+
+            let compiled = builder
+                .compile()
+                .expect("explicitly ordered mutual external read/write must compile");
+            let names: Vec<String> = compiled
+                .compiled_passes
+                .iter()
+                .map(|p| p.name.clone())
+                .collect();
+            schedules.push(names);
+        }
+        assert_eq!(schedules[0], vec!["pass_a", "pass_b"]);
+        assert_eq!(schedules[0], schedules[1]);
+    }
+
+    #[test]
+    fn explicit_order_before_sole_transient_producer_returns_unproduced_read() {
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+
+        // ReadWrite pass explicitly ordered before the sole pure Write producer of a transient.
+        {
+            let mut builder = RenderGraphBuilder::new();
+            let hdr = builder
+                .create_transient_texture(rgba16f_desc("hdr", usage))
+                .unwrap();
+            let rw = builder
+                .add_pass("early_rw", |p| {
+                    p.read_write(hdr);
+                })
+                .unwrap();
+            builder
+                .add_pass("sole_writer", |p| {
+                    p.write(hdr).after(rw);
+                })
+                .unwrap();
+            builder.pin_output(hdr).unwrap();
+
+            let err = builder.compile().unwrap_err();
+            assert_eq!(
+                err.error_code(),
+                RenderErrorCode::ErrRenderGraphUnproducedRead
+            );
+            assert_eq!(err.code(), "ERR_RENDER_GRAPH_UNPRODUCED_READ");
+        }
+
+        // Pure Read pass explicitly ordered before the sole pure Write producer of a transient.
+        {
+            let mut builder = RenderGraphBuilder::new();
+            let hdr = builder
+                .create_transient_texture(rgba16f_desc("hdr", usage))
+                .unwrap();
+            let out = builder
+                .import_external_texture(swapchain_desc("out"))
+                .unwrap();
+            let reader = builder
+                .add_pass("early_reader", |p| {
+                    p.read(hdr).write(out);
+                })
+                .unwrap();
+            builder
+                .add_pass("sole_writer", |p| {
+                    p.write(hdr).after(reader);
+                })
+                .unwrap();
+            builder.pin_output(out).unwrap();
+
+            let err = builder.compile().unwrap_err();
+            assert_eq!(
+                err.error_code(),
+                RenderErrorCode::ErrRenderGraphUnproducedRead
+            );
+            assert_eq!(err.code(), "ERR_RENDER_GRAPH_UNPRODUCED_READ");
+        }
+    }
+
+    #[test]
+    fn cpu_mappable_transient_buffers_never_alias_across_physical_slots() {
+        let mut builder = RenderGraphBuilder::new();
+
+        // Identical 1024-byte buffers with strictly disjoint lifetimes:
+        // - map_read_a & map_read_b: MAP_READ | COPY_DST (must never alias each other)
+        // - copy_only: COPY_DST (WebGPU-valid union with MAP_READ | COPY_DST, still must not alias!)
+        // - map_write_a & map_write_b: MAP_WRITE | COPY_SRC (must never alias each other)
+        let map_read_a = builder
+            .create_transient_buffer(BufferDesc::new(
+                "map_read_a",
+                1024,
+                wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            ))
+            .unwrap();
+        let copy_only = builder
+            .create_transient_buffer(BufferDesc::new(
+                "copy_only",
+                1024,
+                wgpu::BufferUsages::COPY_DST,
+            ))
+            .unwrap();
+        let map_read_b = builder
+            .create_transient_buffer(BufferDesc::new(
+                "map_read_b",
+                1024,
+                wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            ))
+            .unwrap();
+        let map_write_a = builder
+            .create_transient_buffer(BufferDesc::new(
+                "map_write_a",
+                1024,
+                wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+            ))
+            .unwrap();
+        let map_write_b = builder
+            .create_transient_buffer(BufferDesc::new(
+                "map_write_b",
+                1024,
+                wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+            ))
+            .unwrap();
+
+        let p0 = builder
+            .add_pass("p0_map_read_a", |p| {
+                p.write(map_read_a).with_side_effects(true);
+            })
+            .unwrap();
+        let p1 = builder
+            .add_pass("p1_copy_only", |p| {
+                p.write(copy_only).after(p0).with_side_effects(true);
+            })
+            .unwrap();
+        let p2 = builder
+            .add_pass("p2_map_read_b", |p| {
+                p.write(map_read_b).after(p1).with_side_effects(true);
+            })
+            .unwrap();
+        let p3 = builder
+            .add_pass("p3_map_write_a", |p| {
+                p.write(map_write_a).after(p2).with_side_effects(true);
+            })
+            .unwrap();
+        builder
+            .add_pass("p4_map_write_b", |p| {
+                p.write(map_write_b).after(p3).with_side_effects(true);
+            })
+            .unwrap();
+
+        let compiled = builder.compile().unwrap();
+        let slots: std::collections::BTreeSet<PhysicalSlotId> =
+            [map_read_a, copy_only, map_read_b, map_write_a, map_write_b]
+                .into_iter()
+                .map(|res| compiled.resource_to_slot[&res])
+                .collect();
+
+        assert_eq!(
+            slots.len(),
+            5,
+            "every CPU-mappable buffer (and adjacent COPY_DST) must receive a fresh physical slot"
+        );
+        assert_eq!(compiled.aliased_resource_slots, 0);
+    }
 }
