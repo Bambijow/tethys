@@ -875,6 +875,12 @@ fn push_text_item_to_plan(plan: &mut UiPassPlan, item: UiTextDrawItem) {
     }
 }
 
+/// Per-frame GPU state prepared by [`UiPassRenderer::prepare_ui_pass`] for shared-immutable
+/// render-pass encoding inside the declarative render graph.
+pub(crate) struct PreparedUiPass {
+    texture_bind_groups: BTreeMap<Handle<TextureTag>, wgpu::BindGroup>,
+}
+
 /// Persistent final UI pass renderer managing quad pipelines, disjoint pre-pass vertex/index
 /// buffers, deterministic bundled-font `glyphon` text atlas, and pooled [`glyphon::TextRenderer`]s.
 pub struct UiPassRenderer {
@@ -896,6 +902,7 @@ pub struct UiPassRenderer {
     glyphon_cache: glyphon::Cache,
     glyphon_viewport: glyphon::Viewport,
     text_atlas: glyphon::TextAtlas,
+    atlas_generation: u64,
     text_renderers: Vec<glyphon::TextRenderer>,
 
     // Reusable CPU staging plan across frames
@@ -1032,6 +1039,7 @@ impl UiPassRenderer {
             glyphon_cache,
             glyphon_viewport,
             text_atlas,
+            atlas_generation: 1,
             text_renderers: Vec::new(),
             plan: UiPassPlan::default(),
         }
@@ -1080,7 +1088,62 @@ impl UiPassRenderer {
             target_format,
             color_mode_for_format(target_format),
         );
+        self.atlas_generation = self.atlas_generation.wrapping_add(1).max(1);
         self.text_renderers.clear();
+    }
+
+    /// Returns the monotonic generation counter incremented whenever `text_atlas` is recreated
+    /// (e.g. on target format change), enabling sibling passes with dedicated `TextRenderer`s
+    /// to rebuild cleanly against the active atlas.
+    #[inline]
+    pub(crate) const fn atlas_generation(&self) -> u64 {
+        self.atlas_generation
+    }
+
+    /// Provides mutable access to the shared bundled-font `glyphon` resources so sibling passes
+    /// (such as [`crate::overlay::ArgusOverlayPass`]) reuse the single Noto Mono `FontSystem`,
+    /// `SwashCache`, `Viewport`, `TextAtlas`, and `Cache` without duplicate font or atlas allocation.
+    #[inline]
+    pub(crate) fn glyphon_parts_mut(
+        &mut self,
+    ) -> (
+        &mut glyphon::FontSystem,
+        &str,
+        &mut glyphon::SwashCache,
+        &mut glyphon::Viewport,
+        &mut glyphon::TextAtlas,
+        &glyphon::Cache,
+    ) {
+        (
+            &mut self.font_system,
+            &self.default_font_family,
+            &mut self.swash_cache,
+            &mut self.glyphon_viewport,
+            &mut self.text_atlas,
+            &self.glyphon_cache,
+        )
+    }
+
+    /// Provides immutable access to the shared `glyphon` atlas and viewport for pass recording.
+    #[inline]
+    pub(crate) fn glyphon_render_parts(&self) -> (&glyphon::TextAtlas, &glyphon::Viewport) {
+        (&self.text_atlas, &self.glyphon_viewport)
+    }
+
+    /// Provides mutable access to the shared `glyphon::TextAtlas` for constructing a dedicated
+    /// sibling [`glyphon::TextRenderer`].
+    #[inline]
+    pub(crate) fn text_atlas_mut(&mut self) -> &mut glyphon::TextAtlas {
+        &mut self.text_atlas
+    }
+
+    /// Marks unused glyphs in the shared `glyphon::TextAtlas` evictable for subsequent frames.
+    ///
+    /// Must only be called AFTER all passes sharing this atlas have completed `prepare()` and
+    /// `render()` for the current frame.
+    #[inline]
+    pub(crate) fn trim_text_atlas(&mut self) {
+        self.text_atlas.trim();
     }
 
     /// Executes the final UI pass inside a render-graph [`PassExecutionContext`] callback for
@@ -1136,8 +1199,51 @@ impl UiPassRenderer {
         scale_factor: f32,
         registry: &GpuResourceRegistry,
     ) -> RenderResult<()> {
-        if target_phys_width == 0 || target_phys_height == 0 || primitives.is_empty() {
+        let Some(prepared) = self.prepare_ui_pass(
+            device,
+            queue,
+            target_format,
+            target_phys_width,
+            target_phys_height,
+            primitives,
+            ui_visuals,
+            scale_factor,
+            registry,
+        )?
+        else {
             return Ok(());
+        };
+
+        let encode_res = self.encode_prepared_ui_pass(
+            &prepared,
+            encoder,
+            counters,
+            target_view,
+            target_phys_width,
+            target_phys_height,
+        );
+        self.trim_text_atlas();
+        encode_res
+    }
+
+    /// Prepares all UI quad buffers, texture bind groups, and pooled `glyphon::TextRenderer`s
+    /// pre-pass without trimming `text_atlas` so sibling passes sharing the atlas can also call
+    /// `prepare()` before any `RenderPass` opens.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prepare_ui_pass(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_format: wgpu::TextureFormat,
+        target_phys_width: u32,
+        target_phys_height: u32,
+        primitives: &[UiRenderPrimitive],
+        ui_visuals: &BTreeMap<u64, UiVisualStyle>,
+        scale_factor: f32,
+        registry: &GpuResourceRegistry,
+    ) -> RenderResult<Option<PreparedUiPass>> {
+        if target_phys_width == 0 || target_phys_height == 0 || primitives.is_empty() {
+            return Ok(None);
         }
 
         self.ensure_target_format(device, queue, target_format);
@@ -1157,7 +1263,7 @@ impl UiPassRenderer {
         )?;
 
         if self.plan.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
 
         // 1. Pre-pass viewport uniform update (both UI quad shader and glyphon viewport).
@@ -1311,79 +1417,91 @@ impl UiPassRenderer {
             }
         }
 
-        // 5. Open ONE UI RenderPass (`LoadOp::Load` preserving the 3D/2D scene underneath) and
-        //    replay all QuadRuns and TextRuns in exact Z-interleaved order.
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("tethys-ui-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: target_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
+        Ok(Some(PreparedUiPass {
+            texture_bind_groups,
+        }))
+    }
 
-            for run in &self.plan.runs {
-                match run {
-                    UiRun::QuadRun { batches } => {
-                        pass.set_pipeline(&self.quad_pipeline);
-                        pass.set_bind_group(0, &self.viewport_bind_group, &[]);
-                        pass.set_vertex_buffer(0, self.vertex_buffer.buffer().slice(..));
-                        pass.set_index_buffer(
-                            self.index_buffer.buffer().slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
+    /// Encodes a previously prepared UI pass (`LoadOp::Load`) using strictly shared immutable
+    /// references to `self` so sibling passes can concurrently borrow the shared `glyphon` atlas.
+    pub(crate) fn encode_prepared_ui_pass(
+        &self,
+        prepared: &PreparedUiPass,
+        encoder: &mut wgpu::CommandEncoder,
+        counters: &mut FrameCounters,
+        target_view: &wgpu::TextureView,
+        target_phys_width: u32,
+        target_phys_height: u32,
+    ) -> RenderResult<()> {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("tethys-ui-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
 
-                        for batch in batches {
-                            let bg = texture_bind_groups.get(&batch.texture).ok_or_else(|| {
+        for run in &self.plan.runs {
+            match run {
+                UiRun::QuadRun { batches } => {
+                    pass.set_pipeline(&self.quad_pipeline);
+                    pass.set_bind_group(0, &self.viewport_bind_group, &[]);
+                    pass.set_vertex_buffer(0, self.vertex_buffer.buffer().slice(..));
+                    pass.set_index_buffer(
+                        self.index_buffer.buffer().slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+
+                    for batch in batches {
+                        let bg = prepared
+                            .texture_bind_groups
+                            .get(&batch.texture)
+                            .ok_or_else(|| {
                                 RenderError::pipeline("missing UI texture bind group for QuadBatch")
                             })?;
-                            pass.set_scissor_rect(
-                                batch.scissor.x,
-                                batch.scissor.y,
-                                batch.scissor.width,
-                                batch.scissor.height,
-                            );
-                            pass.set_bind_group(1, bg, &[]);
-                            pass.draw_indexed(
-                                batch.first_index..batch.first_index + batch.index_count,
-                                0,
-                                0..1,
-                            );
-                            counters.record_indexed_draw(batch.index_count, 1);
-                        }
+                        pass.set_scissor_rect(
+                            batch.scissor.x,
+                            batch.scissor.y,
+                            batch.scissor.width,
+                            batch.scissor.height,
+                        );
+                        pass.set_bind_group(1, bg, &[]);
+                        pass.draw_indexed(
+                            batch.first_index..batch.first_index + batch.index_count,
+                            0,
+                            0..1,
+                        );
+                        counters.record_indexed_draw(batch.index_count, 1);
                     }
-                    UiRun::TextRun {
-                        run_idx,
-                        item_count,
-                    } => {
-                        // CRITICAL SCISSOR RESET: clear any prior QuadRun widget scissor so
-                        // `glyphon` text (clipped strictly by its own `TextBounds`) is never
-                        // masked by an unrelated widget's scissor rectangle.
-                        pass.set_scissor_rect(0, 0, target_phys_width, target_phys_height);
-                        self.text_renderers[*run_idx]
-                            .render(&self.text_atlas, &self.glyphon_viewport, &mut pass)
-                            .map_err(|err| {
-                                RenderError::pipeline(format!(
-                                    "glyphon TextRenderer::render failed for TextRun {run_idx}: {err}"
-                                ))
-                            })?;
-                        if *item_count > 0 {
-                            counters.record_draw(6, *item_count as u32);
-                        }
+                }
+                UiRun::TextRun {
+                    run_idx,
+                    item_count,
+                } => {
+                    // CRITICAL SCISSOR RESET: clear any prior QuadRun widget scissor so
+                    // `glyphon` text (clipped strictly by its own `TextBounds`) is never
+                    // masked by an unrelated widget's scissor rectangle.
+                    pass.set_scissor_rect(0, 0, target_phys_width, target_phys_height);
+                    self.text_renderers[*run_idx]
+                        .render(&self.text_atlas, &self.glyphon_viewport, &mut pass)
+                        .map_err(|err| {
+                            RenderError::pipeline(format!(
+                                "glyphon TextRenderer::render failed for TextRun {run_idx}: {err}"
+                            ))
+                        })?;
+                    if *item_count > 0 {
+                        counters.record_draw(6, *item_count as u32);
                     }
                 }
             }
         }
-
-        // 6. Mark unused atlas glyphs evictable for subsequent frames.
-        self.text_atlas.trim();
 
         Ok(())
     }

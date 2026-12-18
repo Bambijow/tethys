@@ -17,7 +17,10 @@
 //!    `Pure2D` 256-value IEC 61966-2-1 bypass) resolving HDR color to the external output target.
 //! 5. `ui_overlay_pass` ([`UiPassRenderer`]): final Z-interleaved `taffy` UI quads, 9-slice
 //!    panels, and bundled-font `glyphon` text composited with `LoadOp::Load` when
-//!    `!frame.ui_primitives.is_empty()`.
+//!    `frame.debug_view == DebugView::Final && !frame.ui_primitives.is_empty()`.
+//! 6. `argus_overlay_pass` ([`ArgusOverlayPass`]): portable `TriangleList` collider wireframes,
+//!    velocity vectors, and Set-of-Mark bounding boxes/badges composited with `LoadOp::Load` after
+//!    `ui_overlay_pass` (or `tonemap_resolve_pass` when UI is inactive).
 //!
 //! # Non-Blocking Frame Contract
 //! [`ForwardPlusPipeline::render_to_target`] and [`ForwardPlusPipeline::render_offscreen`] NEVER
@@ -35,6 +38,7 @@ use crate::error::{RenderError, RenderResult};
 use crate::graph::{
     ExternalBindings, PassCallback, PassId, RenderGraphBuilder, RenderGraphExecutor,
 };
+use crate::overlay::{ArgusOverlayInput, ArgusOverlayPass, SetOfMarkTable};
 use crate::pipeline::cluster::{
     CLUSTER_LIGHT_INDICES_BUFFER_BYTES, CLUSTER_META_BUFFER_BYTES, ClusterLightCullPass,
 };
@@ -72,6 +76,9 @@ pub const PASS_TONEMAP_RESOLVE: &str = "tonemap_resolve_pass";
 /// Canonical render-graph pass name for the final Z-interleaved `taffy` + `glyphon` UI overlay pass.
 pub const PASS_UI_OVERLAY: &str = "ui_overlay_pass";
 
+/// Canonical render-graph pass name for the deterministic Argus diagnostic overlay pass.
+pub const PASS_ARGUS_OVERLAY: &str = "argus_overlay_pass";
+
 #[derive(Debug)]
 struct CachedDummyGroup0 {
     frame_uniform_gen: u64,
@@ -93,6 +100,7 @@ pub struct ForwardPlusPipeline {
     forward_pass: ForwardPass,
     tonemap_pass: TonemapPass,
     ui_pass: UiPassRenderer,
+    argus_overlay_pass: ArgusOverlayPass,
     executor: RenderGraphExecutor,
 
     frame_uniform_buffer: GrowableGpuBuffer,
@@ -133,7 +141,9 @@ impl ForwardPlusPipeline {
         let shadow_pass = CascadedShadowPass::new(raw_device, &layouts);
         let forward_pass = ForwardPass::new(raw_device, &layouts);
         let tonemap_pass = TonemapPass::new(raw_device, &layouts, initial_target_format);
-        let ui_pass = UiPassRenderer::new(raw_device, raw_queue, initial_target_format);
+        let mut ui_pass = UiPassRenderer::new(raw_device, raw_queue, initial_target_format);
+        let argus_overlay_pass =
+            ArgusOverlayPass::new(raw_device, &mut ui_pass, initial_target_format);
         let executor = RenderGraphExecutor::new();
 
         let frame_uniform_buffer = GrowableGpuBuffer::new(
@@ -157,6 +167,7 @@ impl ForwardPlusPipeline {
             forward_pass,
             tonemap_pass,
             ui_pass,
+            argus_overlay_pass,
             executor,
             frame_uniform_buffer,
             shadow_uniform_buffer,
@@ -212,7 +223,23 @@ impl ForwardPlusPipeline {
         frame: &PresentationFrame,
         target: &OffscreenTarget,
     ) -> RenderResult<FrameCounters> {
-        self.render_to_target(
+        self.render_offscreen_with_overlays(device, registry, frame, target, None)
+            .map(|(counters, _)| counters)
+    }
+
+    /// Renders immutable `frame` plus optional diagnostic `overlays` into an [`OffscreenTarget`]
+    /// through the full declarative render graph, returning deterministic [`FrameCounters`] and
+    /// the post-cull [`SetOfMarkTable`].
+    #[inline]
+    pub fn render_offscreen_with_overlays(
+        &mut self,
+        device: &RenderDevice,
+        registry: &GpuResourceRegistry,
+        frame: &PresentationFrame,
+        target: &OffscreenTarget,
+        overlays: Option<&ArgusOverlayInput>,
+    ) -> RenderResult<(FrameCounters, SetOfMarkTable)> {
+        self.render_to_target_with_overlays(
             device,
             registry,
             frame,
@@ -221,6 +248,7 @@ impl ForwardPlusPipeline {
             target.width(),
             target.height(),
             target.format(),
+            overlays,
         )
     }
 
@@ -231,6 +259,7 @@ impl ForwardPlusPipeline {
     /// Strictly non-blocking: NEVER invokes `map_async` or `device.poll`, and always returns
     /// `counters.cluster_light_overflows == None`.
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub fn render_to_target(
         &mut self,
         device: &RenderDevice,
@@ -242,6 +271,41 @@ impl ForwardPlusPipeline {
         target_height: u32,
         target_format: wgpu::TextureFormat,
     ) -> RenderResult<FrameCounters> {
+        self.render_to_target_with_overlays(
+            device,
+            registry,
+            frame,
+            target_texture,
+            target_view,
+            target_width,
+            target_height,
+            target_format,
+            None,
+        )
+        .map(|(counters, _)| counters)
+    }
+
+    /// Renders immutable `frame` plus optional diagnostic `overlays` into the externally managed
+    /// `target_texture` / `target_view` through T-10's declarative render-graph runtime, returning
+    /// deterministic [`FrameCounters`] and the post-cull [`SetOfMarkTable`].
+    ///
+    /// - Suppresses [`PASS_UI_OVERLAY`] whenever `frame.debug_view != DebugView::Final`.
+    /// - Runs [`PASS_ARGUS_OVERLAY`] with `LoadOp::Load` after [`PASS_UI_OVERLAY`] (if active) or
+    ///   [`PASS_TONEMAP_RESOLVE`] whenever `overlays` is `Some` and has active drawable elements.
+    /// - Strictly non-blocking: NEVER invokes `map_async` or `device.poll`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_target_with_overlays(
+        &mut self,
+        device: &RenderDevice,
+        registry: &GpuResourceRegistry,
+        frame: &PresentationFrame,
+        target_texture: &wgpu::Texture,
+        target_view: &wgpu::TextureView,
+        target_width: u32,
+        target_height: u32,
+        target_format: wgpu::TextureFormat,
+        overlays: Option<&ArgusOverlayInput>,
+    ) -> RenderResult<(FrameCounters, SetOfMarkTable)> {
         if target_width == 0 || target_height == 0 {
             return Err(RenderError::invalid_resource_desc(format!(
                 "render target dimensions must be non-zero (got {target_width}x{target_height})"
@@ -366,6 +430,51 @@ impl ForwardPlusPipeline {
             self.ensure_dummy_group0_bind_group(raw_device, registry);
         }
 
+        // Pre-pass preparation of BOTH `PASS_UI_OVERLAY` (strictly gated on `DebugView::Final`)
+        // and `PASS_ARGUS_OVERLAY` (dedicated `glyphon::TextRenderer` sharing `ui_pass`'s bundled
+        // Noto Mono font/atlas) BEFORE opening any `RenderPass` and WITHOUT calling `trim()` until
+        // after command submission so neither pass ever clobbers or evicts the other's glyphs.
+        let ui_requested = frame.debug_view == DebugView::Final && !frame.ui_primitives.is_empty();
+        let prepared_ui = if ui_requested {
+            self.ui_pass.prepare_ui_pass(
+                raw_device,
+                raw_queue,
+                target_format,
+                target_width,
+                target_height,
+                &frame.ui_primitives,
+                &frame.ui_visuals,
+                frame.scale_factor,
+                registry,
+            )?
+        } else {
+            None
+        };
+
+        let som_table = if let Some(overlay_input) = overlays {
+            match self.argus_overlay_pass.prepare(
+                raw_device,
+                raw_queue,
+                &mut self.ui_pass,
+                target_format,
+                target_width,
+                target_height,
+                camera_matrices.view_proj,
+                overlay_input,
+            ) {
+                Ok(table) => table,
+                Err(err) => {
+                    self.ui_pass.trim_text_atlas();
+                    return Err(err);
+                }
+            }
+        } else {
+            SetOfMarkTable::default()
+        };
+        let overlay_active = overlays.is_some() && self.argus_overlay_pass.has_draws();
+        let needs_atlas_trim = prepared_ui.is_some()
+            || (overlay_active && self.argus_overlay_pass.prepared_text_count() > 0);
+
         // Build and compile the declarative per-frame render graph.
         let mut builder = RenderGraphBuilder::new();
 
@@ -435,15 +544,31 @@ impl ForwardPlusPipeline {
         let tonemap_pass_id = builder.add_pass(PASS_TONEMAP_RESOLVE, |p| {
             p.read(hdr_color_res).write(final_output_res);
         })?;
-        let ui_pass_id = if !frame.ui_primitives.is_empty() {
+        let ui_pass_id = if prepared_ui.is_some() {
             Some(builder.add_pass(PASS_UI_OVERLAY, |p| {
                 p.read_write(final_output_res).after(tonemap_pass_id);
             })?)
         } else {
             None
         };
+        let argus_overlay_pass_id = if overlay_active {
+            let predecessor = ui_pass_id.unwrap_or(tonemap_pass_id);
+            Some(builder.add_pass(PASS_ARGUS_OVERLAY, |p| {
+                p.read_write(final_output_res).after(predecessor);
+            })?)
+        } else {
+            None
+        };
 
-        let compiled = builder.compile()?;
+        let compiled = match builder.compile() {
+            Ok(compiled) => compiled,
+            Err(err) => {
+                if needs_atlas_trim {
+                    self.ui_pass.trim_text_atlas();
+                }
+                return Err(err);
+            }
+        };
 
         // Snapshot cloned buffer handles prior to disjoint field borrows across pass callbacks.
         let lights_buf_handle = self.cluster_cull_pass.lights_buffer().clone();
@@ -461,7 +586,7 @@ impl ForwardPlusPipeline {
         let exposure = self.exposure;
         let cascade_count = cascades.cascade_count;
 
-        let mut counters = {
+        let counters = {
             let layouts = &self.layouts;
             let frame_uniform_buf = self.frame_uniform_buffer.buffer();
             let shadow_uniform_buf = self.shadow_uniform_buffer.buffer();
@@ -472,7 +597,9 @@ impl ForwardPlusPipeline {
             let shadow_pass = &self.shadow_pass;
             let forward_pass = &mut self.forward_pass;
             let tonemap_pass = &mut self.tonemap_pass;
-            let ui_pass = &mut self.ui_pass;
+            let ui_pass = &self.ui_pass;
+            let argus_overlay_pass = &self.argus_overlay_pass;
+            let prepared_ui_ref = prepared_ui.as_ref();
             let dummy_group0 = self
                 .cached_dummy_group0
                 .as_ref()
@@ -565,27 +692,56 @@ impl ForwardPlusPipeline {
                 }),
             );
 
-            if let Some(ui_id) = ui_pass_id {
+            if let (Some(ui_id), Some(prepared)) = (ui_pass_id, prepared_ui_ref) {
                 callbacks.insert(
                     ui_id,
                     Box::new(move |ctx| {
                         let out_view = ctx.texture_view(final_output_res)?;
-                        ui_pass.render_with_context(
-                            ctx,
+                        let mut pass_counters = FrameCounters::default();
+                        ui_pass.encode_prepared_ui_pass(
+                            prepared,
+                            ctx.encoder(),
+                            &mut pass_counters,
                             out_view,
-                            target_format,
                             target_width,
                             target_height,
-                            frame,
-                            registry,
-                        )
+                        )?;
+                        ctx.counters.merge(&pass_counters);
+                        Ok(())
+                    }),
+                );
+            }
+
+            if let Some(overlay_id) = argus_overlay_pass_id {
+                callbacks.insert(
+                    overlay_id,
+                    Box::new(move |ctx| {
+                        let out_view = ctx.texture_view(final_output_res)?;
+                        let mut pass_counters = FrameCounters::default();
+                        argus_overlay_pass.encode_prepared(
+                            ui_pass,
+                            ctx.encoder(),
+                            &mut pass_counters,
+                            out_view,
+                            target_width,
+                            target_height,
+                        )?;
+                        ctx.counters.merge(&pass_counters);
+                        Ok(())
                     }),
                 );
             }
 
             self.executor
-                .execute(device, &compiled, &externals, &mut callbacks)?
+                .execute(device, &compiled, &externals, &mut callbacks)
         };
+
+        // Trim the shared `glyphon::TextAtlas` ONCE per frame strictly after command submission
+        // so both `PASS_UI_OVERLAY` and `PASS_ARGUS_OVERLAY` glyphs stay resident through GPU execution.
+        if needs_atlas_trim {
+            self.ui_pass.trim_text_atlas();
+        }
+        let mut counters = counters?;
 
         // Account for persistent pipeline + registry VRAM after pass execution (capturing any
         // first-frame `GrowableGpuBuffer` growth inside sub-passes) without double-counting
@@ -606,7 +762,7 @@ impl ForwardPlusPipeline {
         self.last_shadow_cascade_count = if shadows_active { cascade_count } else { 0 };
         self.last_active_punctual_light_count = active_punctual_count;
 
-        Ok(counters)
+        Ok((counters, som_table))
     }
 
     /// Opt-in cross-target async diagnostic helper reading back the 4-byte GPU `atomic<u32>`
@@ -700,6 +856,12 @@ impl ForwardPlusPipeline {
         &self.ui_pass
     }
 
+    /// Returns a read-only reference to the owned [`ArgusOverlayPass`].
+    #[inline]
+    pub fn argus_overlay_pass(&self) -> &ArgusOverlayPass {
+        &self.argus_overlay_pass
+    }
+
     /// Returns total persistent GPU buffer VRAM bytes owned directly by this pipeline's sub-passes
     /// and frame/shadow uniform buffers.
     #[inline]
@@ -711,6 +873,7 @@ impl ForwardPlusPipeline {
             .saturating_add(self.shadow_pass.estimated_vram_bytes())
             .saturating_add(self.forward_pass.persistent_buffer_vram_bytes())
             .saturating_add(self.tonemap_pass.persistent_buffer_vram_bytes())
+            .saturating_add(self.argus_overlay_pass.persistent_buffer_vram_bytes())
     }
 
     fn extra_persistent_vram_bytes(&self, registry: &GpuResourceRegistry) -> u64 {
