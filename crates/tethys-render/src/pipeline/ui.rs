@@ -232,7 +232,48 @@ pub struct UiQuadGeometry {
     pub v1: f32,
 }
 
+#[inline]
+fn sanitize_uv_rect(uv_rect: [f32; 4]) -> [f32; 4] {
+    [
+        if uv_rect[0].is_finite() {
+            uv_rect[0]
+        } else {
+            0.0
+        },
+        if uv_rect[1].is_finite() {
+            uv_rect[1]
+        } else {
+            0.0
+        },
+        if uv_rect[2].is_finite() {
+            uv_rect[2]
+        } else {
+            1.0
+        },
+        if uv_rect[3].is_finite() {
+            uv_rect[3]
+        } else {
+            1.0
+        },
+    ]
+}
+
+#[inline]
+fn sanitize_insets(insets: NineSliceInsets) -> (f32, f32, f32, f32) {
+    let clamp_non_neg = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    (
+        clamp_non_neg(insets.left),
+        clamp_non_neg(insets.right),
+        clamp_non_neg(insets.top),
+        clamp_non_neg(insets.bottom),
+    )
+}
+
 /// Generates up to 9 non-degenerate textured sub-quads for a 9-slice panel in physical pixels.
+///
+/// `insets_phys` specifies the physical-pixel screen border widths (already scaled by
+/// `scale_factor`), while `uv_insets_texels` specifies the unscaled texel border widths in the
+/// source texture so HiDPI scaling stretches screen borders without consuming extra UV space.
 ///
 /// # Degenerate Guards
 /// - Returns an empty `Vec` when `rect_phys` has `w <= 0.0`, `h <= 0.0`, or non-finite values.
@@ -244,6 +285,7 @@ pub fn generate_nine_slice_quads(
     rect_phys: [f32; 4],
     uv_rect: [f32; 4],
     insets_phys: NineSliceInsets,
+    uv_insets_texels: NineSliceInsets,
     tex_size: [f32; 2],
 ) -> Vec<UiQuadGeometry> {
     let [x, y, w, h] = rect_phys;
@@ -252,47 +294,9 @@ pub fn generate_nine_slice_quads(
         return Vec::new();
     }
 
-    let u0 = if uv_rect[0].is_finite() {
-        uv_rect[0]
-    } else {
-        0.0
-    };
-    let v0 = if uv_rect[1].is_finite() {
-        uv_rect[1]
-    } else {
-        0.0
-    };
-    let u1 = if uv_rect[2].is_finite() {
-        uv_rect[2]
-    } else {
-        1.0
-    };
-    let v1 = if uv_rect[3].is_finite() {
-        uv_rect[3]
-    } else {
-        1.0
-    };
-
-    let left = if insets_phys.left.is_finite() {
-        insets_phys.left.max(0.0)
-    } else {
-        0.0
-    };
-    let right = if insets_phys.right.is_finite() {
-        insets_phys.right.max(0.0)
-    } else {
-        0.0
-    };
-    let top = if insets_phys.top.is_finite() {
-        insets_phys.top.max(0.0)
-    } else {
-        0.0
-    };
-    let bottom = if insets_phys.bottom.is_finite() {
-        insets_phys.bottom.max(0.0)
-    } else {
-        0.0
-    };
+    let [u0, v0, u1, v1] = sanitize_uv_rect(uv_rect);
+    let (left, right, top, bottom) = sanitize_insets(insets_phys);
+    let (uv_left, uv_right, uv_top, uv_bottom) = sanitize_insets(uv_insets_texels);
 
     if left + right == 0.0 && top + bottom == 0.0 {
         return vec![UiQuadGeometry {
@@ -307,24 +311,28 @@ pub fn generate_nine_slice_quads(
         }];
     }
 
-    let h_sum = left + right;
-    let (l_px, r_px) = if h_sum > w && h_sum > 0.0 {
-        let s = w / h_sum;
-        (left * s, right * s)
+    let h_sum = f64::from(left) + f64::from(right);
+    let (l_px, r_px) = if h_sum > f64::from(w) && h_sum > 0.0 {
+        let s = f64::from(w) / h_sum;
+        ((f64::from(left) * s) as f32, (f64::from(right) * s) as f32)
     } else {
         (left, right)
     };
 
-    let v_sum = top + bottom;
-    let (t_px, b_px) = if v_sum > h && v_sum > 0.0 {
-        let s = h / v_sum;
-        (top * s, bottom * s)
+    let v_sum = f64::from(top) + f64::from(bottom);
+    let (t_px, b_px) = if v_sum > f64::from(h) && v_sum > 0.0 {
+        let s = f64::from(h) / v_sum;
+        ((f64::from(top) * s) as f32, (f64::from(bottom) * s) as f32)
     } else {
         (top, bottom)
     };
 
-    let (du_l, du_r) = compute_uv_inset_fractions(left, right, l_px, r_px, w, tex_size[0]);
-    let (dv_t, dv_b) = compute_uv_inset_fractions(top, bottom, t_px, b_px, h, tex_size[1]);
+    let u_span = u1 - u0;
+    let v_span = v1 - v0;
+    let (du_l, du_r) =
+        compute_uv_inset_fractions(uv_left, uv_right, l_px, r_px, w, tex_size[0], u_span);
+    let (dv_t, dv_b) =
+        compute_uv_inset_fractions(uv_top, uv_bottom, t_px, b_px, h, tex_size[1], v_span);
 
     let x_mid_l = x + l_px;
     let x_mid_r = (x + w - r_px).max(x_mid_l);
@@ -334,8 +342,6 @@ pub fn generate_nine_slice_quads(
     let y_mid_b = (y + h - b_px).max(y_mid_t);
     let ys = [y, y_mid_t, y_mid_b, y + h];
 
-    let u_span = u1 - u0;
-    let v_span = v1 - v0;
     let us = [u0, u0 + u_span * du_l, u1 - u_span * du_r, u1];
     let vs = [v0, v0 + v_span * dv_t, v1 - v_span * dv_b, v1];
 
@@ -369,29 +375,47 @@ pub fn generate_nine_slice_quads(
 
 #[inline]
 fn compute_uv_inset_fractions(
-    raw_a: f32,
-    raw_b: f32,
-    clamped_a: f32,
-    clamped_b: f32,
+    uv_raw_a: f32,
+    uv_raw_b: f32,
+    clamped_phys_a: f32,
+    clamped_phys_b: f32,
     rect_extent: f32,
     tex_extent: f32,
+    uv_span: f32,
 ) -> (f32, f32) {
-    let (mut fa, mut fb) = if tex_extent.is_finite() && tex_extent > 0.0 {
-        ((raw_a / tex_extent).max(0.0), (raw_b / tex_extent).max(0.0))
-    } else if rect_extent > 0.0 {
-        (
-            (clamped_a / rect_extent).max(0.0),
-            (clamped_b / rect_extent).max(0.0),
-        )
-    } else {
-        (0.0, 0.0)
-    };
+    let uv_abs = f64::from(uv_span).abs();
+    let (mut fa, mut fb) =
+        if tex_extent.is_finite() && tex_extent > 0.0 && uv_abs.is_finite() && uv_abs > 0.0 {
+            let du_a = f64::from(uv_raw_a).max(0.0) / f64::from(tex_extent);
+            let du_b = f64::from(uv_raw_b).max(0.0) / f64::from(tex_extent);
+            let du_sum = du_a + du_b;
+            if !du_a.is_finite() || !du_b.is_finite() || !du_sum.is_finite() {
+                return (0.0, 0.0);
+            }
+            let (du_a, du_b) = if du_sum > uv_abs {
+                let scale = uv_abs / du_sum;
+                (du_a * scale, du_b * scale)
+            } else {
+                (du_a, du_b)
+            };
+            (du_a / uv_abs, du_b / uv_abs)
+        } else if rect_extent.is_finite() && rect_extent > 0.0 {
+            (
+                f64::from(clamped_phys_a).max(0.0) / f64::from(rect_extent),
+                f64::from(clamped_phys_b).max(0.0) / f64::from(rect_extent),
+            )
+        } else {
+            (0.0, 0.0)
+        };
     let sum = fa + fb;
+    if !fa.is_finite() || !fb.is_finite() || !sum.is_finite() {
+        return (0.0, 0.0);
+    }
     if sum > 1.0 {
         fa /= sum;
         fb /= sum;
     }
-    (fa.clamp(0.0, 1.0), fb.clamp(0.0, 1.0))
+    ((fa as f32).clamp(0.0, 1.0), (fb as f32).clamp(0.0, 1.0))
 }
 
 /// Generates up to 4 non-overlapping physical-pixel border frame quads around `rect_phys`.
@@ -600,6 +624,9 @@ pub fn partition_ui_primitives(
             canonicalize_zero_f32(prim.rect.w * scale),
             canonicalize_zero_f32(prim.rect.h * scale),
         ];
+        if !rect_phys.iter().all(|v| v.is_finite()) {
+            continue;
+        }
 
         // 1. Background / Textured / 9-Slice quad(s)
         if rect_phys[2] > 0.0 && rect_phys[3] > 0.0 {
@@ -619,25 +646,35 @@ pub fn partition_ui_primitives(
                         bottom: insets.bottom * scale,
                     };
                     let tex_dims = if has_texture {
-                        texture_size_px(tex_handle).unwrap_or([rect_phys[2], rect_phys[3]])
+                        texture_size_px(tex_handle).unwrap_or([0.0, 0.0])
                     } else {
-                        [rect_phys[2], rect_phys[3]]
+                        [0.0, 0.0]
                     };
-                    let quads =
-                        generate_nine_slice_quads(rect_phys, style.uv_rect, insets_phys, tex_dims);
+                    let quads = generate_nine_slice_quads(
+                        rect_phys,
+                        style.uv_rect,
+                        insets_phys,
+                        insets,
+                        tex_dims,
+                    );
                     push_quads_to_plan(plan, scissor, tex_handle, color, &quads)?;
                 } else {
-                    let quad = UiQuadGeometry {
-                        x0: rect_phys[0],
-                        y0: rect_phys[1],
-                        x1: rect_phys[0] + rect_phys[2],
-                        y1: rect_phys[1] + rect_phys[3],
-                        u0: style.uv_rect[0],
-                        v0: style.uv_rect[1],
-                        u1: style.uv_rect[2],
-                        v1: style.uv_rect[3],
-                    };
-                    push_quads_to_plan(plan, scissor, tex_handle, color, &[quad])?;
+                    let x1 = rect_phys[0] + rect_phys[2];
+                    let y1 = rect_phys[1] + rect_phys[3];
+                    if x1.is_finite() && y1.is_finite() {
+                        let [u0, v0, u1, v1] = sanitize_uv_rect(style.uv_rect);
+                        let quad = UiQuadGeometry {
+                            x0: rect_phys[0],
+                            y0: rect_phys[1],
+                            x1,
+                            y1,
+                            u0,
+                            v0,
+                            u1,
+                            v1,
+                        };
+                        push_quads_to_plan(plan, scissor, tex_handle, color, &[quad])?;
+                    }
                 }
             }
 
@@ -672,20 +709,25 @@ pub fn partition_ui_primitives(
                     .filter(|r| r.is_finite() && *r > 0.0)
                     .unwrap_or(DEFAULT_UI_LINE_HEIGHT_RATIO);
                 let line_height_px = (font_size_px * ratio).max(1.0);
-
-                let item = UiTextDrawItem {
-                    content: text.content.clone(),
-                    left_px: rect_phys[0],
-                    top_px: rect_phys[1],
-                    width_px: rect_phys[2].max(0.0),
-                    height_px: rect_phys[3].max(0.0),
-                    font_size_px,
-                    line_height_px,
-                    wrap: text.wrap,
-                    bounds: scissor.to_text_bounds(),
-                    color: rgba_f32_to_glyphon_color(style.text_color),
-                };
-                push_text_item_to_plan(plan, item);
+                if font_size_px.is_finite()
+                    && font_size_px > 0.0
+                    && line_height_px.is_finite()
+                    && line_height_px > 0.0
+                {
+                    let item = UiTextDrawItem {
+                        content: text.content.clone(),
+                        left_px: rect_phys[0],
+                        top_px: rect_phys[1],
+                        width_px: rect_phys[2].max(0.0),
+                        height_px: rect_phys[3].max(0.0),
+                        font_size_px,
+                        line_height_px,
+                        wrap: text.wrap,
+                        bounds: scissor.to_text_bounds(),
+                        color: rgba_f32_to_glyphon_color(style.text_color),
+                    };
+                    push_text_item_to_plan(plan, item);
+                }
             }
         }
     }
@@ -1253,21 +1295,20 @@ impl UiPassRenderer {
                 })
                 .collect();
 
-            self.text_renderers[run_idx]
-                .prepare(
-                    device,
-                    queue,
-                    &mut self.font_system,
-                    &mut self.text_atlas,
-                    &self.glyphon_viewport,
-                    text_areas,
-                    &mut self.swash_cache,
-                )
-                .map_err(|err| {
-                    RenderError::pipeline(format!(
-                        "glyphon TextRenderer::prepare failed for TextRun {run_idx}: {err}"
-                    ))
-                })?;
+            if let Err(err) = self.text_renderers[run_idx].prepare(
+                device,
+                queue,
+                &mut self.font_system,
+                &mut self.text_atlas,
+                &self.glyphon_viewport,
+                text_areas,
+                &mut self.swash_cache,
+            ) {
+                self.text_atlas.trim();
+                return Err(RenderError::pipeline(format!(
+                    "glyphon TextRenderer::prepare failed for TextRun {run_idx}: {err}"
+                )));
+            }
         }
 
         // 5. Open ONE UI RenderPass (`LoadOp::Load` preserving the 3D/2D scene underneath) and
@@ -1498,16 +1539,18 @@ mod tests {
 
     #[test]
     fn generate_nine_slice_quads_handles_standard_zero_and_degenerate_insets() {
+        let std_insets = NineSliceInsets {
+            left: 12.0,
+            right: 16.0,
+            top: 8.0,
+            bottom: 10.0,
+        };
         // Standard 9-slice produces 9 non-degenerate quads
         let quads = generate_nine_slice_quads(
             [10.0, 20.0, 100.0, 80.0],
             [0.0, 0.0, 1.0, 1.0],
-            NineSliceInsets {
-                left: 12.0,
-                right: 16.0,
-                top: 8.0,
-                bottom: 10.0,
-            },
+            std_insets,
+            std_insets,
             [64.0, 64.0],
         );
         assert_eq!(quads.len(), 9);
@@ -1518,15 +1561,17 @@ mod tests {
         }
 
         // Degenerate w < left + right & h < top + bottom proportionally clamps without inversion
+        let degen_insets = NineSliceInsets {
+            left: 16.0,
+            right: 16.0,
+            top: 12.0,
+            bottom: 12.0,
+        };
         let clamped = generate_nine_slice_quads(
             [0.0, 0.0, 10.0, 6.0],
             [0.0, 0.0, 1.0, 1.0],
-            NineSliceInsets {
-                left: 16.0,
-                right: 16.0,
-                top: 12.0,
-                bottom: 12.0,
-            },
+            degen_insets,
+            degen_insets,
             [64.0, 64.0],
         );
         assert!(!clamped.is_empty());
@@ -1538,16 +1583,18 @@ mod tests {
         }
 
         // Zero or negative rect dimensions return empty
+        let zero_rect_insets = NineSliceInsets {
+            left: 8.0,
+            right: 8.0,
+            top: 8.0,
+            bottom: 8.0,
+        };
         assert!(
             generate_nine_slice_quads(
                 [0.0, 0.0, 0.0, 50.0],
                 [0.0, 0.0, 1.0, 1.0],
-                NineSliceInsets {
-                    left: 8.0,
-                    right: 8.0,
-                    top: 8.0,
-                    bottom: 8.0,
-                },
+                zero_rect_insets,
+                zero_rect_insets,
                 [64.0, 64.0],
             )
             .is_empty()
@@ -1556,6 +1603,7 @@ mod tests {
             generate_nine_slice_quads(
                 [0.0, 0.0, 50.0, -4.0],
                 [0.0, 0.0, 1.0, 1.0],
+                NineSliceInsets::default(),
                 NineSliceInsets::default(),
                 [64.0, 64.0],
             )
@@ -1567,6 +1615,7 @@ mod tests {
             [5.0, 10.0, 40.0, 30.0],
             [0.0, 0.0, 1.0, 1.0],
             NineSliceInsets::default(),
+            NineSliceInsets::default(),
             [64.0, 64.0],
         );
         assert_eq!(single.len(), 1);
@@ -1574,6 +1623,160 @@ mod tests {
         assert_eq!(single[0].y0, 10.0);
         assert_eq!(single[0].x1, 45.0);
         assert_eq!(single[0].y1, 40.0);
+    }
+
+    #[test]
+    fn textured_nine_slice_preserves_uvs_at_hidpi_and_handles_atlas_sub_rect() {
+        let tex_handle = Handle::<TextureTag>::new(1, 1).expect("valid handle");
+        let full_clip = UiRect::new(0.0, 0.0, 400.0, 400.0, 0);
+        let prims = vec![make_primitive(
+            "panel",
+            0,
+            0,
+            UiRect::new(10.0, 20.0, 100.0, 80.0, 0),
+            full_clip,
+            None,
+        )];
+        let insets = NineSliceInsets {
+            left: 16.0,
+            right: 16.0,
+            top: 8.0,
+            bottom: 12.0,
+        };
+
+        // 1. Full texture (64x64) at scale_factor = 1.0 vs 2.0:
+        //    screen positions double, UV coordinates remain identical.
+        let mut visuals_full = BTreeMap::new();
+        visuals_full.insert(
+            hash_ui_node_id("panel"),
+            UiVisualStyle {
+                texture: tex_handle,
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                nine_slice: Some(insets),
+                ..UiVisualStyle::default()
+            },
+        );
+        let mut plan_1x = UiPassPlan::default();
+        partition_ui_primitives(
+            &prims,
+            &visuals_full,
+            1.0,
+            800,
+            800,
+            |_| Some([64.0, 64.0]),
+            &mut plan_1x,
+        )
+        .expect("1x partition");
+        let mut plan_2x = UiPassPlan::default();
+        partition_ui_primitives(
+            &prims,
+            &visuals_full,
+            2.0,
+            800,
+            800,
+            |_| Some([64.0, 64.0]),
+            &mut plan_2x,
+        )
+        .expect("2x partition");
+
+        let verts_1x: &[UiQuadVertex] = bytemuck::cast_slice(plan_1x.vertices.as_bytes());
+        let verts_2x: &[UiQuadVertex] = bytemuck::cast_slice(plan_2x.vertices.as_bytes());
+        assert_eq!(verts_1x.len(), 36);
+        assert_eq!(verts_2x.len(), 36);
+        for (v1, v2) in verts_1x.iter().zip(verts_2x.iter()) {
+            assert!((v2.pos[0] - v1.pos[0] * 2.0).abs() < 1e-5);
+            assert!((v2.pos[1] - v1.pos[1] * 2.0).abs() < 1e-5);
+            assert!(
+                (v2.uv[0] - v1.uv[0]).abs() < 1e-6 && (v2.uv[1] - v1.uv[1]).abs() < 1e-6,
+                "HiDPI 9-slice UVs must match 1x: 1x={:?} 2x={:?}",
+                v1.uv,
+                v2.uv
+            );
+        }
+        // Top-left corner quad has U in [0.0, 16/64 = 0.25], V in [0.0, 8/64 = 0.125]
+        let tl_verts = &verts_2x[0..4];
+        assert!((tl_verts[0].uv[0] - 0.0).abs() < 1e-6);
+        assert!((tl_verts[1].uv[0] - 0.25).abs() < 1e-6);
+        assert!((tl_verts[2].uv[1] - 0.125).abs() < 1e-6);
+
+        // 2. Atlas sub-rect: 64x64 sprite at uv_rect = [0.25, 0.25, 0.5, 0.5] in a 256x256 atlas.
+        //    16-texel horizontal inset => du = 16/256 = 0.0625 => U splits at [0.25, 0.3125, 0.4375, 0.5].
+        //    8/12-texel vertical insets => dv_t = 8/256 = 0.03125, dv_b = 12/256 = 0.046875
+        //    => V splits at [0.25, 0.28125, 0.453125, 0.5].
+        let mut visuals_atlas = BTreeMap::new();
+        visuals_atlas.insert(
+            hash_ui_node_id("panel"),
+            UiVisualStyle {
+                texture: tex_handle,
+                uv_rect: [0.25, 0.25, 0.5, 0.5],
+                nine_slice: Some(insets),
+                ..UiVisualStyle::default()
+            },
+        );
+        let mut plan_atlas_1x = UiPassPlan::default();
+        partition_ui_primitives(
+            &prims,
+            &visuals_atlas,
+            1.0,
+            800,
+            800,
+            |_| Some([256.0, 256.0]),
+            &mut plan_atlas_1x,
+        )
+        .expect("atlas 1x partition");
+        let mut plan_atlas_2x = UiPassPlan::default();
+        partition_ui_primitives(
+            &prims,
+            &visuals_atlas,
+            2.0,
+            800,
+            800,
+            |_| Some([256.0, 256.0]),
+            &mut plan_atlas_2x,
+        )
+        .expect("atlas 2x partition");
+
+        let atlas_verts_1x: &[UiQuadVertex] =
+            bytemuck::cast_slice(plan_atlas_1x.vertices.as_bytes());
+        let atlas_verts_2x: &[UiQuadVertex] =
+            bytemuck::cast_slice(plan_atlas_2x.vertices.as_bytes());
+        assert_eq!(atlas_verts_1x.len(), 36);
+        assert_eq!(atlas_verts_2x.len(), 36);
+        for (v1, v2) in atlas_verts_1x.iter().zip(atlas_verts_2x.iter()) {
+            assert!((v2.uv[0] - v1.uv[0]).abs() < 1e-6);
+            assert!((v2.uv[1] - v1.uv[1]).abs() < 1e-6);
+        }
+        // Center quad is index 4 (4 vertices each => verts 16..20)
+        let center = &atlas_verts_2x[16..20];
+        assert!((center[0].uv[0] - 0.3125).abs() < 1e-6);
+        assert!((center[1].uv[0] - 0.4375).abs() < 1e-6);
+        assert!((center[0].uv[1] - 0.28125).abs() < 1e-6);
+        assert!((center[2].uv[1] - 0.453125).abs() < 1e-6);
+
+        // Oversized insets inside atlas sub-rect clamp cleanly without UV inversion
+        let clamped_atlas = generate_nine_slice_quads(
+            [0.0, 0.0, 100.0, 100.0],
+            [0.25, 0.25, 0.5, 0.5],
+            NineSliceInsets {
+                left: 40.0,
+                right: 40.0,
+                top: 40.0,
+                bottom: 40.0,
+            },
+            NineSliceInsets {
+                left: 40.0,
+                right: 40.0,
+                top: 40.0,
+                bottom: 40.0,
+            },
+            [256.0, 256.0],
+        );
+        assert_eq!(clamped_atlas.len(), 9);
+        // Center quad UVs collapse to midpoint 0.375 with zero inversion
+        assert!((clamped_atlas[4].u0 - 0.375).abs() < 1e-6);
+        assert!((clamped_atlas[4].u1 - 0.375).abs() < 1e-6);
+        assert!((clamped_atlas[4].v0 - 0.375).abs() < 1e-6);
+        assert!((clamped_atlas[4].v1 - 0.375).abs() < 1e-6);
     }
 
     #[test]
@@ -2072,6 +2275,182 @@ mod tests {
         assert!(
             validation_err.is_none(),
             "unexpected wgpu validation error during UI Lavapipe test: {validation_err:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lavapipe_ui_quad_srgb_and_unorm_targets_match_solid_and_textured() {
+        use crate::rhi::{AdapterPreference, OffscreenTarget, RenderDevice, RenderDeviceConfig};
+        use tethys_assets::TextureColorSpace;
+
+        let require = std::env::var("TETHYS_REQUIRE_LAVAPIPE")
+            .ok()
+            .is_some_and(|v| v == "1");
+        let cfg = RenderDeviceConfig {
+            preference: AdapterPreference::SoftwareFallback,
+            ..RenderDeviceConfig::default()
+        };
+        let dev = match RenderDevice::new_offscreen(cfg) {
+            Ok(d) => d,
+            Err(err) if require => panic!("Lavapipe required: {err}"),
+            Err(_) => return,
+        };
+
+        let raw_device = dev.device();
+        raw_device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let width = 128_u32;
+        let height = 64_u32;
+        let unorm_target =
+            OffscreenTarget::new(&dev, width, height, wgpu::TextureFormat::Rgba8Unorm)
+                .expect("create unorm target");
+        let srgb_target =
+            OffscreenTarget::new(&dev, width, height, wgpu::TextureFormat::Rgba8UnormSrgb)
+                .expect("create srgb target");
+
+        let mut registry = GpuResourceRegistry::new(raw_device, dev.queue());
+        let tex_pixel = [180_u8, 120, 60, 255];
+        let mut tex_bytes = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            tex_bytes.extend_from_slice(&tex_pixel);
+        }
+        let tex_handle = registry
+            .upload_rgba8_texture(
+                raw_device,
+                dev.queue(),
+                "ui-midtone-srgb-tex",
+                4,
+                4,
+                &tex_bytes,
+                TextureColorSpace::Srgb,
+                TextureFilter::Nearest,
+            )
+            .expect("upload srgb texture");
+
+        let full = UiRect::new(0.0, 0.0, width as f32, height as f32, 0);
+        let primitives = vec![
+            make_primitive(
+                "solid_midtone",
+                0,
+                0,
+                UiRect::new(8.0, 8.0, 48.0, 48.0, 0),
+                full,
+                None,
+            ),
+            make_primitive(
+                "textured_midtone",
+                1,
+                0,
+                UiRect::new(72.0, 8.0, 48.0, 48.0, 0),
+                full,
+                None,
+            ),
+        ];
+
+        let mut visuals = BTreeMap::new();
+        visuals.insert(
+            hash_ui_node_id("solid_midtone"),
+            UiVisualStyle {
+                background_color: [0.35, 0.55, 0.75, 1.0],
+                ..UiVisualStyle::default()
+            },
+        );
+        visuals.insert(
+            hash_ui_node_id("textured_midtone"),
+            UiVisualStyle {
+                texture: tex_handle,
+                background_color: [0.8, 0.6, 0.5, 1.0],
+                ..UiVisualStyle::default()
+            },
+        );
+
+        let mut ui = UiPassRenderer::new(raw_device, dev.queue(), unorm_target.format());
+
+        let render_to = |ui: &mut UiPassRenderer, target: &OffscreenTarget| -> Vec<u8> {
+            let mut encoder = raw_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ui-color-space-encoder"),
+            });
+            {
+                let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("ui-color-space-clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target.view(),
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+            }
+            let mut counters = FrameCounters::default();
+            ui.record_ui_pass(
+                raw_device,
+                dev.queue(),
+                &mut encoder,
+                &mut counters,
+                target.view(),
+                target.format(),
+                width,
+                height,
+                &primitives,
+                &visuals,
+                1.0,
+                &registry,
+            )
+            .expect("record_ui_pass succeeds");
+            dev.queue().submit(core::iter::once(encoder.finish()));
+            target.readback_rgba8(&dev).expect("readback")
+        };
+
+        let unorm_pixels = render_to(&mut ui, &unorm_target);
+        let srgb_pixels = render_to(&mut ui, &srgb_target);
+
+        let sample_px = |pixels: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let idx = ((y * width + x) * 4) as usize;
+            [
+                pixels[idx],
+                pixels[idx + 1],
+                pixels[idx + 2],
+                pixels[idx + 3],
+            ]
+        };
+
+        let solid_unorm = sample_px(&unorm_pixels, 32, 32);
+        let solid_srgb = sample_px(&srgb_pixels, 32, 32);
+        let expected_solid = [89_u8, 140, 191, 255];
+        for c in 0..4 {
+            assert!(
+                (solid_unorm[c] as i32 - solid_srgb[c] as i32).abs() <= 1,
+                "solid quad channel {c} mismatch: unorm={solid_unorm:?} srgb={solid_srgb:?}"
+            );
+            assert!(
+                (solid_unorm[c] as i32 - expected_solid[c] as i32).abs() <= 1,
+                "solid quad channel {c} unexpected: got={solid_unorm:?} expected={expected_solid:?}"
+            );
+        }
+
+        let tex_unorm = sample_px(&unorm_pixels, 96, 32);
+        let tex_srgb = sample_px(&srgb_pixels, 96, 32);
+        for c in 0..4 {
+            assert!(
+                (tex_unorm[c] as i32 - tex_srgb[c] as i32).abs() <= 1,
+                "textured quad channel {c} mismatch: unorm={tex_unorm:?} srgb={tex_srgb:?}"
+            );
+        }
+        assert!(
+            tex_unorm[0] > 100 && tex_unorm[1] > 50 && tex_unorm[2] > 20 && tex_unorm[3] == 255,
+            "textured mid-tone quad should render visibly: {tex_unorm:?}"
+        );
+
+        let validation_err = pollster::block_on(raw_device.pop_error_scope());
+        assert!(
+            validation_err.is_none(),
+            "unexpected wgpu validation error during color-space parity test: {validation_err:?}"
         );
     }
 }
