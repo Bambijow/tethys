@@ -26,6 +26,10 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - name: Install Lavapipe Vulkan software rasterizer
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -37,7 +41,14 @@ jobs:
         run: cargo check --workspace --all-targets --locked
 
       - name: Run workspace tests
+        env:
+          TETHYS_REQUIRE_LAVAPIPE: "1"
         run: cargo test --workspace --locked
+
+      - name: Check tethys-render WebGPU (wasm32) compilation
+        run: |
+          cargo check -p tethys-render --target wasm32-unknown-unknown --all-features --locked
+          cargo check -p tethys-render --target wasm32-unknown-unknown --no-default-features --locked
 
       - name: Run Clippy lints
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

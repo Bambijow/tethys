@@ -1,0 +1,32 @@
+[package]
+name = "tethys-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = ["windowed"]
+windowed = ["dep:winit"]
+
+[dependencies]
+tethys-core = { path = "../tethys-core" }
+tethys-ecs = { path = "../tethys-ecs" }
+tethys-sim = { path = "../tethys-sim" }
+tethys-assets = { path = "../tethys-assets", default-features = false }
+blake3.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+serde = { version = "1", features = ["derive"] }
+thiserror.workspace = true
+wgpu = "25"
+winit = { version = "0.30", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = "0.4"
+wgpu = { version = "25", features = ["spirv"] }
+
+[lints]
+workspace = true
