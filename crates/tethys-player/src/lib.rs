@@ -16,13 +16,20 @@ use glam as _;
 #[cfg(feature = "player-overlay")]
 use {egui as _, egui_wgpu as _, egui_winit as _};
 
+pub mod app;
 pub mod changeset;
 pub mod clock;
 pub mod error;
 pub mod input;
+#[cfg(feature = "player-overlay")]
+pub mod overlay;
 pub mod scene_bridge;
 pub mod session;
 
+pub use app::{
+    BootMetrics, DEFAULT_PLAYER_HEIGHT, DEFAULT_PLAYER_TITLE, DEFAULT_PLAYER_WIDTH,
+    HeadlessRunReport, PlayerLaunchConfig, run_headless, run_windowed,
+};
 pub use changeset::{
     ApproveReceipt, CHANGESET_SCHEMA_VERSION, ChangeSetReviewManager, ChangeSetStatus,
     CriticCheckSummary, CriticPlaySummary, DEFAULT_CHANGESETS_DIR, DocumentDiffKind,
@@ -34,6 +41,11 @@ pub use changeset::{
 pub use clock::MonotonicTimer;
 pub use error::{PlayerError, PlayerResult};
 pub use input::{InputState, MAX_PENDING_INPUT_EVENTS, map_winit_key, map_winit_mouse_button};
+#[cfg(feature = "player-overlay")]
+pub use overlay::{
+    ChangeSetOverlayView, OverlayAction, OverlayLayoutReport, OverlaySnapshot, OverlayUiState,
+    apply_overlay_actions, draw_overlay,
+};
 pub use scene_bridge::{
     DebugToggles, MAX_CACHED_GPU_MESHES, MAX_CACHED_GPU_TEXTURES, MAX_CACHED_VRAM_BYTES,
     RenderSceneContext, SceneRenderBridge, build_render_camera,
