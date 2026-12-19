@@ -21,6 +21,7 @@
 
 use {bincode as _, serde as _};
 
+pub mod audio;
 pub mod character;
 pub mod components;
 pub mod error;
@@ -30,6 +31,10 @@ pub mod schedule;
 pub mod sim_world;
 pub mod ui;
 
+pub use audio::{
+    AUDIO_BUS_MASTER, AUDIO_BUS_MUSIC, AUDIO_BUS_SFX, AUDIO_BUS_UI, AUDIO_CMD_EVENT_ID, AudioBus,
+    AudioCmd, AudioCmdFlags, SoundTag,
+};
 pub use character::{
     CharacterMoveResult2D, CharacterMoveResult3D, MAX_SLIDE_ITERS, MIN_CONTACT_SKIN,
     solve_character_move_2d, solve_character_move_3d, sort_character_collision_events,

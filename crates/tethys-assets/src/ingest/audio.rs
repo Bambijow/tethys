@@ -17,6 +17,13 @@ use crate::cooked::{AudioEncoding, CANONICAL_AUDIO_SAMPLE_RATE, CookedAudio, MAX
 use crate::error::{AssetError, AssetResult};
 use crate::ingest::{CookedAssetArtifacts, IngestContext, IngestFormatResult};
 use crate::manifest::{AssetKind, AssetManifest, AudioManifest, CookQuality};
+use crate::qoa::{QOA_DEQUANT_TAB, QOA_QUANT_TAB, QoaLms, qoa_clamp_i16, qoa_div};
+
+pub use crate::qoa::{
+    QOA_FRAME_HEADER_BYTES, QOA_FRAME_SAMPLES, QOA_HEADER_BYTES, QOA_MAGIC, QOA_SLICE_LEN,
+    QOA_SLICES_PER_FULL_FRAME, decode_qoa_frame_at, decode_qoa_samples,
+    decode_qoa_samples_with_max, qoa_frame_byte_size, qoa_seek_frame_offset,
+};
 
 /// Maximum permitted audio clip duration in seconds (`10` minutes).
 pub const MAX_AUDIO_DURATION_S: f32 = 600.0;
@@ -29,52 +36,6 @@ pub const MAX_AUDIO_SAMPLES: usize = 64 * 1024 * 1024;
 
 /// Hard upper bound (`64 MiB`) on bounded streaming reads / decompressed buffers.
 pub const MAX_AUDIO_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
-
-/// Official 4-byte QOA file magic (`b"qoaf"`).
-pub const QOA_MAGIC: [u8; 4] = *b"qoaf";
-
-/// Fixed QOA file header length (`8` bytes: `magic[4] + total_samples_per_ch: u32 BE`).
-pub const QOA_HEADER_BYTES: usize = 8;
-
-/// Fixed QOA frame header length (`8` bytes).
-pub const QOA_FRAME_HEADER_BYTES: usize = 8;
-
-/// Fixed number of samples encoded in a single 64-bit QOA slice (`20`).
-pub const QOA_SLICE_LEN: usize = 20;
-
-/// Fixed number of samples per channel in every full Tethys QOA frame (`256`), guaranteeing
-/// constant frame byte size (`8 + 120 * channels`) for `O(1)` sample-accurate seeking.
-pub const QOA_FRAME_SAMPLES: usize = 256;
-
-/// Number of 64-bit QOA slices per channel in a full 256-sample frame (`ceil(256 / 20) = 13`).
-pub const QOA_SLICES_PER_FULL_FRAME: usize = QOA_FRAME_SAMPLES.div_ceil(QOA_SLICE_LEN);
-
-const QOA_LMS_LEN: usize = 4;
-
-const QOA_QUANT_TAB: [u8; 17] = [7, 7, 7, 5, 5, 3, 3, 1, 0, 0, 2, 2, 4, 4, 6, 6, 6];
-
-const QOA_RECIPROCAL_TAB: [i32; 16] = [
-    65536, 9363, 3121, 1457, 781, 475, 311, 216, 156, 117, 90, 71, 57, 47, 39, 32,
-];
-
-const QOA_DEQUANT_TAB: [[i32; 8]; 16] = [
-    [1, -1, 3, -3, 5, -5, 7, -7],
-    [5, -5, 18, -18, 32, -32, 49, -49],
-    [16, -16, 53, -53, 95, -95, 147, -147],
-    [34, -34, 113, -113, 203, -203, 315, -315],
-    [63, -63, 210, -210, 378, -378, 588, -588],
-    [104, -104, 345, -345, 621, -621, 966, -966],
-    [158, -158, 528, -528, 950, -950, 1477, -1477],
-    [228, -228, 760, -760, 1368, -1368, 2128, -2128],
-    [316, -316, 1053, -1053, 1895, -1895, 2947, -2947],
-    [422, -422, 1405, -1405, 2529, -2529, 3934, -3934],
-    [548, -548, 1828, -1828, 3290, -3290, 5117, -5117],
-    [696, -696, 2320, -2320, 4176, -4176, 6496, -6496],
-    [868, -868, 2893, -2893, 5207, -5207, 8099, -8099],
-    [1064, -1064, 3548, -3548, 6386, -6386, 9933, -9933],
-    [1286, -1286, 4288, -4288, 7718, -7718, 12005, -12005],
-    [1536, -1536, 5120, -5120, 9216, -9216, 14336, -14336],
-];
 
 struct DecodedAudioSource {
     sample_rate: u32,
@@ -579,73 +540,8 @@ fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
 }
 
 // =============================================================================
-// Pure-Rust Fixed-Frame QOA (Quite OK Audio) Codec (O(1) Seekable 256-Sample Frames)
+// Pure-Rust Fixed-Frame QOA (Quite OK Audio) Encoder (O(1) Seekable 256-Sample Frames)
 // =============================================================================
-
-#[derive(Copy, Clone, Debug)]
-struct QoaLms {
-    history: [i32; QOA_LMS_LEN],
-    weights: [i32; QOA_LMS_LEN],
-}
-
-impl QoaLms {
-    const fn initial() -> Self {
-        Self {
-            history: [0, 0, 0, 0],
-            weights: [0, 0, -(1 << 13), 1 << 14],
-        }
-    }
-
-    #[inline]
-    fn predict(&self) -> i32 {
-        let mut p = 0_i64;
-        for i in 0..QOA_LMS_LEN {
-            p += i64::from(self.weights[i]) * i64::from(self.history[i]);
-        }
-        (p >> 13) as i32
-    }
-
-    #[inline]
-    fn update(&mut self, sample: i32, residual: i32) {
-        let delta = residual >> 4;
-        for i in 0..QOA_LMS_LEN {
-            self.weights[i] += if self.history[i] < 0 { -delta } else { delta };
-        }
-        self.history[0] = self.history[1];
-        self.history[1] = self.history[2];
-        self.history[2] = self.history[3];
-        self.history[3] = sample;
-    }
-
-    /// Clamps LMS history and weights to `i16` range so frame header serialization and decoder
-    /// replay stay bit-exact.
-    #[inline]
-    fn clamp_to_i16(&mut self) {
-        for i in 0..QOA_LMS_LEN {
-            self.history[i] = self.history[i].clamp(i32::from(i16::MIN), i32::from(i16::MAX));
-            self.weights[i] = self.weights[i].clamp(i32::from(i16::MIN), i32::from(i16::MAX));
-        }
-    }
-}
-
-#[inline]
-fn qoa_div(v: i32, scalefactor_idx: usize) -> i32 {
-    let reciprocal = i64::from(QOA_RECIPROCAL_TAB[scalefactor_idx]);
-    let n = ((i64::from(v) * reciprocal + (1 << 15)) >> 16) as i32;
-    n + (i32::from(v > 0) - i32::from(v < 0)) - (i32::from(n > 0) - i32::from(n < 0))
-}
-
-#[inline]
-fn qoa_clamp_i16(v: i32) -> i32 {
-    v.clamp(i32::from(i16::MIN), i32::from(i16::MAX))
-}
-
-/// Computes the exact byte size of a single QOA frame carrying `frame_samples` per channel.
-#[inline]
-pub const fn qoa_frame_byte_size(channels: u16, frame_samples: usize) -> usize {
-    let slices = frame_samples.div_ceil(QOA_SLICE_LEN);
-    QOA_FRAME_HEADER_BYTES + (channels as usize) * (QOA_LMS_LEN * 4 + slices * 8)
-}
 
 /// Encodes interleaved 16-bit PCM `samples` into deterministic pure-Rust fixed-frame QOA bytes
 /// (`256`-sample LMS frames, 8-byte `"qoaf"` file header + 8-byte fixed frame headers).
@@ -777,220 +673,6 @@ pub fn encode_qoa_samples(
     }
 
     Ok(out)
-}
-
-/// Computes the exact `(frame_byte_offset, sample_offset_within_frame)` for `target_frame` in
-/// `O(1)` time from the 8-byte QOA file header and first 8-byte frame header.
-pub fn qoa_seek_frame_offset(bytes: &[u8], target_frame: u64) -> AssetResult<(usize, usize)> {
-    if bytes.len() < QOA_HEADER_BYTES + QOA_FRAME_HEADER_BYTES {
-        return Err(AssetError::corrupt_cooked("QOA", "truncated QOA header"));
-    }
-    if bytes[..4] != QOA_MAGIC {
-        return Err(AssetError::corrupt_cooked("QOA", "invalid QOA magic"));
-    }
-    let total_samples = u64::from(u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]));
-    if target_frame >= total_samples {
-        return Err(AssetError::corrupt_cooked(
-            "QOA",
-            format!("seek target frame {target_frame} >= total frames {total_samples}"),
-        ));
-    }
-
-    let first_channels = u16::from(bytes[QOA_HEADER_BYTES]);
-    let first_fsamples = usize::from(u16::from_be_bytes([
-        bytes[QOA_HEADER_BYTES + 4],
-        bytes[QOA_HEADER_BYTES + 5],
-    ]));
-    let first_fsize = usize::from(u16::from_be_bytes([
-        bytes[QOA_HEADER_BYTES + 6],
-        bytes[QOA_HEADER_BYTES + 7],
-    ]));
-    if first_channels == 0 || first_fsamples == 0 || first_fsize < QOA_FRAME_HEADER_BYTES {
-        return Err(AssetError::corrupt_cooked(
-            "QOA",
-            "invalid first QOA frame header",
-        ));
-    }
-
-    let frame_idx = (target_frame as usize) / first_fsamples;
-    let sample_in_frame = (target_frame as usize) % first_fsamples;
-    let byte_offset = QOA_HEADER_BYTES
-        .checked_add(frame_idx.saturating_mul(first_fsize))
-        .ok_or_else(|| AssetError::corrupt_cooked("QOA", "seek byte offset overflow"))?;
-    if byte_offset + QOA_FRAME_HEADER_BYTES > bytes.len() {
-        return Err(AssetError::corrupt_cooked(
-            "QOA",
-            format!(
-                "computed seek offset {byte_offset} exceeds QOA buffer ({})",
-                bytes.len()
-            ),
-        ));
-    }
-    Ok((byte_offset, sample_in_frame))
-}
-
-/// Decodes a single QOA frame starting at `frame_byte_offset`, returning
-/// `(channels, sample_rate, interleaved_pcm_i16)`.
-pub fn decode_qoa_frame_at(
-    bytes: &[u8],
-    frame_byte_offset: usize,
-) -> AssetResult<(u16, u32, Vec<i16>)> {
-    let (channels, sample_rate, pcm, _next_offset) =
-        decode_single_qoa_frame(bytes, frame_byte_offset)?;
-    Ok((channels, sample_rate, pcm))
-}
-
-/// Decodes a complete QOA byte stream into interleaved 16-bit PCM samples, enforcing
-/// [`MAX_AUDIO_SAMPLES`] before allocating.
-pub fn decode_qoa_samples(bytes: &[u8]) -> AssetResult<Vec<i16>> {
-    if bytes.len() < QOA_HEADER_BYTES {
-        return Err(AssetError::corrupt_cooked(
-            "QOA",
-            "truncated QOA file header",
-        ));
-    }
-    if bytes[..4] != QOA_MAGIC {
-        return Err(AssetError::corrupt_cooked("QOA", "invalid QOA magic"));
-    }
-    let total_frames = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    if total_frames == 0 {
-        return Ok(Vec::new());
-    }
-    if bytes.len() < QOA_HEADER_BYTES + QOA_FRAME_HEADER_BYTES {
-        return Err(AssetError::corrupt_cooked(
-            "QOA",
-            "missing initial QOA frame",
-        ));
-    }
-
-    let first_channels = usize::from(bytes[QOA_HEADER_BYTES]);
-    if first_channels == 0 || first_channels > usize::from(MAX_AUDIO_CHANNELS) {
-        return Err(AssetError::corrupt_cooked(
-            "QOA",
-            format!("invalid QOA channel count {first_channels}"),
-        ));
-    }
-    let expected_samples = total_frames.checked_mul(first_channels).ok_or_else(|| {
-        AssetError::memory_limit("qoa decode", u64::MAX, MAX_AUDIO_SAMPLES as u64)
-    })?;
-    if expected_samples > MAX_AUDIO_SAMPLES {
-        return Err(AssetError::memory_limit(
-            "qoa decode",
-            expected_samples as u64,
-            MAX_AUDIO_SAMPLES as u64,
-        ));
-    }
-
-    let mut out = Vec::with_capacity(expected_samples);
-    let mut offset = QOA_HEADER_BYTES;
-    while offset < bytes.len() {
-        let (channels, _sr, frame_pcm, next_offset) = decode_single_qoa_frame(bytes, offset)?;
-        if usize::from(channels) != first_channels {
-            return Err(AssetError::corrupt_cooked(
-                "QOA",
-                "inconsistent channel count across QOA frames",
-            ));
-        }
-        if out.len().saturating_add(frame_pcm.len()) > expected_samples {
-            return Err(AssetError::corrupt_cooked(
-                "QOA",
-                "QOA frames contain more samples than declared in file header",
-            ));
-        }
-        out.extend_from_slice(&frame_pcm);
-        offset = next_offset;
-    }
-
-    if out.len() != expected_samples {
-        return Err(AssetError::corrupt_cooked(
-            "QOA",
-            format!(
-                "QOA decoded sample count ({}) != header declaration ({expected_samples})",
-                out.len()
-            ),
-        ));
-    }
-
-    Ok(out)
-}
-
-fn decode_single_qoa_frame(
-    bytes: &[u8],
-    offset: usize,
-) -> AssetResult<(u16, u32, Vec<i16>, usize)> {
-    if offset + QOA_FRAME_HEADER_BYTES > bytes.len() {
-        return Err(AssetError::corrupt_cooked(
-            "QOA",
-            "truncated QOA frame header",
-        ));
-    }
-    let channels = u16::from(bytes[offset]);
-    let sample_rate =
-        u32::from_be_bytes([0, bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]]);
-    let frame_samples = usize::from(u16::from_be_bytes([bytes[offset + 4], bytes[offset + 5]]));
-    let fsize = usize::from(u16::from_be_bytes([bytes[offset + 6], bytes[offset + 7]]));
-
-    if channels == 0 || channels > MAX_AUDIO_CHANNELS || sample_rate == 0 || frame_samples == 0 {
-        return Err(AssetError::corrupt_cooked(
-            "QOA",
-            "invalid QOA frame header values",
-        ));
-    }
-    let expected_fsize = qoa_frame_byte_size(channels, frame_samples);
-    if fsize != expected_fsize || offset + fsize > bytes.len() {
-        return Err(AssetError::corrupt_cooked(
-            "QOA",
-            format!("QOA frame size {fsize} invalid (expected {expected_fsize})"),
-        ));
-    }
-
-    let ch = usize::from(channels);
-    let mut pos = offset + QOA_FRAME_HEADER_BYTES;
-    let mut lms = vec![QoaLms::initial(); ch];
-    for state in &mut lms {
-        for h in &mut state.history {
-            *h = i32::from(i16::from_be_bytes([bytes[pos], bytes[pos + 1]]));
-            pos += 2;
-        }
-        for w in &mut state.weights {
-            *w = i32::from(i16::from_be_bytes([bytes[pos], bytes[pos + 1]]));
-            pos += 2;
-        }
-    }
-
-    let mut pcm = vec![0_i16; frame_samples * ch];
-    let mut s_idx = 0usize;
-    while s_idx < frame_samples {
-        let slice_len = (frame_samples - s_idx).min(QOA_SLICE_LEN);
-        for (c, state) in lms.iter_mut().enumerate() {
-            let mut slice = u64::from_be_bytes([
-                bytes[pos],
-                bytes[pos + 1],
-                bytes[pos + 2],
-                bytes[pos + 3],
-                bytes[pos + 4],
-                bytes[pos + 5],
-                bytes[pos + 6],
-                bytes[pos + 7],
-            ]);
-            pos += 8;
-
-            let sf_idx = ((slice >> 60) & 0xF) as usize;
-            slice <<= 4;
-            for si in 0..slice_len {
-                let quantized = ((slice >> 61) & 0x7) as usize;
-                slice <<= 3;
-                let predicted = state.predict();
-                let dequantized = QOA_DEQUANT_TAB[sf_idx][quantized];
-                let reconstructed = qoa_clamp_i16(predicted + dequantized);
-                state.update(reconstructed, dequantized);
-                pcm[(s_idx + si) * ch + c] = reconstructed as i16;
-            }
-        }
-        s_idx += QOA_SLICE_LEN;
-    }
-
-    Ok((channels, sample_rate, pcm, offset + fsize))
 }
 
 #[cfg(test)]

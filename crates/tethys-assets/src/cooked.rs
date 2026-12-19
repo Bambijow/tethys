@@ -55,6 +55,23 @@ pub const MAX_STR_VEC_ITEMS: usize = 65_536;
 /// Canonical output sample rate (`48_000 Hz`) for [`CookedAudio`].
 pub const CANONICAL_AUDIO_SAMPLE_RATE: u32 = 48_000;
 
+/// Hard upper bound (`16M` interleaved `i16` samples = `32 MiB` PCM16, ~174 s stereo at 48 kHz)
+/// on runtime preload decoding via [`CookedAudio::decode_pcm_i16`].
+///
+/// Realistic SFX and moderate clips decode cleanly within this cap, while corrupted headers or
+/// huge music tracks fail deterministically with [`crate::error::AssetErrorCode::ErrAssetMemoryLimit`]
+/// instead of triggering OOM.
+pub const MAX_RUNTIME_DECODED_AUDIO_SAMPLES: usize = 16 * 1024 * 1024;
+
+/// Hard upper bound (`8M` frames per channel, -> max `64 MiB` stereo `[f32; 2]` buffer) on
+/// runtime preload decoding via [`CookedAudio::decode_pcm_i16`] and
+/// [`CookedAudio::decode_stereo_f32`].
+pub const MAX_RUNTIME_DECODED_AUDIO_FRAMES: u64 = 8 * 1024 * 1024;
+
+/// Hard upper bound (`64 MiB`) on the output stereo `[f32; 2]` buffer produced by
+/// [`CookedAudio::decode_stereo_f32`].
+pub const MAX_RUNTIME_DECODED_STEREO_BYTES: usize = 64 * 1024 * 1024;
+
 /// Minimum absolute scale magnitude (`1e-6`) allowed per axis on [`CookedCollider`].
 pub const MIN_COLLIDER_AXIS_SCALE: f32 = 1e-6;
 
@@ -1751,6 +1768,229 @@ impl CookedAudio {
     pub fn read_from_file(path: &Path) -> AssetResult<Self> {
         Self::decode_bytes(&read_cooked_file_bounded(path, ".taudio")?)
     }
+
+    /// Decodes this audio artifact into interleaved 16-bit PCM samples (`[ch0, ch1, ...]`),
+    /// enforcing [`MAX_RUNTIME_DECODED_AUDIO_FRAMES`] and [`MAX_RUNTIME_DECODED_AUDIO_SAMPLES`]
+    /// before allocating.
+    ///
+    /// Intended strictly for **preload / off-tick `SoundBank` ingestion**. Never call on
+    /// simulation ticks or use to expand long streaming `Music` assets; use
+    /// [`crate::qoa::qoa_seek_frame_offset`] and [`crate::qoa::decode_qoa_frame_at`] to stream
+    /// QOA frames on demand instead.
+    pub fn decode_pcm_i16(&self) -> AssetResult<Vec<i16>> {
+        self.validate()?;
+        if self.total_frames > MAX_RUNTIME_DECODED_AUDIO_FRAMES {
+            return Err(AssetError::memory_limit(
+                "decoded audio frames",
+                self.total_frames,
+                MAX_RUNTIME_DECODED_AUDIO_FRAMES,
+            ));
+        }
+        self.decode_pcm_i16_with_max_samples(MAX_RUNTIME_DECODED_AUDIO_SAMPLES)
+    }
+
+    /// Decodes this audio artifact into interleaved 16-bit PCM samples, enforcing an explicit
+    /// `max_samples` cap (in interleaved `i16` samples across all channels) before allocating.
+    pub fn decode_pcm_i16_with_max_samples(&self, max_samples: usize) -> AssetResult<Vec<i16>> {
+        self.validate()?;
+        let channels_u64 = u64::from(self.channels);
+        let max_samples_u64 = max_samples as u64;
+        let expected_samples_u64 =
+            self.total_frames.checked_mul(channels_u64).ok_or_else(|| {
+                AssetError::memory_limit("decoded audio samples", u64::MAX, max_samples_u64)
+            })?;
+        if expected_samples_u64 > max_samples_u64 {
+            return Err(AssetError::memory_limit(
+                "decoded audio samples",
+                expected_samples_u64,
+                max_samples_u64,
+            ));
+        }
+        let expected_samples = usize::try_from(expected_samples_u64).map_err(|_| {
+            AssetError::memory_limit(
+                "decoded audio samples",
+                expected_samples_u64,
+                max_samples_u64,
+            )
+        })?;
+
+        match self.encoding {
+            AudioEncoding::Pcm16 => {
+                let mut out = Vec::with_capacity(expected_samples);
+                for chunk in self.payload.chunks_exact(2) {
+                    out.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+                }
+                Ok(out)
+            }
+            AudioEncoding::Qoa => {
+                let decoded = crate::qoa::decode_qoa_samples_with_max(&self.payload, max_samples)?;
+                if decoded.len() != expected_samples {
+                    return Err(AssetError::corrupt_cooked(
+                        ".taudio",
+                        format!(
+                            "QOA decoded sample count ({}) does not match metadata total_frames * channels ({expected_samples})",
+                            decoded.len()
+                        ),
+                    ));
+                }
+                if expected_samples > 0 {
+                    let stream_channels = u16::from(self.payload[crate::qoa::QOA_HEADER_BYTES]);
+                    if stream_channels != self.channels {
+                        return Err(AssetError::corrupt_cooked(
+                            ".taudio",
+                            format!(
+                                "QOA stream channel count ({stream_channels}) does not match metadata channels ({})",
+                                self.channels
+                            ),
+                        ));
+                    }
+                }
+                Ok(decoded)
+            }
+        }
+    }
+
+    /// Decodes this audio artifact into canonicalized stereo `f32` frames (`[[left, right], ...]`)
+    /// in `[-1.0, 1.0]`, enforcing [`MAX_RUNTIME_DECODED_AUDIO_FRAMES`],
+    /// [`MAX_RUNTIME_DECODED_STEREO_BYTES`], and [`MAX_RUNTIME_DECODED_AUDIO_SAMPLES`] before
+    /// allocating.
+    ///
+    /// # Usage Contract
+    /// This method is strictly for **preload / off-tick `SoundBank` ingestion**. Never call it on
+    /// simulation ticks, and never use it to duplicate full decoded buffers of long streaming
+    /// `Music` assets—use the public `O(1)` QOA seeker ([`crate::qoa::qoa_seek_frame_offset`] and
+    /// [`crate::qoa::decode_qoa_frame_at`]) for streaming long music tracks frame-by-frame.
+    pub fn decode_stereo_f32(&self) -> AssetResult<Vec<[f32; 2]>> {
+        self.decode_stereo_f32_with_max_frames(MAX_RUNTIME_DECODED_AUDIO_FRAMES)
+    }
+
+    /// Decodes this audio artifact into canonicalized stereo `f32` frames (`[[left, right], ...]`),
+    /// enforcing an explicit `max_frames` cap (as well as [`MAX_RUNTIME_DECODED_STEREO_BYTES`] and
+    /// [`MAX_RUNTIME_DECODED_AUDIO_SAMPLES`]) before allocating.
+    ///
+    /// Strictly for **preload / off-tick `SoundBank` ingestion**; see [`Self::decode_stereo_f32`].
+    pub fn decode_stereo_f32_with_max_frames(&self, max_frames: u64) -> AssetResult<Vec<[f32; 2]>> {
+        self.validate()?;
+        if self.total_frames > max_frames {
+            return Err(AssetError::memory_limit(
+                "decoded stereo audio frames",
+                self.total_frames,
+                max_frames,
+            ));
+        }
+        let stereo_bytes = self
+            .total_frames
+            .checked_mul(core::mem::size_of::<[f32; 2]>() as u64)
+            .ok_or_else(|| {
+                AssetError::memory_limit(
+                    "decoded stereo audio buffer",
+                    u64::MAX,
+                    MAX_RUNTIME_DECODED_STEREO_BYTES as u64,
+                )
+            })?;
+        if stereo_bytes > MAX_RUNTIME_DECODED_STEREO_BYTES as u64 {
+            return Err(AssetError::memory_limit(
+                "decoded stereo audio buffer",
+                stereo_bytes,
+                MAX_RUNTIME_DECODED_STEREO_BYTES as u64,
+            ));
+        }
+        let total_frames_usize = usize::try_from(self.total_frames).map_err(|_| {
+            AssetError::memory_limit("decoded stereo audio frames", self.total_frames, max_frames)
+        })?;
+        let ch = usize::from(self.channels);
+        let expected_samples_u64 = self
+            .total_frames
+            .checked_mul(u64::from(self.channels))
+            .ok_or_else(|| {
+                AssetError::memory_limit(
+                    "decoded audio samples",
+                    u64::MAX,
+                    MAX_RUNTIME_DECODED_AUDIO_SAMPLES as u64,
+                )
+            })?;
+        if expected_samples_u64 > MAX_RUNTIME_DECODED_AUDIO_SAMPLES as u64 {
+            return Err(AssetError::memory_limit(
+                "decoded audio samples",
+                expected_samples_u64,
+                MAX_RUNTIME_DECODED_AUDIO_SAMPLES as u64,
+            ));
+        }
+
+        match self.encoding {
+            AudioEncoding::Pcm16 => {
+                let mut out = Vec::with_capacity(total_frames_usize);
+                let frame_bytes = ch * 2;
+                let mut frame_buf = [0.0_f32; 8];
+                for chunk in self.payload.chunks_exact(frame_bytes) {
+                    for (slot, sample_bytes) in
+                        frame_buf[..ch].iter_mut().zip(chunk.chunks_exact(2))
+                    {
+                        let s = i16::from_le_bytes([sample_bytes[0], sample_bytes[1]]);
+                        *slot = pcm_i16_to_f32(s);
+                    }
+                    out.push(fold_channels_to_stereo(&frame_buf[..ch]));
+                }
+                Ok(out)
+            }
+            AudioEncoding::Qoa => {
+                let max_samples = usize::try_from(expected_samples_u64)
+                    .unwrap_or(MAX_RUNTIME_DECODED_AUDIO_SAMPLES)
+                    .min(MAX_RUNTIME_DECODED_AUDIO_SAMPLES);
+                let pcm = self.decode_pcm_i16_with_max_samples(max_samples)?;
+                let mut out = Vec::with_capacity(total_frames_usize);
+                let mut frame_buf = [0.0_f32; 8];
+                for frame in pcm.chunks_exact(ch) {
+                    for (slot, &s) in frame_buf[..ch].iter_mut().zip(frame.iter()) {
+                        *slot = pcm_i16_to_f32(s);
+                    }
+                    out.push(fold_channels_to_stereo(&frame_buf[..ch]));
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+#[inline]
+fn pcm_i16_to_f32(sample: i16) -> f32 {
+    canonicalize_zero_f32(f32::from(sample) / 32768.0)
+}
+
+#[inline]
+fn fold_channels_to_stereo(frame: &[f32]) -> [f32; 2] {
+    const CENTER_MIX: f32 = 0.707_106_77; // 1 / sqrt(2)
+    match frame.len() {
+        1 => [frame[0], frame[0]],
+        2 => [frame[0], frame[1]],
+        3 => {
+            let center = frame[2] * CENTER_MIX;
+            [
+                canonicalize_zero_f32((frame[0] + center).clamp(-1.0, 1.0)),
+                canonicalize_zero_f32((frame[1] + center).clamp(-1.0, 1.0)),
+            ]
+        }
+        4 => [
+            canonicalize_zero_f32((frame[0] + frame[2]).clamp(-1.0, 1.0)),
+            canonicalize_zero_f32((frame[1] + frame[3]).clamp(-1.0, 1.0)),
+        ],
+        _ => {
+            let center = frame[2] * CENTER_MIX;
+            let mut left = frame[0] + center;
+            let mut right = frame[1] + center;
+            for (idx, &sample) in frame.iter().enumerate().skip(3) {
+                if idx % 2 == 0 {
+                    left += sample;
+                } else {
+                    right += sample;
+                }
+            }
+            [
+                canonicalize_zero_f32(left.clamp(-1.0, 1.0)),
+                canonicalize_zero_f32(right.clamp(-1.0, 1.0)),
+            ]
+        }
+    }
 }
 
 // =============================================================================
@@ -2270,5 +2510,239 @@ impl<'a> ByteReader<'a> {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::AssetErrorCode;
+    use crate::qoa::{
+        QOA_FRAME_SAMPLES, QOA_HEADER_BYTES, decode_qoa_frame_at, qoa_frame_byte_size,
+        qoa_seek_frame_offset, test_support::encode_test_qoa,
+    };
+
+    fn pcm_bytes_from_i16(samples: &[i16]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(samples.len() * 2);
+        for &s in samples {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn cooked_audio_pcm16_mono_exact_decode() {
+        let samples = [0_i16, 16_384, -16_384, -32_768, 32_767];
+        let audio = CookedAudio {
+            sample_rate: CANONICAL_AUDIO_SAMPLE_RATE,
+            channels: 1,
+            total_frames: samples.len() as u64,
+            duration_s: (samples.len() as f32) / (CANONICAL_AUDIO_SAMPLE_RATE as f32),
+            loop_start_frame: None,
+            loop_end_frame: None,
+            encoding: AudioEncoding::Pcm16,
+            payload: pcm_bytes_from_i16(&samples),
+        };
+
+        assert_eq!(audio.decode_pcm_i16().unwrap(), samples);
+
+        let stereo = audio.decode_stereo_f32().unwrap();
+        assert_eq!(stereo.len(), samples.len());
+        assert_eq!(stereo[0][0].to_bits(), 0.0_f32.to_bits());
+        assert_eq!(stereo[0][1].to_bits(), 0.0_f32.to_bits());
+        assert_eq!(stereo[1], [0.5, 0.5]);
+        assert_eq!(stereo[2], [-0.5, -0.5]);
+        assert_eq!(stereo[3], [-1.0, -1.0]);
+        assert!((stereo[4][0] - (32_767.0 / 32_768.0)).abs() < 1e-7);
+        assert_eq!(stereo[4][0], stereo[4][1]);
+    }
+
+    #[test]
+    fn cooked_audio_pcm16_stereo_and_4ch_deterministic_fold_down() {
+        // Stereo: exact pass-through.
+        let stereo_samples = [16_384_i16, -8_192, -32_768, 0];
+        let stereo_audio = CookedAudio {
+            sample_rate: CANONICAL_AUDIO_SAMPLE_RATE,
+            channels: 2,
+            total_frames: 2,
+            duration_s: 2.0 / 48_000.0,
+            loop_start_frame: None,
+            loop_end_frame: None,
+            encoding: AudioEncoding::Pcm16,
+            payload: pcm_bytes_from_i16(&stereo_samples),
+        };
+        assert_eq!(
+            stereo_audio.decode_stereo_f32().unwrap(),
+            vec![[0.5, -0.25], [-1.0, 0.0]]
+        );
+
+        // 4-channel: even (0, 2) -> left, odd (1, 3) -> right, clamped to [-1.0, 1.0].
+        let quad_samples = [
+            16_384_i16, 8_192, 8_192,
+            -16_384, // frame 0: L = 0.5 + 0.25 = 0.75, R = 0.25 - 0.5 = -0.25
+            24_576, -24_576, 24_576, -24_576, // frame 1: L = 1.5 -> 1.0, R = -1.5 -> -1.0
+        ];
+        let quad_audio = CookedAudio {
+            sample_rate: CANONICAL_AUDIO_SAMPLE_RATE,
+            channels: 4,
+            total_frames: 2,
+            duration_s: 2.0 / 48_000.0,
+            loop_start_frame: None,
+            loop_end_frame: None,
+            encoding: AudioEncoding::Pcm16,
+            payload: pcm_bytes_from_i16(&quad_samples),
+        };
+        assert_eq!(
+            quad_audio.decode_stereo_f32().unwrap(),
+            vec![[0.75, -0.25], [1.0, -1.0]]
+        );
+    }
+
+    #[test]
+    fn cooked_audio_qoa_decode_and_o1_seek_under_runtime_build() {
+        let frames = 520usize;
+        let channels = 2u16;
+        let mut src = Vec::with_capacity(frames * usize::from(channels));
+        for f in 0..frames {
+            let t = (f as f32) / (CANONICAL_AUDIO_SAMPLE_RATE as f32);
+            let l = ((2.0 * core::f32::consts::PI * 440.0 * t).sin() * 16_000.0) as i16;
+            let r = ((2.0 * core::f32::consts::PI * 880.0 * t).sin() * 10_000.0) as i16;
+            src.push(l);
+            src.push(r);
+        }
+        let qoa_bytes = encode_test_qoa(&src, channels, CANONICAL_AUDIO_SAMPLE_RATE);
+
+        let audio = CookedAudio {
+            sample_rate: CANONICAL_AUDIO_SAMPLE_RATE,
+            channels,
+            total_frames: frames as u64,
+            duration_s: (frames as f32) / (CANONICAL_AUDIO_SAMPLE_RATE as f32),
+            loop_start_frame: Some(256),
+            loop_end_frame: Some(512),
+            encoding: AudioEncoding::Qoa,
+            payload: qoa_bytes,
+        };
+
+        let pcm = audio.decode_pcm_i16().unwrap();
+        assert_eq!(pcm.len(), frames * usize::from(channels));
+
+        let stereo = audio.decode_stereo_f32().unwrap();
+        assert_eq!(stereo.len(), frames);
+        for (f, &[l, r]) in stereo.iter().enumerate() {
+            assert_eq!(l, pcm_i16_to_f32(pcm[f * 2]));
+            assert_eq!(r, pcm_i16_to_f32(pcm[f * 2 + 1]));
+        }
+
+        // Verify public O(1) QOA seeker directly on CookedAudio.payload.
+        let target = 300_u64;
+        let (byte_off, sample_in_frame) = qoa_seek_frame_offset(&audio.payload, target).unwrap();
+        assert_eq!(
+            byte_off,
+            QOA_HEADER_BYTES
+                + ((target as usize) / QOA_FRAME_SAMPLES)
+                    * qoa_frame_byte_size(channels, QOA_FRAME_SAMPLES)
+        );
+        let (ch, sr, frame_pcm) = decode_qoa_frame_at(&audio.payload, byte_off).unwrap();
+        assert_eq!(ch, channels);
+        assert_eq!(sr, CANONICAL_AUDIO_SAMPLE_RATE);
+        assert_eq!(frame_pcm[sample_in_frame * 2], pcm[(target as usize) * 2]);
+        assert_eq!(
+            frame_pcm[sample_in_frame * 2 + 1],
+            pcm[(target as usize) * 2 + 1]
+        );
+    }
+
+    #[test]
+    fn cooked_audio_decode_cap_enforcement_without_oom() {
+        // 1. Custom cap helpers reject small valid clips deterministically.
+        let small = CookedAudio {
+            sample_rate: CANONICAL_AUDIO_SAMPLE_RATE,
+            channels: 2,
+            total_frames: 16,
+            duration_s: 16.0 / 48_000.0,
+            loop_start_frame: None,
+            loop_end_frame: None,
+            encoding: AudioEncoding::Pcm16,
+            payload: vec![0u8; 64],
+        };
+        let err_pcm = small.decode_pcm_i16_with_max_samples(16).unwrap_err();
+        assert_eq!(err_pcm.error_code(), AssetErrorCode::ErrAssetMemoryLimit);
+        assert_eq!(err_pcm.code(), "ERR_ASSET_MEMORY_LIMIT");
+
+        let err_stereo = small.decode_stereo_f32_with_max_frames(8).unwrap_err();
+        assert_eq!(err_stereo.error_code(), AssetErrorCode::ErrAssetMemoryLimit);
+        assert_eq!(err_stereo.code(), "ERR_ASSET_MEMORY_LIMIT");
+
+        // 2. Crafted QOA metadata claiming > MAX_RUNTIME_DECODED_AUDIO_FRAMES fails BEFORE allocation.
+        let huge_qoa = CookedAudio {
+            sample_rate: CANONICAL_AUDIO_SAMPLE_RATE,
+            channels: 2,
+            total_frames: MAX_RUNTIME_DECODED_AUDIO_FRAMES + 1,
+            duration_s: 200.0,
+            loop_start_frame: None,
+            loop_end_frame: None,
+            encoding: AudioEncoding::Qoa,
+            payload: Vec::new(),
+        };
+        let err_huge_pcm = huge_qoa.decode_pcm_i16().unwrap_err();
+        assert_eq!(
+            err_huge_pcm.error_code(),
+            AssetErrorCode::ErrAssetMemoryLimit
+        );
+        let err_huge_stereo = huge_qoa.decode_stereo_f32().unwrap_err();
+        assert_eq!(
+            err_huge_stereo.error_code(),
+            AssetErrorCode::ErrAssetMemoryLimit
+        );
+
+        // 3. Multi-channel QOA within MAX_RUNTIME_DECODED_AUDIO_FRAMES but exceeding
+        //    MAX_RUNTIME_DECODED_AUDIO_SAMPLES (e.g. 5M frames * 4 ch = 20M > 16M) fails cleanly.
+        let huge_4ch = CookedAudio {
+            sample_rate: CANONICAL_AUDIO_SAMPLE_RATE,
+            channels: 4,
+            total_frames: 5 * 1024 * 1024,
+            duration_s: 110.0,
+            loop_start_frame: None,
+            loop_end_frame: None,
+            encoding: AudioEncoding::Qoa,
+            payload: Vec::new(),
+        };
+        assert_eq!(
+            huge_4ch.decode_pcm_i16().unwrap_err().error_code(),
+            AssetErrorCode::ErrAssetMemoryLimit
+        );
+        assert_eq!(
+            huge_4ch.decode_stereo_f32().unwrap_err().error_code(),
+            AssetErrorCode::ErrAssetMemoryLimit
+        );
+    }
+
+    #[test]
+    fn cooked_audio_truncated_qoa_within_cap_fails_before_stereo_prealloc() {
+        // 24-byte QOA payload claiming 8_388_608 stereo frames (exact cap boundary).
+        let mut truncated = Vec::with_capacity(24);
+        truncated.extend_from_slice(&crate::qoa::QOA_MAGIC);
+        truncated.extend_from_slice(&8_388_608_u32.to_be_bytes());
+        truncated.push(2); // channels
+        truncated.extend_from_slice(&[0x00, 0xBB, 0x80]); // 48_000 Hz
+        truncated.extend_from_slice(&(QOA_FRAME_SAMPLES as u16).to_be_bytes());
+        truncated
+            .extend_from_slice(&(qoa_frame_byte_size(2, QOA_FRAME_SAMPLES) as u16).to_be_bytes());
+        truncated.extend_from_slice(&[0u8; 8]);
+        assert_eq!(truncated.len(), 24);
+
+        let audio = CookedAudio {
+            sample_rate: CANONICAL_AUDIO_SAMPLE_RATE,
+            channels: 2,
+            total_frames: 8_388_608,
+            duration_s: 8_388_608.0 / (CANONICAL_AUDIO_SAMPLE_RATE as f32),
+            loop_start_frame: None,
+            loop_end_frame: None,
+            encoding: AudioEncoding::Qoa,
+            payload: truncated,
+        };
+
+        let err = audio.decode_stereo_f32().unwrap_err();
+        assert_eq!(err.error_code(), AssetErrorCode::ErrAssetCorruptCooked);
     }
 }

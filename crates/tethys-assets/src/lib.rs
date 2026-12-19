@@ -6,7 +6,7 @@
 //! - `default = ["ingest"]`: enables dev/build-time asset quarantine (`gltf`, `png`, `flate2`,
 //!   `hound`, `lewton`, `base64`, `zstd`, `rayon`) under [`ingest`] and [`pipeline`].
 //! - `--no-default-features`: links only the lightweight standalone runtime loader (`cooked`,
-//!   `manifest`, `schema`, `options`, `cache`, `catalog`, `error`).
+//!   `qoa`, `manifest`, `schema`, `options`, `cache`, `catalog`, `error`).
 
 #![deny(missing_docs)]
 
@@ -20,6 +20,7 @@ pub mod manifest;
 pub mod options;
 #[cfg(feature = "ingest")]
 pub mod pipeline;
+pub mod qoa;
 pub mod schema;
 
 pub use cache::{
@@ -37,9 +38,10 @@ pub use cooked::{
     CookedFlipbook, CookedJoint, CookedMesh, CookedMeshLod, CookedSkeleton, CookedSubmesh,
     CookedVertex, FlipbookFrame, FlipbookTag, KTX2_IDENTIFIER, KTX2_SUPERCOMPRESSION_BASIS_LZ,
     KTX2_SUPERCOMPRESSION_NONE, KTX2_SUPERCOMPRESSION_ZSTD, Ktx2HeaderSummary, MAX_COOKED_BYTES,
-    MAX_HULLS, MAX_MESH_LODS, MAX_STR_VEC_ITEMS, MIN_COLLIDER_AXIS_SCALE, PrimitiveColliderShape,
-    TANIM_MAGIC, TATLAS_MAGIC, TAUDIO_MAGIC, TCOL_MAGIC, TFLIPBOOK_MAGIC, TMESH_MAGIC, TSKEL_MAGIC,
-    UNIFORM_COLLIDER_SCALE_TOLERANCE,
+    MAX_HULLS, MAX_MESH_LODS, MAX_RUNTIME_DECODED_AUDIO_FRAMES, MAX_RUNTIME_DECODED_AUDIO_SAMPLES,
+    MAX_RUNTIME_DECODED_STEREO_BYTES, MAX_STR_VEC_ITEMS, MIN_COLLIDER_AXIS_SCALE,
+    PrimitiveColliderShape, TANIM_MAGIC, TATLAS_MAGIC, TAUDIO_MAGIC, TCOL_MAGIC, TFLIPBOOK_MAGIC,
+    TMESH_MAGIC, TSKEL_MAGIC, UNIFORM_COLLIDER_SCALE_TOLERANCE,
 };
 pub use error::{AssetError, AssetErrorCode, AssetResult};
 #[cfg(feature = "ingest")]
@@ -58,6 +60,11 @@ pub use options::{
 };
 #[cfg(feature = "ingest")]
 pub use pipeline::AssetPipeline;
+pub use qoa::{
+    QOA_FRAME_HEADER_BYTES, QOA_FRAME_SAMPLES, QOA_HEADER_BYTES, QOA_MAGIC, QOA_SLICE_LEN,
+    QOA_SLICES_PER_FULL_FRAME, decode_qoa_frame_at, decode_qoa_samples,
+    decode_qoa_samples_with_max, qoa_frame_byte_size, qoa_seek_frame_offset,
+};
 pub use schema::{
     DRAFT_2020_12_SCHEMA_URI, IMPORT_OPTIONS_JSON_SCHEMA, MANIFEST_JSON_SCHEMA,
     import_options_json_schema_value, is_valid_blake3_hash_tag, manifest_json_schema_value,
