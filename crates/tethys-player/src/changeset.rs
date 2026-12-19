@@ -106,6 +106,9 @@ pub struct PendingChangeSet {
     pub changeset_id: String,
     /// Expected baseline workspace [`ProjectWorkspace::revision_hash`].
     pub base_rev: String,
+    /// Optional expected baseline scripts digest ([`blake3_scripts_digest`]) verified on approve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_scripts_digest: Option<String>,
     /// Human-readable description of the proposed edits.
     pub summary: String,
     /// Current lifecycle state of this ChangeSet.
@@ -128,6 +131,9 @@ pub struct PendingChangeSet {
     /// Workspace revision hash recorded upon atomic approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_rev: Option<String>,
+    /// BLAKE3 digest of all workspace scripts recorded upon atomic approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_scripts_digest: Option<String>,
 }
 
 impl PendingChangeSet {
@@ -147,6 +153,13 @@ impl PendingChangeSet {
         if self.base_rev.trim().is_empty() {
             return Err(PlayerError::InvalidChangeSet {
                 reason: "changeset 'base_rev' must not be empty".to_owned(),
+            });
+        }
+        if let Some(ref digest) = self.base_scripts_digest
+            && digest.trim().is_empty()
+        {
+            return Err(PlayerError::InvalidChangeSet {
+                reason: "changeset 'base_scripts_digest' must not be empty when present".to_owned(),
             });
         }
 
@@ -313,16 +326,20 @@ pub struct RevertReceipt {
     pub restored_rev: String,
 }
 
-/// Captured pre-approval baseline state used to verify optimistic concurrency and atomically
-/// restore disk on post-approve [`ChangeSetReviewManager::revert_atomic`].
+/// Captured pre-approval baseline and approved state used to verify optimistic concurrency,
+/// atomically restore baseline disk state on post-approve [`ChangeSetReviewManager::revert_atomic`],
+/// and symmetrically roll forward to approved state if a mid-revert write fails.
 #[derive(Clone, Debug)]
 struct PreApproveSnapshot {
     baseline_workspace: ProjectWorkspace,
     baseline_scripts: BTreeMap<String, String>,
     baseline_rev: String,
+    approved_workspace: ProjectWorkspace,
+    approved_scripts: BTreeMap<String, String>,
     approved_rev: String,
     approved_scripts_digest: String,
     added_scripts: BTreeSet<String>,
+    removed_scripts: BTreeSet<String>,
 }
 
 /// Single-ChangeSet interactive review coordinator providing RAM-only preview overlays, semantic
@@ -466,6 +483,12 @@ impl ChangeSetReviewManager {
         self.changeset.approved_rev.as_deref()
     }
 
+    /// Returns the recorded `approved_scripts_digest` if this ChangeSet has been approved.
+    #[must_use]
+    pub fn approved_scripts_digest(&self) -> Option<&str> {
+        self.changeset.approved_scripts_digest.as_deref()
+    }
+
     /// Applies this ChangeSet purely in RAM against cloned copies of `base_workspace` and
     /// `base_scripts` with ZERO disk I/O, validating the resulting workspace and returning
     /// `(proposed_workspace, proposed_scripts, semantic_diff)`.
@@ -510,15 +533,18 @@ impl ChangeSetReviewManager {
     /// 1. Rejects non-`PendingReview` states with [`PlayerError::ChangeSetState`].
     /// 2. Upfront-validates canonical path & symlink containment for EVERY path in `script_puts`,
     ///    `removed_scripts`, and `critic_play.replay_path` BEFORE any write.
-    /// 3. Verifies `disk_workspace.revision_hash() == changeset.base_rev`; on mismatch marks
+    /// 3. Verifies `disk_workspace.revision_hash() == changeset.base_rev` AND (when
+    ///    `changeset.base_scripts_digest` is `Some`) verifies
+    ///    `blake3_scripts_digest(&disk_scripts) == expected`; on mismatch marks
     ///    [`ChangeSetStatus::Conflict`] in memory and returns [`PlayerError::StaleRevision`] with
     ///    zero disk writes.
     /// 4. Applies the preview overlay and serializes canonical files in RAM before touching disk.
     /// 5. Writes workspace files and script files atomically (same-directory temp file +
     ///    `flush` + `sync_all` + `rename`), rolling back from the captured baseline snapshot if
-    ///    any mid-commit I/O error occurs.
-    /// 6. Records both `approved_rev` and `approved_scripts_digest` for symmetric post-approve
-    ///    [`Self::revert_atomic`] protection.
+    ///    any mid-commit or ChangeSet-persistence I/O error occurs. If rollback itself fails,
+    ///    returns [`PlayerError::RollbackFailed`] carrying both causes.
+    /// 6. Records and persists both `approved_rev` and `approved_scripts_digest` on the
+    ///    [`PendingChangeSet`] for symmetric post-approve [`Self::revert_atomic`] protection.
     pub fn approve_atomic(&mut self, project_root: &Path) -> PlayerResult<ApproveReceipt> {
         if self.changeset.status != ChangeSetStatus::PendingReview {
             return Err(PlayerError::ChangeSetState {
@@ -538,7 +564,7 @@ impl ChangeSetReviewManager {
             ensure_path_not_symlink(sp)?;
         }
 
-        // Load current disk baseline & verify optimistic concurrency `base_rev`.
+        // Load current disk baseline & verify optimistic concurrency on workspace AND scripts.
         let disk_workspace = ProjectWorkspace::load_from_dir(&canonical_root)?;
         let disk_scripts = load_project_scripts(&canonical_root)?;
         let disk_rev = disk_workspace.revision_hash()?;
@@ -550,6 +576,18 @@ impl ChangeSetReviewManager {
                 actual: disk_rev,
                 operation: "approve",
             });
+        }
+
+        if let Some(ref expected_scripts_digest) = self.changeset.base_scripts_digest {
+            let actual_scripts_digest = blake3_scripts_digest(&disk_scripts);
+            if actual_scripts_digest != *expected_scripts_digest {
+                self.changeset.status = ChangeSetStatus::Conflict;
+                return Err(PlayerError::StaleRevision {
+                    expected: expected_scripts_digest.clone(),
+                    actual: actual_scripts_digest,
+                    operation: "approve",
+                });
+            }
         }
 
         // Validate & compute proposed overlay and canonical serialization entirely in RAM.
@@ -564,34 +602,61 @@ impl ChangeSetReviewManager {
             .filter(|path| !disk_scripts.contains_key(*path))
             .cloned()
             .collect();
+        let removed_scripts: BTreeSet<String> = disk_scripts
+            .keys()
+            .filter(|path| !proposed_scripts.contains_key(*path))
+            .cloned()
+            .collect();
 
         let snapshot = PreApproveSnapshot {
             baseline_workspace: disk_workspace,
             baseline_scripts: disk_scripts,
             baseline_rev: disk_rev.clone(),
+            approved_workspace: proposed_workspace,
+            approved_scripts: proposed_scripts,
             approved_rev: approved_rev.clone(),
             approved_scripts_digest: approved_scripts_digest.clone(),
             added_scripts,
+            removed_scripts,
         };
 
-        // Execute atomic same-volume writes; on any failure mid-commit, roll back to baseline.
+        let mut updated_changeset = self.changeset.clone();
+        updated_changeset.approved_rev = Some(approved_rev.clone());
+        updated_changeset.approved_scripts_digest = Some(approved_scripts_digest.clone());
+        updated_changeset.status = ChangeSetStatus::Approved;
+
+        // Execute atomic same-volume writes; on any failure mid-commit, roll back to baseline and
+        // preserve any secondary rollback error so callers know if disk may be inconsistent.
         if let Err(commit_err) = commit_workspace_and_scripts(
             &canonical_root,
-            &proposed_workspace,
+            &snapshot.approved_workspace,
             &self.changeset.script_puts,
             &self.changeset.removed_scripts,
         ) {
-            let _ = restore_baseline_workspace_and_scripts(&canonical_root, &snapshot);
-            return Err(commit_err);
+            return Err(rollback_to_baseline_or_combine(
+                &canonical_root,
+                &snapshot,
+                "approve",
+                commit_err,
+            ));
         }
 
-        self.changeset.approved_rev = Some(approved_rev.clone());
-        self.changeset.status = ChangeSetStatus::Approved;
+        // Persist updated ChangeSet metadata BEFORE mutating in-memory state; if persistence fails,
+        // roll back the workspace+scripts commit so returning `Err` never leaves disk silently
+        // mutated.
+        if let Some(ref sp) = self.source_path
+            && let Err(persist_err) = persist_changeset_atomic(sp, &updated_changeset)
+        {
+            return Err(rollback_to_baseline_or_combine(
+                &canonical_root,
+                &snapshot,
+                "approve",
+                persist_err,
+            ));
+        }
+
+        self.changeset = updated_changeset;
         self.pre_approve_snapshot = Some(snapshot);
-
-        if let Some(ref sp) = self.source_path {
-            persist_changeset_atomic(sp, &self.changeset)?;
-        }
 
         Ok(ApproveReceipt {
             changeset_id: self.changeset.changeset_id.clone(),
@@ -605,22 +670,30 @@ impl ChangeSetReviewManager {
     /// Reverts this ChangeSet cleanly.
     ///
     /// - When [`ChangeSetStatus::PendingReview`]: discards the RAM overlay with zero workspace
-    ///   disk writes, transitions to [`ChangeSetStatus::Reverted`], and persists updated status if
-    ///   `source_path` is set.
-    /// - When [`ChangeSetStatus::Approved`]: verifies BOTH
-    ///   `disk_workspace.revision_hash() == approved_rev` AND
-    ///   `blake3_scripts_digest(&disk_scripts) == approved_scripts_digest` before touching disk.
-    ///   If either differs (due to any external edit to scene/prefab/UI/manifest OR script files),
-    ///   aborts cleanly with [`PlayerError::StaleRevision`] without mutating disk! Otherwise
-    ///   atomically restores the exact baseline workspace and script files.
+    ///   disk writes, persists updated [`ChangeSetStatus::Reverted`] status first if `source_path`
+    ///   is set, and updates in-memory status only after persistence succeeds.
+    /// - When [`ChangeSetStatus::Approved`]: post-approve disk undo is **session-scoped** — it
+    ///   requires the in-session captured baseline snapshot held in memory by this
+    ///   [`ChangeSetReviewManager`] instance (a manager reloaded from disk in a fresh process
+    ///   retains `approved_rev` and `approved_scripts_digest` for auditability, but returns
+    ///   [`PlayerError::ChangeSetState`] if asked to undo disk state). Before touching disk, it
+    ///   verifies BOTH `disk_workspace.revision_hash() == approved_rev` AND
+    ///   `blake3_scripts_digest(&disk_scripts) == approved_scripts_digest`; if either differs (due
+    ///   to any external edit to scene/prefab/UI/manifest OR script files), it aborts cleanly with
+    ///   [`PlayerError::StaleRevision`] without mutating disk. If a mid-revert write or metadata
+    ///   persistence fails partway through, it symmetrically rolls forward back to the captured
+    ///   approved workspace and scripts (returning [`PlayerError::RollbackFailed`] if roll-forward
+    ///   also fails) so disk stays consistent with `status == Approved` and retries can succeed.
     pub fn revert_atomic(&mut self, project_root: &Path) -> PlayerResult<RevertReceipt> {
         match self.changeset.status {
             ChangeSetStatus::PendingReview => {
-                self.changeset.status = ChangeSetStatus::Reverted;
+                let mut updated_changeset = self.changeset.clone();
+                updated_changeset.status = ChangeSetStatus::Reverted;
                 if let Some(ref sp) = self.source_path {
                     ensure_path_not_symlink(sp)?;
-                    persist_changeset_atomic(sp, &self.changeset)?;
+                    persist_changeset_atomic(sp, &updated_changeset)?;
                 }
+                self.changeset = updated_changeset;
                 Ok(RevertReceipt {
                     changeset_id: self.changeset.changeset_id.clone(),
                     disk_restored: false,
@@ -664,23 +737,48 @@ impl ChangeSetReviewManager {
                     });
                 }
 
-                // Upfront-validate all baseline and newly-added script paths before writing.
+                // Upfront-validate all baseline, added, approved, and removed script paths before
+                // writing so neither restore nor roll-forward can encounter path containment errors.
                 for path in snapshot.baseline_scripts.keys() {
                     let _ = validate_contained_script_path(&canonical_root, path)?;
                 }
                 for path in &snapshot.added_scripts {
                     let _ = validate_contained_script_path(&canonical_root, path)?;
                 }
+                for path in snapshot.approved_scripts.keys() {
+                    let _ = validate_contained_script_path(&canonical_root, path)?;
+                }
+                for path in &snapshot.removed_scripts {
+                    let _ = validate_contained_script_path(&canonical_root, path)?;
+                }
 
-                restore_baseline_workspace_and_scripts(&canonical_root, snapshot)?;
+                if let Err(revert_err) =
+                    restore_baseline_workspace_and_scripts(&canonical_root, snapshot)
+                {
+                    return Err(roll_forward_to_approved_or_combine(
+                        &canonical_root,
+                        snapshot,
+                        "revert",
+                        revert_err,
+                    ));
+                }
+
+                let mut updated_changeset = self.changeset.clone();
+                updated_changeset.status = ChangeSetStatus::Reverted;
+                if let Some(ref sp) = self.source_path
+                    && let Err(persist_err) = persist_changeset_atomic(sp, &updated_changeset)
+                {
+                    return Err(roll_forward_to_approved_or_combine(
+                        &canonical_root,
+                        snapshot,
+                        "revert",
+                        persist_err,
+                    ));
+                }
 
                 let restored_rev = snapshot.baseline_rev.clone();
-                self.changeset.status = ChangeSetStatus::Reverted;
+                self.changeset = updated_changeset;
                 self.pre_approve_snapshot = None;
-
-                if let Some(ref sp) = self.source_path {
-                    persist_changeset_atomic(sp, &self.changeset)?;
-                }
 
                 Ok(RevertReceipt {
                     changeset_id: self.changeset.changeset_id.clone(),
@@ -1294,12 +1392,16 @@ fn write_file_atomic_same_dir(target: &Path, bytes: &[u8]) -> PlayerResult<()> {
 }
 
 fn write_script_atomic(canonical_root: &Path, rel_path: &str, content: &str) -> PlayerResult<()> {
+    #[cfg(test)]
+    fault_injection::check(FaultPoint::WriteScript, rel_path)?;
     let _ = validate_contained_script_path(canonical_root, rel_path)?;
     let target = ensure_contained_parent_dirs(canonical_root, rel_path)?;
     write_file_atomic_same_dir(&target, content.as_bytes())
 }
 
 fn remove_script_checked(canonical_root: &Path, rel_path: &str) -> PlayerResult<()> {
+    #[cfg(test)]
+    fault_injection::check(FaultPoint::RemoveScript, rel_path)?;
     let target = validate_contained_script_path(canonical_root, rel_path)?;
     match std::fs::symlink_metadata(&target) {
         Ok(meta) => {
@@ -1347,7 +1449,55 @@ fn restore_baseline_workspace_and_scripts(
     Ok(())
 }
 
+fn restore_approved_workspace_and_scripts(
+    canonical_root: &Path,
+    snapshot: &PreApproveSnapshot,
+) -> PlayerResult<()> {
+    snapshot.approved_workspace.save_to_dir(canonical_root)?;
+    for (rel_path, content) in &snapshot.approved_scripts {
+        write_script_atomic(canonical_root, rel_path, content)?;
+    }
+    for rel_path in &snapshot.removed_scripts {
+        remove_script_checked(canonical_root, rel_path)?;
+    }
+    Ok(())
+}
+
+fn rollback_to_baseline_or_combine(
+    canonical_root: &Path,
+    snapshot: &PreApproveSnapshot,
+    operation: &'static str,
+    cause: PlayerError,
+) -> PlayerError {
+    match restore_baseline_workspace_and_scripts(canonical_root, snapshot) {
+        Ok(()) => cause,
+        Err(rollback_err) => PlayerError::RollbackFailed {
+            operation,
+            cause: cause.to_string(),
+            rollback_error: rollback_err.to_string(),
+        },
+    }
+}
+
+fn roll_forward_to_approved_or_combine(
+    canonical_root: &Path,
+    snapshot: &PreApproveSnapshot,
+    operation: &'static str,
+    cause: PlayerError,
+) -> PlayerError {
+    match restore_approved_workspace_and_scripts(canonical_root, snapshot) {
+        Ok(()) => cause,
+        Err(rollback_err) => PlayerError::RollbackFailed {
+            operation,
+            cause: cause.to_string(),
+            rollback_error: rollback_err.to_string(),
+        },
+    }
+}
+
 fn persist_changeset_atomic(path: &Path, changeset: &PendingChangeSet) -> PlayerResult<()> {
+    #[cfg(test)]
+    fault_injection::check(FaultPoint::PersistChangeSet, &path.display().to_string())?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1355,6 +1505,59 @@ fn persist_changeset_atomic(path: &Path, changeset: &PendingChangeSet) -> Player
     }
     let json = changeset.to_canonical_json()?;
     write_file_atomic_same_dir(path, json.as_bytes())
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaultPoint {
+    WriteScript,
+    RemoveScript,
+    PersistChangeSet,
+}
+
+#[cfg(test)]
+mod fault_injection {
+    use std::cell::RefCell;
+
+    use super::FaultPoint;
+    use crate::error::PlayerResult;
+
+    type Hook = Box<dyn FnMut(FaultPoint, &str) -> PlayerResult<()>>;
+
+    thread_local! {
+        static FAULT_HOOK: RefCell<Option<Hook>> = RefCell::new(None);
+    }
+
+    pub(super) struct FaultGuard;
+
+    impl Drop for FaultGuard {
+        fn drop(&mut self) {
+            FAULT_HOOK.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+
+    pub(super) fn install<F>(hook: F) -> FaultGuard
+    where
+        F: FnMut(FaultPoint, &str) -> PlayerResult<()> + 'static,
+    {
+        FAULT_HOOK.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(hook));
+        });
+        FaultGuard
+    }
+
+    pub(super) fn check(point: FaultPoint, target: &str) -> PlayerResult<()> {
+        FAULT_HOOK.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            if let Some(ref mut hook) = *borrow {
+                hook(point, target)
+            } else {
+                Ok(())
+            }
+        })
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -1688,7 +1891,32 @@ fn compute_unified_hunks(before: &str, after: &str) -> (usize, usize, Vec<String
     let new_lines = split_lines(after);
 
     if old_lines == new_lines {
-        return (0, 0, Vec::new());
+        if before == after {
+            return (0, 0, Vec::new());
+        }
+        let line_count = old_lines.len();
+        let start = usize::from(line_count > 0);
+        let before_crlf = before.contains("\r\n");
+        let after_crlf = after.contains("\r\n");
+        let before_trailing_nl = before.ends_with('\n');
+        let after_trailing_nl = after.ends_with('\n');
+        let detail = match (
+            before_crlf != after_crlf,
+            before_trailing_nl != after_trailing_nl,
+        ) {
+            (true, true) => "Line endings and trailing newline changed",
+            (true, false) => "Line endings changed (CRLF/LF)",
+            (false, true) => {
+                if after_trailing_nl {
+                    "Trailing newline added"
+                } else {
+                    "Trailing newline removed"
+                }
+            }
+            (false, false) => "Line endings or trailing newline changed",
+        };
+        let hunk = format!("@@ -{start},{line_count} +{start},{line_count} @@\n\\ {detail}");
+        return (0, 0, vec![hunk]);
     }
 
     // Trim shared prefix and suffix for O(changed) DP work.
@@ -2031,6 +2259,7 @@ pre_physics = ["scripts/controller.luau"]
             schema_version: CHANGESET_SCHEMA_VERSION,
             changeset_id: "cs_001_arena_tune".to_owned(),
             base_rev,
+            base_scripts_digest: None,
             summary: "Tune hero start, swap crate for goal beacon, boost movement speed".to_owned(),
             status: ChangeSetStatus::PendingReview,
             critic_check: Some(CriticCheckSummary {
@@ -2053,6 +2282,7 @@ pre_physics = ["scripts/controller.luau"]
             script_puts,
             removed_scripts,
             approved_rev: None,
+            approved_scripts_digest: None,
         }
     }
 
@@ -2321,10 +2551,15 @@ pre_physics = ["scripts/controller.luau"]
         assert!(disk_scripts.contains_key("scripts/gameplay/bonus.luau"));
         assert!(!disk_scripts.contains_key("scripts/obsolete.luau"));
 
-        // Verify persisted ChangeSet file recorded `approved` status and `approved_rev`.
+        // Verify persisted ChangeSet file recorded `approved` status, `approved_rev`, and
+        // `approved_scripts_digest`.
         let reloaded = ChangeSetReviewManager::load_from_path(&cs_path).unwrap();
         assert_eq!(reloaded.status(), ChangeSetStatus::Approved);
         assert_eq!(reloaded.approved_rev(), Some(receipt.approved_rev.as_str()));
+        assert_eq!(
+            reloaded.approved_scripts_digest(),
+            Some(receipt.approved_scripts_digest.as_str())
+        );
         assert!(
             ChangeSetReviewManager::discover_latest_pending(dir.path())
                 .unwrap()
@@ -2491,6 +2726,471 @@ pre_physics = ["scripts/controller.luau"]
             }
             .code(),
             "PLAYER_CONFIG"
+        );
+        assert_eq!(
+            PlayerError::RollbackFailed {
+                operation: "approve",
+                cause: "disk full".to_owned(),
+                rollback_error: "read-only fs".to_owned(),
+            }
+            .code(),
+            "PLAYER_ROLLBACK_FAILED"
+        );
+    }
+
+    #[test]
+    fn approve_atomic_rolls_back_workspace_and_scripts_on_mid_commit_failure() {
+        // 1. Mid-commit failure after workspace save + first script write rolls back disk to
+        //    baseline bit-for-bit and keeps manager in PendingReview.
+        {
+            let dir = TempProjectDir::new("approve_mid_fail");
+            let (base_ws, base_scripts) = write_sample_project(dir.path());
+            let base_rev = base_ws.revision_hash().unwrap();
+            let base_ws_files = base_ws.serialize_canonical_files().unwrap();
+
+            let mut mgr =
+                ChangeSetReviewManager::from_pending(sample_changeset(base_rev.clone()), None)
+                    .unwrap();
+
+            // Fail after `save_to_dir` AND after `scripts/controller.luau` is overwritten, when
+            // writing the second script `scripts/gameplay/bonus.luau`.
+            let _guard = fault_injection::install(|point, target| {
+                if point == FaultPoint::WriteScript && target == "scripts/gameplay/bonus.luau" {
+                    return Err(PlayerError::Io(std::io::Error::other(
+                        "injected mid-commit script write failure",
+                    )));
+                }
+                Ok(())
+            });
+
+            let err = mgr.approve_atomic(dir.path()).unwrap_err();
+            assert_eq!(err.code(), "PLAYER_IO");
+            assert!(err.to_string().contains("injected mid-commit"));
+            assert_eq!(mgr.status(), ChangeSetStatus::PendingReview);
+            assert_eq!(mgr.approved_rev(), None);
+            assert_eq!(mgr.approved_scripts_digest(), None);
+
+            // Assert disk workspace & scripts match baseline bit-for-bit.
+            let disk_ws = ProjectWorkspace::load_from_dir(dir.path()).unwrap();
+            assert_eq!(disk_ws.revision_hash().unwrap(), base_rev);
+            assert_eq!(disk_ws.serialize_canonical_files().unwrap(), base_ws_files);
+            assert_eq!(load_project_scripts(dir.path()).unwrap(), base_scripts);
+            assert!(!dir.path().join("scripts/gameplay/bonus.luau").exists());
+            assert!(dir.path().join("scripts/obsolete.luau").exists());
+        }
+
+        // 2. When BOTH mid-commit AND rollback fail, `PlayerError::RollbackFailed` preserves both
+        //    causes so callers know disk may be inconsistent.
+        {
+            let dir = TempProjectDir::new("approve_double_fail");
+            let (base_ws, _) = write_sample_project(dir.path());
+            let base_rev = base_ws.revision_hash().unwrap();
+
+            let mut mgr =
+                ChangeSetReviewManager::from_pending(sample_changeset(base_rev), None).unwrap();
+
+            let mut controller_writes = 0usize;
+            let _guard = fault_injection::install(move |point, target| {
+                if point == FaultPoint::RemoveScript && target == "scripts/obsolete.luau" {
+                    return Err(PlayerError::Io(std::io::Error::other(
+                        "primary commit remove failure",
+                    )));
+                }
+                if point == FaultPoint::WriteScript && target == "scripts/controller.luau" {
+                    controller_writes += 1;
+                    // First write is during commit; second write is during rollback.
+                    if controller_writes >= 2 {
+                        return Err(PlayerError::Io(std::io::Error::other(
+                            "secondary rollback restore failure",
+                        )));
+                    }
+                }
+                Ok(())
+            });
+
+            let err = mgr.approve_atomic(dir.path()).unwrap_err();
+            assert_eq!(err.code(), "PLAYER_ROLLBACK_FAILED");
+            match err {
+                PlayerError::RollbackFailed {
+                    operation,
+                    cause,
+                    rollback_error,
+                } => {
+                    assert_eq!(operation, "approve");
+                    assert!(cause.contains("primary commit remove failure"));
+                    assert!(rollback_error.contains("secondary rollback restore failure"));
+                }
+                other => panic!("expected RollbackFailed, got {other:?}"),
+            }
+            assert_eq!(mgr.status(), ChangeSetStatus::PendingReview);
+        }
+
+        // 3. Failure in `persist_changeset_atomic` after workspace+scripts commit also rolls back
+        //    workspace+scripts cleanly and keeps manager in PendingReview.
+        {
+            let dir = TempProjectDir::new("approve_persist_fail");
+            let (base_ws, base_scripts) = write_sample_project(dir.path());
+            let base_rev = base_ws.revision_hash().unwrap();
+            let base_ws_files = base_ws.serialize_canonical_files().unwrap();
+
+            let cs_dir = dir.path().join(DEFAULT_CHANGESETS_DIR);
+            std::fs::create_dir_all(&cs_dir).unwrap();
+            let cs_path = cs_dir.join("001_persist_fail.changeset.json");
+            let cs = sample_changeset(base_rev.clone());
+            let orig_cs_json = cs.to_canonical_json().unwrap();
+            std::fs::write(&cs_path, &orig_cs_json).unwrap();
+
+            let mut mgr = ChangeSetReviewManager::load_from_path(&cs_path).unwrap();
+
+            let _guard = fault_injection::install(|point, _| {
+                if point == FaultPoint::PersistChangeSet {
+                    return Err(PlayerError::Io(std::io::Error::other(
+                        "injected persist changeset failure",
+                    )));
+                }
+                Ok(())
+            });
+
+            let err = mgr.approve_atomic(dir.path()).unwrap_err();
+            assert_eq!(err.code(), "PLAYER_IO");
+            assert_eq!(mgr.status(), ChangeSetStatus::PendingReview);
+            assert_eq!(mgr.approved_rev(), None);
+            assert_eq!(mgr.approved_scripts_digest(), None);
+
+            // Workspace, scripts, and changeset JSON all remain at baseline!
+            let disk_ws = ProjectWorkspace::load_from_dir(dir.path()).unwrap();
+            assert_eq!(disk_ws.revision_hash().unwrap(), base_rev);
+            assert_eq!(disk_ws.serialize_canonical_files().unwrap(), base_ws_files);
+            assert_eq!(load_project_scripts(dir.path()).unwrap(), base_scripts);
+            assert_eq!(std::fs::read_to_string(&cs_path).unwrap(), orig_cs_json);
+        }
+    }
+
+    #[test]
+    fn revert_atomic_rolls_forward_to_approved_state_on_mid_revert_failure() {
+        // 1. Mid-revert failure rolls forward back to the exact approved workspace+scripts state
+        //    so disk stays consistent with `status == Approved` and a subsequent retry succeeds!
+        {
+            let dir = TempProjectDir::new("revert_mid_fail");
+            let (base_ws, base_scripts) = write_sample_project(dir.path());
+            let base_rev = base_ws.revision_hash().unwrap();
+            let base_ws_files = base_ws.serialize_canonical_files().unwrap();
+
+            let cs_dir = dir.path().join(DEFAULT_CHANGESETS_DIR);
+            std::fs::create_dir_all(&cs_dir).unwrap();
+            let cs_path = cs_dir.join("001_revert_retry.changeset.json");
+            let cs = sample_changeset(base_rev.clone());
+            std::fs::write(&cs_path, cs.to_canonical_json().unwrap()).unwrap();
+
+            let mut mgr = ChangeSetReviewManager::load_from_path(&cs_path).unwrap();
+            let approve_receipt = mgr.approve_atomic(dir.path()).unwrap();
+
+            let approved_ws_files = ProjectWorkspace::load_from_dir(dir.path())
+                .unwrap()
+                .serialize_canonical_files()
+                .unwrap();
+            let approved_scripts = load_project_scripts(dir.path()).unwrap();
+
+            // Inject failure after `baseline_workspace.save_to_dir` AND baseline script writes,
+            // when attempting to remove the added script `scripts/gameplay/bonus.luau`.
+            {
+                let _guard = fault_injection::install(|point, target| {
+                    if point == FaultPoint::RemoveScript && target == "scripts/gameplay/bonus.luau"
+                    {
+                        return Err(PlayerError::Io(std::io::Error::other(
+                            "injected mid-revert script remove failure",
+                        )));
+                    }
+                    Ok(())
+                });
+
+                let err = mgr.revert_atomic(dir.path()).unwrap_err();
+                assert_eq!(err.code(), "PLAYER_IO");
+                assert!(err.to_string().contains("injected mid-revert"));
+                assert_eq!(mgr.status(), ChangeSetStatus::Approved);
+
+                // Disk must have been rolled forward to the exact approved state bit-for-bit!
+                let disk_ws = ProjectWorkspace::load_from_dir(dir.path()).unwrap();
+                assert_eq!(
+                    disk_ws.revision_hash().unwrap(),
+                    approve_receipt.approved_rev
+                );
+                assert_eq!(
+                    disk_ws.serialize_canonical_files().unwrap(),
+                    approved_ws_files
+                );
+                let disk_scripts = load_project_scripts(dir.path()).unwrap();
+                assert_eq!(disk_scripts, approved_scripts);
+                assert_eq!(
+                    blake3_scripts_digest(&disk_scripts),
+                    approve_receipt.approved_scripts_digest
+                );
+                assert!(dir.path().join("scripts/gameplay/bonus.luau").exists());
+                assert!(!dir.path().join("scripts/obsolete.luau").exists());
+            }
+
+            // Now inject failure on `persist_changeset_atomic` during post-approve revert: disk
+            // must ALSO roll forward back to approved state!
+            {
+                let _guard = fault_injection::install(|point, _| {
+                    if point == FaultPoint::PersistChangeSet {
+                        return Err(PlayerError::Io(std::io::Error::other(
+                            "injected revert persist failure",
+                        )));
+                    }
+                    Ok(())
+                });
+
+                let err = mgr.revert_atomic(dir.path()).unwrap_err();
+                assert_eq!(err.code(), "PLAYER_IO");
+                assert_eq!(mgr.status(), ChangeSetStatus::Approved);
+
+                let disk_ws = ProjectWorkspace::load_from_dir(dir.path()).unwrap();
+                assert_eq!(
+                    disk_ws.revision_hash().unwrap(),
+                    approve_receipt.approved_rev
+                );
+                assert_eq!(load_project_scripts(dir.path()).unwrap(), approved_scripts);
+            }
+
+            // Fault cleared: retrying `revert_atomic` succeeds cleanly without StaleRevision!
+            let revert_receipt = mgr.revert_atomic(dir.path()).unwrap();
+            assert!(revert_receipt.disk_restored);
+            assert_eq!(revert_receipt.restored_rev, base_rev);
+            assert_eq!(mgr.status(), ChangeSetStatus::Reverted);
+
+            let restored_ws = ProjectWorkspace::load_from_dir(dir.path()).unwrap();
+            assert_eq!(restored_ws.revision_hash().unwrap(), base_rev);
+            assert_eq!(
+                restored_ws.serialize_canonical_files().unwrap(),
+                base_ws_files
+            );
+            assert_eq!(load_project_scripts(dir.path()).unwrap(), base_scripts);
+            assert!(!dir.path().join("scripts/gameplay/bonus.luau").exists());
+            assert!(dir.path().join("scripts/obsolete.luau").exists());
+            assert_eq!(
+                ChangeSetReviewManager::load_from_path(&cs_path)
+                    .unwrap()
+                    .status(),
+                ChangeSetStatus::Reverted
+            );
+        }
+
+        // 2. Double failure (mid-revert failure + roll-forward failure) returns RollbackFailed
+        //    carrying both causes.
+        {
+            let dir = TempProjectDir::new("revert_double_fail");
+            let (base_ws, _) = write_sample_project(dir.path());
+            let base_rev = base_ws.revision_hash().unwrap();
+
+            let mut mgr =
+                ChangeSetReviewManager::from_pending(sample_changeset(base_rev), None).unwrap();
+            let _ = mgr.approve_atomic(dir.path()).unwrap();
+
+            let mut controller_writes = 0usize;
+            let _guard = fault_injection::install(move |point, target| {
+                if point == FaultPoint::RemoveScript && target == "scripts/gameplay/bonus.luau" {
+                    return Err(PlayerError::Io(std::io::Error::other(
+                        "primary revert remove failure",
+                    )));
+                }
+                if point == FaultPoint::WriteScript && target == "scripts/controller.luau" {
+                    controller_writes += 1;
+                    // First write restores baseline; second write is roll-forward to approved.
+                    if controller_writes >= 2 {
+                        return Err(PlayerError::Io(std::io::Error::other(
+                            "secondary roll-forward failure",
+                        )));
+                    }
+                }
+                Ok(())
+            });
+
+            let err = mgr.revert_atomic(dir.path()).unwrap_err();
+            assert_eq!(err.code(), "PLAYER_ROLLBACK_FAILED");
+            match err {
+                PlayerError::RollbackFailed {
+                    operation,
+                    cause,
+                    rollback_error,
+                } => {
+                    assert_eq!(operation, "revert");
+                    assert!(cause.contains("primary revert remove failure"));
+                    assert!(rollback_error.contains("secondary roll-forward failure"));
+                }
+                other => panic!("expected RollbackFailed, got {other:?}"),
+            }
+            assert_eq!(mgr.status(), ChangeSetStatus::Approved);
+        }
+
+        // 3. Pre-approve revert persists BEFORE mutating `self.changeset.status`, so a persistence
+        //    failure leaves in-memory status as `PendingReview`.
+        {
+            let dir = TempProjectDir::new("revert_pre_persist_fail");
+            let (base_ws, _) = write_sample_project(dir.path());
+            let base_rev = base_ws.revision_hash().unwrap();
+
+            let cs_dir = dir.path().join(DEFAULT_CHANGESETS_DIR);
+            std::fs::create_dir_all(&cs_dir).unwrap();
+            let cs_path = cs_dir.join("001_pre_revert_fail.changeset.json");
+            let cs = sample_changeset(base_rev);
+            std::fs::write(&cs_path, cs.to_canonical_json().unwrap()).unwrap();
+
+            let mut mgr = ChangeSetReviewManager::load_from_path(&cs_path).unwrap();
+
+            let _guard = fault_injection::install(|point, _| {
+                if point == FaultPoint::PersistChangeSet {
+                    return Err(PlayerError::Io(std::io::Error::other(
+                        "injected pre-approve persist failure",
+                    )));
+                }
+                Ok(())
+            });
+
+            let err = mgr.revert_atomic(dir.path()).unwrap_err();
+            assert_eq!(err.code(), "PLAYER_IO");
+            assert_eq!(mgr.status(), ChangeSetStatus::PendingReview);
+        }
+    }
+
+    #[test]
+    fn approve_atomic_rejects_stale_base_scripts_digest_without_mutating_disk() {
+        let dir = TempProjectDir::new("stale_scripts_digest");
+        let (base_ws, base_scripts) = write_sample_project(dir.path());
+        let base_rev = base_ws.revision_hash().unwrap();
+        let expected_scripts_digest = blake3_scripts_digest(&base_scripts);
+
+        // Build a ChangeSet pinned to both `base_rev` AND `base_scripts_digest`.
+        let mut cs = sample_changeset(base_rev.clone());
+        cs.base_scripts_digest = Some(expected_scripts_digest.clone());
+        let mut mgr = ChangeSetReviewManager::from_pending(cs, None).unwrap();
+
+        // Externally modify a script on disk WITHOUT modifying any scene/workspace document, so
+        // `base_rev` still matches while `base_scripts_digest` has drifted!
+        let drifted_script = "--!strict\nlocal SPEED = 77\nreturn SPEED\n";
+        let controller_path = dir.path().join("scripts/controller.luau");
+        std::fs::write(&controller_path, drifted_script).unwrap();
+        let drifted_scripts = load_project_scripts(dir.path()).unwrap();
+        let drifted_digest = blake3_scripts_digest(&drifted_scripts);
+        assert_ne!(drifted_digest, expected_scripts_digest);
+
+        let err = mgr.approve_atomic(dir.path()).unwrap_err();
+        assert_eq!(err.code(), "PLAYER_STALE_REVISION");
+        match err {
+            PlayerError::StaleRevision {
+                expected,
+                actual,
+                operation,
+            } => {
+                assert_eq!(operation, "approve");
+                assert_eq!(expected, expected_scripts_digest);
+                assert_eq!(actual, drifted_digest);
+            }
+            other => panic!("expected StaleRevision, got {other:?}"),
+        }
+        assert_eq!(mgr.status(), ChangeSetStatus::Conflict);
+
+        // Verify zero disk mutations occurred: workspace stays at `base_rev`, external script
+        // tweak is preserved, and neither added nor removed scripts were touched.
+        assert_eq!(
+            ProjectWorkspace::load_from_dir(dir.path())
+                .unwrap()
+                .revision_hash()
+                .unwrap(),
+            base_rev
+        );
+        assert_eq!(
+            std::fs::read_to_string(&controller_path).unwrap(),
+            drifted_script
+        );
+        assert!(!dir.path().join("scripts/gameplay/bonus.luau").exists());
+        assert!(dir.path().join("scripts/obsolete.luau").exists());
+
+        // Positive check: a ChangeSet pinned to the CURRENT `drifted_digest` approves cleanly.
+        let mut fresh_cs = sample_changeset(base_rev);
+        fresh_cs.base_scripts_digest = Some(drifted_digest);
+        let mut fresh_mgr = ChangeSetReviewManager::from_pending(fresh_cs, None).unwrap();
+        let receipt = fresh_mgr.approve_atomic(dir.path()).unwrap();
+        assert_eq!(fresh_mgr.status(), ChangeSetStatus::Approved);
+        assert_eq!(
+            fresh_mgr.approved_scripts_digest(),
+            Some(receipt.approved_scripts_digest.as_str())
+        );
+    }
+
+    #[test]
+    fn script_diff_annotates_trailing_newline_and_eol_only_changes() {
+        let dir = TempProjectDir::new("eol_diff");
+        let (base_ws, _) = write_sample_project(dir.path());
+
+        let base_scripts = BTreeMap::from([
+            (
+                "scripts/trailing_add.luau".to_owned(),
+                "--!strict\nreturn 1".to_owned(),
+            ),
+            (
+                "scripts/trailing_remove.luau".to_owned(),
+                "--!strict\nreturn 2\n".to_owned(),
+            ),
+            (
+                "scripts/crlf_to_lf.luau".to_owned(),
+                "--!strict\r\nlocal x = 3\r\nreturn x\r\n".to_owned(),
+            ),
+            (
+                "scripts/both_changed.luau".to_owned(),
+                "--!strict\r\nreturn 4".to_owned(),
+            ),
+        ]);
+
+        let proposed_scripts = BTreeMap::from([
+            (
+                "scripts/trailing_add.luau".to_owned(),
+                "--!strict\nreturn 1\n".to_owned(),
+            ),
+            (
+                "scripts/trailing_remove.luau".to_owned(),
+                "--!strict\nreturn 2".to_owned(),
+            ),
+            (
+                "scripts/crlf_to_lf.luau".to_owned(),
+                "--!strict\nlocal x = 3\nreturn x\n".to_owned(),
+            ),
+            (
+                "scripts/both_changed.luau".to_owned(),
+                "--!strict\nreturn 4\n".to_owned(),
+            ),
+        ]);
+
+        let report =
+            compute_semantic_diff(&base_ws, &base_scripts, &base_ws, &proposed_scripts).unwrap();
+        assert_eq!(report.scripts.len(), 4);
+
+        for script_diff in &report.scripts {
+            assert_eq!(script_diff.kind, ScriptDiffKind::Modified);
+            assert_eq!(script_diff.added_lines, 0);
+            assert_eq!(script_diff.removed_lines, 0);
+            assert_eq!(
+                script_diff.unified_hunks.len(),
+                1,
+                "expected non-empty annotation hunk for '{}'",
+                script_diff.path
+            );
+            let hunk = &script_diff.unified_hunks[0];
+            assert!(hunk.starts_with("@@ -"), "bad hunk header: {hunk}");
+            assert!(hunk.contains("\n\\ "), "missing annotation line: {hunk}");
+        }
+
+        let by_path: BTreeMap<&str, &str> = report
+            .scripts
+            .iter()
+            .map(|s| (s.path.as_str(), s.unified_hunks[0].as_str()))
+            .collect();
+        assert!(by_path["scripts/trailing_add.luau"].contains("Trailing newline added"));
+        assert!(by_path["scripts/trailing_remove.luau"].contains("Trailing newline removed"));
+        assert!(by_path["scripts/crlf_to_lf.luau"].contains("Line endings changed (CRLF/LF)"));
+        assert!(
+            by_path["scripts/both_changed.luau"]
+                .contains("Line endings and trailing newline changed")
         );
     }
 }

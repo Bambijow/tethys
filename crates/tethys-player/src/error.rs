@@ -82,6 +82,18 @@ pub enum PlayerError {
         reason: String,
     },
 
+    /// A guarded commit or revert operation failed AND its recovery rollback/roll-forward also
+    /// failed, leaving on-disk state potentially inconsistent.
+    #[error("{operation} failed ({cause}); recovery rollback also failed ({rollback_error})")]
+    RollbackFailed {
+        /// Name of the guarded operation (e.g. `"approve"` or `"revert"`).
+        operation: &'static str,
+        /// Primary failure that triggered recovery.
+        cause: String,
+        /// Secondary failure encountered while rolling back or rolling forward.
+        rollback_error: String,
+    },
+
     /// Flight-recorder scrubbing, replay seeking, or time-travel error.
     #[error("time-travel error: {reason}")]
     TimeTravel {
@@ -121,6 +133,7 @@ impl PlayerError {
             Self::PathEscape { .. } => "PLAYER_PATH_ESCAPE",
             Self::StaleRevision { .. } => "PLAYER_STALE_REVISION",
             Self::ChangeSetState { .. } => "PLAYER_CHANGESET_STATE",
+            Self::RollbackFailed { .. } => "PLAYER_ROLLBACK_FAILED",
             Self::TimeTravel { .. } => "PLAYER_TIME_TRAVEL",
             Self::Window { .. } => "PLAYER_WINDOW",
             Self::Config { .. } => "PLAYER_CONFIG",
