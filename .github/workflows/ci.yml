@@ -55,6 +55,14 @@ jobs:
           cargo check -p tethys-audio --target wasm32-unknown-unknown --all-features --locked
           cargo check -p tethys-audio --target wasm32-unknown-unknown --no-default-features --locked
 
+      - name: Check tethys-player standalone egui-stripped build
+        env:
+          TETHYS_REQUIRE_LAVAPIPE: "1"
+        run: |
+          cargo check -p tethys-player --no-default-features --locked
+          cargo test -p tethys-player --no-default-features --locked
+          cargo clippy -p tethys-player --no-default-features --all-targets --locked -- -D warnings
+
       - name: Run Clippy lints
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
