@@ -59,9 +59,7 @@ pub struct MeshTag;
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct MaterialTag;
 
-/// Phantom marker tag for typed sound asset handles (`Handle<SoundTag>`).
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
-pub struct SoundTag;
+pub use tethys_sim::SoundTag;
 
 /// Phantom marker tag for typed flipbook sprite-sheet asset handles (`Handle<FlipbookTag>`).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -149,6 +147,39 @@ impl AudioCmd {
         self.volume = canonicalize_zero_f32(self.volume);
         self.pitch = canonicalize_zero_f32(self.pitch);
         self
+    }
+}
+
+impl From<tethys_sim::AudioCmd> for AudioCmd {
+    #[inline]
+    fn from(cmd: tethys_sim::AudioCmd) -> Self {
+        Self {
+            tick: cmd.tick,
+            entity_id: cmd.entity_id,
+            event_id: cmd.event_id,
+            sound_handle: cmd.sound_handle,
+            pos: cmd.pos,
+            volume: cmd.volume,
+            pitch: cmd.pitch,
+        }
+        .canonicalized()
+    }
+}
+
+impl From<AudioCmd> for tethys_sim::AudioCmd {
+    #[inline]
+    fn from(cmd: AudioCmd) -> Self {
+        tethys_sim::AudioCmd::new(
+            cmd.tick,
+            cmd.entity_id,
+            cmd.event_id,
+            cmd.sound_handle,
+            cmd.pos,
+            cmd.volume,
+            cmd.pitch,
+            tethys_sim::AudioBus::Sfx,
+            tethys_sim::AudioCmdFlags::SPATIAL,
+        )
     }
 }
 
@@ -966,5 +997,47 @@ mod tests {
                 RenderErrorCode::ErrRenderInvalidResourceDesc
             );
         }
+    }
+
+    #[test]
+    fn audio_cmd_round_trips_with_tethys_sim_and_unifies_sound_tag() {
+        assert_eq!(
+            core::any::TypeId::of::<SoundTag>(),
+            core::any::TypeId::of::<tethys_sim::SoundTag>(),
+            "tethys_render::SoundTag must be the exact same type as tethys_sim::SoundTag"
+        );
+
+        let handle: Handle<tethys_sim::SoundTag> = Handle::new(11, 2).expect("valid handle");
+        let sim_cmd = tethys_sim::AudioCmd::spatial(
+            42,
+            EntityId {
+                index: 9,
+                generation: 3,
+            },
+            777,
+            handle,
+            [-0.0, 2.25, -4.5],
+            0.85,
+            1.15,
+        );
+
+        let render_cmd: AudioCmd = sim_cmd.into();
+        assert_eq!(render_cmd.tick, sim_cmd.tick);
+        assert_eq!(render_cmd.entity_id, sim_cmd.entity_id);
+        assert_eq!(render_cmd.event_id, sim_cmd.event_id);
+        assert_eq!(render_cmd.sound_handle, handle);
+        assert_eq!(render_cmd.pos, [0.0, 2.25, -4.5]);
+        assert_eq!(render_cmd.pos[0].to_bits(), 0.0_f32.to_bits());
+        assert_eq!(render_cmd.volume, 0.85);
+        assert_eq!(render_cmd.pitch, 1.15);
+
+        let back_to_sim: tethys_sim::AudioCmd = render_cmd.into();
+        assert_eq!(back_to_sim, sim_cmd);
+        assert_eq!(back_to_sim.bus_kind(), tethys_sim::AudioBus::Sfx);
+        assert_eq!(
+            back_to_sim.flags_typed(),
+            tethys_sim::AudioCmdFlags::SPATIAL
+        );
+        assert_eq!(back_to_sim._reserved, [0, 0]);
     }
 }

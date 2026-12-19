@@ -14,6 +14,7 @@ use tethys_ecs::{
     SimComponent, SimEvent, SimResource, Snapshotable, World,
 };
 
+use crate::audio::AudioCmd;
 use crate::error::{SimError, SimResult};
 use crate::ui::{InputTrace, InputTraceOutcome, UiInputKind};
 
@@ -1621,7 +1622,7 @@ impl UiInputTraceEvent {
     }
 }
 
-/// Registers all 7 native `tethys-sim` components, 2 native resources, and 3 native events on an
+/// Registers all 7 native `tethys-sim` components, 2 native resources, and 4 native events on an
 /// unsealed [`World`] in deterministic order.
 pub fn register_sim_defaults(
     world: &mut World,
@@ -1646,6 +1647,7 @@ pub fn register_sim_defaults(
     world.register_event::<CollisionEvent>()?;
     world.register_event::<CharacterCollisionEvent>()?;
     world.register_event::<UiInputTraceEvent>()?;
+    world.register_event::<AudioCmd>()?;
 
     Ok(())
 }
@@ -1932,7 +1934,7 @@ mod tests {
 
         assert_eq!(world.component_registry().len(), 7);
         assert_eq!(world.resources().len(), 2);
-        assert_eq!(world.event_store().len(), 3);
+        assert_eq!(world.event_store().len(), 4);
 
         let clock = world.resource::<SimClock>().unwrap();
         assert_eq!(clock.tick(), 0);
