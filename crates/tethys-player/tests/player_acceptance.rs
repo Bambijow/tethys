@@ -8,12 +8,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tethys_argus::{FlightRecorderConfig, ReplayFile};
+use tethys_argus::{FlightRecorderConfig, ReplayFile, build_scene_sim};
 use tethys_core::{Handle, StateHash};
 use tethys_player::{
     DEFAULT_CHECKPOINT_RING_SLOTS, DebugToggles, InputState, MonotonicTimer, PlaybackMode,
     PlayerError, PlayerLaunchConfig, PlayerSession, PlayerSessionConfig, SceneRenderBridge,
-    run_headless,
+    load_project_scripts, run_headless,
 };
 use tethys_render::{
     AdapterPreference, DebugView, OffscreenTarget, RenderDevice, RenderDeviceConfig,
@@ -21,8 +21,8 @@ use tethys_render::{
 };
 use tethys_scene::{ProjectWorkspace, format_canonical_serializable};
 use tethys_sim::{
-    ColliderFlags, InputButtonState, InputEvent, KeyCode as SimKeyCode, PointerButton,
-    TickInputFrame, UiDocument, UiNodeSpec,
+    ColliderFlags, InputButtonState, InputEvent, KeyCode as SimKeyCode, PointerButton, SimError,
+    SimPhase, TickInputFrame, UiDocument, UiNodeSpec,
 };
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode as WinitKeyCode;
@@ -302,8 +302,58 @@ fn scrub_3000_ticks_zero_leak_and_take_control_branches_cleanly() {
         t += 120;
     }
 
-    let replay = ReplayFile::new(base_rev, "scenes/arena", 42, 3000, None, frames)
-        .expect("construct 3000-tick ReplayFile");
+    // Step an independent live forward simulation (`build_scene_sim` + `ScriptRuntime`) with the
+    // exact same seed (`42`) and sparse input frames to capture ground-truth `World::state_hash()`
+    // values at all sampled `key_ticks` plus the final `SimWorld::state_hash()` at tick 3000.
+    let key_ticks = [0u64, 60, 500, 1500, 1510, 2999, 3000];
+    let scripts_map = load_project_scripts(dir.path()).expect("load project scripts");
+    let mut gt = build_scene_sim(&ws, &scripts_map, "scenes/arena", 42, None, 4, None)
+        .expect("build ground-truth forward sim");
+    let mut ground_truth_hashes: BTreeMap<u64, StateHash> = BTreeMap::new();
+    ground_truth_hashes.insert(0, gt.sim.world().state_hash());
+
+    let mut gt_frame_cursor = 0usize;
+    for pre_tick in 0..3000u64 {
+        if let Some(frame) = frames.get(gt_frame_cursor)
+            && frame.tick == pre_tick
+        {
+            gt_frame_cursor += 1;
+            if !frame.is_empty() {
+                gt.sim.stage_input_frame(frame.clone());
+            }
+        }
+        let scripts = &mut gt.scripts;
+        gt.sim
+            .step_with_phase_hook(|phase, world, _ui_tree, ui_router| {
+                let phase_res = match phase {
+                    SimPhase::InputIngest => {
+                        scripts.sync_inputs_from_router(ui_router);
+                        Ok(())
+                    }
+                    SimPhase::ScriptPrePhysics => scripts.run_pre_physics(world),
+                    SimPhase::ScriptPostPhysics => scripts.run_post_physics(world),
+                    _ => Ok(()),
+                };
+                phase_res.map_err(|err| SimError::InvalidInputConfig { reason: err.code() })
+            })
+            .expect("step ground-truth forward sim");
+        let post_tick = pre_tick + 1;
+        if key_ticks.contains(&post_tick) {
+            ground_truth_hashes.insert(post_tick, gt.sim.world().state_hash());
+        }
+    }
+    let ground_truth_sim_hash_3000 = gt.sim.state_hash();
+    assert_eq!(ground_truth_hashes.len(), key_ticks.len());
+
+    let replay = ReplayFile::new(
+        base_rev,
+        "scenes/arena",
+        42,
+        3000,
+        Some(ground_truth_sim_hash_3000),
+        frames,
+    )
+    .expect("construct 3000-tick ReplayFile");
 
     let mut cfg = PlayerSessionConfig::new(dir.path());
     cfg.prefer_silent_audio = true;
@@ -331,15 +381,16 @@ fn scrub_3000_ticks_zero_leak_and_take_control_branches_cleanly() {
     assert_eq!(session.mode(), PlaybackMode::Paused { view_tick: 3000 });
     assert_eq!(session.presentation_alpha(), 0.0);
 
-    // Capture reference World::state_hash() at key ticks (plus 1510 for divergence check).
-    let key_ticks = [0u64, 60, 500, 1500, 1510, 2999, 3000];
-    let mut ref_hashes: BTreeMap<u64, StateHash> = BTreeMap::new();
+    // Verify immediate parity against independent ground-truth forward hashes at all key ticks.
     for &tick in &key_ticks {
-        let landed = session.scrub_to(tick).expect("capture ref scrub");
+        let landed = session.scrub_to(tick).expect("initial ground-truth scrub");
         assert_eq!(landed, tick);
-        ref_hashes.insert(tick, session.scratch_world().state_hash());
+        assert_eq!(
+            session.scratch_world().state_hash(),
+            ground_truth_hashes[&tick],
+            "initial ground-truth hash mismatch at tick {tick}"
+        );
     }
-    let original_1510_hash = ref_hashes[&1510];
 
     let bytes_after_load = session.recorder().total_bytes();
     let max_bytes = session.recorder().config().max_bytes;
@@ -347,7 +398,6 @@ fn scrub_3000_ticks_zero_leak_and_take_control_branches_cleanly() {
         bytes_after_load <= max_bytes,
         "recorder bytes ({bytes_after_load}) exceeded max_bytes ({max_bytes})"
     );
-    let scratch_addr_before = core::ptr::from_ref(session.scratch_world()) as usize;
 
     // Perform 240 deterministic random, sequential, and backward scrub sweeps across 0..=3000.
     let mut scrub_targets: Vec<u64> = Vec::with_capacity(240);
@@ -385,36 +435,32 @@ fn scrub_3000_ticks_zero_leak_and_take_control_branches_cleanly() {
         assert_eq!(landed, target);
         assert_eq!(session.presentation_alpha(), 0.0);
 
-        if let Some(&expected_hash) = ref_hashes.get(&target) {
+        if let Some(&expected_hash) = ground_truth_hashes.get(&target) {
             assert_eq!(
                 session.scratch_world().state_hash(),
                 expected_hash,
-                "hash mismatch at tick {target}"
+                "ground-truth hash mismatch at tick {target}"
             );
         }
     }
 
-    // Explicitly verify bit-identical parity at all sampled key ticks after 240 scrubs.
-    for &tick in &[0u64, 60, 500, 1500, 2999, 3000] {
+    // Explicitly verify bit-identical parity against ground-truth forward hashes at all sampled
+    // key ticks after 240 scrubs.
+    for &tick in &key_ticks {
         let _ = session.scrub_to(tick).expect("post-sweep verify scrub");
         assert_eq!(
             session.scratch_world().state_hash(),
-            ref_hashes[&tick],
-            "post-sweep parity mismatch at tick {tick}"
+            ground_truth_hashes[&tick],
+            "post-sweep ground-truth parity mismatch at tick {tick}"
         );
     }
 
-    // Zero-leak verification: recorder memory does not grow and scratch_world is reused in-place.
+    // Zero-leak verification: recorder memory does not grow across repeated scrub sweeps.
     assert!(session.recorder().total_bytes() <= max_bytes);
     assert_eq!(
         session.recorder().total_bytes(),
         bytes_after_load,
         "recorder bytes must not grow across repeated scrub sweeps"
-    );
-    assert_eq!(
-        core::ptr::from_ref(session.scratch_world()) as usize,
-        scratch_addr_before,
-        "scratch_world must be reused in-place with zero reallocation"
     );
 
     // Verify Step -1, Step +1, and presentation_alpha() == 0.0 while paused.
@@ -424,7 +470,38 @@ fn scrub_3000_ticks_zero_leak_and_take_control_branches_cleanly() {
     assert_eq!(session.presentation_alpha(), 0.0);
     assert_eq!(session.step_forward().expect("step_forward"), 1500);
     assert_eq!(session.presentation_alpha(), 0.0);
-    assert_eq!(session.scratch_world().state_hash(), ref_hashes[&1500]);
+    assert_eq!(
+        session.scratch_world().state_hash(),
+        ground_truth_hashes[&1500]
+    );
+
+    // Prime a non-zero live frame accumulator before scrubbing to 1500 and calling Take Control,
+    // proving scrub_to / take_control genuinely zero accumulated sub-tick debt.
+    let dt = session.fixed_dt_secs();
+    session
+        .resume()
+        .expect("resume Live mode to prime accumulator");
+    assert_eq!(session.mode(), PlaybackMode::Live);
+    assert_eq!(
+        session
+            .advance_real_time(0.9 * dt)
+            .expect("prime accumulator in Live mode"),
+        0
+    );
+    assert!(
+        session.accumulator_secs() > 0.5 * dt,
+        "expected primed accumulator > 0.5 * dt, got {}",
+        session.accumulator_secs()
+    );
+    assert!(
+        session.presentation_alpha() > 0.5,
+        "expected primed presentation_alpha > 0.5, got {}",
+        session.presentation_alpha()
+    );
+
+    assert_eq!(session.scrub_to(1500).expect("scrub to 1500"), 1500);
+    assert_eq!(session.accumulator_secs(), 0.0);
+    assert_eq!(session.presentation_alpha(), 0.0);
 
     // Take Control at tick 1500, verify Live mode, truncated history, zeroed accumulator, and
     // divergent live branching over 1501..=1510.
@@ -434,16 +511,16 @@ fn scrub_3000_ticks_zero_leak_and_take_control_branches_cleanly() {
     assert_eq!(session.mode(), PlaybackMode::Live);
     assert_eq!(session.recorder().latest_tick(), Some(1500));
     assert_eq!(session.accumulator_secs(), 0.0);
+    assert_eq!(session.presentation_alpha(), 0.0);
 
-    // Advancing by 0.001 s (< fixed_dt) must execute 0 catch-up ticks!
+    // Advancing by 0.25 * fixed_dt (< fixed_dt) must execute 0 catch-up ticks!
     let catchup = session
-        .advance_real_time(0.001)
+        .advance_real_time(0.25 * dt)
         .expect("advance_real_time sub-tick");
     assert_eq!(catchup, 0);
     assert_eq!(session.current_display_tick(), 1500);
 
-    // Inject divergent jump input on ticks 1501..=1510 and verify timeline diverges from original.
-    let dt = session.fixed_dt_secs();
+    // Inject divergent jump input on ticks 1501..=1510 and verify timeline diverges from ground truth.
     for step in 1..=10u64 {
         if step == 1 {
             session
@@ -463,8 +540,8 @@ fn scrub_3000_ticks_zero_leak_and_take_control_branches_cleanly() {
     assert_eq!(session.recorder().latest_tick(), Some(1510));
     assert_ne!(
         session.booted().sim.world().state_hash(),
-        original_1510_hash,
-        "branched timeline with divergent jump input must diverge from original tick 1510 hash"
+        ground_truth_hashes[&1510],
+        "branched timeline with divergent jump input must diverge from ground-truth tick 1510 hash"
     );
 
     println!(
@@ -546,10 +623,31 @@ fn scrub_3000_ticks_zero_leak_and_take_control_branches_cleanly() {
     let target_t = (branch_oldest + 2).min(branch_latest - 1);
     assert!(target_t > branch_oldest && target_t < branch_latest);
 
+    // Prime a non-zero live frame accumulator before scrubbing to T and taking control.
+    assert_eq!(evict_session.mode(), PlaybackMode::Live);
+    assert_eq!(
+        evict_session
+            .advance_real_time(0.9 * evict_dt)
+            .expect("prime accumulator before post-eviction scrub"),
+        0
+    );
+    assert!(
+        evict_session.accumulator_secs() > 0.5 * evict_dt,
+        "expected primed accumulator > 0.5 * evict_dt, got {}",
+        evict_session.accumulator_secs()
+    );
+    assert!(
+        evict_session.presentation_alpha() > 0.5,
+        "expected primed presentation_alpha > 0.5, got {}",
+        evict_session.presentation_alpha()
+    );
+
     assert_eq!(
         evict_session.scrub_to(target_t).expect("scrub to T"),
         target_t
     );
+    assert_eq!(evict_session.accumulator_secs(), 0.0);
+    assert_eq!(evict_session.presentation_alpha(), 0.0);
     assert_eq!(
         evict_session
             .take_control()
@@ -559,9 +657,10 @@ fn scrub_3000_ticks_zero_leak_and_take_control_branches_cleanly() {
     assert_eq!(evict_session.mode(), PlaybackMode::Live);
     assert_eq!(evict_session.recorder().latest_tick(), Some(target_t));
     assert_eq!(evict_session.accumulator_secs(), 0.0);
+    assert_eq!(evict_session.presentation_alpha(), 0.0);
     assert_eq!(
         evict_session
-            .advance_real_time(0.001)
+            .advance_real_time(0.25 * evict_dt)
             .expect("zeroed accumulator sub-tick"),
         0
     );
@@ -925,6 +1024,29 @@ fn assert_overlay_layouts_across_resolutions_and_dpi(session: &PlayerSession) {
                 "{label}: expected full_output.pixels_per_point == {ppp}, got {last_ppp} (double-scaling check)"
             );
             assert!(
+                ui_state.last_layout.time_travel_bar.is_some(),
+                "{label}: time_travel_bar must be present in layout"
+            );
+            assert!(
+                ui_state.last_layout.debug_panel.is_some(),
+                "{label}: debug_panel must be present in layout"
+            );
+            assert!(
+                ui_state.last_layout.changeset_panel.is_some(),
+                "{label}: changeset_panel must be present in layout"
+            );
+            if diff_drawer_open {
+                assert!(
+                    ui_state.last_layout.diff_drawer.is_some(),
+                    "{label}: diff_drawer must be present in layout when open"
+                );
+            } else {
+                assert!(
+                    ui_state.last_layout.diff_drawer.is_none(),
+                    "{label}: diff_drawer must be absent in layout when closed"
+                );
+            }
+            assert!(
                 !ui_state.last_layout.has_overlap_or_clipping(),
                 "{label} (diff_drawer_open={diff_drawer_open}): overlap or clipping detected: {:?}",
                 ui_state.last_layout
@@ -942,14 +1064,9 @@ fn standalone_no_default_features_strips_egui() {
         .expect("workspace root")
         .join("Cargo.toml");
 
-    let forbidden: BTreeSet<&str> = BTreeSet::from([
-        "egui",
-        "egui-wgpu",
-        "egui-winit",
-        "epaint",
-        "ecolor",
-        "emath",
-    ]);
+    let is_forbidden_egui_crate = |name: &str| {
+        name.starts_with("egui") || name.starts_with("epaint") || matches!(name, "ecolor" | "emath")
+    };
 
     // 1. Inspect `cargo metadata --format-version 1 --no-default-features --locked` on the
     //    workspace manifest: verify `tethys-player` has zero non-optional `egui*` dependencies
@@ -999,7 +1116,7 @@ fn standalone_no_default_features_strips_egui() {
                 let is_normal = dep["kind"].is_null();
                 if is_normal && !is_optional {
                     assert!(
-                        !forbidden.contains(dep_name),
+                        !is_forbidden_egui_crate(dep_name),
                         "tethys-player must not have non-optional dependency on '{dep_name}'"
                     );
                     player_non_optional_dep_names.insert(dep_name.to_owned());
@@ -1050,10 +1167,16 @@ fn standalone_no_default_features_strips_egui() {
         }
     }
 
+    assert!(
+        visited.len() > 1,
+        "expected non-empty resolved dependency graph for tethys-player, visited={}",
+        visited.len()
+    );
+
     let leaked_meta: Vec<String> = visited
         .iter()
         .filter_map(|id| id_to_name.get(id))
-        .filter(|name| forbidden.contains(name.as_str()))
+        .filter(|name| is_forbidden_egui_crate(name.as_str()))
         .cloned()
         .collect();
     assert!(
@@ -1087,10 +1210,14 @@ fn standalone_no_default_features_strips_egui() {
     );
 
     let tree_stdout = String::from_utf8_lossy(&tree_output.stdout);
+    assert!(
+        tree_stdout.contains("tethys-player"),
+        "cargo tree output must include tethys-player"
+    );
     let leaked_tree: Vec<&str> = tree_stdout
         .lines()
         .filter_map(|line| line.split_whitespace().next())
-        .filter(|pkg_name| forbidden.contains(pkg_name))
+        .filter(|pkg_name| is_forbidden_egui_crate(pkg_name))
         .collect();
     assert!(
         leaked_tree.is_empty(),

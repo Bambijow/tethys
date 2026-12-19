@@ -21,6 +21,24 @@ use tethys_scene::{
 };
 use tethys_sim::{ColliderFlags, Transform3D, UiDocument, UiNodeSpec};
 
+#[cfg(feature = "player-overlay")]
+use tethys_player::{
+    OverlaySnapshot, OverlayUiState, default_overlay_font_definitions, draw_overlay,
+};
+
+#[cfg(feature = "player-overlay")]
+fn collect_egui_shape_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+    match shape {
+        egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+        egui::Shape::Vec(children) => {
+            for child in children {
+                collect_egui_shape_texts(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct TempProjectDir(PathBuf);
@@ -417,6 +435,60 @@ fn changeset_preview_semantic_diff_atomic_approve_stale_reject_and_revert() {
     assert_eq!(bonus_script_diff.kind, ScriptDiffKind::Added);
     assert!(!bonus_script_diff.unified_hunks.is_empty());
 
+    // Deserialized critic.play summary is carried by session.changeset() and rendered in overlay.
+    let staged_critic_play = session
+        .changeset()
+        .expect("staged changeset present during preview")
+        .changeset()
+        .critic_play
+        .as_ref()
+        .expect("critic_play summary deserialized on staged changeset");
+    assert!(staged_critic_play.passed);
+    assert_eq!(staged_critic_play.assertions_passed, 4);
+    assert_eq!(staged_critic_play.assertions_failed, 0);
+
+    #[cfg(feature = "player-overlay")]
+    {
+        let snapshot = OverlaySnapshot::from_session(&session);
+        let overlay_play = snapshot
+            .changeset
+            .as_ref()
+            .expect("overlay changeset view present")
+            .critic_play
+            .as_ref()
+            .expect("overlay critic_play summary present");
+        assert!(overlay_play.passed);
+        assert_eq!(overlay_play.assertions_passed, 4);
+        assert_eq!(overlay_play.assertions_failed, 0);
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(default_overlay_font_definitions());
+        let mut ui_state = OverlayUiState::default();
+        let mut rendered_texts = Vec::new();
+        for _ in 0..3 {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1280.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let full_output = ctx.run(raw_input, |ctx| {
+                let _ = draw_overlay(ctx, &snapshot, &mut ui_state);
+            });
+            rendered_texts.clear();
+            for clipped in &full_output.shapes {
+                collect_egui_shape_texts(&clipped.shape, &mut rendered_texts);
+            }
+        }
+        assert!(
+            rendered_texts
+                .iter()
+                .any(|t| t.contains("critic.play: PASS (4 pass / 0 fail)")),
+            "expected rendered overlay text to include critic.play PASS badge, got: {rendered_texts:?}"
+        );
+    }
+
     // -------------------------------------------------------------------------
     // 2. Planner Amendment: Path Traversal & Symlink Rejection (PLAYER_PATH_ESCAPE)
     // -------------------------------------------------------------------------
@@ -569,6 +641,33 @@ fn changeset_preview_semantic_diff_atomic_approve_stale_reject_and_revert() {
     assert_eq!(
         persisted_cs.approved_scripts_digest(),
         Some(approve_receipt.approved_scripts_digest.as_str())
+    );
+
+    // No pending ChangeSet remains discoverable, active session reflects approved entities, and a
+    // fresh cold reload from disk boots with the exact same approved entity positions.
+    assert!(
+        ChangeSetReviewManager::discover_latest_pending(root)
+            .expect("discover_latest_pending after approve")
+            .is_none(),
+        "approved ChangeSet must no longer be discovered as pending"
+    );
+    assert_eq!(find_entity_pos(&session, "hero"), Some([3.0, 4.0, 0.0]));
+    assert_eq!(
+        find_entity_pos(&session, "goal_beacon"),
+        Some([8.0, 1.5, 0.0])
+    );
+
+    let mut fresh_cfg = PlayerSessionConfig::new(root);
+    fresh_cfg.prefer_silent_audio = true;
+    let fresh_session =
+        PlayerSession::open(fresh_cfg, None).expect("cold reload session from approved disk state");
+    assert_eq!(
+        find_entity_pos(&fresh_session, "hero"),
+        Some([3.0, 4.0, 0.0])
+    );
+    assert_eq!(
+        find_entity_pos(&fresh_session, "goal_beacon"),
+        Some([8.0, 1.5, 0.0])
     );
 
     let approved_layer_raw =
