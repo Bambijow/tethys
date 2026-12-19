@@ -151,6 +151,18 @@ impl DedupRegistry {
         removed
     }
 
+    /// Returns all distinct simulation ticks currently retained in the registry within the
+    /// half-open range `[start_inclusive, end_exclusive)` in ascending order.
+    pub fn ticks_in_range(&self, start_inclusive: u64, end_exclusive: u64) -> Vec<u64> {
+        if start_inclusive >= end_exclusive {
+            return Vec::new();
+        }
+        self.entries_by_tick
+            .range(start_inclusive..end_exclusive)
+            .map(|(&tick, _)| tick)
+            .collect()
+    }
+
     /// Reconciles all previously recorded entries at `tick` against the set of `present_keys`
     /// emitted on the new simulation pass for `tick`.
     ///
@@ -329,5 +341,22 @@ mod tests {
         assert_eq!(drained[9].key.tick, 150);
         assert!(reg.contains(&make_key(140, 1, 1, 1, 0)));
         assert!(!reg.contains(&make_key(141, 1, 1, 1, 0)));
+    }
+
+    #[test]
+    fn ticks_in_range_returns_sorted_distinct_half_open_ticks() {
+        let mut reg = DedupRegistry::new();
+        for tick in [49, 50, 51, 51, 54, 55, 60] {
+            let occ = u16::from(reg.contains(&make_key(tick, 1, 1, 1, 0)));
+            reg.insert(DedupEntry {
+                key: make_key(tick, 1, 1, 1, occ),
+                voice_id: None,
+                is_looping: false,
+                bus: AudioBus::Sfx,
+            });
+        }
+        assert_eq!(reg.ticks_in_range(50, 55), vec![50, 51, 54]);
+        assert!(reg.ticks_in_range(55, 55).is_empty());
+        assert!(reg.ticks_in_range(60, 50).is_empty());
     }
 }

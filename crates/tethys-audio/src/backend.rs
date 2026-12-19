@@ -381,7 +381,7 @@ impl<B: Backend> AudioBackend for KiraAudioBackend<B> {
     }
 
     fn fade_out_voice(&mut self, voice_id: VoiceId, duration: Duration) -> AudioResult<()> {
-        if let Some(handle) = self.voices.get_mut(&voice_id) {
+        if let Some(mut handle) = self.voices.remove(&voice_id) {
             handle
                 .stop(make_tween(duration))
                 .map_err(|err| AudioError::BackendPlayback {
@@ -644,7 +644,7 @@ impl AudioBackend for RecordingAudioBackend {
 
     fn fade_out_voice(&mut self, voice_id: VoiceId, duration: Duration) -> AudioResult<()> {
         self.active_voices.remove(&voice_id);
-        self.finished_voices.insert(voice_id);
+        self.finished_voices.remove(&voice_id);
         self.actions.push(AudioAction::FadeOut {
             voice_id,
             duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
@@ -654,7 +654,7 @@ impl AudioBackend for RecordingAudioBackend {
 
     fn stop_voice(&mut self, voice_id: VoiceId) -> AudioResult<()> {
         self.active_voices.remove(&voice_id);
-        self.finished_voices.insert(voice_id);
+        self.finished_voices.remove(&voice_id);
         self.actions.push(AudioAction::Stop { voice_id });
         Ok(())
     }

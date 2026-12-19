@@ -135,6 +135,7 @@ pub struct AudioEngine<B: AudioBackend> {
     looping_voices: BTreeMap<(EntityId, AudioSoundTag), LoopingVoiceEntry>,
     high_water_tick: Option<u64>,
     rollback_active_from: Option<u64>,
+    rollback_reconciled_through: Option<u64>,
     stats: AudioStats,
 }
 
@@ -157,6 +158,7 @@ impl<B: AudioBackend> AudioEngine<B> {
             looping_voices: BTreeMap::new(),
             high_water_tick: None,
             rollback_active_from: None,
+            rollback_reconciled_through: None,
             stats: AudioStats::default(),
         })
     }
@@ -316,25 +318,35 @@ impl<B: AudioBackend> AudioEngine<B> {
     /// [`Self::finish_rollback`] or [`Self::scrub_to_tick`] if scrubbing stops before reaching
     /// `high_water_tick`.
     pub fn begin_rollback(&mut self, target_tick: u64) {
-        self.rollback_active_from = Some(match self.rollback_active_from {
-            Some(existing) => existing.min(target_tick),
-            None => target_tick,
-        });
+        self.rollback_active_from = Some(target_tick);
+        self.rollback_reconciled_through = None;
     }
 
-    /// Completes rollback reconciliation at `settled_tick`, immediately fading out (15 ms) and
-    /// removing any dedup entries with `tick > settled_tick` AND any active `LOOPING` voices whose
-    /// `origin_tick > settled_tick`.
+    /// Completes rollback reconciliation at `settled_tick`, first reconciling any un-reconciled
+    /// rollback ticks up through `settled_tick` against an empty command set, then immediately
+    /// fading out (15 ms) and removing any dedup entries with `tick > settled_tick` AND any
+    /// active `LOOPING` voices whose `origin_tick > settled_tick`.
     ///
     /// Returns the number of voices faded out.
     pub fn finish_rollback(&mut self, settled_tick: u64) -> AudioResult<usize> {
-        let faded = self.cancel_entries_after_tick(settled_tick)?;
+        let mut faded = 0;
+        if let Some(from) = self.rollback_active_from {
+            let gap_start = self
+                .rollback_reconciled_through
+                .map_or(from, |r| r.saturating_add(1));
+            let end_exclusive = settled_tick.saturating_add(1);
+            if gap_start < end_exclusive {
+                faded += self.reconcile_skipped_tick_range(gap_start, end_exclusive)?;
+            }
+        }
+        faded += self.cancel_entries_after_tick(settled_tick)?;
         if let Some(hw) = self.high_water_tick
             && settled_tick < hw
         {
             self.high_water_tick = Some(settled_tick);
         }
         self.rollback_active_from = None;
+        self.rollback_reconciled_through = None;
         Ok(faded)
     }
 
@@ -343,7 +355,15 @@ impl<B: AudioBackend> AudioEngine<B> {
     ///
     /// Returns the number of voices faded out.
     pub fn scrub_to_tick(&mut self, settled_tick: u64) -> AudioResult<usize> {
-        self.finish_rollback(settled_tick)
+        let faded = self.cancel_entries_after_tick(settled_tick)?;
+        if let Some(hw) = self.high_water_tick
+            && settled_tick < hw
+        {
+            self.high_water_tick = Some(settled_tick);
+        }
+        self.rollback_active_from = None;
+        self.rollback_reconciled_through = None;
+        Ok(faded)
     }
 
     /// Immediately fades out (15 ms) and releases all active `LOOPING` voices owned by
@@ -383,11 +403,17 @@ impl<B: AudioBackend> AudioEngine<B> {
         // Prune naturally finished voices up front so voice budgets reflect live playback.
         self.prune_finished_voices();
 
-        // Auto-detect rollback when `tick <= high_water_tick`.
+        // Auto-detect rollback when `tick <= high_water_tick` and no rollback is active (or a
+        // nested rollback jumps back to/before the last reconciled tick).
         if let Some(hw) = self.high_water_tick
             && tick <= hw
+            && (self.rollback_active_from.is_none()
+                || self
+                    .rollback_reconciled_through
+                    .is_some_and(|reconciled| tick <= reconciled))
         {
-            self.begin_rollback(tick);
+            self.rollback_active_from = Some(tick);
+            self.rollback_reconciled_through = None;
         }
 
         // 1. Partition commands deterministically into PLAY (with per-tick occurrence_idx) & STOP.
@@ -415,7 +441,17 @@ impl<B: AudioBackend> AudioEngine<B> {
             }
         }
 
-        // 2. Reconcile previously recorded play keys at `tick`.
+        // 2. Reconcile any skipped intermediate rollback ticks `[gap_start, tick)` against an
+        //    empty set, then reconcile previously recorded play keys at `tick`.
+        if let Some(from) = self.rollback_active_from {
+            let gap_start = self
+                .rollback_reconciled_through
+                .map_or(from, |r| r.saturating_add(1));
+            if gap_start < tick {
+                report.cancelled_fade_outs += self.reconcile_skipped_tick_range(gap_start, tick)?;
+            }
+        }
+
         let absent_entries = self.dedup.reconcile_tick(tick, &present_keys);
         let fade = Duration::from_millis(ROLLBACK_FADE_OUT_MS);
         for absent in absent_entries {
@@ -423,6 +459,9 @@ impl<B: AudioBackend> AudioEngine<B> {
                 report.cancelled_fade_outs += 1;
                 self.stats.cancelled_fade_out_count += 1;
             }
+        }
+        if self.rollback_active_from.is_some() {
+            self.rollback_reconciled_through = Some(tick);
         }
 
         // 3. Process PLAY commands in deterministic order.
@@ -444,6 +483,12 @@ impl<B: AudioBackend> AudioEngine<B> {
                 if !is_looping && !spatial.audible {
                     self.backend
                         .on_voice_culled(cmd.sound_handle, bus, spatial.effective_gain_db);
+                    self.dedup.insert(DedupEntry {
+                        key,
+                        voice_id: None,
+                        is_looping,
+                        bus,
+                    });
                     report.culled += 1;
                     self.stats.culled_count += 1;
                     continue;
@@ -458,6 +503,12 @@ impl<B: AudioBackend> AudioEngine<B> {
             };
 
             let Some(clip) = self.sound_bank.get(cmd.sound_handle).cloned() else {
+                self.dedup.insert(DedupEntry {
+                    key,
+                    voice_id: None,
+                    is_looping,
+                    bus,
+                });
                 report.missing_sounds += 1;
                 self.stats.missing_sound_count += 1;
                 continue;
@@ -481,7 +532,13 @@ impl<B: AudioBackend> AudioEngine<B> {
 
             // Enforce per-bus and master voice budgets via deterministic voice stealing.
             if !self.enforce_voice_caps(bus, voice_id, &mut report)? {
-                // Bus cap is 0: skip playback cleanly.
+                // Bus cap is 0: record in dedup window and skip playback cleanly.
+                self.dedup.insert(DedupEntry {
+                    key,
+                    voice_id: None,
+                    is_looping,
+                    bus,
+                });
                 continue;
             }
 
@@ -578,6 +635,7 @@ impl<B: AudioBackend> AudioEngine<B> {
         self.high_water_tick = Some(new_high_water);
         if self.rollback_active_from.is_some() && tick >= new_high_water {
             self.rollback_active_from = None;
+            self.rollback_reconciled_through = None;
         }
 
         let evicted = self.dedup.evict_older_than(new_high_water);
@@ -765,6 +823,7 @@ impl<B: AudioBackend> AudioEngine<B> {
                 }
             }
             self.backend.stop_voice(victim_id)?;
+            self.backend.cleanup_voice(victim_id);
             self.backend.on_voice_stolen(victim_id, bus, replacement_id);
             report.stolen += 1;
             self.stats.stolen_count += 1;
@@ -796,6 +855,53 @@ impl<B: AudioBackend> AudioEngine<B> {
             }
         }
         Ok(faded)
+    }
+
+    fn reconcile_skipped_tick_range(
+        &mut self,
+        start_inclusive: u64,
+        end_exclusive: u64,
+    ) -> AudioResult<usize> {
+        if start_inclusive >= end_exclusive {
+            return Ok(0);
+        }
+
+        let fade = Duration::from_millis(ROLLBACK_FADE_OUT_MS);
+        let empty = BTreeSet::new();
+        let mut cancelled = 0;
+
+        let skipped_ticks = self.dedup.ticks_in_range(start_inclusive, end_exclusive);
+        for skipped_tick in skipped_ticks {
+            let absent_entries = self.dedup.reconcile_tick(skipped_tick, &empty);
+            for absent in absent_entries {
+                if self.cancel_dedup_entry(&absent, fade)? {
+                    cancelled += 1;
+                    self.stats.cancelled_fade_out_count += 1;
+                }
+            }
+        }
+
+        // Also fade out any active LOOPING voices whose `origin_tick` falls within the skipped
+        // range `[start_inclusive, end_exclusive)` (covers loops whose dedup entry was evicted).
+        let stale_loop_keys: Vec<(EntityId, AudioSoundTag)> = self
+            .looping_voices
+            .iter()
+            .filter(|(_, entry)| {
+                entry.origin_tick >= start_inclusive && entry.origin_tick < end_exclusive
+            })
+            .map(|(k, _)| *k)
+            .collect();
+
+        for key in stale_loop_keys {
+            if let Some(loop_entry) = self.looping_voices.remove(&key) {
+                if self.fade_out_tracked_voice(loop_entry.voice_id, fade)? {
+                    cancelled += 1;
+                    self.stats.cancelled_fade_out_count += 1;
+                }
+            }
+        }
+
+        Ok(cancelled)
     }
 
     fn cancel_entries_after_tick(&mut self, settled_tick: u64) -> AudioResult<usize> {
@@ -835,6 +941,7 @@ impl<B: AudioBackend> AudioEngine<B> {
         if self.active_voices.remove(&voice_id).is_some() {
             self.dedup.clear_voice_id(voice_id);
             self.backend.fade_out_voice(voice_id, fade)?;
+            self.backend.cleanup_voice(voice_id);
             Ok(true)
         } else {
             Ok(false)
@@ -1274,5 +1381,177 @@ mod tests {
                 duration_ms: 15
             }]
         );
+    }
+
+    #[test]
+    fn multi_tick_rollback_reconciles_skipped_intermediate_ticks() {
+        let mut engine = recording_engine(MixerConfig::default(), SpatialConfig::default());
+        let e1 = ent(1);
+        let e2 = ent(2);
+        let s_oneshot = snd(1);
+        let s_loop = snd(2);
+
+        // Advance to tick 50.
+        engine.process_tick(50, &[]).expect("tick 50");
+
+        // Predict BOTH a one-shot and a LOOPING sound at tick 51.
+        let t51_cmds = [
+            AudioCmd::ui(51, e1, 10, s_oneshot, 0.8, 1.0),
+            AudioCmd::spatial(51, e2, 11, s_loop, [2.0, 0.0, 0.0], 0.9, 1.0).with_looping(true),
+        ];
+        let r51 = engine.process_tick(51, &t51_cmds).expect("tick 51");
+        assert_eq!(r51.played, 2);
+        assert_eq!(engine.active_looping_count(), 1);
+        assert_eq!(engine.active_voice_count(), 2);
+
+        // Advance through tick 60.
+        for tick in 52..=60 {
+            engine.process_tick(tick, &[]).expect("advance tick");
+        }
+        assert_eq!(engine.high_water_tick(), Some(60));
+
+        engine.backend_mut().clear_actions();
+
+        // Rollback to tick 50, skip intermediate ticks 51..=54, and process tick 55 + finish at 55.
+        engine.begin_rollback(50);
+        let r55 = engine.process_tick(55, &[]).expect("process tick 55");
+        let finished_faded = engine.finish_rollback(55).expect("finish rollback 55");
+
+        assert_eq!(r55.cancelled_fade_outs, 2);
+        assert_eq!(finished_faded, 0);
+        assert_eq!(engine.active_looping_count(), 0);
+        assert_eq!(engine.active_voice_count(), 0);
+        assert_eq!(
+            engine.backend().actions(),
+            &[
+                AudioAction::FadeOut {
+                    voice_id: VoiceId(1),
+                    duration_ms: 15,
+                },
+                AudioAction::FadeOut {
+                    voice_id: VoiceId(2),
+                    duration_ms: 15,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn fade_out_releases_backend_handle_while_completing_15ms_dsp_decay() {
+        let mixer = MixerConfig::default();
+        let backend =
+            KiraAudioBackend::new_mock(CANONICAL_AUDIO_SAMPLE_RATE, &mixer).expect("mock kira");
+        let mut engine =
+            AudioEngine::new(backend, mixer, SpatialConfig::default()).expect("kira engine");
+        let s_tone = snd(1);
+        engine
+            .sound_bank_mut()
+            .insert_constant_tone(
+                s_tone,
+                CANONICAL_AUDIO_SAMPLE_RATE,
+                [0.8, 0.8],
+                48_000,
+                None,
+            )
+            .expect("insert tone");
+
+        let e1 = ent(1);
+        let play_cmd = AudioCmd::music(1, e1, 100, s_tone, 1.0, 1.0, true);
+        let r1 = engine.process_tick(1, &[play_cmd]).expect("play tick 1");
+        assert_eq!(r1.played, 1);
+        assert_eq!(engine.backend().tracked_voice_count(), 1);
+
+        // Render initial steady-state frames and confirm audible tone.
+        let steady = engine.backend_mut().process_frames(256);
+        let steady_amp = steady[200][0].abs();
+        assert!(steady_amp > 0.3, "expected steady tone, got {steady_amp}");
+
+        // Trigger 15 ms fade-out via rollback cancellation of tick 1.
+        engine.begin_rollback(1);
+        let r1_cancel = engine.process_tick(1, &[]).expect("cancel tick 1");
+        assert_eq!(r1_cancel.cancelled_fade_outs, 1);
+
+        // Backend handle MUST be released immediately without leaking in `self.voices`.
+        assert_eq!(engine.backend().tracked_voice_count(), 0);
+        assert_eq!(engine.active_voice_count(), 0);
+        assert_eq!(engine.active_looping_count(), 0);
+
+        // Step 48 kHz MockBackend frames across 15 ms (720 frames) plus a short post-fade tail:
+        // verify audio starts audible, decays smoothly across the 720-frame ramp, and reaches
+        // silence (~0.0) after 15 ms.
+        let fade_frames = engine.backend_mut().process_frames(720);
+        let post_fade = engine.backend_mut().process_frames(128);
+
+        let early = fade_frames[64][0].abs();
+        let mid = fade_frames[360][0].abs();
+        let tail = post_fade[64][0].abs();
+
+        assert!(
+            early > 0.2,
+            "expected signal still audible at start of 15ms fade, got {early}"
+        );
+        assert!(
+            early > mid && mid > tail,
+            "expected monotonic 15ms DSP decay: early={early}, mid={mid}, tail={tail}"
+        );
+        assert!(
+            tail < 1e-5,
+            "expected silence (~0.0) after 15ms fade-out, got {tail}"
+        );
+    }
+
+    #[test]
+    fn culled_sound_is_deduplicated_on_rollback_even_after_listener_moves_closer() {
+        let mut engine = recording_engine(MixerConfig::default(), SpatialConfig::default());
+        let e1 = ent(1);
+        let s1 = snd(1);
+
+        // Emit a distant spatial one-shot at tick 10 (beyond 50 m max_distance -> culled at -60 dB).
+        let distant_cmd = AudioCmd::spatial(10, e1, 42, s1, [80.0, 0.0, 0.0], 1.0, 1.0);
+        let r10 = engine.process_tick(10, &[distant_cmd]).expect("tick 10");
+        assert_eq!(r10.culled, 1);
+        assert_eq!(r10.played, 0);
+        assert_eq!(engine.stats().culled_count, 1);
+        assert_eq!(engine.dedup_entry_count(), 1);
+
+        // Move listener right next to the source position so it WOULD be loud if re-evaluated.
+        engine
+            .set_listener(AudioListener {
+                position: [79.5, 0.0, 0.0],
+                ..AudioListener::default()
+            })
+            .expect("move listener closer");
+
+        engine.backend_mut().clear_actions();
+
+        // Roll back to tick 9 and replay tick 10 with the same command: must deduplicate without
+        // emitting any late Play action!
+        engine.begin_rollback(9);
+        engine.process_tick(9, &[]).expect("replay tick 9");
+        let r10_replay = engine
+            .process_tick(10, &[distant_cmd])
+            .expect("replay tick 10");
+
+        assert_eq!(r10_replay.played, 0);
+        assert_eq!(r10_replay.deduplicated, 1);
+        assert!(engine.stats().deduplicated_count >= 1);
+        assert!(
+            !engine
+                .backend()
+                .actions()
+                .iter()
+                .any(|a| matches!(a, AudioAction::Play { .. })),
+            "expected ZERO Play actions on rollback replay of culled sound, got {:?}",
+            engine.backend().actions()
+        );
+
+        // Also verify that if a subsequent rollback drops the culled command, reconciliation
+        // removes the voice_id=None entry cleanly without emitting a spurious FadeOut.
+        engine.backend_mut().clear_actions();
+        engine.begin_rollback(10);
+        let r10_absent = engine.process_tick(10, &[]).expect("absent tick 10");
+        assert_eq!(r10_absent.cancelled_fade_outs, 0);
+        assert_eq!(engine.dedup_entry_count(), 0);
+        assert!(engine.backend().actions().is_empty());
     }
 }
