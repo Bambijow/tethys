@@ -9,7 +9,8 @@ use egui::{Color32, Frame, Id, Margin, Rect, RichText, ScrollArea};
 use tethys_render::DebugView;
 
 use crate::changeset::{
-    ChangeSetStatus, CriticCheckSummary, CriticPlaySummary, EntityDiffKind, SemanticDiffReport,
+    ChangeSetStatus, CriticCheckSummary, CriticPlaySummary, DocumentDiffKind, EntityDiffKind,
+    SemanticDiffReport,
 };
 use crate::scene_bridge::DebugToggles;
 use crate::session::{PlaybackMode, PlayerMetrics, PlayerSession};
@@ -272,6 +273,8 @@ pub fn draw_overlay(
 
     // 2. Top-Left Collapsible Debug & Metrics HUD.
     let debug_inner_w = (left_max_w - 16.0).max(120.0);
+    let debug_bottom_limit = (screen_rect.top() + PANEL_MARGIN_PT + top_available_h)
+        .min(time_travel_rect.top() - PANEL_MARGIN_PT);
     let debug_resp = egui::Area::new(Id::new("tethys_debug_hud"))
         .fixed_pos(egui::pos2(
             screen_rect.left() + PANEL_MARGIN_PT,
@@ -286,13 +289,7 @@ pub fn draw_overlay(
                     ui.set_width(debug_inner_w);
                     ui.set_max_width(debug_inner_w);
                     ui.set_max_height((top_available_h - 16.0).max(40.0));
-                    draw_debug_hud(
-                        ui,
-                        snapshot,
-                        ui_state,
-                        (top_available_h - 48.0).max(32.0),
-                        &mut actions,
-                    );
+                    draw_debug_hud(ui, snapshot, ui_state, debug_bottom_limit, &mut actions);
                 });
         });
     layout.debug_panel = Some(rect_to_array(debug_resp.response.rect));
@@ -304,6 +301,8 @@ pub fn draw_overlay(
         } else {
             top_available_h
         };
+        let cs_bottom_limit = (screen_rect.top() + PANEL_MARGIN_PT + cs_max_h)
+            .min(time_travel_rect.top() - PANEL_MARGIN_PT);
         let right_inner_w = (right_max_w - 16.0).max(140.0);
         let right_x = (screen_rect.right() - PANEL_MARGIN_PT - right_max_w)
             .max(debug_resp.response.rect.right() + PANEL_MARGIN_PT);
@@ -326,7 +325,7 @@ pub fn draw_overlay(
                                 .as_deref()
                                 .or(snapshot.notice.as_deref()),
                             ui_state.diff_drawer_open,
-                            (cs_max_h - 48.0).max(32.0),
+                            cs_bottom_limit,
                             &mut actions,
                         );
                     });
@@ -336,8 +335,8 @@ pub fn draw_overlay(
 
         if ui_state.diff_drawer_open {
             let drawer_top = cs_rect.bottom() + PANEL_MARGIN_PT;
-            let drawer_available_h =
-                (time_travel_rect.top() - drawer_top - PANEL_MARGIN_PT).max(40.0);
+            let drawer_bottom_limit = time_travel_rect.top() - PANEL_MARGIN_PT;
+            let drawer_available_h = (drawer_bottom_limit - drawer_top).max(40.0);
             let drawer_resp = egui::Area::new(Id::new("tethys_diff_drawer"))
                 .fixed_pos(egui::pos2(right_x, drawer_top))
                 .constrain_to(screen_rect)
@@ -349,11 +348,7 @@ pub fn draw_overlay(
                             ui.set_width(right_inner_w);
                             ui.set_max_width(right_inner_w);
                             ui.set_max_height((drawer_available_h - 16.0).max(24.0));
-                            draw_diff_drawer(
-                                ui,
-                                cs.diff.as_ref(),
-                                (drawer_available_h - 44.0).max(24.0),
-                            );
+                            draw_diff_drawer(ui, cs.diff.as_ref(), drawer_bottom_limit);
                         });
                 });
             layout.diff_drawer = Some(rect_to_array(drawer_resp.response.rect));
@@ -499,7 +494,7 @@ fn draw_debug_hud(
     ui: &mut egui::Ui,
     snapshot: &OverlaySnapshot,
     ui_state: &mut OverlayUiState,
-    scroll_max_h: f32,
+    panel_bottom_limit: f32,
     actions: &mut Vec<OverlayAction>,
 ) {
     ui.horizontal(|ui| {
@@ -517,6 +512,7 @@ fn draw_debug_hud(
         return;
     }
 
+    let scroll_max_h = (panel_bottom_limit - ui.cursor().top() - 8.0).max(24.0);
     ScrollArea::vertical()
         .id_salt("tethys_debug_hud_scroll")
         .max_height(scroll_max_h)
@@ -589,7 +585,7 @@ fn draw_changeset_panel(
     cs: &ChangeSetOverlayView,
     notice: Option<&str>,
     diff_drawer_open: bool,
-    scroll_max_h: f32,
+    panel_bottom_limit: f32,
     actions: &mut Vec<OverlayAction>,
 ) {
     ui.horizontal_wrapped(|ui| {
@@ -603,6 +599,7 @@ fn draw_changeset_panel(
         ui.label(RichText::new(status_text).strong().color(status_color));
     });
 
+    let scroll_max_h = (panel_bottom_limit - ui.cursor().top() - 8.0).max(24.0);
     ScrollArea::vertical()
         .id_salt("tethys_changeset_summary_scroll")
         .max_height(scroll_max_h)
@@ -678,10 +675,11 @@ fn draw_changeset_panel(
         });
 }
 
-fn draw_diff_drawer(ui: &mut egui::Ui, diff: Option<&SemanticDiffReport>, scroll_max_h: f32) {
+fn draw_diff_drawer(ui: &mut egui::Ui, diff: Option<&SemanticDiffReport>, panel_bottom_limit: f32) {
     ui.label(RichText::new("Semantic Diff").strong());
     ui.separator();
 
+    let scroll_max_h = (panel_bottom_limit - ui.cursor().top() - 8.0).max(24.0);
     ScrollArea::both()
         .id_salt("tethys_diff_drawer_scroll")
         .max_height(scroll_max_h)
@@ -697,7 +695,10 @@ fn draw_diff_drawer(ui: &mut egui::Ui, diff: Option<&SemanticDiffReport>, scroll
                 return;
             }
 
+            let mut rendered_section = false;
+
             if !report.entities.is_empty() {
+                rendered_section = true;
                 ui.label(RichText::new(format!("Entities ({})", report.entities.len())).strong());
                 for entity in &report.entities {
                     let kind_tag = match entity.kind {
@@ -726,8 +727,44 @@ fn draw_diff_drawer(ui: &mut egui::Ui, diff: Option<&SemanticDiffReport>, scroll
                 }
             }
 
+            if !report.prefabs.is_empty() {
+                if rendered_section {
+                    ui.separator();
+                }
+                rendered_section = true;
+                ui.label(RichText::new(format!("Prefabs ({})", report.prefabs.len())).strong());
+                for doc in &report.prefabs {
+                    let kind_tag = match doc.kind {
+                        DocumentDiffKind::Added => "+",
+                        DocumentDiffKind::Removed => "-",
+                        DocumentDiffKind::Modified => "~",
+                    };
+                    ui.monospace(format!("[{kind_tag}] {}", doc.path));
+                }
+            }
+
+            if !report.ui_docs.is_empty() {
+                if rendered_section {
+                    ui.separator();
+                }
+                rendered_section = true;
+                ui.label(
+                    RichText::new(format!("UI Documents ({})", report.ui_docs.len())).strong(),
+                );
+                for doc in &report.ui_docs {
+                    let kind_tag = match doc.kind {
+                        DocumentDiffKind::Added => "+",
+                        DocumentDiffKind::Removed => "-",
+                        DocumentDiffKind::Modified => "~",
+                    };
+                    ui.monospace(format!("[{kind_tag}] {}", doc.path));
+                }
+            }
+
             if !report.scripts.is_empty() {
-                ui.separator();
+                if rendered_section {
+                    ui.separator();
+                }
                 ui.label(RichText::new(format!("Scripts ({})", report.scripts.len())).strong());
                 for script in &report.scripts {
                     ui.monospace(format!(
@@ -762,9 +799,23 @@ fn rect_from_array(arr: [f32; 4]) -> Option<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::changeset::{EntitySemanticDiff, FieldChange, ScriptDiffKind, ScriptSemanticDiff};
+    use crate::changeset::{
+        DocumentDiffSummary, EntitySemanticDiff, FieldChange, ScriptDiffKind, ScriptSemanticDiff,
+    };
     use egui::Vec2;
     use serde_json::json;
+
+    fn collect_shape_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+            egui::Shape::Vec(children) => {
+                for child in children {
+                    collect_shape_texts(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
 
     fn sample_overlay_snapshot(mode: PlaybackMode, can_take_control: bool) -> OverlaySnapshot {
         let diff = SemanticDiffReport {
@@ -1015,5 +1066,128 @@ mod tests {
             enabled_emitted.contains(&OverlayAction::TakeControl),
             "expected TakeControl when can_take_control == true, got {enabled_emitted:?}"
         );
+    }
+
+    #[test]
+    fn diff_drawer_renders_prefabs_and_ui_docs_without_entities_or_scripts() {
+        let mut snapshot = sample_overlay_snapshot(PlaybackMode::Live, false);
+        if let Some(ref mut cs) = snapshot.changeset {
+            cs.diff = Some(SemanticDiffReport {
+                entities: Vec::new(),
+                prefabs: vec![DocumentDiffSummary {
+                    path: "prefabs/enemy.prefab.json".to_owned(),
+                    kind: DocumentDiffKind::Modified,
+                }],
+                ui_docs: vec![DocumentDiffSummary {
+                    path: "ui/hud.ui.json".to_owned(),
+                    kind: DocumentDiffKind::Added,
+                }],
+                scripts: Vec::new(),
+            });
+        }
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::default_overlay_font_definitions());
+        let mut ui_state = OverlayUiState {
+            debug_expanded: true,
+            diff_drawer_open: true,
+            ..OverlayUiState::default()
+        };
+
+        let mut last_texts = Vec::new();
+        for _ in 0..2 {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    Vec2::new(1280.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let full_output = ctx.run(raw_input, |ctx| {
+                let _ = draw_overlay(ctx, &snapshot, &mut ui_state);
+            });
+            last_texts.clear();
+            for clipped in &full_output.shapes {
+                collect_shape_texts(&clipped.shape, &mut last_texts);
+            }
+        }
+
+        assert!(
+            ui_state.last_layout.diff_drawer.is_some(),
+            "expected diff_drawer rect"
+        );
+        assert!(
+            !ui_state.last_layout.has_overlap_or_clipping(),
+            "unexpected overlap or clipping: {:?}",
+            ui_state.last_layout
+        );
+        assert!(
+            last_texts.iter().any(|t| t.contains("Prefabs (1)")),
+            "expected Prefabs header in diff drawer, got {last_texts:?}"
+        );
+        assert!(
+            last_texts
+                .iter()
+                .any(|t| t.contains("[~] prefabs/enemy.prefab.json")),
+            "expected prefab entry in diff drawer, got {last_texts:?}"
+        );
+        assert!(
+            last_texts.iter().any(|t| t.contains("UI Documents (1)")),
+            "expected UI Documents header in diff drawer, got {last_texts:?}"
+        );
+        assert!(
+            last_texts.iter().any(|t| t.contains("[+] ui/hud.ui.json")),
+            "expected UI document entry in diff drawer, got {last_texts:?}"
+        );
+        assert!(
+            !last_texts
+                .iter()
+                .any(|t| t.contains("No changes in this ChangeSet.")),
+            "diff drawer should not report empty when prefabs/ui_docs are present"
+        );
+    }
+
+    #[test]
+    fn overlay_clamps_long_128_char_changeset_id_and_summary_without_overlap_on_720p() {
+        let mut snapshot = sample_overlay_snapshot(PlaybackMode::Paused { view_tick: 42 }, true);
+        let long_id = "cs-".to_owned() + &"segment-".repeat(15) + "end01";
+        assert_eq!(long_id.len(), 128);
+        let long_summary = "Detailed multi-line summary describing extensive physics tuning, camera framing, prefab adjustments, and deterministic verification results. ".repeat(12);
+        let long_notice = "Warning: workspace revision conflict notice with detailed diagnostics for human review before approving or reverting staged changes. ".repeat(8);
+
+        if let Some(ref mut cs) = snapshot.changeset {
+            cs.changeset_id = long_id;
+            cs.summary = long_summary;
+        }
+        snapshot.notice = Some(long_notice);
+
+        for diff_drawer_open in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(crate::default_overlay_font_definitions());
+            let mut ui_state = OverlayUiState {
+                debug_expanded: true,
+                diff_drawer_open,
+                ..OverlayUiState::default()
+            };
+
+            for _ in 0..3 {
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        Vec2::new(1280.0, 720.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw_input, |ctx| {
+                    let _ = draw_overlay(ctx, &snapshot, &mut ui_state);
+                });
+            }
+
+            let report = ui_state.last_layout;
+            assert!(
+                !report.has_overlap_or_clipping(),
+                "diff_drawer_open={diff_drawer_open}: overlap or clipping detected in layout {report:?}"
+            );
+        }
     }
 }

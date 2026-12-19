@@ -14,7 +14,7 @@ use tethys_render::{
     SetOfMarkTable, SurfaceAcquireOutcome, WindowedSurface,
 };
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
@@ -357,15 +357,15 @@ impl HeadlessOverlayRuntime {
         session: &mut PlayerSession,
     ) {
         let ppp = pixels_per_point.max(0.25);
-        self.ctx.set_pixels_per_point(ppp);
         let logical_size = egui::vec2((width as f32) / ppp, (height as f32) / ppp);
-        let raw_input = egui::RawInput {
+        let mut raw_input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::pos2(0.0, 0.0),
                 logical_size,
             )),
             ..Default::default()
         };
+        set_native_pixels_per_point(&mut raw_input, ppp);
 
         let snapshot = OverlaySnapshot::from_session(session);
         let mut emitted = Vec::new();
@@ -457,6 +457,24 @@ fn composite_egui_onto_view(
     }
 }
 
+#[cfg(feature = "player-overlay")]
+#[inline]
+fn set_native_pixels_per_point(raw_input: &mut egui::RawInput, scale_factor: f32) {
+    let clamped_scale = scale_factor.max(0.25);
+    raw_input
+        .viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .native_pixels_per_point = Some(clamped_scale);
+}
+
+#[inline]
+fn physical_cursor_to_logical(position: PhysicalPosition<f64>, scale_factor: f64) -> [f32; 2] {
+    let scale = scale_factor.max(0.25);
+    let logical = position.to_logical::<f32>(scale);
+    [logical.x, logical.y]
+}
+
 struct WindowedGpuState {
     window: Arc<Window>,
     device: RenderDevice,
@@ -507,13 +525,12 @@ impl PlayerApp {
         let (egui_ctx, egui_state, egui_renderer, overlay_ui_state) = {
             let ctx = egui::Context::default();
             ctx.set_fonts(crate::default_overlay_font_definitions());
-            let scale_factor = window.scale_factor() as f32;
-            ctx.set_pixels_per_point(scale_factor.max(0.25));
+            let scale_factor = (window.scale_factor() as f32).max(0.25);
             let state = egui_winit::State::new(
                 ctx.clone(),
                 egui::ViewportId::ROOT,
                 &*window,
-                Some(scale_factor.max(0.25)),
+                Some(scale_factor),
                 window.theme(),
                 None,
             );
@@ -665,20 +682,31 @@ impl ApplicationHandler for PlayerApp {
                 gpu.surface
                     .resize(gpu.device.device(), size.width, size.height);
                 gpu.bridge.on_surface_resize();
+                if gpu.surface.is_minimized() {
+                    event_loop.set_control_flow(ControlFlow::Wait);
+                } else {
+                    event_loop.set_control_flow(ControlFlow::Poll);
+                }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 #[cfg(feature = "player-overlay")]
-                gpu.egui_ctx
-                    .set_pixels_per_point((scale_factor as f32).max(0.25));
+                set_native_pixels_per_point(gpu.egui_state.egui_input_mut(), scale_factor as f32);
                 #[cfg(not(feature = "player-overlay"))]
                 let _ = scale_factor;
             }
             WindowEvent::Focused(false) => {
                 self.session.input_mut().clear_latched();
             }
-            WindowEvent::KeyboardInput { event: key_ev, .. } => {
+            WindowEvent::KeyboardInput {
+                event: key_ev,
+                is_synthetic,
+                ..
+            } => {
+                let pressed = key_ev.state == ElementState::Pressed;
+                if is_synthetic && pressed {
+                    return;
+                }
                 if let PhysicalKey::Code(code) = key_ev.physical_key {
-                    let pressed = key_ev.state == ElementState::Pressed;
                     self.session
                         .input_mut()
                         .on_key_event(code, pressed, egui_wants_kb);
@@ -691,9 +719,10 @@ impl ApplicationHandler for PlayerApp {
                     .on_mouse_button(button, pressed, egui_wants_ptr);
             }
             WindowEvent::CursorMoved { position, .. } => {
+                let logical = physical_cursor_to_logical(position, gpu.window.scale_factor());
                 self.session
                     .input_mut()
-                    .on_cursor_moved([position.x as f32, position.y as f32], egui_wants_ptr);
+                    .on_cursor_moved(logical, egui_wants_ptr);
             }
             WindowEvent::RedrawRequested => {
                 if let Err(err) = self.render_frame() {
@@ -705,11 +734,14 @@ impl ApplicationHandler for PlayerApp {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(gpu) = self.gpu.as_ref()
-            && !gpu.surface.is_minimized()
-        {
-            gpu.window.request_redraw();
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(gpu) = self.gpu.as_ref() {
+            if gpu.surface.is_minimized() {
+                event_loop.set_control_flow(ControlFlow::Wait);
+            } else {
+                event_loop.set_control_flow(ControlFlow::Poll);
+                gpu.window.request_redraw();
+            }
         }
     }
 }
@@ -888,5 +920,53 @@ include_default_ui_bindings = true
             has_variation,
             "rendered framebuffer is completely uniform ({first_px:?})"
         );
+    }
+
+    #[test]
+    fn physical_cursor_to_logical_scales_coordinates_at_hidpi() {
+        let physical = PhysicalPosition::new(640.0_f64, 360.0_f64);
+        assert_eq!(physical_cursor_to_logical(physical, 2.0), [320.0, 180.0]);
+        assert_eq!(physical_cursor_to_logical(physical, 1.0), [640.0, 360.0]);
+        // Degenerate scale factors clamp to 0.25 instead of dividing by zero.
+        assert_eq!(
+            physical_cursor_to_logical(PhysicalPosition::new(100.0, 50.0), 0.0),
+            [400.0, 200.0]
+        );
+    }
+
+    #[cfg(feature = "player-overlay")]
+    #[test]
+    fn egui_native_pixels_per_point_transitions_without_double_scaling() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::default_overlay_font_definitions());
+
+        for expected_scale in [1.0_f32, 2.0_f32, 1.0_f32, 2.0_f32] {
+            let mut raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1280.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            set_native_pixels_per_point(&mut raw_input, expected_scale);
+
+            let full_output = ctx.run(raw_input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.label("HiDPI scale verification");
+                });
+            });
+
+            assert!(
+                (full_output.pixels_per_point - expected_scale).abs() <= f32::EPSILON,
+                "expected pixels_per_point == {expected_scale}, got {} (zoom_factor={})",
+                full_output.pixels_per_point,
+                ctx.zoom_factor()
+            );
+            assert!(
+                (ctx.zoom_factor() - 1.0).abs() <= f32::EPSILON,
+                "zoom_factor must remain 1.0, got {}",
+                ctx.zoom_factor()
+            );
+        }
     }
 }
