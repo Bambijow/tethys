@@ -11,6 +11,7 @@ members = [
     "crates/tethys-render",
     "crates/tethys-argus",
     "crates/tethys-mcp",
+    "crates/tethys-player",
     "crates/tethys-cli",
 ]
 

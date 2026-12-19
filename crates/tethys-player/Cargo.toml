@@ -1,0 +1,38 @@
+[package]
+name = "tethys-player"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = ["player-overlay"]
+player-overlay = ["dep:egui", "dep:egui-wgpu", "dep:egui-winit"]
+
+[dependencies]
+tethys-core = { path = "../tethys-core" }
+tethys-ecs = { path = "../tethys-ecs" }
+tethys-sim = { path = "../tethys-sim" }
+tethys-script = { path = "../tethys-script" }
+tethys-scene = { path = "../tethys-scene" }
+tethys-assets = { path = "../tethys-assets", default-features = false }
+tethys-argus = { path = "../tethys-argus" }
+tethys-render = { path = "../tethys-render" }
+tethys-audio = { path = "../tethys-audio" }
+
+blake3.workspace = true
+glam.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror.workspace = true
+wgpu = "25"
+winit = "0.30"
+
+egui = { version = "0.32", default-features = false, optional = true }
+egui-wgpu = { version = "0.32", default-features = false, features = ["winit"], optional = true }
+egui-winit = { version = "0.32", default-features = false, optional = true }
+
+[lints]
+workspace = true
