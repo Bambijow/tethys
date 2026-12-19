@@ -12,13 +12,16 @@
 // lifecycle, review, and windowing paths, never inside per-tick loops.
 #![allow(clippy::result_large_err)]
 
+use glam as _;
 #[cfg(feature = "player-overlay")]
 use {egui as _, egui_wgpu as _, egui_winit as _};
-use {glam as _, tethys_core as _, tethys_ecs as _, wgpu as _, winit as _};
 
 pub mod changeset;
 pub mod clock;
 pub mod error;
+pub mod input;
+pub mod scene_bridge;
+pub mod session;
 
 pub use changeset::{
     ApproveReceipt, CHANGESET_SCHEMA_VERSION, ChangeSetReviewManager, ChangeSetStatus,
@@ -30,6 +33,15 @@ pub use changeset::{
 };
 pub use clock::MonotonicTimer;
 pub use error::{PlayerError, PlayerResult};
+pub use input::{InputState, map_winit_key, map_winit_mouse_button};
+pub use scene_bridge::{
+    DebugToggles, MAX_CACHED_GPU_MESHES, MAX_CACHED_GPU_TEXTURES, MAX_CACHED_VRAM_BYTES,
+    RenderSceneContext, SceneRenderBridge, build_render_camera,
+};
+pub use session::{
+    DEFAULT_CHECKPOINT_RING_SLOTS, MIN_CHECKPOINT_RING_SLOTS, PlaybackMode, PlayerAudioBackend,
+    PlayerMetrics, PlayerSession, PlayerSessionConfig,
+};
 
 /// Returns `true` when compiled with the `player-overlay` (`egui 0.32`) feature enabled.
 #[must_use]

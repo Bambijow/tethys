@@ -1,0 +1,1857 @@
+//! Headless-testable runtime controller ([`PlayerSession`]), bounded keyframe-ring time-travel
+//! (`Take Control` without requiring Tick 0), single presentation discontinuity barrier, pluggable
+//! Kira/silent audio backend wrapper ([`PlayerAudioBackend`]), and atomic ChangeSet review
+//! lifecycle integration.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tethys_argus::{
+    BootstrappedSim, FlightRecorder, FlightRecorderConfig, ReplayFile, SceneGeometrySummary,
+    StaticCollidersCache, build_scene_sim_with_assets,
+};
+use tethys_assets::AssetCatalog;
+use tethys_audio::{
+    AudioBackend, AudioEngine, AudioListener, AudioResult, KiraAudioBackend, MixerConfig,
+    PlayVoiceParams, RecordingAudioBackend, SoundClip, SpatialConfig, VoiceId,
+};
+use tethys_core::Handle;
+use tethys_ecs::World;
+use tethys_render::{FrameCounters, PresentationExtractor, RenderDevice, SetOfMarkTable};
+use tethys_scene::{
+    CameraSpec, EntityAssetBindings, EnvironmentSpec, LoadedScene, ProjectWorkspace, resolve_entity,
+};
+use tethys_sim::{AudioBus, PhysicsPlane, SoundTag, TickInputFrame, WorldProfile};
+
+use crate::changeset::{
+    ApproveReceipt, ChangeSetReviewManager, ChangeSetStatus, RevertReceipt, SemanticDiffReport,
+    load_project_scripts,
+};
+use crate::clock::MonotonicTimer;
+use crate::error::{PlayerError, PlayerResult};
+use crate::input::InputState;
+use crate::scene_bridge::{DebugToggles, RenderSceneContext, SceneRenderBridge};
+
+/// Default pre-allocated [`tethys_sim::SimWorld`] rollback checkpoint ring capacity (`64` slots).
+pub const DEFAULT_CHECKPOINT_RING_SLOTS: usize = 64;
+
+/// Minimum allowed [`tethys_sim::SimWorld`] checkpoint ring capacity (`4` slots).
+pub const MIN_CHECKPOINT_RING_SLOTS: usize = 4;
+
+/// Maximum per-frame real-time delta accepted by [`PlayerSession::advance_real_time`] (`0.25 s`).
+const MAX_FRAME_DT_SECS: f64 = 0.25;
+
+/// Maximum fixed simulation ticks executed in a single [`PlayerSession::advance_real_time`] call.
+const MAX_CATCHUP_TICKS_PER_FRAME: u32 = 4;
+
+/// Pluggable Presentation-Plane audio backend owned by [`PlayerSession`]: uses desktop Kira
+/// (`cpal`) when available and requested, or gracefully falls back to a silent deterministic
+/// [`RecordingAudioBackend`] when headless or when no audio hardware device is present.
+pub enum PlayerAudioBackend {
+    /// Native hardware Kira audio backend.
+    Kira(Box<dyn AudioBackend>),
+    /// Silent / deterministic recording fallback backend.
+    Silent(RecordingAudioBackend),
+}
+
+impl core::fmt::Debug for PlayerAudioBackend {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Kira(_) => f.debug_tuple("Kira").field(&"<native-kira>").finish(),
+            Self::Silent(rec) => f.debug_tuple("Silent").field(rec).finish(),
+        }
+    }
+}
+
+impl PlayerAudioBackend {
+    /// Constructs a [`PlayerAudioBackend`], using [`Self::Silent`] when `prefer_silent == true` or
+    /// when desktop Kira audio initialization fails.
+    #[must_use]
+    pub fn new(mixer: &MixerConfig, prefer_silent: bool) -> Self {
+        if prefer_silent {
+            return Self::Silent(RecordingAudioBackend::new(mixer));
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match KiraAudioBackend::new_native(mixer) {
+                Ok(kira) => Self::Kira(Box::new(kira)),
+                Err(_) => Self::Silent(RecordingAudioBackend::new(mixer)),
+            }
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::Silent(RecordingAudioBackend::new(mixer))
+        }
+    }
+
+    /// Returns `true` if live desktop Kira hardware output is active.
+    #[must_use]
+    pub const fn is_kira(&self) -> bool {
+        matches!(self, Self::Kira(_))
+    }
+
+    /// Returns `true` if the silent/recording fallback backend is active.
+    #[must_use]
+    pub const fn is_silent(&self) -> bool {
+        matches!(self, Self::Silent(_))
+    }
+
+    /// Returns a shared reference to the underlying [`RecordingAudioBackend`] when in silent mode.
+    #[must_use]
+    pub const fn as_silent(&self) -> Option<&RecordingAudioBackend> {
+        match self {
+            Self::Silent(rec) => Some(rec),
+            Self::Kira(_) => None,
+        }
+    }
+
+    /// Returns a mutable reference to the underlying [`RecordingAudioBackend`] when in silent mode.
+    #[must_use]
+    pub fn as_silent_mut(&mut self) -> Option<&mut RecordingAudioBackend> {
+        match self {
+            Self::Silent(rec) => Some(rec),
+            Self::Kira(_) => None,
+        }
+    }
+}
+
+impl AudioBackend for PlayerAudioBackend {
+    fn play_voice(
+        &mut self,
+        voice_id: VoiceId,
+        clip: &SoundClip,
+        params: PlayVoiceParams,
+    ) -> AudioResult<()> {
+        match self {
+            Self::Kira(b) => b.play_voice(voice_id, clip, params),
+            Self::Silent(b) => b.play_voice(voice_id, clip, params),
+        }
+    }
+
+    fn fade_out_voice(&mut self, voice_id: VoiceId, duration: Duration) -> AudioResult<()> {
+        match self {
+            Self::Kira(b) => b.fade_out_voice(voice_id, duration),
+            Self::Silent(b) => b.fade_out_voice(voice_id, duration),
+        }
+    }
+
+    fn stop_voice(&mut self, voice_id: VoiceId) -> AudioResult<()> {
+        match self {
+            Self::Kira(b) => b.stop_voice(voice_id),
+            Self::Silent(b) => b.stop_voice(voice_id),
+        }
+    }
+
+    fn update_spatial(
+        &mut self,
+        voice_id: VoiceId,
+        panning: f32,
+        gain_linear: f32,
+    ) -> AudioResult<()> {
+        match self {
+            Self::Kira(b) => b.update_spatial(voice_id, panning, gain_linear),
+            Self::Silent(b) => b.update_spatial(voice_id, panning, gain_linear),
+        }
+    }
+
+    fn is_voice_finished(&self, voice_id: VoiceId) -> bool {
+        match self {
+            Self::Kira(b) => b.is_voice_finished(voice_id),
+            Self::Silent(b) => b.is_voice_finished(voice_id),
+        }
+    }
+
+    fn set_bus_volume(&mut self, bus: AudioBus, volume: f32, tween_ms: u64) -> AudioResult<()> {
+        match self {
+            Self::Kira(b) => b.set_bus_volume(bus, volume, tween_ms),
+            Self::Silent(b) => b.set_bus_volume(bus, volume, tween_ms),
+        }
+    }
+
+    fn set_bus_muted(&mut self, bus: AudioBus, muted: bool, tween_ms: u64) -> AudioResult<()> {
+        match self {
+            Self::Kira(b) => b.set_bus_muted(bus, muted, tween_ms),
+            Self::Silent(b) => b.set_bus_muted(bus, muted, tween_ms),
+        }
+    }
+
+    fn cleanup_voice(&mut self, voice_id: VoiceId) {
+        match self {
+            Self::Kira(b) => b.cleanup_voice(voice_id),
+            Self::Silent(b) => b.cleanup_voice(voice_id),
+        }
+    }
+
+    fn on_voice_stolen(&mut self, victim: VoiceId, bus: AudioBus, replacement: VoiceId) {
+        match self {
+            Self::Kira(b) => b.on_voice_stolen(victim, bus, replacement),
+            Self::Silent(b) => b.on_voice_stolen(victim, bus, replacement),
+        }
+    }
+
+    fn on_voice_culled(
+        &mut self,
+        sound_handle: Handle<SoundTag>,
+        bus: AudioBus,
+        effective_gain_db: f32,
+    ) {
+        match self {
+            Self::Kira(b) => b.on_voice_culled(sound_handle, bus, effective_gain_db),
+            Self::Silent(b) => b.on_voice_culled(sound_handle, bus, effective_gain_db),
+        }
+    }
+}
+
+/// Active playback timeline mode of [`PlayerSession`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum PlaybackMode {
+    /// Live interactive simulation stepping forward on wall-clock delta ticks.
+    Live,
+    /// Paused or scrubbed inspection of reconstructed ECS state at `view_tick`.
+    Paused {
+        /// Currently displayed simulation tick (`oldest <= view_tick <= latest`).
+        view_tick: u64,
+    },
+}
+
+/// Live presentation-plane performance and memory telemetry snapshot maintained by
+/// [`PlayerSession`].
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct PlayerMetrics {
+    /// Instantaneous or smoothed frames per second (`0.0` until first frame timing is recorded).
+    pub fps: f64,
+    /// Most recent wall-clock frame duration in milliseconds.
+    pub frame_time_ms: f64,
+    /// Most recent fixed simulation tick duration in microseconds.
+    pub last_sim_tick_us: f64,
+    /// Draw call count from the most recent rendered frame.
+    pub draw_calls: u32,
+    /// Triangle count from the most recent rendered frame.
+    pub triangles: u64,
+    /// Estimated GPU VRAM bytes occupied by persistent + aliased render resources.
+    pub vram_estimate_bytes: u64,
+    /// Live entity count in the currently displayed ECS world.
+    pub entity_count: u32,
+    /// Resident byte footprint of [`FlightRecorder`].
+    pub recorder_bytes: usize,
+    /// Wall-clock cold boot initialization time in milliseconds.
+    pub cold_boot_ms: f64,
+}
+
+/// Startup configuration for opening a [`PlayerSession`].
+#[derive(Clone, Debug)]
+pub struct PlayerSessionConfig {
+    /// Root directory of the Tethys project workspace (`project.toml`).
+    pub project_root: PathBuf,
+    /// Optional explicit scene path or semantic ID (falls back to `project.toml`'s `entry_scene`
+    /// or the first scene in the workspace).
+    pub scene: Option<String>,
+    /// Deterministic 64-bit simulation RNG seed.
+    pub seed: u64,
+    /// Memory-bounded [`FlightRecorder`] ring configuration.
+    pub recorder_config: FlightRecorderConfig,
+    /// Pre-allocated [`tethys_sim::SimWorld`] rollback checkpoint ring slot count (clamped `>= 4`,
+    /// default [`DEFAULT_CHECKPOINT_RING_SLOTS`] = `64`).
+    pub checkpoint_ring_slots: usize,
+    /// When `true`, forces [`PlayerAudioBackend::Silent`] without probing host audio hardware.
+    pub prefer_silent_audio: bool,
+}
+
+impl PlayerSessionConfig {
+    /// Creates a [`PlayerSessionConfig`] for `project_root` with sensible interactive defaults.
+    #[must_use]
+    pub fn new(project_root: impl Into<PathBuf>) -> Self {
+        Self {
+            project_root: project_root.into(),
+            scene: None,
+            seed: 0,
+            recorder_config: FlightRecorderConfig::default(),
+            checkpoint_ring_slots: DEFAULT_CHECKPOINT_RING_SLOTS,
+            prefer_silent_audio: false,
+        }
+    }
+}
+
+/// Scene-derived immutable presentation metadata extracted whenever a scene is loaded or reloaded.
+struct ScenePresentationMeta {
+    scene_dir: String,
+    camera_spec: CameraSpec,
+    environment: EnvironmentSpec,
+    entity_assets: BTreeMap<String, EntityAssetBindings>,
+    world_profile: WorldProfile,
+    physics_plane: PhysicsPlane,
+    fixed_dt_secs: f64,
+}
+
+/// Complete headless-testable runtime controller owning workspace state, optional ChangeSet review
+/// preview, [`BootstrappedSim`], lockstep [`SimWorld`] checkpoint ring, [`FlightRecorder`],
+/// single pre-allocated `scratch_world`, [`PresentationExtractor`], [`AudioEngine`],
+/// stuck-key-safe [`InputState`], [`DebugToggles`], and [`PlayerMetrics`].
+pub struct PlayerSession {
+    project_root: PathBuf,
+    baseline_workspace: ProjectWorkspace,
+    baseline_scripts: BTreeMap<String, String>,
+    active_workspace: ProjectWorkspace,
+    active_scripts: BTreeMap<String, String>,
+    changeset: Option<ChangeSetReviewManager>,
+    changeset_diff: Option<SemanticDiffReport>,
+    last_changeset_notice: Option<String>,
+
+    scene_dir: String,
+    seed: u64,
+    asset_catalog: Arc<AssetCatalog>,
+    static_colliders_cache: StaticCollidersCache,
+    scene_geometry: SceneGeometrySummary,
+    scene_camera: CameraSpec,
+    scene_environment: EnvironmentSpec,
+    entity_assets: BTreeMap<String, EntityAssetBindings>,
+    world_profile: WorldProfile,
+    physics_plane: PhysicsPlane,
+
+    booted: BootstrappedSim,
+    checkpoint_ring_capacity: usize,
+    checkpoint_slots: BTreeMap<u64, usize>,
+    next_checkpoint_slot: usize,
+    recorder: FlightRecorder,
+    scratch_world: World,
+
+    extractor: PresentationExtractor,
+    audio: AudioEngine<PlayerAudioBackend>,
+    input: InputState,
+    mode: PlaybackMode,
+    accumulator_secs: f64,
+    fixed_dt_secs: f64,
+    debug_toggles: DebugToggles,
+    metrics: PlayerMetrics,
+    discontinuity_generation: u64,
+}
+
+impl PlayerSession {
+    /// Opens a workspace, optionally stages a RAM-only [`ChangeSetReviewManager`] preview overlay
+    /// (zero disk writes), hydrates [`BootstrappedSim`], captures the Tick-0 [`FlightRecorder`]
+    /// keyframe and Tick-0 [`tethys_sim::SimWorld`] checkpoint in slot `0`, allocates the single
+    /// reusable `scratch_world`, and initializes [`AudioEngine`].
+    pub fn open(
+        config: PlayerSessionConfig,
+        changeset: Option<ChangeSetReviewManager>,
+    ) -> PlayerResult<Self> {
+        let cold_boot_timer = MonotonicTimer::start();
+
+        let baseline_workspace = ProjectWorkspace::load_from_dir(&config.project_root)?;
+        let baseline_scripts = load_project_scripts(&config.project_root)?;
+        let asset_catalog = Arc::new(AssetCatalog::load_from_project_root(&config.project_root)?);
+
+        let (active_workspace, active_scripts, changeset_diff, last_changeset_notice) =
+            match changeset.as_ref() {
+                Some(mgr) if mgr.status() == ChangeSetStatus::PendingReview => {
+                    let (proposed_ws, proposed_scripts, diff) =
+                        mgr.preview_overlay(&baseline_workspace, &baseline_scripts)?;
+                    let notice = format!(
+                        "Previewing ChangeSet '{}' in memory (zero disk writes)",
+                        mgr.changeset().changeset_id
+                    );
+                    (proposed_ws, proposed_scripts, Some(diff), Some(notice))
+                }
+                _ => (
+                    baseline_workspace.clone(),
+                    baseline_scripts.clone(),
+                    None,
+                    None,
+                ),
+            };
+
+        let meta = extract_scene_meta(&active_workspace, config.scene.as_deref())?;
+        let static_colliders_cache = StaticCollidersCache::new();
+        let (shared_static, scene_geometry) = static_colliders_cache
+            .get_or_build_with_geometry_and_assets(
+                &active_workspace,
+                &meta.scene_dir,
+                Some(asset_catalog.as_ref()),
+            )?;
+
+        let checkpoint_ring_capacity = config.checkpoint_ring_slots.max(MIN_CHECKPOINT_RING_SLOTS);
+        let mut booted = build_scene_sim_with_assets(
+            &active_workspace,
+            &active_scripts,
+            &meta.scene_dir,
+            config.seed,
+            Some(shared_static),
+            Some(asset_catalog.as_ref()),
+            checkpoint_ring_capacity,
+            None,
+        )?;
+
+        let mut recorder = FlightRecorder::new(config.recorder_config)?;
+        recorder.record_initial(booted.sim.world_mut())?;
+
+        let tick0 = booted.sim.capture_checkpoint(0)?;
+        let mut checkpoint_slots = BTreeMap::new();
+        checkpoint_slots.insert(tick0, 0);
+
+        let scratch_world = booted.build_scratch_world(&active_workspace)?;
+
+        let mixer = MixerConfig::default();
+        let backend = PlayerAudioBackend::new(&mixer, config.prefer_silent_audio);
+        let audio = AudioEngine::new(backend, mixer, SpatialConfig::default())?;
+
+        let metrics = PlayerMetrics {
+            entity_count: booted.sim.world().entity_count(),
+            recorder_bytes: recorder.total_bytes(),
+            cold_boot_ms: cold_boot_timer.elapsed_ms(),
+            ..PlayerMetrics::default()
+        };
+
+        Ok(Self {
+            project_root: config.project_root,
+            baseline_workspace,
+            baseline_scripts,
+            active_workspace,
+            active_scripts,
+            changeset,
+            changeset_diff,
+            last_changeset_notice,
+            scene_dir: meta.scene_dir,
+            seed: config.seed,
+            asset_catalog,
+            static_colliders_cache,
+            scene_geometry,
+            scene_camera: meta.camera_spec,
+            scene_environment: meta.environment,
+            entity_assets: meta.entity_assets,
+            world_profile: meta.world_profile,
+            physics_plane: meta.physics_plane,
+            booted,
+            checkpoint_ring_capacity,
+            checkpoint_slots,
+            next_checkpoint_slot: 1 % checkpoint_ring_capacity,
+            recorder,
+            scratch_world,
+            extractor: PresentationExtractor::new(),
+            audio,
+            input: InputState::new(),
+            mode: PlaybackMode::Live,
+            accumulator_secs: 0.0,
+            fixed_dt_secs: meta.fixed_dt_secs,
+            debug_toggles: DebugToggles::default(),
+            metrics,
+            discontinuity_generation: 0,
+        })
+    }
+
+    /// Advances the fixed-timestep simulation accumulator by `dt_secs` wall-clock seconds when in
+    /// [`PlaybackMode::Live`], clamping `dt_secs` to `[0.0, 0.25]` and executing at most `4`
+    /// catch-up simulation ticks per frame.
+    ///
+    /// Returns the number of fixed simulation ticks executed (`0` when paused).
+    pub fn advance_real_time(&mut self, dt_secs: f64) -> PlayerResult<u32> {
+        if self.mode != PlaybackMode::Live || !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return Ok(0);
+        }
+
+        let clamped_dt = dt_secs.clamp(0.0, MAX_FRAME_DT_SECS);
+        self.accumulator_secs += clamped_dt;
+
+        let mut executed = 0u32;
+        while self.accumulator_secs >= self.fixed_dt_secs && executed < MAX_CATCHUP_TICKS_PER_FRAME
+        {
+            self.accumulator_secs -= self.fixed_dt_secs;
+            let pre_tick = self.booted.sim.tick()?;
+            let input_frame = self.input.drain_tick_input(pre_tick);
+            let input_opt = (!input_frame.is_empty()).then_some(input_frame);
+            let _ = self.step_single_live_tick(input_opt)?;
+            executed += 1;
+        }
+
+        // Prevent spiral-of-death accumulator debt if host stalls for > 4 ticks.
+        if self.accumulator_secs >= self.fixed_dt_secs {
+            self.accumulator_secs = (self.fixed_dt_secs - 1e-6).max(0.0);
+        }
+
+        Ok(executed)
+    }
+
+    /// Returns the explicit presentation interpolation factor `alpha` in `[0.0, 1.0]`:
+    ///
+    /// - [`PlaybackMode::Live`]: `(accumulator_secs / fixed_dt_secs).clamp(0.0, 1.0) as f32`.
+    /// - [`PlaybackMode::Paused`]: strictly `0.0`.
+    #[must_use]
+    pub fn presentation_alpha(&self) -> f32 {
+        match self.mode {
+            PlaybackMode::Live => {
+                (self.accumulator_secs / self.fixed_dt_secs).clamp(0.0, 1.0) as f32
+            }
+            PlaybackMode::Paused { .. } => 0.0,
+        }
+    }
+
+    /// Single centralized Presentation Discontinuity Barrier invoked on every timeline jump
+    /// (`pause`, `scrub_to`, `step_backward`, `take_control`, `load_replay`, `approve_changeset`,
+    /// `revert_changeset`, and `resume` when jumping forward from a scrubbed tick):
+    ///
+    /// 1. Clears all latched held keys & pointer buttons via [`InputState::clear_latched`].
+    /// 2. Resets [`PresentationExtractor`] temporal interpolation history cleanly.
+    /// 3. Increments [`Self::discontinuity_generation`] so [`SceneRenderBridge`] evicts stale
+    ///    transient proxy state without reallocating `scratch_world`.
+    /// 4. Smoothly fades out (15 ms) all active and looping audio voices and reconciles
+    ///    [`AudioEngine`] to `target_tick`.
+    pub fn on_timeline_discontinuity(&mut self, target_tick: u64) -> PlayerResult<()> {
+        self.input.clear_latched();
+        self.extractor = PresentationExtractor::new();
+        self.discontinuity_generation = self.discontinuity_generation.saturating_add(1);
+        self.audio.begin_rollback(0);
+        let _ = self.audio.finish_rollback(target_tick)?;
+        Ok(())
+    }
+
+    /// Transitions `Live -> Paused { view_tick: latest }`, reconstructs `scratch_world` at
+    /// `latest` (reusing the pre-allocated world), zeroes the frame accumulator, and triggers
+    /// [`Self::on_timeline_discontinuity`].
+    pub fn pause(&mut self) -> PlayerResult<u64> {
+        let (_, latest) = self.require_tick_range()?;
+        self.recorder
+            .reconstruct_ecs_at(latest, &mut self.scratch_world)?;
+        self.mode = PlaybackMode::Paused { view_tick: latest };
+        self.accumulator_secs = 0.0;
+        self.metrics.entity_count = self.scratch_world.entity_count();
+        self.on_timeline_discontinuity(latest)?;
+        Ok(latest)
+    }
+
+    /// Resumes [`PlaybackMode::Live`] at `latest_tick` with `accumulator_secs = 0.0` without
+    /// mutating recorded history.
+    ///
+    /// If paused at a historical tick (`view_tick < latest_tick`), triggers
+    /// [`Self::on_timeline_discontinuity`] for the jump back to `latest_tick`. To branch live
+    /// simulation from the currently inspected historical `view_tick` instead, call
+    /// [`Self::take_control`].
+    pub fn resume(&mut self) -> PlayerResult<()> {
+        let (_, latest) = self.require_tick_range()?;
+        let jumped = matches!(self.mode, PlaybackMode::Paused { view_tick } if view_tick != latest);
+        self.accumulator_secs = 0.0;
+        self.mode = PlaybackMode::Live;
+        self.metrics.entity_count = self.booted.sim.world().entity_count();
+        if jumped {
+            self.on_timeline_discontinuity(latest)?;
+        }
+        Ok(())
+    }
+
+    /// Scrubs to `target_tick` (clamped within [`FlightRecorder::tick_range`]), reconstructs ECS
+    /// state in-place into the single reusable `scratch_world` (zero `World` allocation), enters
+    /// [`PlaybackMode::Paused`], zeroes `accumulator_secs`, and invokes
+    /// [`Self::on_timeline_discontinuity`].
+    pub fn scrub_to(&mut self, target_tick: u64) -> PlayerResult<u64> {
+        let (oldest, latest) = self.require_tick_range()?;
+        let clamped = target_tick.clamp(oldest, latest);
+        self.recorder
+            .reconstruct_ecs_at(clamped, &mut self.scratch_world)?;
+        self.mode = PlaybackMode::Paused { view_tick: clamped };
+        self.accumulator_secs = 0.0;
+        self.metrics.entity_count = self.scratch_world.entity_count();
+        self.on_timeline_discontinuity(clamped)?;
+        Ok(clamped)
+    }
+
+    /// Steps backward by 1 simulation tick (clamped to `oldest_reconstructible_tick`) via
+    /// [`Self::scrub_to`].
+    pub fn step_backward(&mut self) -> PlayerResult<u64> {
+        let (oldest, latest) = self.require_tick_range()?;
+        let current = match self.mode {
+            PlaybackMode::Live => latest,
+            PlaybackMode::Paused { view_tick } => view_tick,
+        };
+        let prev = current.saturating_sub(1).max(oldest);
+        self.scrub_to(prev)
+    }
+
+    /// Steps forward by 1 simulation tick:
+    ///
+    /// - When paused at `view_tick < latest_tick`: advances along recorded history via
+    ///   [`Self::scrub_to`].
+    /// - When at `latest_tick` (paused or live): executes 1 live simulation tick, updates
+    ///   `scratch_world` to the new `latest_tick`, and remains in [`PlaybackMode::Paused`].
+    pub fn step_forward(&mut self) -> PlayerResult<u64> {
+        let (_, latest) = self.require_tick_range()?;
+        if let PlaybackMode::Paused { view_tick } = self.mode
+            && view_tick < latest
+        {
+            return self.scrub_to(view_tick.saturating_add(1));
+        }
+
+        let pre_tick = self.booted.sim.tick()?;
+        let input_frame = self.input.drain_tick_input(pre_tick);
+        let input_opt = (!input_frame.is_empty()).then_some(input_frame);
+        let new_latest = self.step_single_live_tick(input_opt)?;
+        self.recorder
+            .reconstruct_ecs_at(new_latest, &mut self.scratch_world)?;
+        self.mode = PlaybackMode::Paused {
+            view_tick: new_latest,
+        };
+        self.accumulator_secs = 0.0;
+        self.metrics.entity_count = self.scratch_world.entity_count();
+        Ok(new_latest)
+    }
+
+    /// Branches live simulation from the currently paused `view_tick` using bounded keyframe-ring
+    /// restoration (NEVER requiring Tick `0`!):
+    ///
+    /// 1. Queries `K = recorder.nearest_keyframe_at_or_before(view_tick)?` and locates the
+    ///    matching (or greatest surviving `C <= view_tick` with `C >= oldest`) lockstep
+    ///    [`tethys_sim::SimWorld`] checkpoint slot.
+    /// 2. Restores ECS + Rapier physics + UI state in-place via `SimWorld::restore_checkpoint`.
+    /// 3. Replays sparse inputs strictly over `(C + 1)..=view_tick` from
+    ///    [`FlightRecorder::recorded_inputs_range`].
+    /// 4. Verifies bit-identical `World::state_hash()` parity against
+    ///    [`FlightRecorder::reconstruct_ecs_at`].
+    /// 5. Calls [`FlightRecorder::truncate_after`], prunes future checkpoint slots, zeroes
+    ///    `accumulator_secs`, triggers [`Self::on_timeline_discontinuity`], and switches to
+    ///    [`PlaybackMode::Live`].
+    pub fn take_control(&mut self) -> PlayerResult<u64> {
+        let view_tick = match self.mode {
+            PlaybackMode::Live => return Ok(self.booted.sim.tick()?),
+            PlaybackMode::Paused { view_tick } => view_tick,
+        };
+
+        let (oldest, _latest) = self.require_tick_range()?;
+        let nearest_kf = self.recorder.nearest_keyframe_at_or_before(view_tick)?;
+
+        let (checkpoint_tick, slot) = if let Some(&slot) = self.checkpoint_slots.get(&nearest_kf) {
+            (nearest_kf, slot)
+        } else if let Some((&tick, &slot)) =
+            self.checkpoint_slots.range(oldest..=view_tick).next_back()
+        {
+            (tick, slot)
+        } else {
+            return Err(PlayerError::TimeTravel {
+                reason: format!(
+                    "no retained SimWorld checkpoint at or before tick {view_tick} (oldest={oldest}, nearest_keyframe={nearest_kf})"
+                ),
+            });
+        };
+
+        // Collect strictly bounded sparse inputs over `(checkpoint_tick + 1)..=view_tick`.
+        let replay_inputs: Vec<TickInputFrame> = self
+            .recorder
+            .recorded_inputs_range(checkpoint_tick, view_tick)?
+            .cloned()
+            .collect();
+
+        let restored_tick = self.booted.sim.restore_checkpoint(slot)?;
+        if restored_tick != checkpoint_tick {
+            return Err(PlayerError::TimeTravel {
+                reason: format!(
+                    "checkpoint slot {slot} restored tick {restored_tick}, expected {checkpoint_tick}"
+                ),
+            });
+        }
+
+        let mut input_idx = 0usize;
+        for expected_pre_tick in checkpoint_tick..view_tick {
+            if let Some(frame) = replay_inputs.get(input_idx)
+                && frame.tick == expected_pre_tick
+            {
+                if !frame.is_empty() {
+                    self.booted.sim.stage_input_frame(frame.clone());
+                }
+                input_idx += 1;
+            }
+            let stepped = self.booted.scripts.step_sim_world(&mut self.booted.sim)?;
+            self.booted.scripts.clear_guards();
+            let expected_post = expected_pre_tick.saturating_add(1);
+            if stepped != expected_post {
+                return Err(PlayerError::TimeTravel {
+                    reason: format!(
+                        "take_control replay tick mismatch: expected {expected_post}, got {stepped}"
+                    ),
+                });
+            }
+        }
+
+        // Verify bit-identical ECS state parity against zero-resim reconstruction.
+        self.recorder
+            .reconstruct_ecs_at(view_tick, &mut self.scratch_world)?;
+        let live_hash = self.booted.sim.world().state_hash();
+        let scratch_hash = self.scratch_world.state_hash();
+        if live_hash != scratch_hash {
+            return Err(PlayerError::TimeTravel {
+                reason: format!(
+                    "take_control state_hash mismatch at tick {view_tick}: live={live_hash:?}, reconstructed={scratch_hash:?}"
+                ),
+            });
+        }
+
+        self.recorder.truncate_after(view_tick)?;
+        self.checkpoint_slots.retain(|&tick, _| tick <= view_tick);
+        self.accumulator_secs = 0.0;
+        self.on_timeline_discontinuity(view_tick)?;
+        self.mode = PlaybackMode::Live;
+        self.metrics.entity_count = self.booted.sim.world().entity_count();
+        self.metrics.recorder_bytes = self.recorder.total_bytes();
+
+        Ok(view_tick)
+    }
+
+    /// Re-hydrates the simulation at `replay.scene` and `replay.seed`, deterministically replays
+    /// all `0..replay.tick_count` ticks into [`FlightRecorder`] (syncing lockstep checkpoints at
+    /// every keyframe), verifies optional `replay.final_state_hash`, pauses at `replay.tick_count`
+    /// with `scratch_world` ready for immediate scrubbing, and triggers
+    /// [`Self::on_timeline_discontinuity`].
+    pub fn load_replay(&mut self, replay: &ReplayFile) -> PlayerResult<u64> {
+        // Validate replay wire invariants and finiteness before mutating session state.
+        let _ = replay.to_bytes()?;
+
+        self.reload_scene_runtime(Some(replay.scene.as_str()), replay.seed)?;
+
+        let mut frame_cursor = 0usize;
+        for pre_tick in 0..replay.tick_count {
+            let input_opt = if let Some(frame) = replay.frames.get(frame_cursor)
+                && frame.tick == pre_tick
+            {
+                frame_cursor += 1;
+                (!frame.is_empty()).then(|| frame.clone())
+            } else {
+                None
+            };
+            let new_tick = self.recorder.step_and_record(
+                &mut self.booted.sim,
+                &mut self.booted.scripts,
+                input_opt,
+            )?;
+            self.sync_checkpoint_ring_after_step(new_tick)?;
+        }
+
+        if let Some(expected_hash) = replay.final_state_hash {
+            let actual_hash = self.booted.sim.state_hash();
+            if actual_hash != expected_hash {
+                return Err(PlayerError::TimeTravel {
+                    reason: format!(
+                        "replay final_state_hash mismatch at tick {}: expected {expected_hash:?}, got {actual_hash:?}",
+                        replay.tick_count
+                    ),
+                });
+            }
+        }
+
+        let latest = self.recorder.latest_tick().unwrap_or(0);
+        self.recorder
+            .reconstruct_ecs_at(latest, &mut self.scratch_world)?;
+        self.mode = PlaybackMode::Paused { view_tick: latest };
+        self.accumulator_secs = 0.0;
+        self.metrics.entity_count = self.scratch_world.entity_count();
+        self.metrics.recorder_bytes = self.recorder.total_bytes();
+        self.on_timeline_discontinuity(latest)?;
+        self.input.discard_pending();
+        Ok(latest)
+    }
+
+    /// Atomically approves the staged [`ChangeSetReviewManager`] onto disk, reloads the active
+    /// workspace, scripts, simulation, recorder, and reusable `scratch_world`, zeroes
+    /// `accumulator_secs`, and triggers [`Self::on_timeline_discontinuity`].
+    pub fn approve_changeset(&mut self) -> PlayerResult<ApproveReceipt> {
+        let Some(mgr) = self.changeset.as_mut() else {
+            return Err(PlayerError::ChangeSetState {
+                reason: "no staged ChangeSet is loaded in this PlayerSession".to_owned(),
+            });
+        };
+
+        let receipt = mgr.approve_atomic(&self.project_root)?;
+        self.baseline_workspace = ProjectWorkspace::load_from_dir(&self.project_root)?;
+        self.baseline_scripts = load_project_scripts(&self.project_root)?;
+        self.active_workspace = self.baseline_workspace.clone();
+        self.active_scripts = self.baseline_scripts.clone();
+        self.asset_catalog = Arc::new(AssetCatalog::load_from_project_root(&self.project_root)?);
+        self.changeset_diff = Some(receipt.diff.clone());
+        self.last_changeset_notice = Some(format!(
+            "Approved ChangeSet '{}' (rev {})",
+            receipt.changeset_id, receipt.approved_rev
+        ));
+
+        let preferred_scene = self.scene_dir.clone();
+        let target_scene = if self
+            .active_workspace
+            .lookup_scene(&preferred_scene)
+            .is_some()
+        {
+            Some(preferred_scene)
+        } else {
+            None
+        };
+        self.reload_scene_runtime(target_scene.as_deref(), self.seed)?;
+        self.mode = PlaybackMode::Live;
+        self.accumulator_secs = 0.0;
+        self.on_timeline_discontinuity(0)?;
+        self.input.discard_pending();
+
+        Ok(receipt)
+    }
+
+    /// Reverts the staged or approved [`ChangeSetReviewManager`] (discarding RAM overlay or
+    /// atomically restoring baseline disk state), reloads the baseline workspace, scripts,
+    /// simulation, recorder, and `scratch_world`, zeroes `accumulator_secs`, and triggers
+    /// [`Self::on_timeline_discontinuity`].
+    pub fn revert_changeset(&mut self) -> PlayerResult<RevertReceipt> {
+        let Some(mgr) = self.changeset.as_mut() else {
+            return Err(PlayerError::ChangeSetState {
+                reason: "no staged ChangeSet is loaded in this PlayerSession".to_owned(),
+            });
+        };
+
+        let receipt = mgr.revert_atomic(&self.project_root)?;
+        self.baseline_workspace = ProjectWorkspace::load_from_dir(&self.project_root)?;
+        self.baseline_scripts = load_project_scripts(&self.project_root)?;
+        self.active_workspace = self.baseline_workspace.clone();
+        self.active_scripts = self.baseline_scripts.clone();
+        self.asset_catalog = Arc::new(AssetCatalog::load_from_project_root(&self.project_root)?);
+        self.changeset_diff = None;
+        self.last_changeset_notice = Some(if receipt.disk_restored {
+            format!(
+                "Reverted approved ChangeSet '{}' and restored baseline disk state (rev {})",
+                receipt.changeset_id, receipt.restored_rev
+            )
+        } else {
+            format!(
+                "Discarded pending ChangeSet '{}' preview overlay (zero disk writes)",
+                receipt.changeset_id
+            )
+        });
+
+        let preferred_scene = self.scene_dir.clone();
+        let target_scene = if self
+            .active_workspace
+            .lookup_scene(&preferred_scene)
+            .is_some()
+        {
+            Some(preferred_scene)
+        } else {
+            None
+        };
+        self.reload_scene_runtime(target_scene.as_deref(), self.seed)?;
+        self.mode = PlaybackMode::Live;
+        self.accumulator_secs = 0.0;
+        self.on_timeline_discontinuity(0)?;
+        self.input.discard_pending();
+
+        Ok(receipt)
+    }
+
+    /// Renders the active displayed world (live interpolated [`SimWorld`] when
+    /// [`PlaybackMode::Live`], or reconstructed `scratch_world` with `alpha = 0.0` when
+    /// [`PlaybackMode::Paused`]) through `bridge` into `target_texture`/`target_view`, updating
+    /// [`PlayerMetrics`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_target(
+        &mut self,
+        bridge: &mut SceneRenderBridge,
+        device: &RenderDevice,
+        target_texture: &wgpu::Texture,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        scale_factor: f32,
+    ) -> PlayerResult<(FrameCounters, SetOfMarkTable)> {
+        bridge.sync_discontinuity_generation(self.discontinuity_generation);
+
+        let alpha = self.presentation_alpha();
+        let (counters, som) = match self.mode {
+            PlaybackMode::Live => {
+                let ctx = RenderSceneContext {
+                    camera_spec: &self.scene_camera,
+                    environment: &self.scene_environment,
+                    world_profile: self.world_profile,
+                    physics_plane: self.physics_plane,
+                    entity_assets: &self.entity_assets,
+                    geometry: &self.scene_geometry,
+                    catalog: self.asset_catalog.as_ref(),
+                    ui_tree: Some(self.booted.sim.ui_tree()),
+                    scale_factor,
+                };
+                bridge.render_sim_to_target(
+                    device,
+                    &self.booted.sim,
+                    &ctx,
+                    &mut self.extractor,
+                    alpha,
+                    &self.debug_toggles,
+                    target_texture,
+                    target_view,
+                    width,
+                    height,
+                    format,
+                )?
+            }
+            PlaybackMode::Paused { view_tick } => {
+                let ctx = RenderSceneContext {
+                    camera_spec: &self.scene_camera,
+                    environment: &self.scene_environment,
+                    world_profile: self.world_profile,
+                    physics_plane: self.physics_plane,
+                    entity_assets: &self.entity_assets,
+                    geometry: &self.scene_geometry,
+                    catalog: self.asset_catalog.as_ref(),
+                    ui_tree: None,
+                    scale_factor,
+                };
+                bridge.render_world_to_target(
+                    device,
+                    &self.scratch_world,
+                    &ctx,
+                    &mut self.extractor,
+                    view_tick,
+                    0.0,
+                    &self.debug_toggles,
+                    target_texture,
+                    target_view,
+                    width,
+                    height,
+                    format,
+                )?
+            }
+        };
+
+        self.metrics.draw_calls = u32::try_from(counters.draw_calls).unwrap_or(u32::MAX);
+        self.metrics.triangles = counters.triangles;
+        self.metrics.vram_estimate_bytes = counters
+            .vram_estimate_bytes
+            .saturating_add(bridge.uploaded_vram_bytes());
+        self.metrics.recorder_bytes = self.recorder.total_bytes();
+        self.metrics.entity_count = match self.mode {
+            PlaybackMode::Live => self.booted.sim.world().entity_count(),
+            PlaybackMode::Paused { .. } => self.scratch_world.entity_count(),
+        };
+
+        Ok((counters, som))
+    }
+
+    /// Updates wall-clock frame timing metrics (`frame_time_ms` and smoothed `fps`).
+    pub fn record_frame_timing(&mut self, frame_time_ms: f64) {
+        if !frame_time_ms.is_finite() || frame_time_ms <= 0.0 {
+            return;
+        }
+        self.metrics.frame_time_ms = frame_time_ms;
+        let instant_fps = 1_000.0 / frame_time_ms;
+        if self.metrics.fps <= 0.0 {
+            self.metrics.fps = instant_fps;
+        } else {
+            self.metrics.fps = self.metrics.fps * 0.9 + instant_fps * 0.1;
+        }
+    }
+
+    /// Returns the current [`PlaybackMode`].
+    #[must_use]
+    pub const fn mode(&self) -> PlaybackMode {
+        self.mode
+    }
+
+    /// Returns the inclusive `(oldest, latest)` reconstructible tick window retained by
+    /// [`FlightRecorder`].
+    #[must_use]
+    pub fn tick_range(&self) -> Option<(u64, u64)> {
+        self.recorder.tick_range()
+    }
+
+    /// Returns the currently displayed simulation tick (`latest` in `Live`, `view_tick` in `Paused`).
+    #[must_use]
+    pub fn current_display_tick(&self) -> u64 {
+        match self.mode {
+            PlaybackMode::Live => self.recorder.latest_tick().unwrap_or(0),
+            PlaybackMode::Paused { view_tick } => view_tick,
+        }
+    }
+
+    /// Returns the residual fixed-timestep frame accumulator in seconds.
+    #[must_use]
+    pub const fn accumulator_secs(&self) -> f64 {
+        self.accumulator_secs
+    }
+
+    /// Returns the configured fixed simulation timestep in seconds (`num / den`).
+    #[must_use]
+    pub const fn fixed_dt_secs(&self) -> f64 {
+        self.fixed_dt_secs
+    }
+
+    /// Returns the monotonically increasing discontinuity generation counter incremented on every
+    /// [`Self::on_timeline_discontinuity`] call.
+    #[must_use]
+    pub const fn discontinuity_generation(&self) -> u64 {
+        self.discontinuity_generation
+    }
+
+    /// Returns the current [`PlayerMetrics`] snapshot.
+    #[must_use]
+    pub const fn metrics(&self) -> &PlayerMetrics {
+        &self.metrics
+    }
+
+    /// Returns a mutable reference to [`PlayerMetrics`].
+    #[must_use]
+    pub fn metrics_mut(&mut self) -> &mut PlayerMetrics {
+        &mut self.metrics
+    }
+
+    /// Returns the active [`DebugToggles`].
+    #[must_use]
+    pub const fn debug_toggles(&self) -> &DebugToggles {
+        &self.debug_toggles
+    }
+
+    /// Returns a mutable reference to [`DebugToggles`].
+    #[must_use]
+    pub fn debug_toggles_mut(&mut self) -> &mut DebugToggles {
+        &mut self.debug_toggles
+    }
+
+    /// Returns a shared reference to the stuck-key-safe [`InputState`].
+    #[must_use]
+    pub const fn input(&self) -> &InputState {
+        &self.input
+    }
+
+    /// Returns a mutable reference to the stuck-key-safe [`InputState`].
+    #[must_use]
+    pub fn input_mut(&mut self) -> &mut InputState {
+        &mut self.input
+    }
+
+    /// Returns a shared reference to the Presentation-Plane [`AudioEngine`].
+    #[must_use]
+    pub const fn audio(&self) -> &AudioEngine<PlayerAudioBackend> {
+        &self.audio
+    }
+
+    /// Returns a mutable reference to the Presentation-Plane [`AudioEngine`].
+    #[must_use]
+    pub fn audio_mut(&mut self) -> &mut AudioEngine<PlayerAudioBackend> {
+        &mut self.audio
+    }
+
+    /// Returns a shared reference to the memory-bounded [`FlightRecorder`].
+    #[must_use]
+    pub const fn recorder(&self) -> &FlightRecorder {
+        &self.recorder
+    }
+
+    /// Returns a shared reference to the live [`BootstrappedSim`].
+    #[must_use]
+    pub const fn booted(&self) -> &BootstrappedSim {
+        &self.booted
+    }
+
+    /// Returns a shared reference to the single reusable reconstructed `scratch_world`.
+    #[must_use]
+    pub const fn scratch_world(&self) -> &World {
+        &self.scratch_world
+    }
+
+    /// Returns the optional [`ChangeSetReviewManager`].
+    #[must_use]
+    pub const fn changeset(&self) -> Option<&ChangeSetReviewManager> {
+        self.changeset.as_ref()
+    }
+
+    /// Returns the optional [`SemanticDiffReport`] for the active ChangeSet preview or receipt.
+    #[must_use]
+    pub const fn changeset_diff(&self) -> Option<&SemanticDiffReport> {
+        self.changeset_diff.as_ref()
+    }
+
+    /// Returns the most recent human-readable ChangeSet status notice, if any.
+    #[must_use]
+    pub fn last_changeset_notice(&self) -> Option<&str> {
+        self.last_changeset_notice.as_deref()
+    }
+
+    /// Returns the canonical workspace-relative scene directory currently loaded.
+    #[must_use]
+    pub fn scene_dir(&self) -> &str {
+        &self.scene_dir
+    }
+
+    /// Returns the active deterministic simulation RNG seed.
+    #[must_use]
+    pub const fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    /// Returns the active [`ProjectWorkspace`] (either baseline or RAM ChangeSet preview).
+    #[must_use]
+    pub const fn active_workspace(&self) -> &ProjectWorkspace {
+        &self.active_workspace
+    }
+
+    /// Returns the active scene [`CameraSpec`].
+    #[must_use]
+    pub const fn scene_camera(&self) -> &CameraSpec {
+        &self.scene_camera
+    }
+
+    /// Returns the active scene [`EnvironmentSpec`].
+    #[must_use]
+    pub const fn scene_environment(&self) -> &EnvironmentSpec {
+        &self.scene_environment
+    }
+
+    /// Returns the active Frame-0 [`SceneGeometrySummary`].
+    #[must_use]
+    pub const fn scene_geometry(&self) -> &SceneGeometrySummary {
+        &self.scene_geometry
+    }
+
+    /// Returns the published runtime [`AssetCatalog`].
+    #[must_use]
+    pub fn asset_catalog(&self) -> &AssetCatalog {
+        self.asset_catalog.as_ref()
+    }
+
+    /// Returns the resolved entity-name -> [`EntityAssetBindings`] map for the active scene.
+    #[must_use]
+    pub const fn entity_assets(&self) -> &BTreeMap<String, EntityAssetBindings> {
+        &self.entity_assets
+    }
+
+    /// Returns the active [`WorldProfile`].
+    #[must_use]
+    pub const fn world_profile(&self) -> WorldProfile {
+        self.world_profile
+    }
+
+    /// Returns the active [`PhysicsPlane`].
+    #[must_use]
+    pub const fn physics_plane(&self) -> PhysicsPlane {
+        self.physics_plane
+    }
+
+    /// Returns the retained lockstep `keyframe_tick -> SimWorld checkpoint slot` map.
+    #[must_use]
+    pub const fn checkpoint_slots(&self) -> &BTreeMap<u64, usize> {
+        &self.checkpoint_slots
+    }
+
+    fn require_tick_range(&self) -> PlayerResult<(u64, u64)> {
+        self.recorder
+            .tick_range()
+            .ok_or_else(|| PlayerError::TimeTravel {
+                reason: "flight recorder contains no recorded ticks".to_owned(),
+            })
+    }
+
+    fn step_single_live_tick(&mut self, input: Option<TickInputFrame>) -> PlayerResult<u64> {
+        let timer = MonotonicTimer::start();
+        let new_tick =
+            self.recorder
+                .step_and_record(&mut self.booted.sim, &mut self.booted.scripts, input)?;
+        self.metrics.last_sim_tick_us = timer.elapsed_secs_f64() * 1_000_000.0;
+
+        self.sync_checkpoint_ring_after_step(new_tick)?;
+
+        let listener = AudioListener::from_look_at(
+            self.scene_camera.pos,
+            self.scene_camera.target,
+            self.scene_camera.up,
+        );
+        let _ = self.audio.process_sim_world(&self.booted.sim, listener)?;
+
+        self.metrics.entity_count = self.booted.sim.world().entity_count();
+        self.metrics.recorder_bytes = self.recorder.total_bytes();
+        Ok(new_tick)
+    }
+
+    fn sync_checkpoint_ring_after_step(&mut self, new_tick: u64) -> PlayerResult<()> {
+        if self.recorder.nearest_keyframe_at_or_before(new_tick) == Ok(new_tick) {
+            self.capture_checkpoint_for_tick(new_tick)?;
+        }
+        if let Some(oldest) = self.recorder.oldest_reconstructible_tick() {
+            self.checkpoint_slots.retain(|&tick, _| tick >= oldest);
+        }
+        Ok(())
+    }
+
+    fn capture_checkpoint_for_tick(&mut self, tick: u64) -> PlayerResult<()> {
+        let slot = self.allocate_checkpoint_slot(tick);
+        let captured_tick = self.booted.sim.capture_checkpoint(slot)?;
+        self.checkpoint_slots.insert(captured_tick, slot);
+        Ok(())
+    }
+
+    fn allocate_checkpoint_slot(&mut self, tick: u64) -> usize {
+        if let Some(&existing) = self.checkpoint_slots.get(&tick) {
+            return existing;
+        }
+
+        // First reuse any free slot freed by eviction or truncation before evicting live entries.
+        let used: BTreeSet<usize> = self.checkpoint_slots.values().copied().collect();
+        for offset in 0..self.checkpoint_ring_capacity {
+            let candidate = (self.next_checkpoint_slot + offset) % self.checkpoint_ring_capacity;
+            if !used.contains(&candidate) {
+                self.next_checkpoint_slot = (candidate + 1) % self.checkpoint_ring_capacity;
+                return candidate;
+            }
+        }
+
+        // Ring is full: evict the oldest retained checkpoint tick so the most recent keyframes
+        // always stay synchronized with `FlightRecorder`.
+        if let Some((&oldest_tick, &oldest_slot)) = self.checkpoint_slots.iter().next() {
+            self.checkpoint_slots.remove(&oldest_tick);
+            self.next_checkpoint_slot = (oldest_slot + 1) % self.checkpoint_ring_capacity;
+            return oldest_slot;
+        }
+
+        let fallback = self.next_checkpoint_slot % self.checkpoint_ring_capacity;
+        self.next_checkpoint_slot = (fallback + 1) % self.checkpoint_ring_capacity;
+        fallback
+    }
+
+    fn reload_scene_runtime(
+        &mut self,
+        scene_override: Option<&str>,
+        seed: u64,
+    ) -> PlayerResult<()> {
+        let meta = extract_scene_meta(&self.active_workspace, scene_override)?;
+        let (shared_static, scene_geometry) = self
+            .static_colliders_cache
+            .get_or_build_with_geometry_and_assets(
+                &self.active_workspace,
+                &meta.scene_dir,
+                Some(self.asset_catalog.as_ref()),
+            )?;
+
+        let mut booted = build_scene_sim_with_assets(
+            &self.active_workspace,
+            &self.active_scripts,
+            &meta.scene_dir,
+            seed,
+            Some(shared_static),
+            Some(self.asset_catalog.as_ref()),
+            self.checkpoint_ring_capacity,
+            None,
+        )?;
+
+        let mut recorder = FlightRecorder::new(*self.recorder.config())?;
+        recorder.record_initial(booted.sim.world_mut())?;
+
+        let tick0 = booted.sim.capture_checkpoint(0)?;
+        let mut checkpoint_slots = BTreeMap::new();
+        checkpoint_slots.insert(tick0, 0);
+
+        let scratch_world = booted.build_scratch_world(&self.active_workspace)?;
+
+        self.scene_dir = meta.scene_dir;
+        self.seed = seed;
+        self.scene_geometry = scene_geometry;
+        self.scene_camera = meta.camera_spec;
+        self.scene_environment = meta.environment;
+        self.entity_assets = meta.entity_assets;
+        self.world_profile = meta.world_profile;
+        self.physics_plane = meta.physics_plane;
+        self.fixed_dt_secs = meta.fixed_dt_secs;
+        self.booted = booted;
+        self.checkpoint_slots = checkpoint_slots;
+        self.next_checkpoint_slot = 1 % self.checkpoint_ring_capacity;
+        self.recorder = recorder;
+        self.scratch_world = scratch_world;
+        self.metrics.entity_count = self.booted.sim.world().entity_count();
+        self.metrics.recorder_bytes = self.recorder.total_bytes();
+        Ok(())
+    }
+}
+
+fn extract_scene_meta(
+    workspace: &ProjectWorkspace,
+    scene_override: Option<&str>,
+) -> PlayerResult<ScenePresentationMeta> {
+    let target_scene = if let Some(explicit) = scene_override {
+        explicit.to_owned()
+    } else if let Some(ref entry) = workspace.config.entry_scene {
+        entry.clone()
+    } else if let Some(first_dir) = workspace.scenes.keys().next() {
+        first_dir.clone()
+    } else {
+        return Err(PlayerError::Config {
+            reason: "workspace contains no scenes".to_owned(),
+        });
+    };
+
+    let (scene_dir_ref, loaded_scene) =
+        workspace
+            .lookup_scene(&target_scene)
+            .ok_or_else(|| PlayerError::Config {
+                reason: format!("scene '{target_scene}' not found in workspace"),
+            })?;
+    let scene_dir = scene_dir_ref.to_owned();
+
+    let mut camera_spec = loaded_scene.scene.camera.clone();
+    camera_spec.canonicalize();
+    let mut environment = loaded_scene.scene.environment.clone();
+    environment.canonicalize();
+
+    let entity_assets = collect_scene_entity_assets(workspace, loaded_scene)?;
+    let profile_cfg = workspace.config.to_world_profile_config()?;
+    let world_profile = profile_cfg.world_profile()?;
+    let physics_plane = profile_cfg.plane()?;
+
+    let num = workspace.config.fixed_dt.num;
+    let den = workspace.config.fixed_dt.den;
+    if num == 0 || den == 0 {
+        return Err(PlayerError::Config {
+            reason: format!("invalid fixed_dt {num}/{den}"),
+        });
+    }
+    let fixed_dt_secs = f64::from(num) / f64::from(den);
+
+    Ok(ScenePresentationMeta {
+        scene_dir,
+        camera_spec,
+        environment,
+        entity_assets,
+        world_profile,
+        physics_plane,
+        fixed_dt_secs,
+    })
+}
+
+fn collect_scene_entity_assets(
+    workspace: &ProjectWorkspace,
+    loaded_scene: &LoadedScene,
+) -> PlayerResult<BTreeMap<String, EntityAssetBindings>> {
+    let mut out = BTreeMap::new();
+    for (layer_name, layer_doc) in loaded_scene.ordered_layers() {
+        for entity_spec in &layer_doc.entities {
+            let resolved = resolve_entity(
+                entity_spec,
+                layer_name,
+                &workspace.resolved_prefabs,
+                &workspace.registry,
+            )?;
+            if !resolved.assets.is_empty() {
+                out.insert(resolved.id, resolved.assets);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use tethys_assets::CANONICAL_AUDIO_SAMPLE_RATE;
+    use tethys_audio::AudioAction;
+    use tethys_ecs::EntityId;
+    use tethys_sim::{AudioCmd, ColliderFlags};
+    use winit::keyboard::KeyCode as WinitKeyCode;
+
+    use super::*;
+
+    static SESSION_TEST_NONCE: AtomicU64 = AtomicU64::new(0);
+
+    struct TempProjectDir(PathBuf);
+
+    impl TempProjectDir {
+        fn new(prefix: &str) -> Self {
+            let pid = std::process::id();
+            let n = SESSION_TEST_NONCE.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("tethys_player_session_{prefix}_{pid}_{n}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp project dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempProjectDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_sample_project(root: &Path) {
+        let project_toml = r#"
+schema_version = 1
+name = "player_session_test"
+profile = "Pure2D"
+physics_plane = "XY"
+gravity = [0.0, -9.81, 0.0]
+entry_scene = "scenes/arena/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+
+[input]
+include_default_ui_bindings = true
+
+[input.actions.jump]
+keys = ["space"]
+
+[scripts]
+pre_physics = ["scripts/controller.luau"]
+"#;
+
+        let scene_json = r#"{
+            "schema_version": 1,
+            "id": "arena",
+            "camera": {
+                "projection": "orthographic",
+                "pos": [0.0, 2.0, 10.0],
+                "target": [0.0, 2.0, 0.0],
+                "ortho_height": 10.0
+            },
+            "layers": ["terrain", "actors"],
+            "ui": []
+        }"#;
+
+        let terrain_layer = format!(
+            r#"{{
+                "schema_version": 1,
+                "name": "terrain",
+                "entities": [
+                    {{
+                        "id": "floor",
+                        "components": {{
+                            "Transform3D": {{ "pos": [0.0, -1.0, 0.0] }},
+                            "Collider": {{
+                                "shape_kind": 0,
+                                "flags": {},
+                                "half_extents": [20.0, 0.5, 1.0]
+                            }}
+                        }}
+                    }}
+                ]
+            }}"#,
+            ColliderFlags::STATIC
+        );
+
+        let actors_layer = r#"{
+            "schema_version": 1,
+            "name": "actors",
+            "entities": [
+                {
+                    "id": "hero",
+                    "components": {
+                        "Transform3D": { "pos": [0.0, 3.0, 0.0] },
+                        "RigidBody": { "body_type": 0 },
+                        "Collider": {
+                            "shape_kind": 1,
+                            "half_extents": [0.5, 0.5, 0.5]
+                        }
+                    }
+                }
+            ]
+        }"#;
+
+        let script = r#"
+--!strict
+local M = {}
+
+function M.on_pre_physics(world: World, _cmd: CommandBuffer): ()
+    if tethys.input.just_pressed("jump") then
+        world:query({ "RigidBody" }, function(batch)
+            if batch.count > 0 then
+                local rbuf = batch.RigidBody.buffer
+                local vy_off: number = batch.RigidBody.offsets.linear_velocity_y
+                buffer.writef32(rbuf, vy_off, 6.0)
+            end
+        end)
+    end
+end
+
+return M
+"#;
+
+        std::fs::create_dir_all(root.join("scenes/arena/layers")).expect("layers dir");
+        std::fs::create_dir_all(root.join("scripts")).expect("scripts dir");
+        std::fs::write(root.join("project.toml"), project_toml).expect("write project.toml");
+        std::fs::write(root.join("scenes/arena/scene.json"), scene_json).expect("write scene.json");
+        std::fs::write(
+            root.join("scenes/arena/layers/terrain.layer.json"),
+            terrain_layer,
+        )
+        .expect("write terrain");
+        std::fs::write(
+            root.join("scenes/arena/layers/actors.layer.json"),
+            actors_layer,
+        )
+        .expect("write actors");
+        std::fs::write(root.join("scripts/controller.luau"), script).expect("write script");
+    }
+
+    #[test]
+    fn take_control_after_ring_buffer_eviction_restores_from_nearest_keyframe_and_continues_live() {
+        let dir = TempProjectDir::new("eviction_take_control");
+        write_sample_project(dir.path());
+
+        // Measure a single keyframe size by opening a probe session, then pick a tight `max_bytes`
+        // that forces eviction (`oldest > 0`) while retaining ~2-3 keyframe epochs.
+        let mut probe_cfg = PlayerSessionConfig::new(dir.path());
+        probe_cfg.prefer_silent_audio = true;
+        let probe = PlayerSession::open(probe_cfg, None).expect("probe session");
+        let single_kf_bytes = probe
+            .booted()
+            .sim
+            .world()
+            .capture_keyframe(0)
+            .expect("probe kf")
+            .byte_len();
+        drop(probe);
+
+        // Size `tight_max_bytes` so the `DeltaRingBuffer` (`max_bytes / 3`) comfortably retains
+        // one full `keyframe_interval` (4 ticks) of deltas while total keyframe capacity is capped
+        // to ~2-3 epochs, guaranteeing aggressive atomic ring eviction (`oldest > 0`) over 48 ticks.
+        let tight_max_bytes = (single_kf_bytes * 6).max(256 * 1024);
+        let mut cfg = PlayerSessionConfig::new(dir.path());
+        cfg.prefer_silent_audio = true;
+        cfg.checkpoint_ring_slots = 32;
+        cfg.recorder_config = FlightRecorderConfig {
+            max_ticks: 1_000,
+            keyframe_interval: 4,
+            max_bytes: tight_max_bytes,
+            ..FlightRecorderConfig::default()
+        };
+
+        let mut session = PlayerSession::open(cfg, None).expect("open session");
+        let dt = session.fixed_dt_secs();
+
+        // Advance 48 ticks (injecting Space press/release periodically) to force ring eviction.
+        for step in 0..48u64 {
+            if step % 10 == 2 {
+                session
+                    .input_mut()
+                    .on_key_event(WinitKeyCode::Space, true, false);
+            } else if step % 10 == 4 {
+                session
+                    .input_mut()
+                    .on_key_event(WinitKeyCode::Space, false, false);
+            }
+            let ran = session
+                .advance_real_time(dt + 0.0001)
+                .expect("advance_real_time");
+            assert_eq!(ran, 1);
+        }
+
+        let (oldest, latest) = session.tick_range().expect("tick_range");
+        assert!(
+            oldest > 0,
+            "tight max_bytes ({tight_max_bytes}) must trigger ring eviction (oldest={oldest}, latest={latest})"
+        );
+        assert_eq!(latest, 48);
+
+        // Pick a non-keyframe target strictly inside `(oldest, latest)` so bounded input replay
+        // over `(K + 1)..=view_tick` is exercised without Tick 0!
+        let target_tick = (oldest + 2).min(latest - 1);
+        assert!(target_tick > oldest && target_tick < latest);
+
+        // Scrub to `target_tick`, verify paused mode & alpha == 0.0.
+        let scrubbed = session.scrub_to(target_tick).expect("scrub_to");
+        assert_eq!(scrubbed, target_tick);
+        assert_eq!(
+            session.mode(),
+            PlaybackMode::Paused {
+                view_tick: target_tick
+            }
+        );
+        assert_eq!(session.presentation_alpha(), 0.0);
+
+        // Branch live simulation from `target_tick` without Tick 0!
+        let branched_tick = session.take_control().expect("take_control");
+        assert_eq!(branched_tick, target_tick);
+        assert_eq!(session.mode(), PlaybackMode::Live);
+        assert_eq!(session.accumulator_secs(), 0.0);
+        assert_eq!(session.booted().sim.tick().expect("tick"), target_tick);
+        assert_eq!(
+            session.booted().sim.world().state_hash(),
+            session.scratch_world().state_hash()
+        );
+
+        // Future ticks > target_tick must be truncated cleanly.
+        let (new_oldest, new_latest) = session.tick_range().expect("post-branch tick_range");
+        assert_eq!(new_oldest, oldest);
+        assert_eq!(new_latest, target_tick);
+
+        // Continue live simulation forward on the new timeline with a fresh jump input.
+        session
+            .input_mut()
+            .on_key_event(WinitKeyCode::Space, true, false);
+        let steps = session
+            .advance_real_time(dt * 3.0 + 0.0001)
+            .expect("continue live after take_control");
+        assert_eq!(steps, 3);
+        assert_eq!(
+            session.booted().sim.tick().expect("post-continue tick"),
+            target_tick + 3
+        );
+        assert_eq!(session.tick_range(), Some((oldest, target_tick + 3)));
+    }
+
+    #[test]
+    fn on_timeline_discontinuity_increments_gen_clears_input_fades_audio_and_reuses_scratch_world()
+    {
+        let dir = TempProjectDir::new("discontinuity");
+        write_sample_project(dir.path());
+
+        let mut cfg = PlayerSessionConfig::new(dir.path());
+        cfg.prefer_silent_audio = true;
+        let mut session = PlayerSession::open(cfg, None).expect("open session");
+
+        // Record stable address of `scratch_world` to prove zero World reallocation across scrubs
+        // and discontinuity barriers.
+        let scratch_addr_before = core::ptr::from_ref(session.scratch_world()) as usize;
+
+        // Register a sound clip and trigger both a looping voice (at tick 0) and a one-shot (at tick 5).
+        let snd_loop = Handle::new(1, 1).expect("sound handle 1");
+        let snd_shot = Handle::new(2, 1).expect("sound handle 2");
+        session
+            .audio_mut()
+            .sound_bank_mut()
+            .insert_constant_tone(
+                snd_loop,
+                CANONICAL_AUDIO_SAMPLE_RATE,
+                [0.4, 0.4],
+                4800,
+                None,
+            )
+            .expect("insert loop tone");
+        session
+            .audio_mut()
+            .sound_bank_mut()
+            .insert_constant_tone(
+                snd_shot,
+                CANONICAL_AUDIO_SAMPLE_RATE,
+                [0.4, 0.4],
+                4800,
+                None,
+            )
+            .expect("insert shot tone");
+
+        session
+            .audio_mut()
+            .process_tick(
+                0,
+                &[AudioCmd::music(
+                    0,
+                    EntityId::INVALID,
+                    10,
+                    snd_loop,
+                    0.8,
+                    1.0,
+                    true,
+                )],
+            )
+            .expect("start music loop");
+        session
+            .audio_mut()
+            .process_tick(
+                5,
+                &[AudioCmd::ui(5, EntityId::INVALID, 11, snd_shot, 0.7, 1.0)],
+            )
+            .expect("play oneshot");
+
+        assert_eq!(session.audio().active_voice_count(), 2);
+        assert_eq!(session.audio().active_looping_count(), 1);
+        session
+            .audio_mut()
+            .backend_mut()
+            .as_silent_mut()
+            .expect("silent backend")
+            .clear_actions();
+
+        // Latch a held keyboard key.
+        session
+            .input_mut()
+            .on_key_event(WinitKeyCode::KeyD, true, false);
+        assert!(session.input().held_keys().len() == 1);
+
+        let gen_before = session.discontinuity_generation();
+        session
+            .on_timeline_discontinuity(3)
+            .expect("on_timeline_discontinuity");
+
+        // 1. Monotonic generation incremented.
+        assert_eq!(session.discontinuity_generation(), gen_before + 1);
+
+        // 2. Latched inputs cleared and release event queued.
+        assert!(session.input().held_keys().is_empty());
+        assert!(session.input().has_pending_events());
+
+        // 3. All active & looping audio voices faded out (15 ms).
+        assert_eq!(session.audio().active_voice_count(), 0);
+        assert_eq!(session.audio().active_looping_count(), 0);
+        let actions = session
+            .audio()
+            .backend()
+            .as_silent()
+            .expect("silent backend")
+            .actions();
+        let fade_count = actions
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a,
+                    AudioAction::FadeOut {
+                        duration_ms: 15,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            fade_count, 2,
+            "expected both active voices (loop + oneshot) to fade out over 15 ms, got {actions:?}"
+        );
+
+        // 4. `scratch_world` instance address is unchanged across scrubs and discontinuities.
+        let _ = session.advance_real_time(session.fixed_dt_secs() * 2.0 + 0.0001);
+        let _ = session.scrub_to(1).expect("scrub_to 1");
+        let _ = session.scrub_to(0).expect("scrub_to 0");
+        let scratch_addr_after = core::ptr::from_ref(session.scratch_world()) as usize;
+        assert_eq!(scratch_addr_before, scratch_addr_after);
+    }
+
+    #[test]
+    fn presentation_alpha_interpolates_in_live_and_is_exact_zero_in_paused() {
+        let dir = TempProjectDir::new("alpha");
+        write_sample_project(dir.path());
+
+        let mut cfg = PlayerSessionConfig::new(dir.path());
+        cfg.prefer_silent_audio = true;
+        let mut session = PlayerSession::open(cfg, None).expect("open session");
+
+        let half_dt = session.fixed_dt_secs() * 0.5;
+        let stepped = session.advance_real_time(half_dt).expect("half step");
+        assert_eq!(stepped, 0);
+        assert_eq!(session.mode(), PlaybackMode::Live);
+        let live_alpha = session.presentation_alpha();
+        assert!(
+            (live_alpha - 0.5).abs() < 1e-4,
+            "expected live presentation_alpha ~= 0.5, got {live_alpha}"
+        );
+
+        // Pausing zeroes accumulator and forces presentation_alpha() == exact 0.0.
+        let _ = session.pause().expect("pause");
+        assert_eq!(session.presentation_alpha().to_bits(), 0.0_f32.to_bits());
+
+        // Real-time advance while paused must not advance simulation or alpha.
+        let stepped_paused = session.advance_real_time(half_dt).expect("paused advance");
+        assert_eq!(stepped_paused, 0);
+        assert_eq!(session.presentation_alpha().to_bits(), 0.0_f32.to_bits());
+    }
+
+    #[test]
+    fn load_replay_step_controls_and_changeset_preview_approve_revert_work_end_to_end() {
+        use crate::changeset::{CHANGESET_SCHEMA_VERSION, PendingChangeSet};
+        use tethys_scene::{PatchOp, ScenePatch};
+
+        let dir = TempProjectDir::new("replay_and_changeset");
+        write_sample_project(dir.path());
+
+        let base_ws = ProjectWorkspace::load_from_dir(dir.path()).expect("load base ws");
+        let base_rev = base_ws.revision_hash().expect("base rev");
+
+        // Build a PendingReview ChangeSet that moves `hero` to y = 7.0 in RAM only.
+        let pending = PendingChangeSet {
+            schema_version: CHANGESET_SCHEMA_VERSION,
+            changeset_id: "cs-move-hero".to_owned(),
+            base_rev: base_rev.clone(),
+            base_scripts_digest: None,
+            summary: "Raise hero spawn height".to_owned(),
+            status: ChangeSetStatus::PendingReview,
+            critic_check: None,
+            critic_play: None,
+            scene_patches: vec![ScenePatch {
+                schema_version: 1,
+                base_rev: Some(base_rev.clone()),
+                scene: Some("scenes/arena".to_owned()),
+                ops: vec![PatchOp::UpdateComponent {
+                    layer: Some("actors".to_owned()),
+                    entity: "hero".to_owned(),
+                    component: "Transform3D".to_owned(),
+                    fields: BTreeMap::from([(
+                        "pos".to_owned(),
+                        serde_json::json!([0.0, 7.0, 0.0]),
+                    )]),
+                }],
+            }],
+            script_puts: BTreeMap::new(),
+            removed_scripts: BTreeSet::new(),
+            approved_rev: None,
+            approved_scripts_digest: None,
+        };
+        let mgr = ChangeSetReviewManager::from_pending(pending, None).expect("manager");
+
+        let mut cfg = PlayerSessionConfig::new(dir.path());
+        cfg.prefer_silent_audio = true;
+        let mut session = PlayerSession::open(cfg, Some(mgr)).expect("open with preview");
+
+        // Preview applied in RAM: diff is non-empty, disk workspace is untouched!
+        assert!(session.changeset_diff().is_some_and(|d| !d.is_empty()));
+        assert_eq!(
+            ProjectWorkspace::load_from_dir(dir.path())
+                .expect("disk ws")
+                .revision_hash()
+                .expect("disk rev"),
+            base_rev
+        );
+
+        // Step forward a few ticks, export replay, then load_replay and step backward/forward.
+        let dt = session.fixed_dt_secs();
+        for _ in 0..6 {
+            let _ = session.advance_real_time(dt + 0.0001).expect("step");
+        }
+        let replay = session
+            .recorder()
+            .export_replay(
+                session.booted().base_rev.clone(),
+                session.scene_dir().to_owned(),
+                session.seed(),
+                Some(session.booted().sim.state_hash()),
+            )
+            .expect("export replay");
+
+        let loaded_tick = session.load_replay(&replay).expect("load_replay");
+        assert_eq!(loaded_tick, 6);
+        assert_eq!(session.mode(), PlaybackMode::Paused { view_tick: 6 });
+
+        let back = session.step_backward().expect("step_backward");
+        assert_eq!(back, 5);
+        let fwd = session.step_forward().expect("step_forward");
+        assert_eq!(fwd, 6);
+        // Stepping forward at latest advances simulation by 1 tick while staying Paused.
+        let fwd_new = session.step_forward().expect("step_forward at latest");
+        assert_eq!(fwd_new, 7);
+        assert_eq!(session.mode(), PlaybackMode::Paused { view_tick: 7 });
+
+        // Resume jumps cleanly back to Live at latest_tick.
+        session.resume().expect("resume");
+        assert_eq!(session.mode(), PlaybackMode::Live);
+
+        // Approve commits atomically to disk and resets simulation to Tick 0.
+        let gen_before_approve = session.discontinuity_generation();
+        let approve_receipt = session.approve_changeset().expect("approve_changeset");
+        assert_ne!(approve_receipt.approved_rev, base_rev);
+        assert_eq!(session.discontinuity_generation(), gen_before_approve + 1);
+        assert_eq!(session.booted().sim.tick().expect("tick"), 0);
+
+        // Post-approve revert restores disk cleanly back to `base_rev`.
+        let gen_before_revert = session.discontinuity_generation();
+        let revert_receipt = session.revert_changeset().expect("revert_changeset");
+        assert!(revert_receipt.disk_restored);
+        assert_eq!(revert_receipt.restored_rev, base_rev);
+        assert_eq!(session.discontinuity_generation(), gen_before_revert + 1);
+        assert_eq!(
+            ProjectWorkspace::load_from_dir(dir.path())
+                .expect("restored disk ws")
+                .revision_hash()
+                .expect("restored rev"),
+            base_rev
+        );
+    }
+}
