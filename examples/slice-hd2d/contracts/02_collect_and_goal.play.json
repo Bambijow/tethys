@@ -6,8 +6,8 @@
       { "tick_start": 0, "tick_end": 56, "action": "move_right" },
       { "tick_start": 37, "tick_end": 39, "action": "jump" },
       { "tick_start": 90, "tick_end": 122, "action": "move_right" },
-      { "tick_start": 110, "tick_end": 112, "action": "jump" },
-      { "tick_start": 125, "tick_end": 155, "action": "move_right" }
+      { "tick_start": 103, "tick_end": 105, "action": "jump" },
+      { "tick_start": 125, "tick_end": 160, "action": "move_right" }
     ]
   },
   "seeds": [0, 1],
@@ -26,8 +26,8 @@
       "entity": "game_controller",
       "component": "GameState",
       "field": "shards_collected",
-      "op": "ge",
-      "value": 2,
+      "op": "eq",
+      "value": 3,
       "mode": "eventually"
     },
     {

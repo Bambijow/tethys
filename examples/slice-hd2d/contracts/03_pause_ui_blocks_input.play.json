@@ -11,7 +11,7 @@
       { "tick_start": 28, "tick_end": 30, "action": "jump" },
       { "tick_start": 40, "tick_end": 40, "event": { "key": { "code": "escape", "state": "pressed" } } },
       { "tick_start": 41, "tick_end": 41, "event": { "key": { "code": "escape", "state": "released" } } },
-      { "tick_start": 43, "tick_end": 70, "action": "move_right" }
+      { "tick_start": 43, "tick_end": 53, "action": "move_right" }
     ]
   },
   "seeds": [0, 1],
@@ -36,6 +36,16 @@
       "op": "gt",
       "value": 1.6,
       "mode": "eventually"
+    },
+    {
+      "id": "pause_freezes_horizontal_progress",
+      "kind": "component_predicate",
+      "entity": "hero",
+      "component": "Transform3D",
+      "field": "pos.x",
+      "op": "lt",
+      "value": 2.3,
+      "mode": "always"
     },
     {
       "id": "stay_in_diorama_bounds",

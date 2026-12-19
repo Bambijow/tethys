@@ -27,6 +27,9 @@ function M.on_pre_physics(world: World, cmd: CommandBuffer): ()
 		local last_complete_off: number = batch.GameState.offsets.last_hud_complete
 
 		is_paused = buffer.readu8(gs_buf, paused_off) ~= 0
+		if is_paused then
+			return
+		end
 
 		local hud_init: number = buffer.readu8(gs_buf, init_off)
 		if hud_init == 0 then
