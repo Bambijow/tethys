@@ -17,7 +17,7 @@ use tethys_audio::{
     AudioBackend, AudioEngine, AudioListener, AudioResult, KiraAudioBackend, MixerConfig,
     PlayVoiceParams, RecordingAudioBackend, SoundClip, SpatialConfig, VoiceId,
 };
-use tethys_core::Handle;
+use tethys_core::{Handle, StateHash};
 use tethys_ecs::World;
 use tethys_render::{FrameCounters, PresentationExtractor, RenderDevice, SetOfMarkTable};
 use tethys_scene::{
@@ -34,11 +34,15 @@ use crate::error::{PlayerError, PlayerResult};
 use crate::input::InputState;
 use crate::scene_bridge::{DebugToggles, RenderSceneContext, SceneRenderBridge};
 
-/// Default pre-allocated [`tethys_sim::SimWorld`] rollback checkpoint ring capacity (`64` slots).
-pub const DEFAULT_CHECKPOINT_RING_SLOTS: usize = 64;
+/// Default pre-allocated [`tethys_sim::SimWorld`] rollback checkpoint ring capacity (`320` slots,
+/// covering the full default [`FlightRecorderConfig`] window of `18_000 / 60 + 2 = 302` keyframes).
+pub const DEFAULT_CHECKPOINT_RING_SLOTS: usize = 320;
 
 /// Minimum allowed [`tethys_sim::SimWorld`] checkpoint ring capacity (`4` slots).
 pub const MIN_CHECKPOINT_RING_SLOTS: usize = 4;
+
+/// Short mute/unmute ramp (ms) applied to [`AudioBus::Master`] when entering or leaving `Paused`.
+const PAUSE_AUDIO_MUTE_TWEEN_MS: u64 = 15;
 
 /// Maximum per-frame real-time delta accepted by [`PlayerSession::advance_real_time`] (`0.25 s`).
 const MAX_FRAME_DT_SECS: f64 = 0.25;
@@ -255,7 +259,7 @@ pub struct PlayerSessionConfig {
     /// Memory-bounded [`FlightRecorder`] ring configuration.
     pub recorder_config: FlightRecorderConfig,
     /// Pre-allocated [`tethys_sim::SimWorld`] rollback checkpoint ring slot count (clamped `>= 4`,
-    /// default [`DEFAULT_CHECKPOINT_RING_SLOTS`] = `64`).
+    /// default [`DEFAULT_CHECKPOINT_RING_SLOTS`] = `320`).
     pub checkpoint_ring_slots: usize,
     /// When `true`, forces [`PlayerAudioBackend::Silent`] without probing host audio hardware.
     pub prefer_silent_audio: bool,
@@ -321,6 +325,8 @@ pub struct PlayerSession {
 
     extractor: PresentationExtractor,
     audio: AudioEngine<PlayerAudioBackend>,
+    paused_audio_muted: bool,
+    user_master_muted: bool,
     input: InputState,
     mode: PlaybackMode,
     accumulator_secs: f64,
@@ -432,6 +438,8 @@ impl PlayerSession {
             scratch_world,
             extractor: PresentationExtractor::new(),
             audio,
+            paused_audio_muted: false,
+            user_master_muted: false,
             input: InputState::new(),
             mode: PlaybackMode::Live,
             accumulator_secs: 0.0,
@@ -488,28 +496,32 @@ impl PlayerSession {
         }
     }
 
-    /// Single centralized Presentation Discontinuity Barrier invoked on every timeline jump
-    /// (`pause`, `scrub_to`, `step_backward`, `take_control`, `load_replay`, `approve_changeset`,
-    /// `revert_changeset`, and `resume` when jumping forward from a scrubbed tick):
+    /// Single centralized Presentation Discontinuity Barrier invoked on timeline jumps
+    /// (`pause`, `scrub_to`, `step_backward`, `take_control`, and `resume` when jumping forward
+    /// from a scrubbed tick):
     ///
-    /// 1. Clears all latched held keys & pointer buttons via [`InputState::clear_latched`].
+    /// 1. Clears all latched held keys & pointer buttons via [`InputState::clear_latched`] and
+    ///    drops stale queued non-release events via
+    ///    [`InputState::discard_pending_non_release_events`].
     /// 2. Resets [`PresentationExtractor`] temporal interpolation history cleanly.
     /// 3. Increments [`Self::discontinuity_generation`] so [`SceneRenderBridge`] evicts stale
     ///    transient proxy state without reallocating `scratch_world`.
-    /// 4. Smoothly fades out (15 ms) all active and looping audio voices and reconciles
-    ///    [`AudioEngine`] to `target_tick`.
+    /// 4. Scrubs [`AudioEngine`] to `target_tick` via [`AudioEngine::scrub_to_tick`], smoothly
+    ///    fading out (15 ms) only voices originated strictly after `target_tick` while preserving
+    ///    active looping voices started at `<= target_tick`.
     pub fn on_timeline_discontinuity(&mut self, target_tick: u64) -> PlayerResult<()> {
         self.input.clear_latched();
+        self.input.discard_pending_non_release_events();
         self.extractor = PresentationExtractor::new();
         self.discontinuity_generation = self.discontinuity_generation.saturating_add(1);
-        self.audio.begin_rollback(0);
-        let _ = self.audio.finish_rollback(target_tick)?;
+        let _ = self.audio.scrub_to_tick(target_tick)?;
         Ok(())
     }
 
     /// Transitions `Live -> Paused { view_tick: latest }`, reconstructs `scratch_world` at
-    /// `latest` (reusing the pre-allocated world), zeroes the frame accumulator, and triggers
-    /// [`Self::on_timeline_discontinuity`].
+    /// `latest` (reusing the pre-allocated world), zeroes the frame accumulator, triggers
+    /// [`Self::on_timeline_discontinuity`], and silences audio via master-bus mute while keeping
+    /// looping voices intact.
     pub fn pause(&mut self) -> PlayerResult<u64> {
         let (_, latest) = self.require_tick_range()?;
         self.recorder
@@ -518,11 +530,13 @@ impl PlayerSession {
         self.accumulator_secs = 0.0;
         self.metrics.entity_count = self.scratch_world.entity_count();
         self.on_timeline_discontinuity(latest)?;
+        self.mute_audio_for_pause()?;
         Ok(latest)
     }
 
     /// Resumes [`PlaybackMode::Live`] at `latest_tick` with `accumulator_secs = 0.0` without
-    /// mutating recorded history.
+    /// mutating recorded history, dropping any stale paused non-release input events and restoring
+    /// the master-bus mute preference so active looping audio resumes cleanly.
     ///
     /// If paused at a historical tick (`view_tick < latest_tick`), triggers
     /// [`Self::on_timeline_discontinuity`] for the jump back to `latest_tick`. To branch live
@@ -536,14 +550,17 @@ impl PlayerSession {
         self.metrics.entity_count = self.booted.sim.world().entity_count();
         if jumped {
             self.on_timeline_discontinuity(latest)?;
+        } else {
+            self.input.discard_pending_non_release_events();
         }
+        self.restore_audio_mute_for_live()?;
         Ok(())
     }
 
     /// Scrubs to `target_tick` (clamped within [`FlightRecorder::tick_range`]), reconstructs ECS
     /// state in-place into the single reusable `scratch_world` (zero `World` allocation), enters
-    /// [`PlaybackMode::Paused`], zeroes `accumulator_secs`, and invokes
-    /// [`Self::on_timeline_discontinuity`].
+    /// [`PlaybackMode::Paused`], zeroes `accumulator_secs`, invokes
+    /// [`Self::on_timeline_discontinuity`], and keeps master audio muted while paused.
     pub fn scrub_to(&mut self, target_tick: u64) -> PlayerResult<u64> {
         let (oldest, latest) = self.require_tick_range()?;
         let clamped = target_tick.clamp(oldest, latest);
@@ -553,6 +570,7 @@ impl PlayerSession {
         self.accumulator_secs = 0.0;
         self.metrics.entity_count = self.scratch_world.entity_count();
         self.on_timeline_discontinuity(clamped)?;
+        self.mute_audio_for_pause()?;
         Ok(clamped)
     }
 
@@ -593,101 +611,63 @@ impl PlayerSession {
         };
         self.accumulator_secs = 0.0;
         self.metrics.entity_count = self.scratch_world.entity_count();
+        self.mute_audio_for_pause()?;
         Ok(new_latest)
     }
 
     /// Branches live simulation from the currently paused `view_tick` using bounded keyframe-ring
     /// restoration (NEVER requiring Tick `0`!):
     ///
-    /// 1. Queries `K = recorder.nearest_keyframe_at_or_before(view_tick)?` and locates the
-    ///    matching (or greatest surviving `C <= view_tick` with `C >= oldest`) lockstep
-    ///    [`tethys_sim::SimWorld`] checkpoint slot.
+    /// 1. Validates target ECS reconstruction into `scratch_world` BEFORE mutating `SimWorld`, and
+    ///    locates the nearest surviving lockstep [`tethys_sim::SimWorld`] checkpoint slot
+    ///    `C <= view_tick` with `C >= oldest`.
     /// 2. Restores ECS + Rapier physics + UI state in-place via `SimWorld::restore_checkpoint`.
-    /// 3. Replays sparse inputs strictly over `(C + 1)..=view_tick` from
-    ///    [`FlightRecorder::recorded_inputs_range`].
-    /// 4. Verifies bit-identical `World::state_hash()` parity against
-    ///    [`FlightRecorder::reconstruct_ecs_at`].
-    /// 5. Calls [`FlightRecorder::truncate_after`], prunes future checkpoint slots, zeroes
-    ///    `accumulator_secs`, triggers [`Self::on_timeline_discontinuity`], and switches to
-    ///    [`PlaybackMode::Live`].
+    /// 3. Replays sparse inputs zero-copy over `(C + 1)..=view_tick` from
+    ///    [`FlightRecorder::recorded_inputs_range`] and verifies bit-identical
+    ///    `World::state_hash()` parity against `scratch_world`. On failure, transactionally
+    ///    recovers `SimWorld` back to `latest_tick`.
+    /// 4. Calls [`FlightRecorder::truncate_after`], prunes future checkpoint slots, zeroes
+    ///    `accumulator_secs`, triggers [`Self::on_timeline_discontinuity`], reconciles restored
+    ///    [`tethys_sim::UiInputRouter`] held keys/buttons against physical [`InputState`],
+    ///    restores master audio mute, and switches to [`PlaybackMode::Live`].
     pub fn take_control(&mut self) -> PlayerResult<u64> {
         let view_tick = match self.mode {
             PlaybackMode::Live => return Ok(self.booted.sim.tick()?),
             PlaybackMode::Paused { view_tick } => view_tick,
         };
 
-        let (oldest, _latest) = self.require_tick_range()?;
-        let nearest_kf = self.recorder.nearest_keyframe_at_or_before(view_tick)?;
+        let (oldest, latest) = self.require_tick_range()?;
+        let (checkpoint_tick, slot) = self.find_checkpoint_for_tick(oldest, view_tick)?;
 
-        let (checkpoint_tick, slot) = if let Some(&slot) = self.checkpoint_slots.get(&nearest_kf) {
-            (nearest_kf, slot)
-        } else if let Some((&tick, &slot)) =
-            self.checkpoint_slots.range(oldest..=view_tick).next_back()
-        {
-            (tick, slot)
-        } else {
-            return Err(PlayerError::TimeTravel {
-                reason: format!(
-                    "no retained SimWorld checkpoint at or before tick {view_tick} (oldest={oldest}, nearest_keyframe={nearest_kf})"
-                ),
-            });
-        };
-
-        // Collect strictly bounded sparse inputs over `(checkpoint_tick + 1)..=view_tick`.
-        let replay_inputs: Vec<TickInputFrame> = self
-            .recorder
-            .recorded_inputs_range(checkpoint_tick, view_tick)?
-            .cloned()
-            .collect();
-
-        let restored_tick = self.booted.sim.restore_checkpoint(slot)?;
-        if restored_tick != checkpoint_tick {
-            return Err(PlayerError::TimeTravel {
-                reason: format!(
-                    "checkpoint slot {slot} restored tick {restored_tick}, expected {checkpoint_tick}"
-                ),
-            });
-        }
-
-        let mut input_idx = 0usize;
-        for expected_pre_tick in checkpoint_tick..view_tick {
-            if let Some(frame) = replay_inputs.get(input_idx)
-                && frame.tick == expected_pre_tick
-            {
-                if !frame.is_empty() {
-                    self.booted.sim.stage_input_frame(frame.clone());
-                }
-                input_idx += 1;
-            }
-            let stepped = self.booted.scripts.step_sim_world(&mut self.booted.sim)?;
-            self.booted.scripts.clear_guards();
-            let expected_post = expected_pre_tick.saturating_add(1);
-            if stepped != expected_post {
-                return Err(PlayerError::TimeTravel {
-                    reason: format!(
-                        "take_control replay tick mismatch: expected {expected_post}, got {stepped}"
-                    ),
-                });
-            }
-        }
-
-        // Verify bit-identical ECS state parity against zero-resim reconstruction.
+        // Validate & reconstruct target ECS state into `scratch_world` BEFORE mutating `SimWorld`.
         self.recorder
             .reconstruct_ecs_at(view_tick, &mut self.scratch_world)?;
-        let live_hash = self.booted.sim.world().state_hash();
-        let scratch_hash = self.scratch_world.state_hash();
-        if live_hash != scratch_hash {
-            return Err(PlayerError::TimeTravel {
-                reason: format!(
-                    "take_control state_hash mismatch at tick {view_tick}: live={live_hash:?}, reconstructed={scratch_hash:?}"
-                ),
-            });
+        let expected_hash = self.scratch_world.state_hash();
+
+        if let Err(err) =
+            self.restore_and_replay_sim_to(checkpoint_tick, slot, view_tick, Some(expected_hash))
+        {
+            let _ = self.recover_sim_to_tick(oldest, latest);
+            return Err(err);
         }
 
-        self.recorder.truncate_after(view_tick)?;
+        if let Err(err) = self.recorder.truncate_after(view_tick) {
+            let _ = self.recover_sim_to_tick(oldest, latest);
+            return Err(err.into());
+        }
+
         self.checkpoint_slots.retain(|&tick, _| tick <= view_tick);
         self.accumulator_secs = 0.0;
         self.on_timeline_discontinuity(view_tick)?;
+
+        let router = self.booted.sim.ui_router();
+        self.input.reconcile_router_releases(
+            router.held_keys(),
+            router.held_pointer_buttons(),
+            router.held_gamepad_buttons(),
+        );
+
+        self.restore_audio_mute_for_live()?;
         self.mode = PlaybackMode::Live;
         self.metrics.entity_count = self.booted.sim.world().entity_count();
         self.metrics.recorder_bytes = self.recorder.total_bytes();
@@ -698,8 +678,7 @@ impl PlayerSession {
     /// Re-hydrates the simulation at `replay.scene` and `replay.seed`, deterministically replays
     /// all `0..replay.tick_count` ticks into [`FlightRecorder`] (syncing lockstep checkpoints at
     /// every keyframe), verifies optional `replay.final_state_hash`, pauses at `replay.tick_count`
-    /// with `scratch_world` ready for immediate scrubbing, and triggers
-    /// [`Self::on_timeline_discontinuity`].
+    /// with `scratch_world` ready for immediate scrubbing, and resets audio for the reloaded scene.
     pub fn load_replay(&mut self, replay: &ReplayFile) -> PlayerResult<u64> {
         // Validate replay wire invariants and finiteness before mutating session state.
         let _ = replay.to_bytes()?;
@@ -743,14 +722,13 @@ impl PlayerSession {
         self.accumulator_secs = 0.0;
         self.metrics.entity_count = self.scratch_world.entity_count();
         self.metrics.recorder_bytes = self.recorder.total_bytes();
-        self.on_timeline_discontinuity(latest)?;
-        self.input.discard_pending();
+        self.reset_audio_and_discontinuity_for_scene_reload(true)?;
         Ok(latest)
     }
 
     /// Atomically approves the staged [`ChangeSetReviewManager`] onto disk, reloads the active
     /// workspace, scripts, simulation, recorder, and reusable `scratch_world`, zeroes
-    /// `accumulator_secs`, and triggers [`Self::on_timeline_discontinuity`].
+    /// `accumulator_secs`, and resets audio and discontinuity state for the reloaded scene.
     pub fn approve_changeset(&mut self) -> PlayerResult<ApproveReceipt> {
         let Some(mgr) = self.changeset.as_mut() else {
             return Err(PlayerError::ChangeSetState {
@@ -783,16 +761,15 @@ impl PlayerSession {
         self.reload_scene_runtime(target_scene.as_deref(), self.seed)?;
         self.mode = PlaybackMode::Live;
         self.accumulator_secs = 0.0;
-        self.on_timeline_discontinuity(0)?;
-        self.input.discard_pending();
+        self.reset_audio_and_discontinuity_for_scene_reload(false)?;
 
         Ok(receipt)
     }
 
     /// Reverts the staged or approved [`ChangeSetReviewManager`] (discarding RAM overlay or
     /// atomically restoring baseline disk state), reloads the baseline workspace, scripts,
-    /// simulation, recorder, and `scratch_world`, zeroes `accumulator_secs`, and triggers
-    /// [`Self::on_timeline_discontinuity`].
+    /// simulation, recorder, and `scratch_world`, zeroes `accumulator_secs`, and resets audio and
+    /// discontinuity state for the reloaded scene.
     pub fn revert_changeset(&mut self) -> PlayerResult<RevertReceipt> {
         let Some(mgr) = self.changeset.as_mut() else {
             return Err(PlayerError::ChangeSetState {
@@ -832,8 +809,7 @@ impl PlayerSession {
         self.reload_scene_runtime(target_scene.as_deref(), self.seed)?;
         self.mode = PlaybackMode::Live;
         self.accumulator_secs = 0.0;
-        self.on_timeline_discontinuity(0)?;
-        self.input.discard_pending();
+        self.reset_audio_and_discontinuity_for_scene_reload(false)?;
 
         Ok(receipt)
     }
@@ -952,6 +928,19 @@ impl PlayerSession {
     #[must_use]
     pub fn tick_range(&self) -> Option<(u64, u64)> {
         self.recorder.tick_range()
+    }
+
+    /// Returns the inclusive `(oldest_retained_checkpoint_tick, latest_tick)` window from which
+    /// [`Self::take_control`] can branch live simulation without requiring Tick `0`.
+    #[must_use]
+    pub fn branchable_tick_range(&self) -> Option<(u64, u64)> {
+        let (oldest_recorded, latest) = self.recorder.tick_range()?;
+        let oldest_checkpoint = self
+            .checkpoint_slots
+            .range(oldest_recorded..=latest)
+            .next()
+            .map(|(&tick, _)| tick)?;
+        Some((oldest_checkpoint, latest))
     }
 
     /// Returns the currently displayed simulation tick (`latest` in `Live`, `view_tick` in `Paused`).
@@ -1140,6 +1129,145 @@ impl PlayerSession {
             })
     }
 
+    fn find_checkpoint_for_tick(
+        &self,
+        oldest: u64,
+        target_tick: u64,
+    ) -> PlayerResult<(u64, usize)> {
+        let nearest_kf = self.recorder.nearest_keyframe_at_or_before(target_tick)?;
+        if let Some(&slot) = self.checkpoint_slots.get(&nearest_kf) {
+            Ok((nearest_kf, slot))
+        } else if let Some((&tick, &slot)) = self
+            .checkpoint_slots
+            .range(oldest..=target_tick)
+            .next_back()
+        {
+            Ok((tick, slot))
+        } else {
+            Err(PlayerError::TimeTravel {
+                reason: format!(
+                    "no retained SimWorld checkpoint at or before tick {target_tick} (oldest={oldest}, nearest_keyframe={nearest_kf})"
+                ),
+            })
+        }
+    }
+
+    fn restore_and_replay_sim_to(
+        &mut self,
+        checkpoint_tick: u64,
+        slot: usize,
+        target_tick: u64,
+        expected_world_hash: Option<StateHash>,
+    ) -> PlayerResult<()> {
+        // Validate input range first (disjoint borrow of `&self.recorder` vs `&mut self.booted`
+        // with zero `Vec<TickInputFrame>` allocation).
+        let mut recorded_inputs = self
+            .recorder
+            .recorded_inputs_range(checkpoint_tick, target_tick)?
+            .peekable();
+
+        let restored_tick = self.booted.sim.restore_checkpoint(slot)?;
+        if restored_tick != checkpoint_tick {
+            return Err(PlayerError::TimeTravel {
+                reason: format!(
+                    "checkpoint slot {slot} restored tick {restored_tick}, expected {checkpoint_tick}"
+                ),
+            });
+        }
+
+        for expected_pre_tick in checkpoint_tick..target_tick {
+            if let Some(&frame) = recorded_inputs.peek()
+                && frame.tick == expected_pre_tick
+            {
+                let frame = recorded_inputs.next().expect("peeked input frame");
+                if !frame.is_empty() {
+                    self.booted.sim.stage_input_frame(frame.clone());
+                }
+            }
+            let stepped = self.booted.scripts.step_sim_world(&mut self.booted.sim)?;
+            self.booted.scripts.clear_guards();
+            let expected_post = expected_pre_tick.saturating_add(1);
+            if stepped != expected_post {
+                return Err(PlayerError::TimeTravel {
+                    reason: format!(
+                        "take_control replay tick mismatch: expected {expected_post}, got {stepped}"
+                    ),
+                });
+            }
+        }
+
+        if let Some(expected_hash) = expected_world_hash {
+            let live_hash = self.booted.sim.world().state_hash();
+            if live_hash != expected_hash {
+                return Err(PlayerError::TimeTravel {
+                    reason: format!(
+                        "take_control state_hash mismatch at tick {target_tick}: live={live_hash:?}, reconstructed={expected_hash:?}"
+                    ),
+                });
+            }
+        }
+
+        Ok(())
+    }
+
+    fn recover_sim_to_tick(&mut self, oldest: u64, target_tick: u64) -> PlayerResult<()> {
+        let (checkpoint_tick, slot) = self.find_checkpoint_for_tick(oldest, target_tick)?;
+        self.restore_and_replay_sim_to(checkpoint_tick, slot, target_tick, None)
+    }
+
+    fn mute_audio_for_pause(&mut self) -> PlayerResult<()> {
+        if !self.paused_audio_muted {
+            self.user_master_muted = self.audio.mixer_config().bus(AudioBus::Master).muted;
+            self.paused_audio_muted = true;
+            self.audio
+                .set_bus_muted(AudioBus::Master, true, PAUSE_AUDIO_MUTE_TWEEN_MS)?;
+        }
+        Ok(())
+    }
+
+    fn restore_audio_mute_for_live(&mut self) -> PlayerResult<()> {
+        if self.paused_audio_muted {
+            self.paused_audio_muted = false;
+            self.audio.set_bus_muted(
+                AudioBus::Master,
+                self.user_master_muted,
+                PAUSE_AUDIO_MUTE_TWEEN_MS,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn reset_audio_and_discontinuity_for_scene_reload(
+        &mut self,
+        enter_paused: bool,
+    ) -> PlayerResult<()> {
+        let prior_user_muted = if self.paused_audio_muted {
+            self.user_master_muted
+        } else {
+            self.audio.mixer_config().bus(AudioBus::Master).muted
+        };
+        self.input.clear_latched();
+        self.input.discard_pending();
+        self.extractor = PresentationExtractor::new();
+        self.discontinuity_generation = self.discontinuity_generation.saturating_add(1);
+        self.audio.begin_rollback(0);
+        let _ = self.audio.finish_rollback(0)?;
+        self.user_master_muted = prior_user_muted;
+        if enter_paused {
+            self.paused_audio_muted = true;
+            self.audio
+                .set_bus_muted(AudioBus::Master, true, PAUSE_AUDIO_MUTE_TWEEN_MS)?;
+        } else {
+            self.paused_audio_muted = false;
+            self.audio.set_bus_muted(
+                AudioBus::Master,
+                prior_user_muted,
+                PAUSE_AUDIO_MUTE_TWEEN_MS,
+            )?;
+        }
+        Ok(())
+    }
+
     fn step_single_live_tick(&mut self, input: Option<TickInputFrame>) -> PlayerResult<u64> {
         let timer = MonotonicTimer::start();
         let new_tick =
@@ -1220,6 +1348,8 @@ impl PlayerSession {
                 Some(self.asset_catalog.as_ref()),
             )?;
 
+        let effective_checkpoint_slots =
+            self.checkpoint_ring_capacity.max(MIN_CHECKPOINT_RING_SLOTS);
         let mut booted = build_scene_sim_with_assets(
             &self.active_workspace,
             &self.active_scripts,
@@ -1227,7 +1357,7 @@ impl PlayerSession {
             seed,
             Some(shared_static),
             Some(self.asset_catalog.as_ref()),
-            self.checkpoint_ring_capacity,
+            effective_checkpoint_slots,
             None,
         )?;
 
@@ -1250,8 +1380,9 @@ impl PlayerSession {
         self.physics_plane = meta.physics_plane;
         self.fixed_dt_secs = meta.fixed_dt_secs;
         self.booted = booted;
+        self.checkpoint_ring_capacity = effective_checkpoint_slots;
         self.checkpoint_slots = checkpoint_slots;
-        self.next_checkpoint_slot = 1 % self.checkpoint_ring_capacity;
+        self.next_checkpoint_slot = 1 % effective_checkpoint_slots;
         self.recorder = recorder;
         self.scratch_world = scratch_world;
         self.metrics.entity_count = self.booted.sim.world().entity_count();
@@ -1682,9 +1813,11 @@ return M
         assert!(session.input().held_keys().is_empty());
         assert!(session.input().has_pending_events());
 
-        // 3. All active & looping audio voices faded out (15 ms).
-        assert_eq!(session.audio().active_voice_count(), 0);
-        assert_eq!(session.audio().active_looping_count(), 0);
+        // 3. Voices originated strictly after target_tick (oneshot at tick 5 > 3) fade out over
+        //    15 ms while active looping voices started at `<= target_tick` (loop at tick 0) stay
+        //    intact.
+        assert_eq!(session.audio().active_voice_count(), 1);
+        assert_eq!(session.audio().active_looping_count(), 1);
         let actions = session
             .audio()
             .backend()
@@ -1704,8 +1837,8 @@ return M
             })
             .count();
         assert_eq!(
-            fade_count, 2,
-            "expected both active voices (loop + oneshot) to fade out over 15 ms, got {actions:?}"
+            fade_count, 1,
+            "expected only the future oneshot (origin_tick=5 > 3) to fade out over 15 ms, got {actions:?}"
         );
 
         // 4. `scratch_world` instance address is unchanged across scrubs and discontinuities.
@@ -1852,6 +1985,313 @@ return M
                 .revision_hash()
                 .expect("restored rev"),
             base_rev
+        );
+    }
+
+    #[test]
+    fn branchable_tick_range_and_take_control_enforce_checkpoint_ring_window() {
+        let dir = TempProjectDir::new("checkpoint_ring_window");
+        write_sample_project(dir.path());
+
+        assert_eq!(DEFAULT_CHECKPOINT_RING_SLOTS, 320);
+
+        let mut cfg = PlayerSessionConfig::new(dir.path());
+        cfg.prefer_silent_audio = true;
+        cfg.checkpoint_ring_slots = 6;
+        cfg.recorder_config = FlightRecorderConfig {
+            max_ticks: 1_000,
+            keyframe_interval: 4,
+            ..FlightRecorderConfig::default()
+        };
+
+        let mut session = PlayerSession::open(cfg, None).expect("open session");
+        let dt = session.fixed_dt_secs();
+
+        // Advance 80 ticks (21 keyframes at 0, 4, ..., 80) exceeding the 6-slot checkpoint ring.
+        for _ in 0..80 {
+            let ran = session
+                .advance_real_time(dt + 0.0001)
+                .expect("advance_real_time");
+            assert_eq!(ran, 1);
+        }
+
+        let (rec_oldest, rec_latest) = session.tick_range().expect("tick_range");
+        assert_eq!(rec_oldest, 0);
+        assert_eq!(rec_latest, 80);
+
+        // Oldest surviving checkpoint must match the 6 newest keyframes: 60, 64, 68, 72, 76, 80.
+        let (branch_oldest, branch_latest) = session
+            .branchable_tick_range()
+            .expect("branchable_tick_range");
+        assert_eq!(branch_latest, 80);
+        assert_eq!(branch_oldest, 60);
+        assert!(branch_oldest > rec_oldest);
+
+        // Scrubbing older than `branch_oldest` works for inspection, but `take_control()` returns
+        // a clear `PlayerError::TimeTravel` without corrupting live `SimWorld`.
+        let older_tick = branch_oldest - 1;
+        assert_eq!(
+            session.scrub_to(older_tick).expect("scrub older"),
+            older_tick
+        );
+        let err = session
+            .take_control()
+            .expect_err("take_control older than checkpoint ring must fail");
+        assert!(
+            matches!(err, PlayerError::TimeTravel { .. }),
+            "expected PlayerError::TimeTravel, got {err:?}"
+        );
+        assert_eq!(session.booted().sim.tick().expect("sim tick"), 80);
+        assert_eq!(
+            session.mode(),
+            PlaybackMode::Paused {
+                view_tick: older_tick
+            }
+        );
+
+        // Scrubbing inside `branchable_tick_range()` succeeds on `take_control()`.
+        let valid_tick = branch_oldest + 2;
+        assert_eq!(
+            session.scrub_to(valid_tick).expect("scrub valid"),
+            valid_tick
+        );
+        let branched = session
+            .take_control()
+            .expect("take_control inside branchable_tick_range");
+        assert_eq!(branched, valid_tick);
+        assert_eq!(session.mode(), PlaybackMode::Live);
+        assert_eq!(
+            session.booted().sim.tick().expect("branched sim tick"),
+            valid_tick
+        );
+    }
+
+    #[test]
+    fn looping_audio_preserved_across_pause_resume_and_take_control_and_faded_before_origin() {
+        let dir = TempProjectDir::new("looping_audio_pause_resume");
+        write_sample_project(dir.path());
+
+        let mut cfg = PlayerSessionConfig::new(dir.path());
+        cfg.prefer_silent_audio = true;
+        let mut session = PlayerSession::open(cfg, None).expect("open session");
+        let dt = session.fixed_dt_secs();
+
+        // Advance 3 ticks (`sim_tick == 3`, pre-step tick 2 processed) and start a looping music
+        // voice at `origin_tick = 2`.
+        for _ in 0..3 {
+            assert_eq!(session.advance_real_time(dt + 0.0001).expect("step"), 1);
+        }
+
+        let snd_loop = Handle::new(10, 1).expect("sound handle");
+        session
+            .audio_mut()
+            .sound_bank_mut()
+            .insert_constant_tone(
+                snd_loop,
+                CANONICAL_AUDIO_SAMPLE_RATE,
+                [0.4, 0.4],
+                4800,
+                None,
+            )
+            .expect("insert loop tone");
+        session
+            .audio_mut()
+            .process_tick(
+                2,
+                &[AudioCmd::music(
+                    2,
+                    EntityId::INVALID,
+                    100,
+                    snd_loop,
+                    0.8,
+                    1.0,
+                    true,
+                )],
+            )
+            .expect("start music loop at tick 2");
+        assert_eq!(session.audio().active_looping_count(), 1);
+        assert!(!session.audio().mixer_config().bus(AudioBus::Master).muted);
+
+        // Advance to tick 8.
+        for _ in 0..5 {
+            assert_eq!(session.advance_real_time(dt + 0.0001).expect("step"), 1);
+        }
+        assert_eq!(session.tick_range(), Some((0, 8)));
+
+        // Pause at tick 8: master bus muted, looping voice preserved!
+        assert_eq!(session.pause().expect("pause"), 8);
+        assert!(session.audio().mixer_config().bus(AudioBus::Master).muted);
+        assert_eq!(session.audio().active_looping_count(), 1);
+
+        // Resume: master bus unmuted, looping voice still active!
+        session.resume().expect("resume");
+        assert!(!session.audio().mixer_config().bus(AudioBus::Master).muted);
+        assert_eq!(session.audio().active_looping_count(), 1);
+
+        // Scrub to tick 5 (>= origin_tick 2) -> take_control() preserves the loop and unmutes!
+        assert_eq!(session.scrub_to(5).expect("scrub 5"), 5);
+        assert!(session.audio().mixer_config().bus(AudioBus::Master).muted);
+        assert_eq!(session.audio().active_looping_count(), 1);
+        assert_eq!(session.take_control().expect("take_control 5"), 5);
+        assert!(!session.audio().mixer_config().bus(AudioBus::Master).muted);
+        assert_eq!(session.audio().active_looping_count(), 1);
+
+        // Scrub to tick 1 (< origin_tick 2) -> fades out the future loop over 15 ms, and
+        // take_control() at tick 1 restores master unmute with 0 active loops.
+        session
+            .audio_mut()
+            .backend_mut()
+            .as_silent_mut()
+            .expect("silent backend")
+            .clear_actions();
+        assert_eq!(session.scrub_to(1).expect("scrub 1"), 1);
+        assert_eq!(session.audio().active_looping_count(), 0);
+        let actions = session
+            .audio()
+            .backend()
+            .as_silent()
+            .expect("silent backend")
+            .actions();
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                AudioAction::FadeOut {
+                    duration_ms: 15,
+                    ..
+                }
+            )),
+            "expected 15 ms FadeOut when scrubbing before loop origin_tick=2, got {actions:?}"
+        );
+
+        assert_eq!(session.take_control().expect("take_control 1"), 1);
+        assert!(!session.audio().mixer_config().bus(AudioBus::Master).muted);
+        assert_eq!(session.audio().active_looping_count(), 0);
+    }
+
+    #[test]
+    fn paused_cursor_motion_coalesces_and_drops_stale_moves_on_resume_and_take_control() {
+        let dir = TempProjectDir::new("paused_pointer_coalesce");
+        write_sample_project(dir.path());
+
+        let mut cfg = PlayerSessionConfig::new(dir.path());
+        cfg.prefer_silent_audio = true;
+        let mut session = PlayerSession::open(cfg, None).expect("open session");
+        let dt = session.fixed_dt_secs();
+
+        for _ in 0..4 {
+            assert_eq!(session.advance_real_time(dt + 0.0001).expect("step"), 1);
+        }
+
+        let _ = session.pause().expect("pause");
+        for i in 0..20_000u32 {
+            session
+                .input_mut()
+                .on_cursor_moved([i as f32, (i as f32) * 0.25], false);
+        }
+
+        // Even before resume/take_control, draining coalesces 20,000 moves into <= 1 PointerMove.
+        let drained = session.input_mut().drain_tick_input(4);
+        let move_count = drained
+            .events
+            .iter()
+            .filter(|e| matches!(e, tethys_sim::InputEvent::PointerMove { .. }))
+            .count();
+        assert!(
+            move_count <= 1,
+            "expected <= 1 PointerMove after 20,000 moves, got {move_count}"
+        );
+        assert_eq!(move_count, 1);
+
+        // Pump another 20,000 cursor moves while paused, then `resume()` must drop stale motion.
+        for i in 0..20_000u32 {
+            session
+                .input_mut()
+                .on_cursor_moved([i as f32, i as f32], false);
+        }
+        session.resume().expect("resume");
+        let post_resume = session.input_mut().drain_tick_input(4);
+        let post_resume_moves = post_resume
+            .events
+            .iter()
+            .filter(|e| matches!(e, tethys_sim::InputEvent::PointerMove { .. }))
+            .count();
+        assert_eq!(post_resume_moves, 0);
+    }
+
+    #[test]
+    fn take_control_reconciles_restored_ui_router_held_keys_with_physical_input() {
+        let dir = TempProjectDir::new("take_control_router_reconcile");
+        write_sample_project(dir.path());
+
+        let mut cfg = PlayerSessionConfig::new(dir.path());
+        cfg.prefer_silent_audio = true;
+        let mut session = PlayerSession::open(cfg, None).expect("open session");
+        let dt = session.fixed_dt_secs();
+
+        // Advance ticks 0..5 with no keys held.
+        for _ in 0..5 {
+            assert_eq!(session.advance_real_time(dt + 0.0001).expect("step"), 1);
+        }
+
+        // Press KeyW at pre-tick 5 and hold across ticks 5..=12.
+        session
+            .input_mut()
+            .on_key_event(WinitKeyCode::KeyW, true, false);
+        for _ in 5..12 {
+            assert_eq!(session.advance_real_time(dt + 0.0001).expect("step"), 1);
+        }
+        assert!(
+            session
+                .booted()
+                .sim
+                .ui_router()
+                .held_keys()
+                .contains(&tethys_sim::KeyCode::KeyW)
+        );
+
+        // Release KeyW at pre-tick 12 and continue through tick 15.
+        session
+            .input_mut()
+            .on_key_event(WinitKeyCode::KeyW, false, false);
+        for _ in 12..15 {
+            assert_eq!(session.advance_real_time(dt + 0.0001).expect("step"), 1);
+        }
+        assert!(
+            !session
+                .booted()
+                .sim
+                .ui_router()
+                .held_keys()
+                .contains(&tethys_sim::KeyCode::KeyW)
+        );
+        assert!(session.input().held_keys().is_empty());
+
+        // Pause at tick 15, scrub into the held interval at tick 8, and take control with KeyW
+        // physically up.
+        assert_eq!(session.pause().expect("pause"), 15);
+        assert_eq!(session.scrub_to(8).expect("scrub 8"), 8);
+        assert_eq!(session.take_control().expect("take_control 8"), 8);
+        assert!(
+            session
+                .booted()
+                .sim
+                .ui_router()
+                .held_keys()
+                .contains(&tethys_sim::KeyCode::KeyW),
+            "restored tick 8 router state should have KeyW held prior to stepping tick 9"
+        );
+
+        // Step live tick 9: reconciled release event clears KeyW from UiInputRouter!
+        assert_eq!(session.advance_real_time(dt + 0.0001).expect("step 9"), 1);
+        assert_eq!(session.booted().sim.tick().expect("tick 9"), 9);
+        assert!(
+            !session
+                .booted()
+                .sim
+                .ui_router()
+                .held_keys()
+                .contains(&tethys_sim::KeyCode::KeyW),
+            "KeyW must be released in UiInputRouter on live tick 9 after take_control()"
         );
     }
 }

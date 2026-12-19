@@ -33,7 +33,7 @@ pub use changeset::{
 };
 pub use clock::MonotonicTimer;
 pub use error::{PlayerError, PlayerResult};
-pub use input::{InputState, map_winit_key, map_winit_mouse_button};
+pub use input::{InputState, MAX_PENDING_INPUT_EVENTS, map_winit_key, map_winit_mouse_button};
 pub use scene_bridge::{
     DebugToggles, MAX_CACHED_GPU_MESHES, MAX_CACHED_GPU_TEXTURES, MAX_CACHED_VRAM_BYTES,
     RenderSceneContext, SceneRenderBridge, build_render_camera,
