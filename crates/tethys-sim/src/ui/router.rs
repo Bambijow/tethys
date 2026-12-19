@@ -95,6 +95,7 @@ pub struct UiRouterSnapshot {
     pending_disarm: PendingDisarm,
     last_traces: Vec<InputTrace>,
     last_ui_events: Vec<UiInteractionEvent>,
+    last_just_pressed_ui_actions: BTreeSet<String>,
     last_gameplay_inputs: GameplayInputFrame,
 }
 
@@ -151,6 +152,7 @@ pub struct UiInputRouter {
     pending_disarm: PendingDisarm,
     last_traces: Vec<InputTrace>,
     last_ui_events: Vec<UiInteractionEvent>,
+    last_just_pressed_ui_actions: BTreeSet<String>,
     last_gameplay_inputs: GameplayInputFrame,
     scratch_focusables: Vec<UiNodeIndex>,
 }
@@ -174,6 +176,7 @@ impl UiInputRouter {
         self.pressed_pointer_button = None;
         self.last_traces.clear();
         self.last_ui_events.clear();
+        self.last_just_pressed_ui_actions.clear();
         self.scratch_focusables.clear();
     }
 
@@ -266,6 +269,22 @@ impl UiInputRouter {
         &self.last_ui_events
     }
 
+    /// Returns the deterministic set of canonical UI action names (`"ui_cancel"`, `"ui_confirm"`,
+    /// `"ui_up"`, `"ui_down"`, `"ui_left"`, `"ui_right"`, `"ui_next"`, `"ui_prev"`) that received
+    /// a [`InputButtonState::Pressed`] transition during the most recent [`Self::route_frame`],
+    /// even when an active modal trapped gameplay inputs.
+    #[inline]
+    pub fn last_just_pressed_ui_actions(&self) -> &BTreeSet<String> {
+        &self.last_just_pressed_ui_actions
+    }
+
+    /// Returns `true` if canonical UI `action` received a [`InputButtonState::Pressed`] event
+    /// during the most recent [`Self::route_frame`].
+    #[inline]
+    pub fn ui_action_just_pressed(&self, action: &str) -> bool {
+        self.last_just_pressed_ui_actions.contains(action)
+    }
+
     /// Returns the filtered [`GameplayInputFrame`] produced for downstream gameplay systems.
     #[inline]
     pub fn last_gameplay_inputs(&self) -> &GameplayInputFrame {
@@ -355,6 +374,7 @@ impl UiInputRouter {
 
         self.last_traces.clear();
         self.last_ui_events.clear();
+        self.last_just_pressed_ui_actions.clear();
         self.last_gameplay_inputs.clear_for_tick(frame.tick);
 
         // Drain any pending disarm recorded during the previous tick's post-layout Phase 7.
@@ -492,6 +512,9 @@ impl UiInputRouter {
             | InputEvent::GamepadButton { state, .. }
             | InputEvent::Action { state, .. } => {
                 let state = *state;
+                if state.is_pressed() && is_canonical_ui_action(&action) {
+                    self.last_just_pressed_ui_actions.insert(action.clone());
+                }
                 let consuming_idx =
                     self.route_non_pointer_action(tree, active_modal, &action, state);
 
@@ -1227,6 +1250,8 @@ impl UiInputRouter {
         dst.pending_disarm.copy_from(&self.pending_disarm);
         dst.last_traces.clone_from(&self.last_traces);
         dst.last_ui_events.clone_from(&self.last_ui_events);
+        dst.last_just_pressed_ui_actions
+            .clone_from(&self.last_just_pressed_ui_actions);
         dst.last_gameplay_inputs
             .copy_from(&self.last_gameplay_inputs);
     }
@@ -1250,6 +1275,8 @@ impl UiInputRouter {
         self.pending_disarm.copy_from(&src.pending_disarm);
         self.last_traces.clone_from(&src.last_traces);
         self.last_ui_events.clone_from(&src.last_ui_events);
+        self.last_just_pressed_ui_actions
+            .clone_from(&src.last_just_pressed_ui_actions);
         self.last_gameplay_inputs
             .copy_from(&src.last_gameplay_inputs);
         self.scratch_focusables.clear();
@@ -1309,6 +1336,10 @@ impl UiInputRouter {
         hasher.update_u64(self.last_ui_events.len() as u64);
         for ev in &self.last_ui_events {
             ev.hash_state(hasher);
+        }
+        hasher.update_u64(self.last_just_pressed_ui_actions.len() as u64);
+        for act in &self.last_just_pressed_ui_actions {
+            hasher.update_str(act);
         }
         self.last_gameplay_inputs.hash_state(hasher);
     }

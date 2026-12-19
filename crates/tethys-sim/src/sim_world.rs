@@ -674,6 +674,7 @@ impl SimWorld {
             && self.staged_input.is_none()
             && self.ui_router.last_traces().is_empty()
             && self.ui_router.last_ui_events().is_empty()
+            && self.ui_router.last_just_pressed_ui_actions().is_empty()
             && self.ui_router.last_gameplay_inputs().is_empty()
             && self.ui_router.held_keys().is_empty()
             && self.ui_router.held_gamepad_buttons().is_empty()

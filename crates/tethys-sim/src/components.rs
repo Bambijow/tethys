@@ -1025,6 +1025,45 @@ impl CharacterController3D {
     }
 }
 
+/// Deterministically hashes a flipbook clip tag name into a 32-bit BLAKE3-LE identifier.
+///
+/// Trims surrounding whitespace; empty strings return `0` (meaning "use scene `anim_clip` or
+/// first tag"), and non-empty strings map a zero prefix to `1` so valid clip IDs are always in
+/// `1..=u32::MAX`.
+pub fn flipbook_clip_id(tag_name: &str) -> u32 {
+    let trimmed = tag_name.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let digest = blake3::hash(trimmed.as_bytes());
+    let bytes = digest.as_bytes();
+    let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if raw == 0 { 1 } else { raw }
+}
+
+/// Deterministic 16-byte POD flipbook animation playback state component.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct FlipbookState {
+    /// Simulation tick at which the active clip started playing (offset `0`).
+    pub start_tick: u64,
+    /// Deterministic 32-bit BLAKE3-LE clip tag hash from [`flipbook_clip_id`] (`0` means use
+    /// scene `anim_clip` or first tag; offset `8`).
+    pub clip_hash: u32,
+    /// Reserved playback bitflags (default `0`; offset `12`).
+    pub flags: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<FlipbookState>() == 16);
+    assert!(core::mem::align_of::<FlipbookState>() == 8);
+};
+
+impl SimComponent for FlipbookState {
+    const COMPONENT_ID: ComponentId = ComponentId(7);
+    const NAME: &'static str = "FlipbookState";
+}
+
 // -----------------------------------------------------------------------------
 // Native SimResources (0..=1023)
 // -----------------------------------------------------------------------------
@@ -1622,7 +1661,7 @@ impl UiInputTraceEvent {
     }
 }
 
-/// Registers all 7 native `tethys-sim` components, 2 native resources, and 4 native events on an
+/// Registers all 8 native `tethys-sim` components, 2 native resources, and 4 native events on an
 /// unsealed [`World`] in deterministic order.
 pub fn register_sim_defaults(
     world: &mut World,
@@ -1640,6 +1679,7 @@ pub fn register_sim_defaults(
     world.register_component::<Collider>()?;
     world.register_component::<CharacterController2D>()?;
     world.register_component::<CharacterController3D>()?;
+    world.register_component::<FlipbookState>()?;
 
     world.register_resource(clock)?;
     world.register_resource(profile)?;
@@ -1687,6 +1727,10 @@ mod tests {
                 align_of::<CharacterController3D>()
             ),
             (64, 4)
+        );
+        assert_eq!(
+            (size_of::<FlipbookState>(), align_of::<FlipbookState>()),
+            (16, 8)
         );
         assert_eq!((size_of::<SimClock>(), align_of::<SimClock>()), (16, 8));
         assert_eq!(
@@ -1932,7 +1976,7 @@ mod tests {
         register_sim_defaults(&mut world, SimClock::HZ_60, WorldProfileConfig::side_25d()).unwrap();
         world.seal().unwrap();
 
-        assert_eq!(world.component_registry().len(), 7);
+        assert_eq!(world.component_registry().len(), 8);
         assert_eq!(world.resources().len(), 2);
         assert_eq!(world.event_store().len(), 4);
 
@@ -1959,5 +2003,37 @@ mod tests {
         let mut restored_profile = WorldProfileConfig::full_3d();
         restored_profile.restore_snapshot(&pbuf).unwrap();
         assert_eq!(restored_profile, *profile);
+    }
+
+    #[test]
+    fn flipbook_state_layout_and_clip_id_hashing_are_deterministic() {
+        assert_eq!(size_of::<FlipbookState>(), 16);
+        assert_eq!(align_of::<FlipbookState>(), 8);
+        assert_eq!(core::mem::offset_of!(FlipbookState, start_tick), 0);
+        assert_eq!(core::mem::offset_of!(FlipbookState, clip_hash), 8);
+        assert_eq!(core::mem::offset_of!(FlipbookState, flags), 12);
+        assert_eq!(FlipbookState::COMPONENT_ID, ComponentId(7));
+        assert_eq!(FlipbookState::NAME, "FlipbookState");
+        assert_eq!(
+            FlipbookState::default(),
+            FlipbookState {
+                start_tick: 0,
+                clip_hash: 0,
+                flags: 0,
+            }
+        );
+
+        assert_eq!(flipbook_clip_id(""), 0);
+        assert_eq!(flipbook_clip_id("   \t\n "), 0);
+
+        let run_id = flipbook_clip_id("run");
+        assert!(run_id >= 1);
+        assert_eq!(flipbook_clip_id("  run  "), run_id);
+        assert_ne!(flipbook_clip_id("idle"), run_id);
+
+        let digest = blake3::hash(b"run");
+        let b = digest.as_bytes();
+        let raw = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        assert_eq!(run_id, if raw == 0 { 1 } else { raw });
     }
 }

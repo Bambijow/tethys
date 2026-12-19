@@ -1,4 +1,4 @@
-//! Single-source [`ComponentTypeRegistry`] covering all 7 native `tethys-sim` components and
+//! Single-source [`ComponentTypeRegistry`] covering all 8 native `tethys-sim` components and
 //! optional custom gameplay components from `schemas/components.json`.
 
 use std::collections::BTreeMap;
@@ -8,8 +8,8 @@ use tethys_core::math::canonicalize_zero_f32;
 use tethys_ecs::SimComponent;
 use tethys_script::{ComponentSchemaFile, PodFieldType};
 use tethys_sim::{
-    CharacterController2D, CharacterController3D, Collider, GlobalTransform3D, Parent, RigidBody,
-    Transform3D,
+    CharacterController2D, CharacterController3D, Collider, FlipbookState, GlobalTransform3D,
+    Parent, RigidBody, Transform3D,
 };
 
 use crate::error::{
@@ -37,7 +37,7 @@ pub struct ComponentFieldSpec {
 pub struct ComponentTypeSpec {
     /// Canonical component name.
     pub name: String,
-    /// `true` for the 7 native `tethys-sim` components; `false` for custom gameplay components.
+    /// `true` for the 8 native `tethys-sim` components; `false` for custom gameplay components.
     pub is_native: bool,
     /// Deterministic map of field names to their POD type and canonical JSON default.
     pub fields: BTreeMap<String, ComponentFieldSpec>,
@@ -53,7 +53,7 @@ pub struct ComponentTypeRegistry {
 }
 
 impl ComponentTypeRegistry {
-    /// Constructs a [`ComponentTypeRegistry`] populated with all 7 native `tethys-sim` components
+    /// Constructs a [`ComponentTypeRegistry`] populated with all 8 native `tethys-sim` components
     /// and any custom gameplay components declared in `custom_schema`.
     pub fn new(custom_schema: Option<&ComponentSchemaFile>) -> SceneResult<Self> {
         let mut components = BTreeMap::new();
@@ -795,7 +795,7 @@ fn field_spec(
     )
 }
 
-fn build_native_component_specs() -> [ComponentTypeSpec; 7] {
+fn build_native_component_specs() -> [ComponentTypeSpec; 8] {
     let tf = Transform3D::default();
     let transform = ComponentTypeSpec {
         name: Transform3D::NAME.to_owned(),
@@ -1042,6 +1042,17 @@ fn build_native_component_specs() -> [ComponentTypeSpec; 7] {
         ]),
     };
 
+    let fb = FlipbookState::default();
+    let flipbook_state = ComponentTypeSpec {
+        name: FlipbookState::NAME.to_owned(),
+        is_native: true,
+        fields: BTreeMap::from([
+            field_spec("start_tick", PodFieldType::U64, json!(fb.start_tick)),
+            field_spec("clip_hash", PodFieldType::U32, json!(fb.clip_hash)),
+            field_spec("flags", PodFieldType::U32, json!(fb.flags)),
+        ]),
+    };
+
     [
         transform,
         global_transform,
@@ -1050,6 +1061,7 @@ fn build_native_component_specs() -> [ComponentTypeSpec; 7] {
         collider,
         cc2d,
         cc3d,
+        flipbook_state,
     ]
 }
 
@@ -1093,7 +1105,7 @@ mod tests {
         let catalog = ComponentCatalog::from_sealed_world(&world, Some(&schema)).unwrap();
 
         assert_eq!(registry.len(), catalog.len());
-        assert_eq!(registry.len(), 7 + 2);
+        assert_eq!(registry.len(), 8 + 2);
 
         for layout in catalog.iter() {
             let spec = registry
@@ -1222,9 +1234,10 @@ mod tests {
         assert_eq!(map_schema["type"], "object");
         assert_eq!(map_schema["additionalProperties"], false);
         let props = map_schema["properties"].as_object().unwrap();
-        assert_eq!(props.len(), 9);
+        assert_eq!(props.len(), 10);
         assert!(props.contains_key("Transform3D"));
         assert!(props.contains_key("CharacterController3D"));
+        assert!(props.contains_key("FlipbookState"));
         assert!(props.contains_key("Health"));
         assert!(props.contains_key("TargetLink"));
         assert_eq!(props["Health"]["additionalProperties"], false);
@@ -1261,5 +1274,51 @@ mod tests {
         assert_eq!(from_null, json!(0u32));
         assert_eq!(from_null, from_zero);
         assert_eq!(from_null, from_float_zero);
+    }
+
+    #[test]
+    fn flipbook_state_validates_and_hydrates_from_json_into_ecs_world() {
+        let registry = ComponentTypeRegistry::new(None).unwrap();
+        let run_clip = tethys_sim::flipbook_clip_id("run");
+
+        let mut comp_map = ComponentMap::new();
+        comp_map.insert(
+            "FlipbookState".to_owned(),
+            BTreeMap::from([
+                ("start_tick".to_owned(), json!(120)),
+                ("clip_hash".to_owned(), json!(run_clip)),
+                ("flags".to_owned(), json!(3)),
+            ]),
+        );
+
+        let canonical = registry
+            .validate_and_canonicalize_component_map(&comp_map, "/components")
+            .unwrap();
+
+        let mut world = World::new();
+        register_sim_defaults(&mut world, SimClock::HZ_60, WorldProfileConfig::full_3d()).unwrap();
+        world.seal().unwrap();
+        let catalog = ComponentCatalog::from_sealed_world(&world, None).unwrap();
+
+        let layout = catalog.by_name("FlipbookState").unwrap();
+        let mut row = layout.default_bytes.clone();
+        catalog
+            .encode_field_overrides(layout.id, &mut row, &canonical["FlipbookState"])
+            .unwrap();
+
+        let ent = world.spawn();
+        world.insert_raw(ent, layout.id, &row).unwrap();
+        let hydrated = *world
+            .get::<tethys_sim::FlipbookState>(ent)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            hydrated,
+            tethys_sim::FlipbookState {
+                start_tick: 120,
+                clip_hash: run_clip,
+                flags: 3,
+            }
+        );
     }
 }

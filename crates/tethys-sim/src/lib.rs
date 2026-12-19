@@ -33,7 +33,8 @@ pub mod ui;
 
 pub use audio::{
     AUDIO_BUS_MASTER, AUDIO_BUS_MUSIC, AUDIO_BUS_SFX, AUDIO_BUS_UI, AUDIO_CMD_EVENT_ID, AudioBus,
-    AudioCmd, AudioCmdFlags, SoundTag,
+    AudioCmd, AudioCmdFlags, SoundTag, normalize_lexical_asset_id, sound_cue_id,
+    sound_handle_for_asset_id, sound_handle_from_cue_id,
 };
 pub use character::{
     CharacterMoveResult2D, CharacterMoveResult3D, MAX_SLIDE_ITERS, MIN_CONTACT_SKIN,
@@ -43,10 +44,10 @@ pub use components::{
     CharacterCollisionEvent, CharacterController2D, CharacterController2DFlags,
     CharacterController3D, CharacterController3DFlags, Collider, ColliderFlags, ColliderShapeKind,
     CollisionEvent, CollisionEventFlags, CollisionEventKind, DEFAULT_MAX_SLOPE_CLIMB_COS,
-    DEFAULT_MIN_SLOPE_SLIDE_COS, GlobalTransform3D, Parent, PhysicsPlane, RigidBody,
+    DEFAULT_MIN_SLOPE_SLIDE_COS, FlipbookState, GlobalTransform3D, Parent, PhysicsPlane, RigidBody,
     RigidBodyFlags, RigidBodyType, SimClock, Transform3D, UI_TRACE_NODE_NONE,
     UI_TRACE_OUTCOME_CONSUMED, UI_TRACE_OUTCOME_PASS_THROUGH, UiInputTraceEvent, WorldProfile,
-    WorldProfileConfig, register_sim_defaults,
+    WorldProfileConfig, flipbook_clip_id, register_sim_defaults,
 };
 pub use error::{SimError, SimResult};
 pub use hierarchy::{HierarchyCache, HierarchyNode};

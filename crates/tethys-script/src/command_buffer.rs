@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tethys_ecs::{ComponentId, EntityId, World};
-use tethys_sim::SimClock;
+use tethys_sim::{SimClock, SimError, UiTextSpec, UiTree};
 
 use crate::error::{ScriptError, ScriptResult};
 use crate::events::{AudioCmd, GuardBuffer, GuardEval};
@@ -14,8 +14,30 @@ use crate::schema::ComponentCatalog;
 /// and [`DefaultPrefabSpawner`].
 pub type ComponentOverrideMap = BTreeMap<String, BTreeMap<String, serde_json::Value>>;
 
+/// Deferred UI mutation command produced by a Luau system (`cmd:set_ui_visible`,
+/// `cmd:set_ui_text`) and applied atomically onto [`UiTree`] only after transactional
+/// pre-validation succeeds.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UiScriptCommand {
+    /// Set local visibility on a UI node by string ID.
+    SetVisible {
+        /// Target UI node identifier.
+        node_id: String,
+        /// Desired local visibility flag.
+        visible: bool,
+    },
+    /// Update text content on a UI node by string ID while preserving existing text metrics.
+    SetText {
+        /// Target UI node identifier.
+        node_id: String,
+        /// Desired UTF-8 text content.
+        text: String,
+    },
+}
+
 /// Deferred command queued by a Luau system (`cmd:spawn`, `cmd:despawn`, `cmd:emit_audio`,
-/// `cmd:guard`) and flushed in strict FIFO order only after the system succeeds.
+/// `cmd:guard`, `cmd:set_ui_visible`, `cmd:set_ui_text`) and flushed in strict FIFO order only
+/// after the system succeeds.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScriptCommand {
     /// Spawn a registered prefab with optional per-component POD field overrides.
@@ -30,9 +52,10 @@ pub enum ScriptCommand {
         /// Target generational [`EntityId`].
         entity: EntityId,
     },
-    /// Emit a canonical 32-byte POD [`AudioCmd`] tagged with the current simulation tick.
+    /// Emit a canonical 32-byte POD [`AudioCmd`] tagged with the current simulation tick (and
+    /// bridge to [`tethys_sim::AudioCmd`] when registered on [`World`]).
     EmitAudio {
-        /// Deterministic audio cue/event identifier.
+        /// Deterministic non-zero audio cue/event identifier (`1..=u32::MAX`).
         event_id: u32,
         /// World-space emission coordinates `[x, y, z]` in meters.
         pos: [f32; 3],
@@ -41,6 +64,61 @@ pub enum ScriptCommand {
     },
     /// Record a deferred gameplay guard evaluation into [`GuardBuffer`].
     Guard(GuardEval),
+    /// Set local visibility on a UI node by string ID.
+    SetUiVisible {
+        /// Target UI node identifier.
+        node_id: String,
+        /// Desired local visibility flag.
+        visible: bool,
+    },
+    /// Update text content on a UI node by string ID while preserving existing text metrics.
+    SetUiText {
+        /// Target UI node identifier.
+        node_id: String,
+        /// Desired UTF-8 text content.
+        text: String,
+    },
+}
+
+/// Applies a single [`UiScriptCommand`] to `ui_tree` with zero-dirty, zero-allocation
+/// short-circuiting when the target node already holds the requested value.
+pub fn apply_ui_command(ui_tree: &mut UiTree, cmd: &UiScriptCommand) -> ScriptResult<()> {
+    match cmd {
+        UiScriptCommand::SetVisible { node_id, visible } => {
+            let Some(node) = ui_tree.node_by_id(node_id) else {
+                return Err(ScriptError::Sim(SimError::UnknownUiNodeId {
+                    id: node_id.clone(),
+                }));
+            };
+            if node.visible == *visible {
+                return Ok(());
+            }
+            ui_tree.set_visible(node_id, *visible)?;
+            Ok(())
+        }
+        UiScriptCommand::SetText { node_id, text } => {
+            let Some(node) = ui_tree.node_by_id(node_id) else {
+                return Err(ScriptError::Sim(SimError::UnknownUiNodeId {
+                    id: node_id.clone(),
+                }));
+            };
+            if node.text.as_ref().map(|t| t.content.as_str()) == Some(text.as_str()) {
+                return Ok(());
+            }
+            let next_spec = match &node.text {
+                Some(existing) => UiTextSpec {
+                    content: text.clone(),
+                    font_size: existing.font_size,
+                    line_height_ratio: existing.line_height_ratio,
+                    advance_ratio: existing.advance_ratio,
+                    wrap: existing.wrap,
+                },
+                None => UiTextSpec::new(text.clone()),
+            };
+            ui_tree.set_text(node_id, Some(next_spec))?;
+            Ok(())
+        }
+    }
 }
 
 /// Pre-validated and pre-encoded prefab spawn payload produced by [`PrefabSpawner::prepare_spawn`]
@@ -252,6 +330,22 @@ impl CommandBuffer {
         self.commands.push(ScriptCommand::Guard(eval));
     }
 
+    /// Queues a [`ScriptCommand::SetUiVisible`] command.
+    pub fn push_set_ui_visible(&mut self, node_id: impl Into<String>, visible: bool) {
+        self.commands.push(ScriptCommand::SetUiVisible {
+            node_id: node_id.into(),
+            visible,
+        });
+    }
+
+    /// Queues a [`ScriptCommand::SetUiText`] command.
+    pub fn push_set_ui_text(&mut self, node_id: impl Into<String>, text: impl Into<String>) {
+        self.commands.push(ScriptCommand::SetUiText {
+            node_id: node_id.into(),
+            text: text.into(),
+        });
+    }
+
     /// Clears all queued commands while retaining allocated capacity.
     pub fn clear(&mut self) {
         self.commands.clear();
@@ -275,6 +369,67 @@ impl CommandBuffer {
         &self.commands
     }
 
+    /// Pre-validates and prepares all queued [`ScriptCommand::Spawn`], [`ScriptCommand::EmitAudio`],
+    /// and deferred UI commands (`SetUiVisible`, `SetUiText`) into `out` without mutating `world`
+    /// or `ui_tree`.
+    pub fn prepare_with_ui_into(
+        &self,
+        world: &World,
+        catalog: &ComponentCatalog,
+        spawner: &dyn PrefabSpawner,
+        ui_tree: Option<&UiTree>,
+        out: &mut Vec<PreparedSpawn>,
+    ) -> ScriptResult<()> {
+        out.clear();
+        let sim_audio_registered = world.events::<tethys_sim::AudioCmd>().is_ok();
+        for cmd in &self.commands {
+            match cmd {
+                ScriptCommand::Spawn { prefab, overrides } => {
+                    let prepared = spawner.prepare_spawn(catalog, prefab, overrides)?;
+                    if let PreparedSpawn::EncodedRows(ref rows) = prepared {
+                        for (comp_id, row_bytes) in rows {
+                            let desc = world.component_registry().get(*comp_id).ok_or(
+                                tethys_ecs::EcsError::UnregisteredComponent { id: comp_id.0 },
+                            )?;
+                            if row_bytes.len() != desc.size {
+                                return Err(ScriptError::Ecs(
+                                    tethys_ecs::EcsError::ComponentLayoutMismatch {
+                                        id: comp_id.0,
+                                        expected_size: desc.size,
+                                        expected_align: desc.align,
+                                        actual_size: row_bytes.len(),
+                                        actual_align: desc.align,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                    out.push(prepared);
+                }
+                ScriptCommand::EmitAudio { event_id, .. } => {
+                    if sim_audio_registered {
+                        let _ = tethys_sim::sound_handle_from_cue_id(*event_id)?;
+                    }
+                }
+                ScriptCommand::SetUiVisible { node_id, .. }
+                | ScriptCommand::SetUiText { node_id, .. } => {
+                    let Some(tree) = ui_tree else {
+                        return Err(ScriptError::Sim(SimError::UnknownUiNodeId {
+                            id: node_id.clone(),
+                        }));
+                    };
+                    if tree.index_of(node_id).is_none() {
+                        return Err(ScriptError::Sim(SimError::UnknownUiNodeId {
+                            id: node_id.clone(),
+                        }));
+                    }
+                }
+                ScriptCommand::Despawn { .. } | ScriptCommand::Guard(_) => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Pre-validates and prepares all queued [`ScriptCommand::Spawn`] entries into `out` without
     /// mutating `world`.
     pub fn prepare_into(
@@ -284,33 +439,7 @@ impl CommandBuffer {
         spawner: &dyn PrefabSpawner,
         out: &mut Vec<PreparedSpawn>,
     ) -> ScriptResult<()> {
-        out.clear();
-        for cmd in &self.commands {
-            if let ScriptCommand::Spawn { prefab, overrides } = cmd {
-                let prepared = spawner.prepare_spawn(catalog, prefab, overrides)?;
-                if let PreparedSpawn::EncodedRows(ref rows) = prepared {
-                    for (comp_id, row_bytes) in rows {
-                        let desc = world
-                            .component_registry()
-                            .get(*comp_id)
-                            .ok_or(tethys_ecs::EcsError::UnregisteredComponent { id: comp_id.0 })?;
-                        if row_bytes.len() != desc.size {
-                            return Err(ScriptError::Ecs(
-                                tethys_ecs::EcsError::ComponentLayoutMismatch {
-                                    id: comp_id.0,
-                                    expected_size: desc.size,
-                                    expected_align: desc.align,
-                                    actual_size: row_bytes.len(),
-                                    actual_align: desc.align,
-                                },
-                            ));
-                        }
-                    }
-                }
-                out.push(prepared);
-            }
-        }
-        Ok(())
+        self.prepare_with_ui_into(world, catalog, spawner, None, out)
     }
 
     /// Pre-validates and prepares all queued [`ScriptCommand::Spawn`] entries without mutating
@@ -327,8 +456,10 @@ impl CommandBuffer {
     }
 
     /// Applies and drains all queued commands in strict FIFO order using pre-validated
-    /// `prepared_spawns` produced by [`Self::prepare`] or [`Self::prepare_into`].
-    pub fn apply_prepared(
+    /// `prepared_spawns` produced by [`Self::prepare_with_ui_into`] (or [`Self::prepare_into`]),
+    /// applying deferred UI mutations onto `ui_tree` with zero-dirty short-circuiting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_prepared_with_ui(
         &mut self,
         world: &mut World,
         catalog: &ComponentCatalog,
@@ -336,6 +467,7 @@ impl CommandBuffer {
         prepared_spawns: &[PreparedSpawn],
         audio_out: &mut Vec<AudioCmd>,
         guard_out: &mut GuardBuffer,
+        mut ui_tree: Option<&mut UiTree>,
     ) -> ScriptResult<()> {
         if self.commands.is_empty() {
             return Ok(());
@@ -343,6 +475,7 @@ impl CommandBuffer {
 
         let tick = world.resource::<SimClock>().ok().map_or(0, |c| c.tick());
         let audio_event_registered = world.events::<AudioCmd>().is_ok();
+        let sim_audio_event_registered = world.events::<tethys_sim::AudioCmd>().is_ok();
         let mut spawn_idx = 0usize;
         let mut result = Ok(());
 
@@ -393,16 +526,63 @@ impl CommandBuffer {
                     if audio_event_registered {
                         world.send_event(audio_cmd)?;
                     }
+                    if sim_audio_event_registered {
+                        let sound_handle = tethys_sim::sound_handle_from_cue_id(event_id)?;
+                        let sim_cmd = tethys_sim::AudioCmd::spatial(
+                            tick,
+                            entity,
+                            event_id,
+                            sound_handle,
+                            pos,
+                            1.0,
+                            1.0,
+                        );
+                        world.send_event(sim_cmd)?;
+                    }
                     Ok(())
                 }
                 ScriptCommand::Guard(eval) => {
                     guard_out.record(eval);
                     Ok(())
                 }
+                ScriptCommand::SetUiVisible { node_id, visible } => match ui_tree.as_deref_mut() {
+                    Some(tree) => {
+                        apply_ui_command(tree, &UiScriptCommand::SetVisible { node_id, visible })
+                    }
+                    None => Err(ScriptError::Sim(SimError::UnknownUiNodeId { id: node_id })),
+                },
+                ScriptCommand::SetUiText { node_id, text } => match ui_tree.as_deref_mut() {
+                    Some(tree) => {
+                        apply_ui_command(tree, &UiScriptCommand::SetText { node_id, text })
+                    }
+                    None => Err(ScriptError::Sim(SimError::UnknownUiNodeId { id: node_id })),
+                },
             };
         }
 
         result
+    }
+
+    /// Applies and drains all queued commands in strict FIFO order using pre-validated
+    /// `prepared_spawns` produced by [`Self::prepare`] or [`Self::prepare_into`].
+    pub fn apply_prepared(
+        &mut self,
+        world: &mut World,
+        catalog: &ComponentCatalog,
+        spawner: &dyn PrefabSpawner,
+        prepared_spawns: &[PreparedSpawn],
+        audio_out: &mut Vec<AudioCmd>,
+        guard_out: &mut GuardBuffer,
+    ) -> ScriptResult<()> {
+        self.apply_prepared_with_ui(
+            world,
+            catalog,
+            spawner,
+            prepared_spawns,
+            audio_out,
+            guard_out,
+            None,
+        )
     }
 
     /// Pre-validates all spawns, then applies and drains all queued commands in strict FIFO order
@@ -628,6 +808,42 @@ pub(crate) fn lua_table_to_guard_metrics(tbl: &mlua::Table) -> mlua::Result<BTre
     Ok(metrics)
 }
 
+/// Strictly validates and converts a Luau integer/number value as a non-zero `u32` audio cue ID
+/// (`1..=u32::MAX`). Rejects `0`, negative numbers, `NaN`, `inf`, fractional values, and values
+/// above `u32::MAX`.
+pub(crate) fn parse_lua_cue_id(val: &mlua::Value, label: &str) -> mlua::Result<u32> {
+    match *val {
+        mlua::Value::Integer(i) => {
+            let id = u32::try_from(i).map_err(|_| {
+                mlua::Error::RuntimeError(format!(
+                    "{label} value {i} must be an integer in 1..={}",
+                    u32::MAX
+                ))
+            })?;
+            if id == 0 {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "{label} value 0 is invalid; cue ID must be an integer in 1..={}",
+                    u32::MAX
+                )));
+            }
+            Ok(id)
+        }
+        mlua::Value::Number(n) => {
+            if !n.is_finite() || n.fract() != 0.0 || !(1.0..=f64::from(u32::MAX)).contains(&n) {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "{label} value {n} must be a finite integer in 1..={}",
+                    u32::MAX
+                )));
+            }
+            Ok(n as u32)
+        }
+        ref other => Err(mlua::Error::RuntimeError(format!(
+            "{label} expected non-zero u32 cue ID number, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
 /// Validates and converts a Lua integer/number value strictly within `u32` bounds.
 pub(crate) fn parse_lua_u32(val: &mlua::Value, label: &str) -> mlua::Result<u32> {
     match *val {
@@ -705,7 +921,7 @@ pub(crate) fn parse_emit_audio_args(
         ));
     }
 
-    let event_id = parse_lua_u32(&args[1], "cmd:emit_audio event_id")?;
+    let event_id = parse_lua_cue_id(&args[1], "cmd:emit_audio event_id")?;
 
     match args[2] {
         mlua::Value::Table(ref pos_tbl) => {

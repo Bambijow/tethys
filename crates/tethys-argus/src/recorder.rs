@@ -1063,14 +1063,15 @@ impl FlightRecorder {
         let guards_before = scripts.guards().entries().len();
         let mut captured_script_err: Option<ScriptError> = None;
 
-        let step_res = sim.step_with_phase_hook(|phase, world, _ui_tree, ui_router| {
+        let step_res = sim.step_with_phase_hook(|phase, world, ui_tree, ui_router| {
             let phase_res = match phase {
                 SimPhase::InputIngest => {
                     scripts.sync_inputs_from_router(ui_router);
+                    scripts.sync_ui_state(ui_tree, ui_router);
                     Ok(())
                 }
-                SimPhase::ScriptPrePhysics => scripts.run_pre_physics(world),
-                SimPhase::ScriptPostPhysics => scripts.run_post_physics(world),
+                SimPhase::ScriptPrePhysics => scripts.run_pre_physics_with_ui(world, ui_tree),
+                SimPhase::ScriptPostPhysics => scripts.run_post_physics_with_ui(world, ui_tree),
                 _ => Ok(()),
             };
             if let Err(err) = phase_res {
@@ -2875,5 +2876,107 @@ return M
                 "branch reconstruction hash mismatch at tick {t}"
             );
         }
+    }
+
+    #[test]
+    fn step_and_record_syncs_ui_state_toggles_modal_and_aborts_unknown_ui_node_atomically() {
+        let ui_json = r#"{
+            "schema_version": 1,
+            "root": {
+                "id": "Root",
+                "style": { "width": { "px": 1280.0 }, "height": { "px": 720.0 } },
+                "children": [
+                    {
+                        "id": "PauseModal",
+                        "visible": false,
+                        "modal": true,
+                        "interactive": true,
+                        "z_index": 100,
+                        "style": { "position": "absolute", "width": { "px": 400.0 }, "height": { "px": 300.0 } }
+                    }
+                ]
+            }
+        }"#;
+
+        let script = r#"
+--!strict
+local M = {}
+function M.on_pre_physics(world: World, cmd: CommandBuffer): ()
+    if tethys.ui.action_just_pressed("ui_cancel") then
+        cmd:set_ui_visible("PauseModal", not tethys.ui.is_visible("PauseModal"))
+    end
+    if tethys.tick() == 2 then
+        world:query({ "Transform3D" }, function(batch)
+            local buf = batch.Transform3D.buffer
+            local offs = batch.Transform3D.offsets
+            buffer.writef32(buf, offs.pos_x, 777.0)
+        end)
+        cmd:set_ui_text("missing_node", "boom")
+    end
+end
+return M
+"#;
+
+        let (_ws, mut booted) = boot_minimal(script);
+        booted
+            .sim
+            .input_action_map_mut()
+            .bind_key(KeyCode::Escape, tethys_sim::ACTION_UI_CANCEL);
+        booted.sim.load_ui_json(ui_json).unwrap();
+        let mut rec = FlightRecorder::new(FlightRecorderConfig::default()).unwrap();
+
+        // Tick 0 -> 1: Escape opens PauseModal through FlightRecorder::step_and_record.
+        rec.step_and_record(
+            &mut booted.sim,
+            &mut booted.scripts,
+            Some(TickInputFrame::new(0).key_down(KeyCode::Escape)),
+        )
+        .unwrap();
+        assert!(
+            booted
+                .sim
+                .ui_tree()
+                .node_by_id("PauseModal")
+                .unwrap()
+                .effective_visible
+        );
+        assert!(booted.sim.ui_tree().active_modal().is_some());
+
+        // Tick 1 -> 2: Second Escape closes PauseModal.
+        rec.step_and_record(
+            &mut booted.sim,
+            &mut booted.scripts,
+            Some(TickInputFrame::new(1).key_down(KeyCode::Escape)),
+        )
+        .unwrap();
+        assert!(
+            !booted
+                .sim
+                .ui_tree()
+                .node_by_id("PauseModal")
+                .unwrap()
+                .effective_visible
+        );
+
+        // Tick 2 -> 3: Script writes Transform3D.pos_x = 777 AND calls set_ui_text("missing_node", "boom").
+        // Must abort with ArgusError::Script(...) and leave Transform3D bit-identical!
+        let entity = booted.hydrated.entity_ids["actor"];
+        let pre_tf = *booted
+            .sim
+            .world()
+            .get::<tethys_sim::Transform3D>(entity)
+            .unwrap()
+            .unwrap();
+        let err = rec
+            .step_and_record(&mut booted.sim, &mut booted.scripts, None)
+            .expect_err("unknown UI node must fail step_and_record transactionally");
+        assert!(matches!(err, ArgusError::Script(_)));
+        let post_tf = *booted
+            .sim
+            .world()
+            .get::<tethys_sim::Transform3D>(entity)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytemuck::bytes_of(&post_tf), bytemuck::bytes_of(&pre_tf));
     }
 }

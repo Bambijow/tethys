@@ -10,6 +10,8 @@ use tethys_core::Handle;
 use tethys_core::math::canonical_f32_bits;
 use tethys_ecs::{EntityId, EventId, SimEvent};
 
+use crate::error::{SimError, SimResult};
+
 /// Native simulation [`EventId`] for [`AudioCmd`] (`0..=1023` reserved native range).
 ///
 /// Follows `CollisionEvent(0)`, `CharacterCollisionEvent(1)`, and `UiInputTraceEvent(2)`.
@@ -18,6 +20,123 @@ pub const AUDIO_CMD_EVENT_ID: EventId = EventId(3);
 /// Phantom marker tag for typed sound asset handles (`Handle<SoundTag>`).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct SoundTag;
+
+/// Pure in-memory lexical normalization for workspace-relative asset identifiers.
+///
+/// Guarantees deterministic, OS-filesystem-free normalization:
+/// - Rejects empty strings and embedded NUL (`\0`) bytes.
+/// - Rejects leading `/` or `\` absolute paths and Windows drive prefixes (e.g. `C:`).
+/// - Normalizes `\` separators to `/`, trims repeated leading `./` prefixes, and rejects empty
+///   segments (such as `//` or trailing `/`) as well as any `.` or `..` traversal segment.
+pub fn normalize_lexical_asset_id(asset_id: &str) -> SimResult<String> {
+    if asset_id.is_empty() {
+        return Err(SimError::InvalidAssetId {
+            id: String::new(),
+            reason: "asset ID must not be empty",
+        });
+    }
+    if asset_id.contains('\0') {
+        return Err(SimError::InvalidAssetId {
+            id: asset_id.to_owned(),
+            reason: "asset ID must not contain NUL bytes",
+        });
+    }
+    if asset_id.starts_with('/') || asset_id.starts_with('\\') {
+        return Err(SimError::InvalidAssetId {
+            id: asset_id.to_owned(),
+            reason: "asset ID must be relative and must not start with '/' or '\\'",
+        });
+    }
+    if has_windows_drive_prefix(asset_id) {
+        return Err(SimError::InvalidAssetId {
+            id: asset_id.to_owned(),
+            reason: "asset ID must not contain a Windows drive prefix",
+        });
+    }
+
+    let normalized_sep = asset_id.replace('\\', "/");
+    let mut trimmed = normalized_sep.as_str();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+
+    if trimmed.is_empty() {
+        return Err(SimError::InvalidAssetId {
+            id: asset_id.to_owned(),
+            reason: "asset ID resolves to empty path after trimming leading './'",
+        });
+    }
+    if trimmed.starts_with('/') {
+        return Err(SimError::InvalidAssetId {
+            id: asset_id.to_owned(),
+            reason: "asset ID contains empty leading path segment",
+        });
+    }
+    if has_windows_drive_prefix(trimmed) {
+        return Err(SimError::InvalidAssetId {
+            id: asset_id.to_owned(),
+            reason: "asset ID must not contain a Windows drive prefix",
+        });
+    }
+
+    for segment in trimmed.split('/') {
+        if segment.is_empty() {
+            return Err(SimError::InvalidAssetId {
+                id: asset_id.to_owned(),
+                reason: "asset ID must not contain empty path segments",
+            });
+        }
+        if segment == "." || segment == ".." {
+            return Err(SimError::InvalidAssetId {
+                id: asset_id.to_owned(),
+                reason: "asset ID must not contain '.' or '..' traversal segments",
+            });
+        }
+    }
+
+    Ok(trimmed.to_owned())
+}
+
+#[inline]
+fn has_windows_drive_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Deterministically hashes a lexically normalized asset identifier into a non-zero `u32` audio
+/// cue ID (`1..=u32::MAX`) using the first 4 bytes (little-endian) of `blake3::hash`.
+pub fn sound_cue_id(asset_id: &str) -> SimResult<u32> {
+    let normalized = normalize_lexical_asset_id(asset_id)?;
+    let digest = blake3::hash(normalized.as_bytes());
+    let bytes = digest.as_bytes();
+    let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    Ok(if raw == 0 { 1 } else { raw })
+}
+
+/// Maps a non-zero `u32` audio cue ID (`1..=u32::MAX`) into a valid typed [`Handle<SoundTag>`].
+///
+/// Cue IDs in `1..=Handle::<SoundTag>::MAX_INDEX` map directly to `Handle::new(cue_id, 1)`.
+/// Full 32-bit BLAKE3 cue IDs above `Handle::<SoundTag>::MAX_INDEX` pack the low 20 bits into the
+/// handle slot index and the upper 12 bits (clamped to `1..=Handle::<SoundTag>::MAX_GENERATION`)
+/// into the handle generation, guaranteeing `handle.is_valid() == true` for every non-zero cue ID.
+pub fn sound_handle_from_cue_id(cue_id: u32) -> SimResult<Handle<SoundTag>> {
+    if cue_id == 0 {
+        return Err(SimError::InvalidAssetId {
+            id: "0".to_owned(),
+            reason: "audio cue ID must be non-zero (1..=u32::MAX)",
+        });
+    }
+    let index = cue_id & Handle::<SoundTag>::MAX_INDEX;
+    let high = (cue_id >> Handle::<SoundTag>::INDEX_BITS) as u16;
+    let generation = high.clamp(1, Handle::<SoundTag>::MAX_GENERATION);
+    Ok(Handle::new(index, generation)?)
+}
+
+/// Deterministically maps a workspace-relative audio asset identifier into a valid
+/// [`Handle<SoundTag>`] via [`sound_cue_id`] and [`sound_handle_from_cue_id`].
+pub fn sound_handle_for_asset_id(asset_id: &str) -> SimResult<Handle<SoundTag>> {
+    sound_handle_from_cue_id(sound_cue_id(asset_id)?)
+}
 
 /// POD `u8` discriminant for [`AudioBus::Sfx`].
 pub const AUDIO_BUS_SFX: u8 = 0;
@@ -580,5 +699,85 @@ mod tests {
             .expect("re-send follow-up AudioCmd");
         sim.step().expect("re-step 2");
         assert_eq!(sim.state_hash(), hash_after_first_run);
+    }
+
+    #[test]
+    fn normalize_lexical_asset_id_and_sound_cue_id_are_pure_deterministic_and_strict() {
+        // Equivalent lexical forms normalize to the exact same canonical string and cue ID.
+        let canonical = normalize_lexical_asset_id("assets/audio/jump.wav").unwrap();
+        assert_eq!(canonical, "assets/audio/jump.wav");
+        assert_eq!(
+            normalize_lexical_asset_id("./assets/audio/jump.wav").unwrap(),
+            canonical
+        );
+        assert_eq!(
+            normalize_lexical_asset_id("././assets\\audio\\jump.wav").unwrap(),
+            canonical
+        );
+        assert_eq!(
+            normalize_lexical_asset_id(".\\assets\\audio/jump.wav").unwrap(),
+            canonical
+        );
+
+        let cue_a = sound_cue_id("assets/audio/jump.wav").unwrap();
+        let cue_b = sound_cue_id("./assets\\audio\\jump.wav").unwrap();
+        assert_eq!(cue_a, cue_b);
+        assert!(cue_a >= 1);
+
+        let expected_digest = blake3::hash(b"assets/audio/jump.wav");
+        let b = expected_digest.as_bytes();
+        let raw = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        assert_eq!(cue_a, if raw == 0 { 1 } else { raw });
+
+        let handle = sound_handle_for_asset_id("./assets/audio/jump.wav").unwrap();
+        assert!(handle.is_valid());
+        assert_eq!(handle, sound_handle_from_cue_id(cue_a).unwrap());
+
+        // Small cue IDs map directly to Handle::new(cue_id, 1); u32::MAX maps to a valid handle.
+        assert_eq!(
+            sound_handle_from_cue_id(42).unwrap(),
+            Handle::new(42, 1).unwrap()
+        );
+        assert!(sound_handle_from_cue_id(u32::MAX).unwrap().is_valid());
+        assert_eq!(
+            sound_handle_from_cue_id(0).unwrap_err().code(),
+            "SIM_INVALID_ASSET_ID"
+        );
+
+        // Reject empty, traversal, absolute, Windows drive, empty segments, and NUL bytes.
+        let invalid_cases = [
+            "",
+            ".",
+            "..",
+            "./",
+            "./.",
+            "./..",
+            "../secret.wav",
+            "assets/../secret.wav",
+            "assets/./jump.wav",
+            "/assets/audio/jump.wav",
+            "\\assets\\audio\\jump.wav",
+            "C:/assets/audio/jump.wav",
+            "C:\\assets\\audio\\jump.wav",
+            "c:jump.wav",
+            "./C:/jump.wav",
+            "assets//audio/jump.wav",
+            "assets/audio/",
+            ".//assets/jump.wav",
+            "assets/audio/jump\0.wav",
+        ];
+        for bad in invalid_cases {
+            let err = normalize_lexical_asset_id(bad)
+                .expect_err(&format!("expected lexical rejection for '{bad:?}'"));
+            assert_eq!(err.code(), "SIM_INVALID_ASSET_ID");
+            assert_eq!(
+                sound_cue_id(bad).unwrap_err().code(),
+                "SIM_INVALID_ASSET_ID"
+            );
+            assert_eq!(
+                sound_handle_for_asset_id(bad).unwrap_err().code(),
+                "SIM_INVALID_ASSET_ID"
+            );
+        }
     }
 }
