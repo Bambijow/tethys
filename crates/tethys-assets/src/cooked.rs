@@ -2244,6 +2244,20 @@ pub fn decode_ktx2_zstd_to_uncompressed(ktx2_bytes: &[u8]) -> AssetResult<Vec<u8
         let byte_length = read_u64_le(base + 8);
         let uncompressed_byte_length = read_u64_le(base + 16);
 
+        if byte_length == 0 {
+            return Err(AssetError::corrupt_cooked(
+                ART,
+                format!("KTX2 Zstd level {level} declared byteLength == 0"),
+            ));
+        }
+        if byte_offset < level_index_end as u64 {
+            return Err(AssetError::corrupt_cooked(
+                ART,
+                format!(
+                    "KTX2 level {level} byteOffset ({byte_offset}) overlaps header/level index ({level_index_end})"
+                ),
+            ));
+        }
         if uncompressed_byte_length == 0 {
             return Err(AssetError::corrupt_cooked(
                 ART,
@@ -2369,9 +2383,8 @@ pub fn decode_ktx2_zstd_to_uncompressed(ktx2_bytes: &[u8]) -> AssetResult<Vec<u8
 
     let level_align = usize::try_from(header.type_size)
         .unwrap_or(4)
-        .max(4)
-        .next_power_of_two()
-        .min(16);
+        .clamp(4, 16)
+        .next_power_of_two();
     let mut level_entries: Vec<(u64, u64, u64)> = vec![(0, 0, 0); level_count];
     for level_idx in (0..level_count).rev() {
         cursor = align_up(cursor, level_align)?;
@@ -3221,6 +3234,26 @@ mod tests {
         );
         assert_eq!(
             decode_ktx2_zstd_to_uncompressed(&corrupt_payload)
+                .unwrap_err()
+                .error_code(),
+            AssetErrorCode::ErrAssetCorruptCooked
+        );
+
+        // 7. Zero byteLength level entry rejected up front with ERR_ASSET_CORRUPT_COOKED.
+        let mut zero_len_ktx2 = zstd_ktx2.clone();
+        zero_len_ktx2[88..96].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            decode_ktx2_zstd_to_uncompressed(&zero_len_ktx2)
+                .unwrap_err()
+                .error_code(),
+            AssetErrorCode::ErrAssetCorruptCooked
+        );
+
+        // 8. Overlapping level byteOffset (< level_index_end) rejected up front.
+        let mut overlap_ktx2 = zstd_ktx2.clone();
+        overlap_ktx2[80..88].copy_from_slice(&16u64.to_le_bytes());
+        assert_eq!(
+            decode_ktx2_zstd_to_uncompressed(&overlap_ktx2)
                 .unwrap_err()
                 .error_code(),
             AssetErrorCode::ErrAssetCorruptCooked

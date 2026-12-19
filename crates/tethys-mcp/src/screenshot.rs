@@ -12,9 +12,9 @@ use tethys_argus::{
     ColliderShapeSummary, RecordedSceneSnapshot, SceneColliderSummary, SceneGeometrySummary,
 };
 use tethys_assets::{
-    AssetCatalog, AssetKind, AssetManifest, CookedAtlas, CookedFlipbook, CookedMesh, IngestContext,
-    IngestOptions, KTX2_SUPERCOMPRESSION_NONE, KTX2_SUPERCOMPRESSION_ZSTD, Ktx2HeaderSummary,
-    TextureColorSpace, TextureFilter, normalize_and_validate_asset_path,
+    AssetCatalog, AssetManifest, CookedAtlas, CookedFlipbook, CookedMesh,
+    KTX2_SUPERCOMPRESSION_NONE, KTX2_SUPERCOMPRESSION_ZSTD, Ktx2HeaderSummary, TextureColorSpace,
+    TextureFilter, decode_ktx2_zstd_to_uncompressed, normalize_and_validate_asset_path,
 };
 use tethys_core::Handle;
 use tethys_core::math::{Mat4, Quat, Vec3, canonicalize_zero_f32};
@@ -33,7 +33,7 @@ use tethys_scene::{CameraProjection, CameraSpec, EntityAssetBindings};
 use tethys_sim::{
     CharacterController2D, CharacterController3D, Collider, ColliderShapeKind,
     DeterministicMonospaceMetrics, FlipbookState, GlobalTransform3D, PhysicsPlane, RigidBody,
-    SimClock, Transform3D, UiTree, WorldProfile, flipbook_clip_id,
+    SimClock, Transform3D, UiTree, WorldProfile,
 };
 
 use crate::error::{McpError, McpResult};
@@ -320,44 +320,14 @@ pub struct ScreenshotCapture {
     pub frame_counters: FrameCounters,
 }
 
-/// Resolved deterministic sprite UV rectangle and frame pixel dimensions produced by phase-anchored
-/// flipbook or static atlas frame selection.
-#[derive(Copy, Clone, Debug, PartialEq)]
-pub struct ResolvedSpriteUv {
-    /// Normalized `[u_min, v_min, u_max, v_max]` UV rectangle in the bound sprite atlas.
-    pub uv_rect: [f32; 4],
-    /// Selected sprite frame width in pixels.
-    pub frame_width: u32,
-    /// Selected sprite frame height in pixels.
-    pub frame_height: u32,
-    /// Selected sprite index within [`CookedAtlas::sprites`].
-    pub sprite_index: u32,
-}
+pub use tethys_render::ResolvedSpriteUv;
 
 /// Validates that every tag in `flipbook.tags` hashes to a non-zero, strictly distinct 32-bit
-/// [`flipbook_clip_id`] identifier.
+/// [`tethys_sim::flipbook_clip_id`] identifier.
 pub fn validate_flipbook_clip_hashes(flipbook: &CookedFlipbook) -> McpResult<()> {
-    let mut seen: BTreeMap<u32, &str> = BTreeMap::new();
-    for tag in &flipbook.tags {
-        let hash = flipbook_clip_id(&tag.name);
-        if hash == 0 {
-            return Err(McpError::InvalidParams {
-                reason: format!(
-                    "flipbook tag '{}' resolved to reserved empty clip_hash 0",
-                    tag.name
-                ),
-            });
-        }
-        if let Some(prev) = seen.insert(hash, tag.name.as_str()) {
-            return Err(McpError::InvalidParams {
-                reason: format!(
-                    "duplicate 32-bit flipbook clip hash 0x{hash:08x} between tags '{prev}' and '{}'",
-                    tag.name
-                ),
-            });
-        }
-    }
-    Ok(())
+    tethys_render::validate_flipbook_clip_hashes(flipbook).map_err(|err| McpError::InvalidParams {
+        reason: err.to_string(),
+    })
 }
 
 /// Pure, phase-anchored flipbook frame resolver matching `tethys-player`'s deterministic selection
@@ -369,95 +339,11 @@ pub fn select_flipbook_frame(
     anim_clip: Option<&str>,
     tick: u64,
 ) -> McpResult<Option<ResolvedSpriteUv>> {
-    validate_flipbook_clip_hashes(flipbook)?;
-
-    let selected_tag = flipbook_state
-        .filter(|s| s.clip_hash != 0)
-        .and_then(|s| {
-            flipbook
-                .tags
-                .iter()
-                .find(|tag| flipbook_clip_id(&tag.name) == s.clip_hash)
-        })
-        .or_else(|| {
-            anim_clip.and_then(|clip_name| {
-                let trimmed = clip_name.trim();
-                flipbook
-                    .tags
-                    .iter()
-                    .find(|tag| tag.name == clip_name || tag.name.trim() == trimmed)
-            })
-        })
-        .or_else(|| flipbook.tags.first());
-
-    let Some(tag) = selected_tag else {
-        return Ok(None);
-    };
-    if tag.frames.is_empty() {
-        return Ok(None);
-    }
-
-    let start_tick = flipbook_state.map_or(0, |s| s.start_tick);
-    let elapsed = tick.saturating_sub(start_tick);
-    let total_ticks: u64 = tag
-        .frames
-        .iter()
-        .map(|fr| u64::from(fr.duration_ticks_60hz.max(1)))
-        .sum();
-    if total_ticks == 0 {
-        return Ok(None);
-    }
-
-    let selected_frame = if !tag.looping && elapsed >= total_ticks {
-        tag.frames
-            .last()
-            .expect("non-empty flipbook tag frames checked above")
-    } else {
-        let target = if tag.looping {
-            elapsed % total_ticks
-        } else {
-            elapsed
-        };
-        let mut accum: u64 = 0;
-        let mut chosen = tag
-            .frames
-            .last()
-            .expect("non-empty flipbook tag frames checked above");
-        for fr in &tag.frames {
-            let dur = u64::from(fr.duration_ticks_60hz.max(1));
-            if target < accum.saturating_add(dur) {
-                chosen = fr;
-                break;
-            }
-            accum = accum.saturating_add(dur);
-        }
-        chosen
-    };
-
-    let idx = selected_frame.sprite_index as usize;
-    let sprite = atlas
-        .sprites
-        .get(idx)
-        .ok_or_else(|| McpError::InvalidParams {
-            reason: format!(
-                "flipbook tag '{}' references sprite_index {} out of bounds for atlas ({} sprites)",
-                tag.name,
-                selected_frame.sprite_index,
-                atlas.sprites.len()
-            ),
-        })?;
-
-    Ok(Some(ResolvedSpriteUv {
-        uv_rect: [
-            sprite.uv_min[0],
-            sprite.uv_min[1],
-            sprite.uv_max[0],
-            sprite.uv_max[1],
-        ],
-        frame_width: sprite.w,
-        frame_height: sprite.h,
-        sprite_index: selected_frame.sprite_index,
-    }))
+    tethys_render::select_flipbook_frame(flipbook, atlas, flipbook_state, anim_clip, tick).map_err(
+        |err| McpError::InvalidParams {
+            reason: err.to_string(),
+        },
+    )
 }
 
 /// Deterministically resolves the active sprite/flipbook UV rectangle and frame dimensions for
@@ -1118,8 +1004,6 @@ impl OffscreenScreenshotEngine {
             ("albedo", rel)
         };
 
-        let mut uncompressed_fallback: Option<BTreeMap<String, Vec<u8>>> = None;
-
         let albedo = self.try_load_cached_ktx2_artifact(
             catalog,
             manifest,
@@ -1128,7 +1012,6 @@ impl OffscreenScreenshotEngine {
             TextureColorSpace::Srgb,
             world_profile,
             protected_textures,
-            &mut uncompressed_fallback,
         )?;
 
         let normal_handle = manifest
@@ -1143,7 +1026,6 @@ impl OffscreenScreenshotEngine {
                     TextureColorSpace::Linear,
                     world_profile,
                     protected_textures,
-                    &mut uncompressed_fallback,
                 )
             })
             .map_or(Handle::INVALID, |t| t.handle);
@@ -1160,7 +1042,6 @@ impl OffscreenScreenshotEngine {
                     TextureColorSpace::Srgb,
                     world_profile,
                     protected_textures,
-                    &mut uncompressed_fallback,
                 )
             })
             .map_or(Handle::INVALID, |t| t.handle);
@@ -1233,7 +1114,6 @@ impl OffscreenScreenshotEngine {
         color_space: TextureColorSpace,
         world_profile: WorldProfile,
         protected_textures: &mut BTreeSet<String>,
-        uncompressed_fallback: &mut Option<BTreeMap<String, Vec<u8>>>,
     ) -> Option<CachedGpuTexture> {
         let norm_rel = normalize_and_validate_asset_path(rel_tex).ok()?;
         let cs_tag = match color_space {
@@ -1253,17 +1133,14 @@ impl OffscreenScreenshotEngine {
         let bytes = std::fs::read(&full_path).ok()?;
         let header = Ktx2HeaderSummary::parse_bytes(&bytes).ok()?;
 
-        // `GpuResourceRegistry::upload_ktx2_texture` expects uncompressed KTX2
-        // (`supercompressionScheme == 0`). Final-cooked `.ktx2` files use Zstd supercompression
-        // (`supercompressionScheme == 2`), so decode the source asset in-memory with
-        // `fast_preview: true` (zero disk writes) when needed.
+        // Decode Zstd-supercompressed final cooked `.ktx2` artifacts to uncompressed KTX2 in
+        // memory via `tethys_assets::decode_ktx2_zstd_to_uncompressed`.
+        let decoded_owned: Vec<u8>;
         let ktx2_bytes: &[u8] = if header.supercompression_scheme == KTX2_SUPERCOMPRESSION_NONE {
             &bytes
         } else if header.supercompression_scheme == KTX2_SUPERCOMPRESSION_ZSTD {
-            let layers = uncompressed_fallback.get_or_insert_with(|| {
-                decode_uncompressed_ktx2_layers_in_memory(root, manifest).unwrap_or_default()
-            });
-            layers.get(role_name)?.as_slice()
+            decoded_owned = decode_ktx2_zstd_to_uncompressed(&bytes).ok()?;
+            &decoded_owned
         } else {
             return None;
         };
@@ -1373,36 +1250,6 @@ fn resolve_safe_cooked_path(root: &Path, norm_rel: &str) -> Option<std::path::Pa
         return None;
     }
     Some(canonical_file)
-}
-
-fn decode_uncompressed_ktx2_layers_in_memory(
-    root: &Path,
-    manifest: &AssetManifest,
-) -> Option<BTreeMap<String, Vec<u8>>> {
-    let norm_src = normalize_and_validate_asset_path(&manifest.asset_id).ok()?;
-    let src_path = resolve_safe_cooked_path(root, &norm_src)?;
-    let raw_bytes = std::fs::read(&src_path).ok()?;
-    let ctx = IngestContext::new(
-        root,
-        &manifest.asset_id,
-        &manifest.content_hash,
-        IngestOptions {
-            fast_preview: true,
-            ..IngestOptions::default()
-        },
-    );
-    match manifest.kind {
-        AssetKind::SpriteAtlas => {
-            let res = tethys_assets::ingest::aseprite::ingest_aseprite(&ctx, &raw_bytes).ok()?;
-            Some(res.artifacts.layer_textures_ktx2)
-        }
-        AssetKind::Texture => {
-            let res = tethys_assets::ingest::texture::ingest_texture(&ctx, &raw_bytes).ok()?;
-            let bytes = res.artifacts.texture_ktx2?;
-            Some(BTreeMap::from([("texture".to_owned(), bytes)]))
-        }
-        _ => None,
-    }
 }
 
 fn quantize_extent_i32(v: f32) -> i32 {
@@ -1831,7 +1678,7 @@ mod tests {
 
         let jump_state = FlipbookState {
             start_tick: 20,
-            clip_hash: flipbook_clip_id("jump"),
+            clip_hash: tethys_sim::flipbook_clip_id("jump"),
             flags: 0,
         };
         let j0 = select_flipbook_frame(&flipbook, &atlas, Some(jump_state), Some("idle"), 20)
