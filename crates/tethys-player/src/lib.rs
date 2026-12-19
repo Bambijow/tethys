@@ -1,0 +1,103 @@
+//! Presentation-plane interactive player foundation, feature-gated `egui 0.32` overlay wiring,
+//! isolated monotonic wall-clock timing, and atomic ChangeSet review engine for Tethys.
+//!
+//! # Feature Split
+//! - `default = ["player-overlay"]`: enables `egui`, `egui-wgpu`, and `egui-winit` for the
+//!   interactive developer/review overlay.
+//! - `--no-default-features`: strips all `egui*` crates completely for standalone exported game
+//!   builds while retaining runtime playback and ChangeSet engine primitives.
+
+#![deny(missing_docs)]
+// `PlayerError` embeds `tethys_scene::SceneError` (128 bytes) and is returned only on cold
+// lifecycle, review, and windowing paths, never inside per-tick loops.
+#![allow(clippy::result_large_err)]
+
+use glam as _;
+#[cfg(feature = "player-overlay")]
+use {egui as _, egui_wgpu as _, egui_winit as _};
+
+pub mod app;
+pub mod changeset;
+pub mod clock;
+pub mod error;
+pub mod input;
+#[cfg(feature = "player-overlay")]
+pub mod overlay;
+pub mod scene_bridge;
+pub mod session;
+
+pub use app::{
+    BootMetrics, DEFAULT_PLAYER_HEIGHT, DEFAULT_PLAYER_TITLE, DEFAULT_PLAYER_WIDTH,
+    HeadlessRunReport, PlayerLaunchConfig, run_headless, run_windowed,
+};
+pub use changeset::{
+    ApproveReceipt, CHANGESET_SCHEMA_VERSION, ChangeSetReviewManager, ChangeSetStatus,
+    CriticCheckSummary, CriticPlaySummary, DEFAULT_CHANGESETS_DIR, DocumentDiffKind,
+    DocumentDiffSummary, EntityDiffKind, EntitySemanticDiff, FieldChange, PendingChangeSet,
+    RevertReceipt, ScriptDiffKind, ScriptSemanticDiff, SemanticDiffReport, blake3_scripts_digest,
+    compute_semantic_diff, compute_workspace_and_scripts_rev, load_project_scripts,
+    validate_contained_replay_path, validate_contained_script_path,
+};
+pub use clock::MonotonicTimer;
+pub use error::{PlayerError, PlayerResult};
+pub use input::{InputState, MAX_PENDING_INPUT_EVENTS, map_winit_key, map_winit_mouse_button};
+#[cfg(feature = "player-overlay")]
+pub use overlay::{
+    ChangeSetOverlayView, OverlayAction, OverlayLayoutReport, OverlaySnapshot, OverlayUiState,
+    apply_overlay_actions, draw_overlay,
+};
+pub use scene_bridge::{
+    DebugToggles, MAX_CACHED_GPU_MESHES, MAX_CACHED_GPU_TEXTURES, MAX_CACHED_VRAM_BYTES,
+    RenderSceneContext, SceneRenderBridge, build_render_camera,
+};
+pub use session::{
+    DEFAULT_CHECKPOINT_RING_SLOTS, MIN_CHECKPOINT_RING_SLOTS, PlaybackMode, PlayerAudioBackend,
+    PlayerMetrics, PlayerSession, PlayerSessionConfig,
+};
+
+/// Returns `true` when compiled with the `player-overlay` (`egui 0.32`) feature enabled.
+#[must_use]
+pub const fn overlay_enabled() -> bool {
+    cfg!(feature = "player-overlay")
+}
+
+/// Builds deterministic [`egui::FontDefinitions`] populated with `tethys-render`'s bundled
+/// [`tethys_render::DEFAULT_UI_FONT_BYTES`] (Noto Mono Regular) so the overlay renders crisp text
+/// without pulling `epaint_default_fonts` (`Ubuntu-font-1.0`).
+#[cfg(feature = "player-overlay")]
+#[must_use]
+pub fn default_overlay_font_definitions() -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::empty();
+    let font_key = "tethys_default_ui".to_owned();
+    fonts.font_data.insert(
+        font_key.clone(),
+        std::sync::Arc::new(egui::FontData::from_static(
+            tethys_render::DEFAULT_UI_FONT_BYTES,
+        )),
+    );
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .push(font_key.clone());
+    fonts
+        .families
+        .entry(egui::FontFamily::Monospace)
+        .or_default()
+        .push(font_key);
+    fonts
+}
+
+#[cfg(all(test, feature = "player-overlay"))]
+mod overlay_tests {
+    use super::*;
+
+    #[test]
+    fn default_overlay_fonts_register_proportional_and_monospace() {
+        assert!(overlay_enabled());
+        let fonts = default_overlay_font_definitions();
+        assert!(fonts.font_data.contains_key("tethys_default_ui"));
+        assert!(!fonts.families[&egui::FontFamily::Proportional].is_empty());
+        assert!(!fonts.families[&egui::FontFamily::Monospace].is_empty());
+    }
+}

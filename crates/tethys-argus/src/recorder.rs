@@ -19,7 +19,9 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 use tethys_core::StateHash;
-use tethys_ecs::{DeltaRingBuffer, EntityId, World, WorldKeyframe};
+use tethys_ecs::{
+    DELTA_MAGIC, DeltaRingBuffer, EntityId, KEYFRAME_MAGIC, SNAPSHOT_VERSION, World, WorldKeyframe,
+};
 use tethys_script::{GuardEval, ScriptError, ScriptFuelExhausted, ScriptRuntime};
 use tethys_sim::{
     CharacterCollisionEvent, CollisionEvent, InputEvent, InputTrace, SimError, SimPhase, SimWorld,
@@ -43,6 +45,9 @@ const DELTA_RING_SLOT_BYTES: usize = 24;
 
 /// Minimum encoded `THDL` delta header size in bytes (`48`).
 const MIN_THDL_HEADER_BYTES: usize = 48;
+
+/// Delta header flag bit 0 from `tethys-ecs` indicating the `EntityAllocator` section is present.
+const THDL_FLAG_ALLOC_DIRTY: u16 = 1 << 0;
 
 /// Configuration for [`FlightRecorder`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -716,6 +721,128 @@ impl FlightRecorder {
         self.latest_tick
     }
 
+    /// Returns the inclusive `(oldest, latest)` reconstructible tick window currently retained by
+    /// this flight recorder, or `None` when empty.
+    #[inline]
+    pub fn tick_range(&self) -> Option<(u64, u64)> {
+        Some((self.oldest_reconstructible_tick()?, self.latest_tick?))
+    }
+
+    /// Returns the tick of the nearest retained POD [`WorldKeyframe`] at or before `target_tick`.
+    ///
+    /// Returns [`ArgusError::TickOutOfRange`] if `target_tick` lies outside
+    /// `[oldest_reconstructible_tick()..=latest_tick()]`.
+    pub fn nearest_keyframe_at_or_before(&self, target_tick: u64) -> ArgusResult<u64> {
+        let _ = self.validate_tick_in_range(target_tick)?;
+        let kf_idx = self.nearest_keyframe_index_at_or_before(target_tick);
+        Ok(self.keyframes[kf_idx].tick())
+    }
+
+    /// Returns a zero-copy iterator over recorded sparse [`TickInputFrame`]s whose post-step tick
+    /// lies in `(start_exclusive + 1)..=end_inclusive` (equivalently pre-step `frame.tick` in
+    /// `start_exclusive..end_inclusive`).
+    ///
+    /// Works identically after ring-buffer eviction as long as both `start_exclusive` and
+    /// `end_inclusive` lie within `[oldest_reconstructible_tick()..=latest_tick()]`.
+    pub fn recorded_inputs_range(
+        &self,
+        start_exclusive: u64,
+        end_inclusive: u64,
+    ) -> ArgusResult<impl Iterator<Item = &TickInputFrame> + '_> {
+        if start_exclusive > end_inclusive {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "recorded_inputs_range requires start_exclusive ({start_exclusive}) <= end_inclusive ({end_inclusive})"
+                ),
+            });
+        }
+        let _ = self.validate_tick_in_range(start_exclusive)?;
+        let _ = self.validate_tick_in_range(end_inclusive)?;
+
+        let start_idx = self
+            .input_ring
+            .partition_point(|entry| entry.post_tick <= start_exclusive);
+        Ok(self
+            .input_ring
+            .iter()
+            .skip(start_idx)
+            .take_while(move |entry| entry.post_tick <= end_inclusive)
+            .map(|entry| &entry.frame))
+    }
+
+    /// Atomically truncates all recorded future history strictly newer than `target_tick` so a
+    /// branched timeline can continue recording from `target_tick + 1`.
+    ///
+    /// Resyncs internal byte counters and the generational allocator baseline to `target_tick`.
+    /// When `target_tick == latest_tick()`, this is a valid no-op. Returns
+    /// [`ArgusError::TickOutOfRange`] if `target_tick` lies outside
+    /// `[oldest_reconstructible_tick()..=latest_tick()]`.
+    pub fn truncate_after(&mut self, target_tick: u64) -> ArgusResult<()> {
+        let (_, latest) = self.validate_tick_in_range(target_tick)?;
+        if target_tick == latest {
+            return Ok(());
+        }
+
+        // Compute the exact generational allocator baseline at `target_tick` before mutating any
+        // ring so truncation remains atomic on error.
+        let kf_idx = self.nearest_keyframe_index_at_or_before(target_tick);
+        let (restored_gens, restored_alive) =
+            self.allocator_baseline_at(&self.keyframes[kf_idx], target_tick)?;
+
+        let cutoff_tick = target_tick.saturating_add(1);
+
+        while let Some(back) = self.keyframes.back() {
+            if back.tick() > target_tick {
+                if let Some(removed) = self.keyframes.pop_back() {
+                    self.keyframes_bytes =
+                        self.keyframes_bytes.saturating_sub(removed.cached_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+
+        self.delta_ring.truncate_from_tick(cutoff_tick);
+        while let Some(&(d_tick, d_bytes)) = self.delta_sizes.back() {
+            if d_tick > target_tick {
+                self.delta_sizes.pop_back();
+                self.active_delta_bytes = self.active_delta_bytes.saturating_sub(d_bytes);
+            } else {
+                break;
+            }
+        }
+
+        while let Some(back) = self.input_ring.back() {
+            if back.post_tick > target_tick {
+                if let Some(removed) = self.input_ring.pop_back() {
+                    self.input_ring_bytes =
+                        self.input_ring_bytes.saturating_sub(removed.cached_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+
+        self.causal_ring.truncate_from(cutoff_tick);
+
+        while let Some(back) = self.lifecycle_ring.back() {
+            if back.tick() > target_tick {
+                if let Some(removed) = self.lifecycle_ring.pop_back() {
+                    self.lifecycle_ring_bytes = self
+                        .lifecycle_ring_bytes
+                        .saturating_sub(removed.approx_bytes());
+                }
+            } else {
+                break;
+            }
+        }
+
+        self.prev_slot_generations = restored_gens;
+        self.prev_slot_alive = restored_alive;
+        self.latest_tick = Some(target_tick);
+        Ok(())
+    }
+
     /// Returns the number of POD [`WorldKeyframe`]s currently retained.
     #[inline]
     pub fn keyframe_count(&self) -> usize {
@@ -992,32 +1119,12 @@ impl FlightRecorder {
         target_tick: u64,
         scratch_world: &mut World,
     ) -> ArgusResult<()> {
-        let (Some(oldest), Some(latest)) = (self.oldest_reconstructible_tick(), self.latest_tick)
-        else {
-            return Err(ArgusError::TickOutOfRange {
-                requested: target_tick,
-                oldest: None,
-                latest: None,
-            });
-        };
-        if target_tick < oldest || target_tick > latest {
-            return Err(ArgusError::TickOutOfRange {
-                requested: target_tick,
-                oldest: Some(oldest),
-                latest: Some(latest),
-            });
-        }
+        let _ = self.validate_tick_in_range(target_tick)?;
 
         scratch_world.seal()?;
 
         // Binary-search the nearest POD `WorldKeyframe` with `kf.tick() <= target_tick`.
-        let kf_idx = match self
-            .keyframes
-            .binary_search_by_key(&target_tick, KeyframeRecord::tick)
-        {
-            Ok(exact) => exact,
-            Err(insert_pos) => insert_pos.saturating_sub(1),
-        };
+        let kf_idx = self.nearest_keyframe_index_at_or_before(target_tick);
         let kf_rec = &self.keyframes[kf_idx];
         scratch_world.restore_keyframe(&kf_rec.keyframe)?;
 
@@ -1559,17 +1666,64 @@ impl FlightRecorder {
             .take_while(move |ev| ev.tick() <= end_tick)
     }
 
-    fn reconstruct_live_entities_at(
-        &self,
-        target_tick: u64,
-    ) -> ArgusResult<Vec<(EntityId, Option<String>)>> {
-        let kf_idx = match self
+    fn validate_tick_in_range(&self, target_tick: u64) -> ArgusResult<(u64, u64)> {
+        let Some((oldest, latest)) = self.tick_range() else {
+            return Err(ArgusError::TickOutOfRange {
+                requested: target_tick,
+                oldest: None,
+                latest: None,
+            });
+        };
+        if target_tick < oldest || target_tick > latest {
+            return Err(ArgusError::TickOutOfRange {
+                requested: target_tick,
+                oldest: Some(oldest),
+                latest: Some(latest),
+            });
+        }
+        Ok((oldest, latest))
+    }
+
+    fn nearest_keyframe_index_at_or_before(&self, target_tick: u64) -> usize {
+        match self
             .keyframes
             .binary_search_by_key(&target_tick, KeyframeRecord::tick)
         {
             Ok(exact) => exact,
             Err(insert_pos) => insert_pos.saturating_sub(1),
-        };
+        }
+    }
+
+    fn allocator_baseline_at(
+        &self,
+        kf_rec: &KeyframeRecord,
+        target_tick: u64,
+    ) -> ArgusResult<(Vec<u32>, Vec<bool>)> {
+        if target_tick > kf_rec.tick() {
+            for tick in ((kf_rec.tick() + 1)..=target_tick).rev() {
+                if let Some(delta_bytes) = self.delta_ring.get_by_tick(tick)
+                    && let Some(baseline) =
+                        decode_wire_allocator_baseline(delta_bytes, DELTA_MAGIC)?
+                {
+                    return Ok(baseline);
+                }
+            }
+        }
+        decode_wire_allocator_baseline(kf_rec.keyframe.as_bytes(), KEYFRAME_MAGIC)?.ok_or_else(
+            || ArgusError::DecodeError {
+                reason: format!(
+                    "keyframe at tick {} did not contain an allocator section",
+                    kf_rec.tick()
+                ),
+            },
+        )
+    }
+
+    fn reconstruct_live_entities_at(
+        &self,
+        target_tick: u64,
+    ) -> ArgusResult<Vec<(EntityId, Option<String>)>> {
+        let kf_idx = self.nearest_keyframe_index_at_or_before(target_tick);
         let kf_rec = &self.keyframes[kf_idx];
         let mut live = kf_rec.live_entities.clone();
 
@@ -1596,6 +1750,95 @@ impl FlightRecorder {
         live.sort_by_key(|(e, _)| e.index);
         Ok(live)
     }
+}
+
+fn decode_wire_allocator_baseline(
+    bytes: &[u8],
+    expected_magic: [u8; 4],
+) -> ArgusResult<Option<(Vec<u32>, Vec<bool>)>> {
+    if bytes.len() < MIN_THDL_HEADER_BYTES {
+        return Err(ArgusError::DecodeError {
+            reason: format!(
+                "snapshot payload too short for 48-byte header ({} bytes)",
+                bytes.len()
+            ),
+        });
+    }
+    if bytes[0..4] != expected_magic {
+        return Err(ArgusError::DecodeError {
+            reason: "snapshot magic header mismatch while resyncing allocator baseline".to_owned(),
+        });
+    }
+    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if version != SNAPSHOT_VERSION {
+        return Err(ArgusError::DecodeError {
+            reason: format!(
+                "unsupported snapshot wire version {version} (expected {SNAPSHOT_VERSION})"
+            ),
+        });
+    }
+    let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
+    if expected_magic == DELTA_MAGIC && (flags & THDL_FLAG_ALLOC_DIRTY) == 0 {
+        return Ok(None);
+    }
+
+    let slot_count_end = MIN_THDL_HEADER_BYTES + 4;
+    if bytes.len() < slot_count_end {
+        return Err(ArgusError::DecodeError {
+            reason: "snapshot payload truncated before allocator slot_count".to_owned(),
+        });
+    }
+    let slot_count = u32::from_le_bytes([
+        bytes[MIN_THDL_HEADER_BYTES],
+        bytes[MIN_THDL_HEADER_BYTES + 1],
+        bytes[MIN_THDL_HEADER_BYTES + 2],
+        bytes[MIN_THDL_HEADER_BYTES + 3],
+    ]) as usize;
+
+    let gens_bytes_len = slot_count
+        .checked_mul(4)
+        .ok_or_else(|| ArgusError::DecodeError {
+            reason: "allocator generations byte length overflow".to_owned(),
+        })?;
+    let gens_end =
+        slot_count_end
+            .checked_add(gens_bytes_len)
+            .ok_or_else(|| ArgusError::DecodeError {
+                reason: "allocator generations offset overflow".to_owned(),
+            })?;
+    let alive_end = gens_end
+        .checked_add(slot_count)
+        .ok_or_else(|| ArgusError::DecodeError {
+            reason: "allocator alive flags offset overflow".to_owned(),
+        })?;
+    if alive_end > bytes.len() {
+        return Err(ArgusError::DecodeError {
+            reason: format!(
+                "snapshot payload truncated inside allocator section (need {alive_end} bytes, have {})",
+                bytes.len()
+            ),
+        });
+    }
+
+    let mut generations = Vec::with_capacity(slot_count);
+    for chunk in bytes[slot_count_end..gens_end].chunks_exact(4) {
+        generations.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+
+    let mut alive = Vec::with_capacity(slot_count);
+    for &b in &bytes[gens_end..alive_end] {
+        match b {
+            0 => alive.push(false),
+            1 => alive.push(true),
+            other => {
+                return Err(ArgusError::DecodeError {
+                    reason: format!("invalid allocator alive byte {other} in snapshot"),
+                });
+            }
+        }
+    }
+
+    Ok(Some((generations, alive)))
 }
 
 fn validate_input_for_tick(
@@ -2196,5 +2439,441 @@ return M
             "EntitySpawned on oldest_reconstructible_tick (3) must be preserved, got {:?}",
             summary.events
         );
+    }
+
+    #[test]
+    fn nearest_keyframe_and_recorded_inputs_range_zero_copy_work_after_eviction() {
+        let script = r#"
+--!strict
+local M = {}
+function M.on_pre_physics(world: World, _cmd: CommandBuffer): ()
+    if tethys.input.just_pressed("ping") then
+        tethys.guard("ping_pressed", true, { t = tethys.tick() })
+    end
+    world:query({ "Counter" }, function(batch)
+        if batch.count > 0 then
+            local buf = batch.Counter.buffer
+            local off: number = batch.Counter.offsets.hits
+            local cur: number = buffer.readu32(buf, off)
+            buffer.writeu32(buf, off, cur + 1)
+        end
+    end)
+end
+return M
+"#;
+        let (_ws, mut booted) = boot_minimal(script);
+
+        // Empty recorder checks.
+        let single_kf_len = booted.sim.world().capture_keyframe(0).unwrap().byte_len();
+        let tight_bytes = (single_kf_len * 6).max(48 * 1024);
+        let mut rec = FlightRecorder::new(FlightRecorderConfig {
+            max_ticks: 1_000,
+            keyframe_interval: 5,
+            max_bytes: tight_bytes,
+            delta_ring_bytes: 0,
+        })
+        .unwrap();
+        assert_eq!(rec.tick_range(), None);
+        assert_eq!(
+            rec.nearest_keyframe_at_or_before(0).unwrap_err().code(),
+            "ARGUS_TICK_OUT_OF_RANGE"
+        );
+        assert_eq!(
+            rec.recorded_inputs_range(0, 0)
+                .err()
+                .expect("empty recorder must reject range")
+                .code(),
+            "ARGUS_TICK_OUT_OF_RANGE"
+        );
+
+        rec.record_initial(booted.sim.world_mut()).unwrap();
+
+        // Record sparse inputs across 48 ticks so tight `max_bytes` forces eviction (`oldest > 0`)
+        // while still retaining multiple keyframes.
+        let mut sent_inputs: BTreeMap<u64, TickInputFrame> = BTreeMap::new();
+        for pre_tick in 0..48u64 {
+            let input = if pre_tick % 3 == 0 {
+                Some(TickInputFrame::new(pre_tick).key_down(KeyCode::Space))
+            } else if pre_tick % 3 == 1 {
+                Some(TickInputFrame::new(pre_tick).key_up(KeyCode::Space))
+            } else {
+                None
+            };
+            let post_tick = rec
+                .step_and_record(&mut booted.sim, &mut booted.scripts, input.clone())
+                .unwrap();
+            if let Some(frame) = input {
+                sent_inputs.insert(post_tick, frame);
+            }
+        }
+
+        let (oldest, latest) = rec.tick_range().expect("non-empty tick_range");
+        assert_eq!(Some(oldest), rec.oldest_reconstructible_tick());
+        assert_eq!(Some(latest), rec.latest_tick());
+        assert!(
+            oldest > 0,
+            "tight max_bytes must force ring-buffer eviction so oldest > 0 (got {oldest})"
+        );
+        assert!(
+            rec.inputs_evicted,
+            "eviction must have marked inputs_evicted"
+        );
+
+        let surviving_kfs: Vec<u64> = rec.keyframe_ticks().collect();
+        assert!(
+            surviving_kfs.len() >= 2,
+            "expected at least 2 surviving keyframes, got {surviving_kfs:?}"
+        );
+        assert_eq!(surviving_kfs[0], oldest);
+
+        // Verify `nearest_keyframe_at_or_before` on every surviving tick, keyframe and mid-keyframe.
+        for t in oldest..=latest {
+            let expected_kf = surviving_kfs
+                .iter()
+                .copied()
+                .rfind(|&k| k <= t)
+                .expect("keyframe <= t");
+            assert_eq!(
+                rec.nearest_keyframe_at_or_before(t).unwrap(),
+                expected_kf,
+                "nearest_keyframe_at_or_before({t}) mismatch"
+            );
+        }
+
+        // Out-of-range ticks must return `ARGUS_TICK_OUT_OF_RANGE`.
+        assert_eq!(
+            rec.nearest_keyframe_at_or_before(oldest - 1)
+                .unwrap_err()
+                .code(),
+            "ARGUS_TICK_OUT_OF_RANGE"
+        );
+        assert_eq!(
+            rec.nearest_keyframe_at_or_before(latest + 1)
+                .unwrap_err()
+                .code(),
+            "ARGUS_TICK_OUT_OF_RANGE"
+        );
+
+        // Verify `recorded_inputs_range(K, T)` yields exact sparse inputs over `(K + 1)..=T`
+        // without requiring tick `0` (even when `inputs_evicted == true`).
+        let k = surviving_kfs[0];
+        let mid_t = (k + 3).min(latest);
+        let expected_slice: Vec<&TickInputFrame> =
+            sent_inputs.range((k + 1)..=mid_t).map(|(_, f)| f).collect();
+        let actual_slice: Vec<&TickInputFrame> =
+            rec.recorded_inputs_range(k, mid_t).unwrap().collect();
+        assert_eq!(actual_slice, expected_slice);
+        assert!(
+            !actual_slice.is_empty(),
+            "test range should exercise non-empty sparse inputs"
+        );
+        for frame in &actual_slice {
+            assert!(frame.tick >= k && frame.tick < mid_t);
+        }
+
+        // Full surviving range `(oldest + 1)..=latest`.
+        let expected_full: Vec<&TickInputFrame> = sent_inputs
+            .range((oldest + 1)..=latest)
+            .map(|(_, f)| f)
+            .collect();
+        let actual_full: Vec<&TickInputFrame> =
+            rec.recorded_inputs_range(oldest, latest).unwrap().collect();
+        assert_eq!(actual_full, expected_full);
+
+        // Empty range `T == T` succeeds cleanly with zero items.
+        assert_eq!(rec.recorded_inputs_range(mid_t, mid_t).unwrap().count(), 0);
+
+        // Invalid ordering `start > end` returns `ARGUS_INVALID_CONFIG`.
+        assert_eq!(
+            rec.recorded_inputs_range(mid_t, k)
+                .err()
+                .expect("start > end must fail")
+                .code(),
+            "ARGUS_INVALID_CONFIG"
+        );
+
+        // Out-of-range start or end returns `ARGUS_TICK_OUT_OF_RANGE`.
+        assert_eq!(
+            rec.recorded_inputs_range(oldest - 1, mid_t)
+                .err()
+                .expect("start < oldest must fail")
+                .code(),
+            "ARGUS_TICK_OUT_OF_RANGE"
+        );
+        assert_eq!(
+            rec.recorded_inputs_range(k, latest + 1)
+                .err()
+                .expect("end > latest must fail")
+                .code(),
+            "ARGUS_TICK_OUT_OF_RANGE"
+        );
+    }
+
+    #[test]
+    fn truncate_after_mid_keyframe_post_eviction_preserves_bytes_allocator_and_continuation() {
+        let script = r#"
+--!strict
+local M = {}
+function M.on_pre_physics(world: World, _cmd: CommandBuffer): ()
+    local ping: boolean = tethys.input.just_pressed("ping")
+    if ping then
+        tethys.guard("ping_branch", true, { t = tethys.tick() })
+    end
+    world:query({ "Counter" }, function(batch)
+        if batch.count > 0 then
+            local buf = batch.Counter.buffer
+            local off: number = batch.Counter.offsets.hits
+            local cur: number = buffer.readu32(buf, off)
+            local delta: number = if ping then 10 else 1
+            buffer.writeu32(buf, off, cur + delta)
+        end
+    end)
+end
+return M
+"#;
+        let (ws, mut booted) = boot_minimal(script);
+        let mut scratch = booted.build_scratch_world(&ws).unwrap();
+
+        let single_kf_len = booted.sim.world().capture_keyframe(0).unwrap().byte_len();
+        // Budget large enough to hold ~5 keyframes + deltas/inputs/lifecycle, small enough to
+        // force eviction well before tick 60 while keeping `oldest..=T + 12` intact after
+        // truncating back to a mid-keyframe tick `T`.
+        let tight_bytes = (single_kf_len * 10).max(96 * 1024);
+        let mut rec = FlightRecorder::new(FlightRecorderConfig {
+            max_ticks: 1_000,
+            keyframe_interval: 6,
+            max_bytes: tight_bytes,
+            delta_ring_bytes: 0,
+        })
+        .unwrap();
+        rec.record_initial(booted.sim.world_mut()).unwrap();
+
+        // Drive 72 ticks while spawning, despawning, and recycling entity slots so allocator
+        // generations advance across keyframes and mid-keyframe ticks, and eviction occurs.
+        let mut temp_entity: Option<EntityId> = None;
+        for step_idx in 0..72u64 {
+            let next_tick = step_idx + 1;
+            if next_tick % 4 == 1 {
+                let id = booted.sim.world_mut().spawn();
+                booted
+                    .sim
+                    .world_mut()
+                    .set_stable_name(id, format!("temp_{next_tick}"))
+                    .unwrap();
+                temp_entity = Some(id);
+            } else if next_tick % 4 == 3
+                && let Some(id) = temp_entity.take()
+            {
+                booted.sim.world_mut().despawn(id).unwrap();
+            }
+
+            let input = if step_idx % 5 == 0 {
+                Some(TickInputFrame::new(step_idx).key_down(KeyCode::Space))
+            } else if step_idx % 5 == 1 {
+                Some(TickInputFrame::new(step_idx).key_up(KeyCode::Space))
+            } else {
+                None
+            };
+            rec.step_and_record(&mut booted.sim, &mut booted.scripts, input)
+                .unwrap();
+        }
+
+        let (oldest, latest) = rec.tick_range().expect("non-empty range");
+        assert!(
+            oldest > 0,
+            "expected post-eviction oldest > 0, got {oldest}"
+        );
+
+        let kfs: Vec<u64> = rec.keyframe_ticks().collect();
+        assert!(
+            kfs.len() >= 3,
+            "need at least 3 surviving keyframes to pick oldest < K < T < latest, got {kfs:?}"
+        );
+        // Pick a mid-keyframe tick `T` strictly between two surviving keyframes:
+        // `oldest == kfs[0] < kfs[1] < T < kfs[2] <= latest`.
+        let k = kfs[1];
+        let target_t = k + 3;
+        assert!(oldest < k && k < target_t && target_t < kfs[2] && kfs[2] <= latest);
+
+        // Snapshot expected hashes for every tick in `oldest..=target_t` before truncation.
+        let mut expected_hashes: BTreeMap<u64, StateHash> = BTreeMap::new();
+        for t in oldest..=target_t {
+            rec.reconstruct_ecs_at(t, &mut scratch).unwrap();
+            expected_hashes.insert(t, scratch.state_hash());
+        }
+
+        // Out-of-range truncation attempts must fail without mutating state.
+        assert_eq!(
+            rec.truncate_after(oldest - 1).unwrap_err().code(),
+            "ARGUS_TICK_OUT_OF_RANGE"
+        );
+        assert_eq!(
+            rec.truncate_after(latest + 1).unwrap_err().code(),
+            "ARGUS_TICK_OUT_OF_RANGE"
+        );
+        assert_eq!(rec.latest_tick(), Some(latest));
+
+        // Perform mid-keyframe truncation.
+        rec.truncate_after(target_t).unwrap();
+
+        // Calling `truncate_after(target_t)` again when `target_t == latest` is a valid no-op.
+        rec.truncate_after(target_t).unwrap();
+
+        assert_eq!(rec.latest_tick(), Some(target_t));
+        assert_eq!(rec.tick_range(), Some((oldest, target_t)));
+        assert!(rec.total_bytes() <= rec.config().max_bytes);
+
+        // Exact byte-counter parity across all retained rings.
+        let expected_kf_bytes: usize = rec.keyframes.iter().map(|kf| kf.cached_bytes).sum();
+        let expected_delta_bytes: usize = rec.delta_sizes.iter().map(|&(_, b)| b).sum();
+        let expected_input_bytes: usize = rec.input_ring.iter().map(|e| e.cached_bytes).sum();
+        let expected_causal_bytes: usize = rec
+            .causal_ring
+            .records()
+            .iter()
+            .map(TickCausalRecord::compute_bytes)
+            .sum();
+        let expected_lc_bytes: usize = rec
+            .lifecycle_ring
+            .iter()
+            .map(EntityLifecycleEvent::approx_bytes)
+            .sum();
+        assert_eq!(rec.keyframes_bytes, expected_kf_bytes);
+        assert_eq!(rec.active_delta_bytes, expected_delta_bytes);
+        assert_eq!(rec.input_ring_bytes, expected_input_bytes);
+        assert_eq!(rec.causal_ring.byte_footprint(), expected_causal_bytes);
+        assert_eq!(rec.lifecycle_ring_bytes, expected_lc_bytes);
+        assert_eq!(
+            rec.total_bytes(),
+            expected_kf_bytes
+                + rec.delta_ring_fixed_bytes
+                + expected_input_bytes
+                + expected_causal_bytes
+                + expected_lc_bytes
+        );
+
+        // No stale entries strictly newer than `target_t` remain in any ring.
+        assert!(rec.keyframes.iter().all(|kf| kf.tick() <= target_t));
+        assert!(rec.delta_ring.get_by_tick(target_t + 1).is_none());
+        assert!(rec.delta_sizes.iter().all(|&(t, _)| t <= target_t));
+        assert!(rec.input_ring.iter().all(|e| e.post_tick <= target_t));
+        assert!(rec.causal_ring.records().iter().all(|r| r.tick <= target_t));
+        assert!(rec.lifecycle_ring.iter().all(|e| e.tick() <= target_t));
+
+        // Reconstructing every tick in `oldest..=target_t` matches pre-truncation hashes bit-for-bit.
+        for t in oldest..=target_t {
+            rec.reconstruct_ecs_at(t, &mut scratch).unwrap();
+            assert_eq!(
+                scratch.state_hash(),
+                expected_hashes[&t],
+                "post-truncation hash mismatch at tick {t}"
+            );
+        }
+        assert_eq!(
+            rec.reconstruct_ecs_at(target_t + 1, &mut scratch)
+                .unwrap_err()
+                .code(),
+            "ARGUS_TICK_OUT_OF_RANGE"
+        );
+
+        // Restore live `booted.sim` ECS world to `target_t` and verify exact allocator baseline
+        // parity (both live and dead/recycled slot generations).
+        rec.reconstruct_ecs_at(target_t, booted.sim.world_mut())
+            .unwrap();
+        assert_eq!(booted.sim.tick().unwrap(), target_t);
+        assert_eq!(
+            rec.prev_slot_generations.as_slice(),
+            booted.sim.world().allocator().generations()
+        );
+        assert_eq!(
+            rec.prev_slot_alive.as_slice(),
+            booted.sim.world().allocator().alive_flags()
+        );
+
+        // Continue simulation from `target_t` for 12 ticks with divergent inputs, spawning,
+        // despawning, and recycling allocator slots on `T + 1..=T + 12`.
+        let mut branch_spawned: Vec<(u64, EntityId)> = Vec::new();
+        let mut branch_despawned: Vec<(u64, EntityId)> = Vec::new();
+        let mut active_branch_entity: Option<EntityId> = None;
+
+        for offset in 1..=12u64 {
+            let post_tick = target_t + offset;
+            let pre_tick = post_tick - 1;
+
+            if offset % 2 == 1 {
+                let id = booted.sim.world_mut().spawn();
+                booted
+                    .sim
+                    .world_mut()
+                    .set_stable_name(id, format!("branch_{post_tick}"))
+                    .unwrap();
+                branch_spawned.push((post_tick, id));
+                active_branch_entity = Some(id);
+            } else if let Some(id) = active_branch_entity.take() {
+                booted.sim.world_mut().despawn(id).unwrap();
+                branch_despawned.push((post_tick, id));
+            }
+
+            let input = if offset % 2 == 1 {
+                Some(TickInputFrame::new(pre_tick).key_down(KeyCode::Space))
+            } else {
+                Some(TickInputFrame::new(pre_tick).key_up(KeyCode::Space))
+            };
+            let recorded_tick = rec
+                .step_and_record(&mut booted.sim, &mut booted.scripts, input)
+                .unwrap();
+            assert_eq!(recorded_tick, post_tick);
+            expected_hashes.insert(post_tick, booted.sim.world().state_hash());
+        }
+
+        assert_eq!(rec.latest_tick(), Some(target_t + 12));
+        assert!(rec.total_bytes() <= rec.config().max_bytes);
+
+        // Verify slot recycling actually happened on the branch (same index, strictly higher gen).
+        assert!(
+            branch_spawned.len() >= 2
+                && branch_spawned[1].1.index == branch_spawned[0].1.index
+                && branch_spawned[1].1.generation > branch_spawned[0].1.generation,
+            "branch continuation must exercise recycled allocator slots, got {branch_spawned:?}"
+        );
+
+        // Verify accurate generational `lifecycle_events()` for all branch spawns and despawns.
+        let post_branch_oldest = rec.oldest_reconstructible_tick().unwrap();
+        for &(tick, id) in &branch_spawned {
+            if tick >= post_branch_oldest {
+                assert!(
+                    rec.lifecycle_events().iter().any(|ev| matches!(
+                        ev,
+                        EntityLifecycleEvent::EntitySpawned { tick: t, entity, .. }
+                            if *t == tick && *entity == id
+                    )),
+                    "missing branch EntitySpawned for {id:?} at tick {tick}"
+                );
+            }
+        }
+        for &(tick, id) in &branch_despawned {
+            if tick >= post_branch_oldest {
+                assert!(
+                    rec.lifecycle_events().iter().any(|ev| matches!(
+                        ev,
+                        EntityLifecycleEvent::EntityDespawned { tick: t, entity }
+                            if *t == tick && *entity == id
+                    )),
+                    "missing branch EntityDespawned for {id:?} at tick {tick}"
+                );
+            }
+        }
+
+        // Verify bit-identical `reconstruct_ecs_at` across the entire `oldest..=target_t + 12`
+        // window (both pre-branch ticks and post-branch ticks).
+        assert_eq!(post_branch_oldest, oldest);
+        for t in oldest..=(target_t + 12) {
+            rec.reconstruct_ecs_at(t, &mut scratch).unwrap();
+            assert_eq!(
+                scratch.state_hash(),
+                expected_hashes[&t],
+                "branch reconstruction hash mismatch at tick {t}"
+            );
+        }
     }
 }

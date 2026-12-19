@@ -1,0 +1,1494 @@
+//! GPU scene & Argus debug overlay bridge ([`SceneRenderBridge`], [`DebugToggles`],
+//! [`RenderSceneContext`]) connecting reconstructed or live ECS worlds to
+//! [`tethys_render::ForwardPlusPipeline`] with bounded content-addressed GPU asset caches and
+//! collider-proxy fallback synthesis.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+
+use tethys_argus::{ColliderShapeSummary, SceneColliderSummary, SceneGeometrySummary};
+use tethys_assets::{
+    AssetCatalog, AssetManifest, CookedAtlas, CookedMesh, KTX2_SUPERCOMPRESSION_NONE,
+    Ktx2HeaderSummary, TextureColorSpace, TextureFilter, normalize_and_validate_asset_path,
+};
+use tethys_core::Handle;
+use tethys_core::math::{Mat4, Quat, Vec3, canonicalize_zero_f32};
+use tethys_ecs::{EntityId, World};
+use tethys_render::{
+    AlphaMode, ArgusOverlayInput, ArgusOverlayKind, BillboardMode, CameraProjectionMode,
+    ColliderOverlayCategory, ColliderOverlayItem, ColliderOverlayShape, DebugView,
+    DirectionalLight, ForwardPlusPipeline, FrameCounters, GpuResourceRegistry, MaterialTag,
+    MeshTag, PresentationAuxInputs, PresentationExtractor, RenderCamera, RenderDevice,
+    RenderEnvironment, RenderMaterial, SetOfMarkTable, SetOfMarkTarget, SpriteCardInstance,
+    TextureTag, VelocityOverlayItem, build_collider_proxy_cooked_mesh, decompose_signed_trs,
+};
+use tethys_scene::{CameraProjection, CameraSpec, EntityAssetBindings, EnvironmentSpec};
+use tethys_sim::{
+    CharacterController2D, CharacterController3D, Collider, ColliderShapeKind, GlobalTransform3D,
+    PhysicsPlane, RigidBody, SimWorld, Transform3D, UiTree, WorldProfile,
+};
+
+use crate::error::{PlayerError, PlayerResult};
+
+/// Maximum number of content-addressed GPU meshes retained in [`SceneRenderBridge`].
+pub const MAX_CACHED_GPU_MESHES: usize = 128;
+
+/// Maximum number of content-addressed GPU textures retained in [`SceneRenderBridge`].
+pub const MAX_CACHED_GPU_TEXTURES: usize = 128;
+
+/// Maximum estimated uploaded GPU asset VRAM retained before LRU eviction (`128 MiB`).
+pub const MAX_CACHED_VRAM_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Default fallback half-extent (in meters) used for Set-of-Mark anchor AABBs on entities that
+/// have neither a bound visual asset nor a collider.
+const DEFAULT_ANCHOR_HALF_EXTENT_M: f32 = 0.25;
+
+/// Minimum non-zero linear speed (m/s) required to emit a [`VelocityOverlayItem`].
+const MIN_VELOCITY_OVERLAY_LEN: f32 = 1e-4;
+
+/// Interactive visualization and Argus diagnostic overlay toggles controlled by the player UI or
+/// hotkeys.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct DebugToggles {
+    /// Draw color-coded collider wireframes (static green, dynamic cyan, trigger yellow).
+    pub show_colliders: bool,
+    /// Draw entity linear velocity arrows.
+    pub show_velocity: bool,
+    /// Draw post-cull Set-of-Mark bounding boxes and numeric entity badges.
+    pub show_set_of_mark: bool,
+    /// Active visual inspection mode (`Final`, `Albedo`, `Normals`, `Depth`).
+    pub debug_view: DebugView,
+    /// Show the performance & telemetry HUD metrics readout.
+    pub show_metrics: bool,
+}
+
+impl Default for DebugToggles {
+    fn default() -> Self {
+        Self {
+            show_colliders: false,
+            show_velocity: false,
+            show_set_of_mark: false,
+            debug_view: DebugView::Final,
+            show_metrics: true,
+        }
+    }
+}
+
+impl DebugToggles {
+    /// Returns the deterministic set of active [`ArgusOverlayKind`] layers enabled by `self`.
+    #[must_use]
+    pub fn active_overlay_kinds(&self) -> BTreeSet<ArgusOverlayKind> {
+        let mut set = BTreeSet::new();
+        if self.show_colliders {
+            set.insert(ArgusOverlayKind::Colliders);
+        }
+        if self.show_velocity {
+            set.insert(ArgusOverlayKind::Velocities);
+        }
+        if self.show_set_of_mark {
+            set.insert(ArgusOverlayKind::SetOfMark);
+        }
+        set
+    }
+}
+
+/// Borrowed scene-level presentation metadata handed to [`SceneRenderBridge`] each frame.
+#[derive(Clone, Copy, Debug)]
+pub struct RenderSceneContext<'a> {
+    /// Declarative scene camera specification.
+    pub camera_spec: &'a CameraSpec,
+    /// Declarative scene lighting and backdrop environment specification.
+    pub environment: &'a EnvironmentSpec,
+    /// Active simulation dimensionality profile (`Pure2D`, `Side25D`, `Hd2D`, `Full3D`).
+    pub world_profile: WorldProfile,
+    /// Active 2D physics projection plane (`XY` or `XZ`).
+    pub physics_plane: PhysicsPlane,
+    /// Resolved entity-name -> [`EntityAssetBindings`] map for the active scene.
+    pub entity_assets: &'a BTreeMap<String, EntityAssetBindings>,
+    /// Frame-0 scene geometry summary (used for `.tcol` static colliders lacking ECS rows).
+    pub geometry: &'a SceneGeometrySummary,
+    /// Runtime-only published [`AssetCatalog`] snapshot (zero ingest).
+    pub catalog: &'a AssetCatalog,
+    /// Optional headless [`UiTree`] for in-game HUD compositing (`DebugView::Final`).
+    pub ui_tree: Option<&'a UiTree>,
+    /// Physical-to-logical UI scale factor (`>= 0.25`, default `1.0`).
+    pub scale_factor: f32,
+}
+
+/// Converts and validates a declarative [`CameraSpec`] into a canonical [`RenderCamera`] for the
+/// given physical `resolution` and `world_profile` (enabling orthographic pixel-snapping under
+/// [`WorldProfile::Pure2D`]).
+pub fn build_render_camera(
+    base: &CameraSpec,
+    resolution: [u32; 2],
+    world_profile: WorldProfile,
+) -> PlayerResult<RenderCamera> {
+    if resolution[0] == 0 || resolution[1] == 0 {
+        return Err(PlayerError::Config {
+            reason: format!(
+                "render target dimensions must be non-zero (got {}x{})",
+                resolution[0], resolution[1]
+            ),
+        });
+    }
+
+    let mut spec = base.clone();
+    spec.canonicalize();
+    spec.validate("/camera")?;
+
+    let projection = match spec.projection {
+        CameraProjection::Perspective => {
+            let fov_deg = spec.fov_deg.unwrap_or(60.0);
+            if !fov_deg.is_finite() || fov_deg <= 0.0 || fov_deg >= 180.0 {
+                return Err(PlayerError::Config {
+                    reason: format!(
+                        "invalid perspective camera fov_deg ({fov_deg}); must be in (0.0, 180.0)"
+                    ),
+                });
+            }
+            CameraProjectionMode::Perspective {
+                fov_y_rad: fov_deg.to_radians(),
+            }
+        }
+        CameraProjection::Orthographic => {
+            let ortho_height = spec.ortho_height.unwrap_or(10.0);
+            if !ortho_height.is_finite() || ortho_height <= 0.0 {
+                return Err(PlayerError::Config {
+                    reason: format!(
+                        "invalid orthographic camera ortho_height ({ortho_height}); must be > 0.0"
+                    ),
+                });
+            }
+            let pixels_per_unit = (resolution[1] as f32) / ortho_height;
+            CameraProjectionMode::Orthographic {
+                ortho_height,
+                pixels_per_unit,
+                pixel_snap: world_profile == WorldProfile::Pure2D,
+            }
+        }
+    };
+
+    let render_camera = RenderCamera {
+        position: spec.pos,
+        target: spec.target,
+        up: spec.up,
+        near: spec.near,
+        far: spec.far,
+        projection,
+    }
+    .canonicalized();
+
+    render_camera.validate()?;
+    let _ = render_camera.compute_camera_matrices(resolution, world_profile)?;
+    Ok(render_camera)
+}
+
+#[derive(Copy, Clone, Debug)]
+struct CachedGpuMesh {
+    handle: Handle<MeshTag>,
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+}
+
+#[derive(Copy, Clone, Debug)]
+struct CachedGpuTexture {
+    handle: Handle<TextureTag>,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct BoundSpriteResources {
+    albedo: CachedGpuTexture,
+    normal_handle: Handle<TextureTag>,
+    emissive_handle: Handle<TextureTag>,
+    uv_rect: [f32; 4],
+    frame_width: u32,
+    frame_height: u32,
+}
+
+/// Persistent GPU scene & Argus debug overlay bridge owning [`ForwardPlusPipeline`],
+/// [`GpuResourceRegistry`], built-in proxy materials, bounded LRU GPU asset caches, and reusable
+/// per-frame extraction scratch buffers.
+#[derive(Debug)]
+pub struct SceneRenderBridge {
+    pipeline: ForwardPlusPipeline,
+    registry: GpuResourceRegistry,
+
+    mat_default: Handle<MaterialTag>,
+    mat_proxy_static: Handle<MaterialTag>,
+    mat_proxy_dynamic: Handle<MaterialTag>,
+    mat_proxy_trigger: Handle<MaterialTag>,
+
+    mesh_cache: BTreeMap<String, CachedGpuMesh>,
+    mesh_lru: VecDeque<String>,
+    texture_cache: BTreeMap<String, CachedGpuTexture>,
+    texture_lru: VecDeque<String>,
+
+    // Reusable per-frame transient scratch buffers (cleared on every discontinuity & frame).
+    scratch_protected_meshes: BTreeSet<String>,
+    scratch_protected_textures: BTreeSet<String>,
+    scratch_collider_items: Vec<ColliderOverlayItem>,
+    scratch_velocity_items: Vec<VelocityOverlayItem>,
+    scratch_som_targets: Vec<SetOfMarkTarget>,
+    scratch_proxy_local_offsets: BTreeMap<EntityId, [f32; 3]>,
+    scratch_ecs_collider_entities: BTreeSet<EntityId>,
+    scratch_ecs_collider_names: BTreeSet<String>,
+
+    last_discontinuity_generation: u64,
+}
+
+impl SceneRenderBridge {
+    /// Initializes [`ForwardPlusPipeline`], [`GpuResourceRegistry`], and built-in default and
+    /// collider-proxy PBR materials for `target_format`.
+    pub fn new(device: &RenderDevice, target_format: wgpu::TextureFormat) -> PlayerResult<Self> {
+        let pipeline = ForwardPlusPipeline::new(device, target_format)?;
+        let mut registry = GpuResourceRegistry::new(device.device(), device.queue());
+
+        let mat_default = registry.register_material(RenderMaterial {
+            albedo_color: [0.76, 0.79, 0.84, 1.0],
+            metallic: 0.05,
+            roughness: 0.62,
+            ..RenderMaterial::default()
+        })?;
+        let mat_proxy_static = registry.register_material(RenderMaterial {
+            albedo_color: [0.46, 0.54, 0.49, 1.0],
+            metallic: 0.0,
+            roughness: 0.82,
+            ..RenderMaterial::default()
+        })?;
+        let mat_proxy_dynamic = registry.register_material(RenderMaterial {
+            albedo_color: [0.36, 0.65, 0.79, 1.0],
+            metallic: 0.08,
+            roughness: 0.48,
+            ..RenderMaterial::default()
+        })?;
+        let mat_proxy_trigger = registry.register_material(RenderMaterial {
+            albedo_color: [0.85, 0.70, 0.24, 0.45],
+            metallic: 0.0,
+            roughness: 0.40,
+            alpha_mode: AlphaMode::Blend,
+            cast_shadows: false,
+            receive_shadows: false,
+            double_sided: true,
+            ..RenderMaterial::default()
+        })?;
+
+        Ok(Self {
+            pipeline,
+            registry,
+            mat_default,
+            mat_proxy_static,
+            mat_proxy_dynamic,
+            mat_proxy_trigger,
+            mesh_cache: BTreeMap::new(),
+            mesh_lru: VecDeque::new(),
+            texture_cache: BTreeMap::new(),
+            texture_lru: VecDeque::new(),
+            scratch_protected_meshes: BTreeSet::new(),
+            scratch_protected_textures: BTreeSet::new(),
+            scratch_collider_items: Vec::new(),
+            scratch_velocity_items: Vec::new(),
+            scratch_som_targets: Vec::new(),
+            scratch_proxy_local_offsets: BTreeMap::new(),
+            scratch_ecs_collider_entities: BTreeSet::new(),
+            scratch_ecs_collider_names: BTreeSet::new(),
+            last_discontinuity_generation: 0,
+        })
+    }
+
+    /// Evicts pooled transient render-graph targets on swapchain or viewport resize.
+    #[inline]
+    pub fn on_surface_resize(&mut self) {
+        self.pipeline.on_surface_resize();
+    }
+
+    /// Evicts transient entity-specific proxy/draw caches cleanly on a timeline discontinuity
+    /// (pause, scrub, step-back, take-control, replay load, or ChangeSet transition) without
+    /// dropping reusable content-addressed cooked GPU assets.
+    pub fn on_timeline_discontinuity(&mut self) {
+        self.scratch_protected_meshes.clear();
+        self.scratch_protected_textures.clear();
+        self.scratch_collider_items.clear();
+        self.scratch_velocity_items.clear();
+        self.scratch_som_targets.clear();
+        self.scratch_proxy_local_offsets.clear();
+        self.scratch_ecs_collider_entities.clear();
+        self.scratch_ecs_collider_names.clear();
+    }
+
+    /// Synchronizes with a [`crate::PlayerSession::discontinuity_generation`] counter, invoking
+    /// [`Self::on_timeline_discontinuity`] whenever the session's discontinuity generation has
+    /// advanced.
+    pub fn sync_discontinuity_generation(&mut self, generation: u64) {
+        if generation != self.last_discontinuity_generation {
+            self.on_timeline_discontinuity();
+            self.last_discontinuity_generation = generation;
+        }
+    }
+
+    /// Returns the estimated GPU VRAM bytes currently occupied by uploaded mesh and texture
+    /// resources in [`GpuResourceRegistry`].
+    #[must_use]
+    pub fn uploaded_vram_bytes(&self) -> u64 {
+        self.registry.uploaded_vram_bytes()
+    }
+
+    /// Returns the number of cached content-addressed GPU meshes (including collider proxies).
+    #[must_use]
+    pub fn cached_mesh_count(&self) -> usize {
+        self.mesh_cache.len()
+    }
+
+    /// Returns the number of cached content-addressed GPU textures.
+    #[must_use]
+    pub fn cached_texture_count(&self) -> usize {
+        self.texture_cache.len()
+    }
+
+    /// Renders a live [`SimWorld`] (with interpolated `alpha`) into the externally managed target
+    /// texture/view, using [`PresentationExtractor::extract_with_aux`] and
+    /// [`ForwardPlusPipeline::render_to_target_with_overlays`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_sim_to_target(
+        &mut self,
+        device: &RenderDevice,
+        sim: &SimWorld,
+        scene_ctx: &RenderSceneContext<'_>,
+        extractor: &mut PresentationExtractor,
+        alpha: f32,
+        toggles: &DebugToggles,
+        target_texture: &wgpu::Texture,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> PlayerResult<(FrameCounters, SetOfMarkTable)> {
+        let aux = self.prepare_aux_and_overlays(
+            device,
+            sim.world(),
+            scene_ctx,
+            [width, height],
+            toggles,
+        )?;
+        let mut frame = extractor.extract_with_aux(sim, alpha, &aux)?;
+        self.apply_proxy_local_offsets(&mut frame);
+        self.submit_frame_with_overlays(
+            device,
+            &frame,
+            toggles,
+            target_texture,
+            target_view,
+            width,
+            height,
+            format,
+        )
+    }
+
+    /// Renders any read-only ECS [`World`] (either live `SimWorld::world()` with `alpha =
+    /// accumulator / fixed_dt` or paused/scrubbed `scratch_world` with `alpha = 0.0`) into the
+    /// externally managed target texture/view via [`PresentationExtractor::extract_from_world`]
+    /// and [`ForwardPlusPipeline::render_to_target_with_overlays`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_world_to_target(
+        &mut self,
+        device: &RenderDevice,
+        world: &World,
+        scene_ctx: &RenderSceneContext<'_>,
+        extractor: &mut PresentationExtractor,
+        tick: u64,
+        alpha: f32,
+        toggles: &DebugToggles,
+        target_texture: &wgpu::Texture,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> PlayerResult<(FrameCounters, SetOfMarkTable)> {
+        let aux =
+            self.prepare_aux_and_overlays(device, world, scene_ctx, [width, height], toggles)?;
+        let mut frame = extractor.extract_from_world(
+            world,
+            tick,
+            scene_ctx.world_profile,
+            scene_ctx.physics_plane,
+            scene_ctx.ui_tree,
+            alpha,
+            &aux,
+        )?;
+        self.apply_proxy_local_offsets(&mut frame);
+        self.submit_frame_with_overlays(
+            device,
+            &frame,
+            toggles,
+            target_texture,
+            target_view,
+            width,
+            height,
+            format,
+        )
+    }
+
+    fn prepare_aux_and_overlays(
+        &mut self,
+        device: &RenderDevice,
+        world: &World,
+        scene_ctx: &RenderSceneContext<'_>,
+        resolution: [u32; 2],
+        toggles: &DebugToggles,
+    ) -> PlayerResult<PresentationAuxInputs> {
+        let camera =
+            build_render_camera(scene_ctx.camera_spec, resolution, scene_ctx.world_profile)?;
+
+        let directional_light = if scene_ctx.world_profile == WorldProfile::Pure2D {
+            None
+        } else {
+            let key_dir = Vec3::new(-0.4, -0.8, -0.45).normalize();
+            Some(DirectionalLight {
+                direction: [
+                    canonicalize_zero_f32(key_dir.x),
+                    canonicalize_zero_f32(key_dir.y),
+                    canonicalize_zero_f32(key_dir.z),
+                ],
+                color: [1.0, 0.98, 0.95],
+                intensity: 1.4,
+                cast_shadows: true,
+                ..DirectionalLight::default()
+            })
+        };
+
+        let mut aux = PresentationAuxInputs {
+            camera,
+            environment: RenderEnvironment {
+                ambient_color: scene_ctx.environment.ambient_color,
+                ambient_intensity: scene_ctx.environment.ambient_intensity,
+                clear_color: scene_ctx.environment.clear_color,
+            },
+            directional_light,
+            render_profile: device.profile(),
+            debug_view: toggles.debug_view,
+            scale_factor: scene_ctx.scale_factor,
+            ..PresentationAuxInputs::default()
+        };
+
+        self.scratch_protected_meshes.clear();
+        self.scratch_protected_textures.clear();
+        self.scratch_collider_items.clear();
+        self.scratch_velocity_items.clear();
+        self.scratch_som_targets.clear();
+        self.scratch_proxy_local_offsets.clear();
+        self.scratch_ecs_collider_entities.clear();
+        self.scratch_ecs_collider_names.clear();
+
+        let static_by_name: BTreeMap<&str, &SceneColliderSummary> = scene_ctx
+            .geometry
+            .static_colliders
+            .iter()
+            .map(|s| (s.entity_name.as_str(), s))
+            .collect();
+
+        let mut sprite_sort_counter: u64 = 1;
+
+        for entity in world.iter_entities() {
+            let Some(world_mat) = resolve_entity_world_mat(world, entity)? else {
+                continue;
+            };
+            let (world_pos, world_rot, world_scale) = decompose_signed_trs(world_mat).unwrap_or((
+                world_mat.w_axis.truncate(),
+                Quat::IDENTITY,
+                Vec3::ONE,
+            ));
+            let abs_scale = Vec3::new(
+                world_scale.x.abs().max(1e-4),
+                world_scale.y.abs().max(1e-4),
+                world_scale.z.abs().max(1e-4),
+            );
+
+            let label = world
+                .stable_name(entity)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{}:{}", entity.index, entity.generation));
+
+            let mut bound_mesh_bounds: Option<([f32; 3], [f32; 3])> = None;
+            let mut bound_sprite_bounds: Option<([f32; 3], [f32; 3])> = None;
+
+            if let Some(asset_bindings) = scene_ctx.entity_assets.get(&label) {
+                if let Some(ref mesh_id) = asset_bindings.mesh
+                    && let Some(cached) =
+                        self.try_load_bound_mesh(device, scene_ctx.catalog, mesh_id)
+                {
+                    aux.mesh_handles.insert(entity, cached.handle);
+                    aux.material_handles.insert(entity, self.mat_default);
+                    bound_mesh_bounds = Some((cached.bounds_min, cached.bounds_max));
+                }
+
+                if bound_mesh_bounds.is_none()
+                    && let Some(ref sprite_id) = asset_bindings.sprite
+                    && let Some(sprite) = self.try_load_bound_sprite(
+                        device,
+                        scene_ctx.catalog,
+                        sprite_id,
+                        scene_ctx.world_profile,
+                    )
+                {
+                    let aspect = (sprite.frame_width as f32) / (sprite.frame_height.max(1) as f32);
+                    let card_size = [aspect.max(0.1), 1.0];
+                    aux.sprite_cards.push(SpriteCardInstance {
+                        sort_id: sprite_sort_counter,
+                        world_transform: GlobalTransform3D::from_mat4(world_mat),
+                        size: card_size,
+                        pivot: [0.5, 0.5],
+                        uv_rect: sprite.uv_rect,
+                        albedo_texture: sprite.albedo.handle,
+                        normal_texture: sprite.normal_handle,
+                        emissive_texture: sprite.emissive_handle,
+                        alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
+                        billboard: BillboardMode::None,
+                        pixel_perfect: scene_ctx.world_profile == WorldProfile::Pure2D,
+                        cast_shadows: scene_ctx.world_profile != WorldProfile::Pure2D,
+                        receive_shadows: scene_ctx.world_profile != WorldProfile::Pure2D,
+                        lit: scene_ctx.world_profile != WorldProfile::Pure2D,
+                        ..SpriteCardInstance::default()
+                    });
+                    sprite_sort_counter = sprite_sort_counter.saturating_add(1);
+                    let hw = card_size[0] * 0.5;
+                    let hh = card_size[1] * 0.5;
+                    bound_sprite_bounds = Some(([-hw, -hh, -0.05], [hw, hh, 0.05]));
+                }
+            }
+
+            let mut collider_world_aabb: Option<([f32; 3], [f32; 3])> = None;
+
+            if let Some(col) = world.get::<Collider>(entity).map_err(map_ecs_err)?
+                && let Ok(shape_kind) = col.kind()
+            {
+                self.scratch_ecs_collider_entities.insert(entity);
+                self.scratch_ecs_collider_names.insert(label.clone());
+
+                let category = classify_collider(col);
+                let local_shape = collider_to_local_overlay_shape(col, shape_kind);
+                let scaled_shape = collider_to_scaled_overlay_shape(col, shape_kind, abs_scale);
+                let world_center = world_mat.transform_point3(Vec3::from_array(col.offset));
+
+                self.scratch_collider_items.push(ColliderOverlayItem {
+                    world_position: canonical_vec3_arr(world_center),
+                    world_rotation: canonical_quat_arr(world_rot),
+                    shape: scaled_shape,
+                    category,
+                });
+
+                collider_world_aabb = Some(compute_collider_world_aabb(
+                    world_center,
+                    world_rot,
+                    scaled_shape,
+                ));
+
+                if bound_mesh_bounds.is_none() && bound_sprite_bounds.is_none() {
+                    let proxy = self.get_or_upload_proxy_mesh(device, local_shape)?;
+                    aux.mesh_handles.insert(entity, proxy.handle);
+                    aux.material_handles
+                        .insert(entity, self.material_for_category(category));
+                    if col.offset != [0.0, 0.0, 0.0] {
+                        self.scratch_proxy_local_offsets.insert(entity, col.offset);
+                    }
+                }
+            } else if let Some(summary) = static_by_name.get(label.as_str()) {
+                let summary_shape = summary_to_overlay_shape(summary);
+                let summary_rot = decode_unit_quat(summary.world_rotation);
+                let summary_center = Vec3::from_array(summary.world_position);
+                collider_world_aabb = Some(compute_collider_world_aabb(
+                    summary_center,
+                    summary_rot,
+                    summary_shape,
+                ));
+            }
+
+            if let Some(vel) = resolve_entity_velocity(world, entity, scene_ctx.physics_plane)? {
+                self.scratch_velocity_items.push(VelocityOverlayItem::new(
+                    canonical_vec3_arr(world_pos),
+                    canonical_arr3(vel),
+                ));
+            }
+
+            let (aabb_min, aabb_max) = if let Some((lmin, lmax)) = bound_mesh_bounds {
+                transform_local_aabb_to_world(world_mat, lmin, lmax)
+            } else if let Some((lmin, lmax)) = bound_sprite_bounds {
+                transform_local_aabb_to_world(world_mat, lmin, lmax)
+            } else if let Some(caabb) = collider_world_aabb {
+                caabb
+            } else {
+                let d = Vec3::splat(DEFAULT_ANCHOR_HALF_EXTENT_M);
+                (
+                    canonical_vec3_arr(world_pos - d),
+                    canonical_vec3_arr(world_pos + d),
+                )
+            };
+
+            self.scratch_som_targets.push(SetOfMarkTarget {
+                entity_id: entity,
+                label,
+                world_aabb_min: aabb_min,
+                world_aabb_max: aabb_max,
+            });
+        }
+
+        // Fallback to Frame-0 `SceneGeometrySummary::static_colliders` ONLY for cooked `.tcol`
+        // static colliders without an ECS `Collider` row.
+        for summary in &scene_ctx.geometry.static_colliders {
+            if self
+                .scratch_ecs_collider_entities
+                .contains(&summary.entity_id())
+                || self
+                    .scratch_ecs_collider_names
+                    .contains(&summary.entity_name)
+            {
+                continue;
+            }
+            let category = if summary.is_sensor {
+                ColliderOverlayCategory::Trigger
+            } else if summary.is_static {
+                ColliderOverlayCategory::Static
+            } else {
+                ColliderOverlayCategory::Dynamic
+            };
+            let shape = summary_to_overlay_shape(summary);
+            self.scratch_collider_items.push(ColliderOverlayItem {
+                world_position: canonical_arr3(summary.world_position),
+                world_rotation: canonical_quat_arr(decode_unit_quat(summary.world_rotation)),
+                shape,
+                category,
+            });
+        }
+
+        Ok(aux)
+    }
+
+    fn apply_proxy_local_offsets(&self, frame: &mut tethys_render::PresentationFrame) {
+        if self.scratch_proxy_local_offsets.is_empty() {
+            return;
+        }
+        for ext in &mut frame.entities {
+            if let Some(&offset) = self.scratch_proxy_local_offsets.get(&ext.entity) {
+                let shift = Mat4::from_translation(Vec3::from_array(offset));
+                let shifted_curr =
+                    GlobalTransform3D::from_mat4(ext.world_transform.to_mat4() * shift);
+                let shifted_prev =
+                    GlobalTransform3D::from_mat4(ext.prev_world_transform.to_mat4() * shift);
+                ext.world_transform = shifted_curr;
+                ext.prev_world_transform = shifted_prev;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_frame_with_overlays(
+        &mut self,
+        device: &RenderDevice,
+        frame: &tethys_render::PresentationFrame,
+        toggles: &DebugToggles,
+        target_texture: &wgpu::Texture,
+        target_view: &wgpu::TextureView,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> PlayerResult<(FrameCounters, SetOfMarkTable)> {
+        let active_overlays = toggles.active_overlay_kinds();
+        let overlay_input = if active_overlays.is_empty() {
+            None
+        } else {
+            Some(ArgusOverlayInput {
+                enabled: active_overlays,
+                set_of_mark_targets: core::mem::take(&mut self.scratch_som_targets),
+                colliders: core::mem::take(&mut self.scratch_collider_items),
+                velocities: core::mem::take(&mut self.scratch_velocity_items),
+            })
+        };
+
+        let result = self.pipeline.render_to_target_with_overlays(
+            device,
+            &self.registry,
+            frame,
+            target_texture,
+            target_view,
+            width,
+            height,
+            format,
+            overlay_input.as_ref(),
+        )?;
+
+        // Recycle overlay scratch Vec allocations across frames.
+        if let Some(mut used) = overlay_input {
+            used.set_of_mark_targets.clear();
+            used.colliders.clear();
+            used.velocities.clear();
+            self.scratch_som_targets = used.set_of_mark_targets;
+            self.scratch_collider_items = used.colliders;
+            self.scratch_velocity_items = used.velocities;
+        }
+
+        Ok(result)
+    }
+
+    #[inline]
+    const fn material_for_category(
+        &self,
+        category: ColliderOverlayCategory,
+    ) -> Handle<MaterialTag> {
+        match category {
+            ColliderOverlayCategory::Static => self.mat_proxy_static,
+            ColliderOverlayCategory::Dynamic => self.mat_proxy_dynamic,
+            ColliderOverlayCategory::Trigger => self.mat_proxy_trigger,
+        }
+    }
+
+    fn try_load_bound_mesh(
+        &mut self,
+        device: &RenderDevice,
+        catalog: &AssetCatalog,
+        mesh_id: &str,
+    ) -> Option<CachedGpuMesh> {
+        let manifest = catalog.get(mesh_id)?;
+        let rel_tmesh = manifest.cooked_artifacts.get("mesh")?;
+        let norm_rel = normalize_and_validate_asset_path(rel_tmesh).ok()?;
+        let key = format!("tmesh:{}:{}", manifest.content_hash, norm_rel);
+
+        if let Some(&cached) = self.mesh_cache.get(&key) {
+            touch_lru(&mut self.mesh_lru, &key);
+            self.scratch_protected_meshes.insert(key);
+            return Some(cached);
+        }
+
+        let root = catalog.project_root()?;
+        let full_path = resolve_safe_cooked_path(root, &norm_rel)?;
+        let cooked = CookedMesh::read_from_file(&full_path).ok()?;
+
+        let handle = self
+            .registry
+            .upload_mesh(device.device(), device.queue(), &manifest.asset_id, &cooked)
+            .ok()?;
+        let cached = CachedGpuMesh {
+            handle,
+            bounds_min: cooked.bounds_min,
+            bounds_max: cooked.bounds_max,
+        };
+        self.mesh_cache.insert(key.clone(), cached);
+        self.mesh_lru.push_back(key.clone());
+        self.scratch_protected_meshes.insert(key);
+        self.evict_meshes_if_needed();
+        Some(cached)
+    }
+
+    fn try_load_bound_sprite(
+        &mut self,
+        device: &RenderDevice,
+        catalog: &AssetCatalog,
+        sprite_id: &str,
+        world_profile: WorldProfile,
+    ) -> Option<BoundSpriteResources> {
+        let manifest = catalog.get(sprite_id)?;
+        let (albedo_role, albedo_rel) = if let Some(rel) = manifest.cooked_artifacts.get("texture")
+        {
+            ("texture", rel)
+        } else {
+            let rel = manifest.cooked_artifacts.get("albedo")?;
+            ("albedo", rel)
+        };
+
+        let albedo = self.try_load_cached_ktx2_artifact(
+            device,
+            catalog,
+            manifest,
+            albedo_rel,
+            albedo_role,
+            TextureColorSpace::Srgb,
+            world_profile,
+        )?;
+
+        let normal_handle = manifest
+            .cooked_artifacts
+            .get("normal")
+            .and_then(|rel| {
+                self.try_load_cached_ktx2_artifact(
+                    device,
+                    catalog,
+                    manifest,
+                    rel,
+                    "normal",
+                    TextureColorSpace::Linear,
+                    world_profile,
+                )
+            })
+            .map_or(Handle::INVALID, |t| t.handle);
+
+        let emissive_handle = manifest
+            .cooked_artifacts
+            .get("emissive")
+            .and_then(|rel| {
+                self.try_load_cached_ktx2_artifact(
+                    device,
+                    catalog,
+                    manifest,
+                    rel,
+                    "emissive",
+                    TextureColorSpace::Srgb,
+                    world_profile,
+                )
+            })
+            .map_or(Handle::INVALID, |t| t.handle);
+
+        let mut uv_rect = [0.0, 0.0, 1.0, 1.0];
+        let mut frame_width = albedo.width;
+        let mut frame_height = albedo.height;
+        if let Some(atlas_rel) = manifest.cooked_artifacts.get("atlas")
+            && let Ok(norm_atlas) = normalize_and_validate_asset_path(atlas_rel)
+            && let Some(root) = catalog.project_root()
+            && let Some(atlas_path) = resolve_safe_cooked_path(root, &norm_atlas)
+            && let Ok(atlas) = CookedAtlas::read_from_file(&atlas_path)
+            && let Some(frame0) = atlas.sprites.first()
+        {
+            uv_rect = [
+                frame0.uv_min[0],
+                frame0.uv_min[1],
+                frame0.uv_max[0],
+                frame0.uv_max[1],
+            ];
+            frame_width = frame0.w;
+            frame_height = frame0.h;
+        }
+
+        Some(BoundSpriteResources {
+            albedo,
+            normal_handle,
+            emissive_handle,
+            uv_rect,
+            frame_width,
+            frame_height,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_load_cached_ktx2_artifact(
+        &mut self,
+        device: &RenderDevice,
+        catalog: &AssetCatalog,
+        manifest: &AssetManifest,
+        rel_tex: &str,
+        role_name: &str,
+        color_space: TextureColorSpace,
+        world_profile: WorldProfile,
+    ) -> Option<CachedGpuTexture> {
+        let norm_rel = normalize_and_validate_asset_path(rel_tex).ok()?;
+        let cs_tag = match color_space {
+            TextureColorSpace::Srgb => "srgb",
+            TextureColorSpace::Linear => "linear",
+        };
+        let key = format!("ktx2:{}:{}:{}", manifest.content_hash, norm_rel, cs_tag);
+
+        if let Some(&cached) = self.texture_cache.get(&key) {
+            touch_lru(&mut self.texture_lru, &key);
+            self.scratch_protected_textures.insert(key);
+            return Some(cached);
+        }
+
+        let root = catalog.project_root()?;
+        let full_path = resolve_safe_cooked_path(root, &norm_rel)?;
+        let bytes = std::fs::read(&full_path).ok()?;
+        let header = Ktx2HeaderSummary::parse_bytes(&bytes).ok()?;
+
+        // Runtime player links `tethys-assets` with `default-features = false` (zero ingest at
+        // boot), so only uncompressed cooked `.ktx2` textures are uploaded directly.
+        if header.supercompression_scheme != KTX2_SUPERCOMPRESSION_NONE {
+            return None;
+        }
+
+        let filter = if world_profile == WorldProfile::Pure2D {
+            TextureFilter::Nearest
+        } else {
+            TextureFilter::Linear
+        };
+        let label = format!("{}:{role_name}", manifest.asset_id);
+        let handle = self
+            .registry
+            .upload_ktx2_texture(
+                device.device(),
+                device.queue(),
+                &label,
+                &bytes,
+                Some(color_space),
+                filter,
+            )
+            .ok()?;
+        let tex_meta = self.registry.texture(handle)?;
+        let cached = CachedGpuTexture {
+            handle,
+            width: tex_meta.width,
+            height: tex_meta.height,
+        };
+        self.texture_cache.insert(key.clone(), cached);
+        self.texture_lru.push_back(key.clone());
+        self.scratch_protected_textures.insert(key);
+        self.evict_textures_if_needed();
+        Some(cached)
+    }
+
+    fn get_or_upload_proxy_mesh(
+        &mut self,
+        device: &RenderDevice,
+        shape: ColliderOverlayShape,
+    ) -> PlayerResult<CachedGpuMesh> {
+        let key = proxy_shape_cache_key(shape);
+        if let Some(&cached) = self.mesh_cache.get(&key) {
+            touch_lru(&mut self.mesh_lru, &key);
+            self.scratch_protected_meshes.insert(key);
+            return Ok(cached);
+        }
+
+        let cooked = build_collider_proxy_cooked_mesh(shape);
+        let handle = self
+            .registry
+            .upload_mesh(device.device(), device.queue(), &key, &cooked)?;
+        let cached = CachedGpuMesh {
+            handle,
+            bounds_min: cooked.bounds_min,
+            bounds_max: cooked.bounds_max,
+        };
+        self.mesh_cache.insert(key.clone(), cached);
+        self.mesh_lru.push_back(key.clone());
+        self.scratch_protected_meshes.insert(key);
+        self.evict_meshes_if_needed();
+        Ok(cached)
+    }
+
+    fn evict_meshes_if_needed(&mut self) {
+        while self.mesh_cache.len() > MAX_CACHED_GPU_MESHES
+            || self.registry.uploaded_vram_bytes() > MAX_CACHED_VRAM_BYTES
+        {
+            let Some(pos) = self
+                .mesh_lru
+                .iter()
+                .position(|k| !self.scratch_protected_meshes.contains(k))
+            else {
+                break;
+            };
+            if let Some(evict_key) = self.mesh_lru.remove(pos)
+                && let Some(entry) = self.mesh_cache.remove(&evict_key)
+            {
+                let _ = self.registry.unload_mesh(entry.handle);
+            }
+        }
+    }
+
+    fn evict_textures_if_needed(&mut self) {
+        while self.texture_cache.len() > MAX_CACHED_GPU_TEXTURES
+            || self.registry.uploaded_vram_bytes() > MAX_CACHED_VRAM_BYTES
+        {
+            let Some(pos) = self
+                .texture_lru
+                .iter()
+                .position(|k| !self.scratch_protected_textures.contains(k))
+            else {
+                break;
+            };
+            if let Some(evict_key) = self.texture_lru.remove(pos)
+                && let Some(entry) = self.texture_cache.remove(&evict_key)
+            {
+                let _ = self.registry.unload_texture(entry.handle);
+            }
+        }
+    }
+}
+
+fn touch_lru(lru: &mut VecDeque<String>, key: &str) {
+    if let Some(pos) = lru.iter().position(|k| k == key)
+        && let Some(moved) = lru.remove(pos)
+    {
+        lru.push_back(moved);
+    }
+}
+
+fn resolve_safe_cooked_path(root: &Path, norm_rel: &str) -> Option<PathBuf> {
+    let candidate = root.join(norm_rel);
+    let canonical_root = std::fs::canonicalize(root).ok()?;
+    let canonical_file = std::fs::canonicalize(&candidate).ok()?;
+    if !canonical_file.starts_with(&canonical_root) {
+        return None;
+    }
+    Some(canonical_file)
+}
+
+fn quantize_extent_i32(v: f32) -> i32 {
+    if !v.is_finite() {
+        return 0;
+    }
+    (f64::from(v.clamp(-100_000.0, 100_000.0)) * 10_000.0).round() as i32
+}
+
+fn proxy_shape_cache_key(shape: ColliderOverlayShape) -> String {
+    match shape {
+        ColliderOverlayShape::Cuboid { half_extents } => format!(
+            "proxy:cuboid:{}:{}:{}",
+            quantize_extent_i32(half_extents[0]),
+            quantize_extent_i32(half_extents[1]),
+            quantize_extent_i32(half_extents[2]),
+        ),
+        ColliderOverlayShape::Ball { radius } => {
+            format!("proxy:ball:{}", quantize_extent_i32(radius))
+        }
+        ColliderOverlayShape::CapsuleY {
+            half_height,
+            radius,
+        } => format!(
+            "proxy:caps_y:{}:{}",
+            quantize_extent_i32(half_height),
+            quantize_extent_i32(radius),
+        ),
+        ColliderOverlayShape::CapsuleX {
+            half_height,
+            radius,
+        } => format!(
+            "proxy:caps_x:{}:{}",
+            quantize_extent_i32(half_height),
+            quantize_extent_i32(radius),
+        ),
+    }
+}
+
+#[inline]
+fn map_ecs_err<E: Into<tethys_sim::SimError>>(err: E) -> PlayerError {
+    PlayerError::Sim(err.into())
+}
+
+fn resolve_entity_world_mat(world: &World, entity: EntityId) -> PlayerResult<Option<Mat4>> {
+    if let Some(gt) = world
+        .get::<GlobalTransform3D>(entity)
+        .map_err(map_ecs_err)?
+    {
+        return Ok(Some(gt.to_mat4()));
+    }
+    if let Some(tf) = world.get::<Transform3D>(entity).map_err(map_ecs_err)? {
+        return Ok(Some(tf.to_mat4()));
+    }
+    Ok(None)
+}
+
+#[inline]
+fn is_significant_velocity(vel: [f32; 3]) -> bool {
+    let speed_sq = vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2];
+    speed_sq.is_finite() && speed_sq >= MIN_VELOCITY_OVERLAY_LEN * MIN_VELOCITY_OVERLAY_LEN
+}
+
+fn resolve_entity_velocity(
+    world: &World,
+    entity: EntityId,
+    plane: PhysicsPlane,
+) -> PlayerResult<Option<[f32; 3]>> {
+    if let Some(rb) = world.get::<RigidBody>(entity).map_err(map_ecs_err)?
+        && is_significant_velocity(rb.linear_velocity)
+    {
+        return Ok(Some(rb.linear_velocity));
+    }
+    if let Some(cc3) = world
+        .get::<CharacterController3D>(entity)
+        .map_err(map_ecs_err)?
+        && is_significant_velocity(cc3.velocity)
+    {
+        return Ok(Some(cc3.velocity));
+    }
+    if let Some(cc2) = world
+        .get::<CharacterController2D>(entity)
+        .map_err(map_ecs_err)?
+    {
+        let mapped = match plane {
+            PhysicsPlane::XY => [cc2.velocity[0], cc2.velocity[1], 0.0],
+            PhysicsPlane::XZ => [cc2.velocity[0], 0.0, cc2.velocity[1]],
+        };
+        if is_significant_velocity(mapped) {
+            return Ok(Some(mapped));
+        }
+    }
+    Ok(None)
+}
+
+#[inline]
+const fn classify_collider(col: &Collider) -> ColliderOverlayCategory {
+    if col.is_sensor() {
+        ColliderOverlayCategory::Trigger
+    } else if col.is_static() {
+        ColliderOverlayCategory::Static
+    } else {
+        ColliderOverlayCategory::Dynamic
+    }
+}
+
+fn collider_to_local_overlay_shape(
+    col: &Collider,
+    kind: ColliderShapeKind,
+) -> ColliderOverlayShape {
+    match kind {
+        ColliderShapeKind::Cuboid => ColliderOverlayShape::Cuboid {
+            half_extents: canonical_arr3(col.half_extents),
+        },
+        ColliderShapeKind::Ball => ColliderOverlayShape::Ball {
+            radius: canonicalize_zero_f32(col.ball_radius()),
+        },
+        ColliderShapeKind::CapsuleY => ColliderOverlayShape::CapsuleY {
+            half_height: canonicalize_zero_f32(col.capsule_half_height()),
+            radius: canonicalize_zero_f32(col.capsule_radius()),
+        },
+        ColliderShapeKind::CapsuleX => ColliderOverlayShape::CapsuleX {
+            half_height: canonicalize_zero_f32(col.capsule_half_height()),
+            radius: canonicalize_zero_f32(col.capsule_radius()),
+        },
+    }
+}
+
+fn collider_to_scaled_overlay_shape(
+    col: &Collider,
+    kind: ColliderShapeKind,
+    abs_scale: Vec3,
+) -> ColliderOverlayShape {
+    match kind {
+        ColliderShapeKind::Cuboid => ColliderOverlayShape::Cuboid {
+            half_extents: [
+                canonicalize_zero_f32(col.half_extents[0] * abs_scale.x),
+                canonicalize_zero_f32(col.half_extents[1] * abs_scale.y),
+                canonicalize_zero_f32(col.half_extents[2] * abs_scale.z),
+            ],
+        },
+        ColliderShapeKind::Ball => {
+            let max_s = abs_scale.x.max(abs_scale.y).max(abs_scale.z);
+            ColliderOverlayShape::Ball {
+                radius: canonicalize_zero_f32(col.ball_radius() * max_s),
+            }
+        }
+        ColliderShapeKind::CapsuleY => {
+            let radial_s = abs_scale.x.max(abs_scale.z);
+            ColliderOverlayShape::CapsuleY {
+                half_height: canonicalize_zero_f32(col.capsule_half_height() * abs_scale.y),
+                radius: canonicalize_zero_f32(col.capsule_radius() * radial_s),
+            }
+        }
+        ColliderShapeKind::CapsuleX => {
+            let radial_s = abs_scale.y.max(abs_scale.z);
+            ColliderOverlayShape::CapsuleX {
+                half_height: canonicalize_zero_f32(col.capsule_half_height() * abs_scale.x),
+                radius: canonicalize_zero_f32(col.capsule_radius() * radial_s),
+            }
+        }
+    }
+}
+
+fn summary_to_overlay_shape(summary: &SceneColliderSummary) -> ColliderOverlayShape {
+    match summary.shape {
+        ColliderShapeSummary::Cuboid => ColliderOverlayShape::Cuboid {
+            half_extents: canonical_arr3(summary.half_extents),
+        },
+        ColliderShapeSummary::Ball => ColliderOverlayShape::Ball {
+            radius: canonicalize_zero_f32(summary.half_extents[0]),
+        },
+        ColliderShapeSummary::CapsuleY => ColliderOverlayShape::CapsuleY {
+            half_height: canonicalize_zero_f32(summary.half_extents[1]),
+            radius: canonicalize_zero_f32(summary.half_extents[0]),
+        },
+        ColliderShapeSummary::CapsuleX => ColliderOverlayShape::CapsuleX {
+            half_height: canonicalize_zero_f32(summary.half_extents[0]),
+            radius: canonicalize_zero_f32(summary.half_extents[1]),
+        },
+    }
+}
+
+fn transform_local_aabb_to_world(
+    world_mat: Mat4,
+    lmin: [f32; 3],
+    lmax: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
+    let xs = [lmin[0], lmax[0]];
+    let ys = [lmin[1], lmax[1]];
+    let zs = [lmin[2], lmax[2]];
+    let mut wmin = Vec3::splat(f32::INFINITY);
+    let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+    for &x in &xs {
+        for &y in &ys {
+            for &z in &zs {
+                let p = world_mat.transform_point3(Vec3::new(x, y, z));
+                wmin = wmin.min(p);
+                wmax = wmax.max(p);
+            }
+        }
+    }
+    (canonical_vec3_arr(wmin), canonical_vec3_arr(wmax))
+}
+
+fn compute_collider_world_aabb(
+    world_center: Vec3,
+    world_rot: Quat,
+    shape: ColliderOverlayShape,
+) -> ([f32; 3], [f32; 3]) {
+    match shape {
+        ColliderOverlayShape::Cuboid { half_extents } => {
+            let hx = half_extents[0].abs();
+            let hy = half_extents[1].abs();
+            let hz = half_extents[2].abs();
+            let mut wmin = Vec3::splat(f32::INFINITY);
+            let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+            for sx in [-hx, hx] {
+                for sy in [-hy, hy] {
+                    for sz in [-hz, hz] {
+                        let p = world_center + (world_rot * Vec3::new(sx, sy, sz));
+                        wmin = wmin.min(p);
+                        wmax = wmax.max(p);
+                    }
+                }
+            }
+            (canonical_vec3_arr(wmin), canonical_vec3_arr(wmax))
+        }
+        ColliderOverlayShape::Ball { radius } => {
+            let r = Vec3::splat(radius.abs());
+            (
+                canonical_vec3_arr(world_center - r),
+                canonical_vec3_arr(world_center + r),
+            )
+        }
+        ColliderOverlayShape::CapsuleY {
+            half_height,
+            radius,
+        } => {
+            let axis = world_rot * Vec3::new(0.0, half_height.abs(), 0.0);
+            let a = world_center - axis;
+            let b = world_center + axis;
+            let r = Vec3::splat(radius.abs());
+            (
+                canonical_vec3_arr(a.min(b) - r),
+                canonical_vec3_arr(a.max(b) + r),
+            )
+        }
+        ColliderOverlayShape::CapsuleX {
+            half_height,
+            radius,
+        } => {
+            let axis = world_rot * Vec3::new(half_height.abs(), 0.0, 0.0);
+            let a = world_center - axis;
+            let b = world_center + axis;
+            let r = Vec3::splat(radius.abs());
+            (
+                canonical_vec3_arr(a.min(b) - r),
+                canonical_vec3_arr(a.max(b) + r),
+            )
+        }
+    }
+}
+
+fn decode_unit_quat(raw: [f32; 4]) -> Quat {
+    let q = Quat::from_xyzw(raw[0], raw[1], raw[2], raw[3]);
+    let len_sq = q.length_squared();
+    if len_sq.is_finite() && len_sq > 1e-12 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+#[inline]
+fn canonical_arr3(v: [f32; 3]) -> [f32; 3] {
+    [
+        canonicalize_zero_f32(v[0]),
+        canonicalize_zero_f32(v[1]),
+        canonicalize_zero_f32(v[2]),
+    ]
+}
+
+#[inline]
+fn canonical_vec3_arr(v: Vec3) -> [f32; 3] {
+    canonical_arr3([v.x, v.y, v.z])
+}
+
+#[inline]
+fn canonical_quat_arr(q: Quat) -> [f32; 4] {
+    [
+        canonicalize_zero_f32(q.x),
+        canonicalize_zero_f32(q.y),
+        canonicalize_zero_f32(q.z),
+        canonicalize_zero_f32(q.w),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use tethys_render::{OffscreenTarget, RenderDeviceConfig};
+    use tethys_sim::{ColliderFlags, SimClock, WorldProfileConfig, register_sim_defaults};
+
+    use super::*;
+
+    #[test]
+    fn lavapipe_offscreen_render_produces_non_blank_pixels_overlays_and_som_table() {
+        let device = RenderDevice::new_offscreen(RenderDeviceConfig::default())
+            .expect("offscreen RenderDevice (GPU or Lavapipe)");
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let width = 320;
+        let height = 180;
+        let target =
+            OffscreenTarget::new(&device, width, height, format).expect("offscreen target");
+        let mut bridge = SceneRenderBridge::new(&device, format).expect("SceneRenderBridge");
+
+        let mut world = World::with_seed(7);
+        register_sim_defaults(&mut world, SimClock::HZ_60, WorldProfileConfig::full_3d())
+            .expect("register sim defaults");
+        world.seal().expect("seal world");
+
+        // Spawn a static floor and a moving dynamic hero with collider proxy meshes.
+        let floor = world.spawn();
+        world.set_stable_name(floor, "floor").expect("name floor");
+        world
+            .insert(
+                floor,
+                Transform3D::from_pos_rot_scale(
+                    Vec3::new(0.0, -1.5, 0.0),
+                    Quat::IDENTITY,
+                    Vec3::ONE,
+                ),
+            )
+            .expect("floor tf");
+        world
+            .insert(
+                floor,
+                GlobalTransform3D::from_mat4(Mat4::from_translation(Vec3::new(0.0, -1.5, 0.0))),
+            )
+            .expect("floor gt");
+        world
+            .insert(
+                floor,
+                Collider {
+                    shape_kind: ColliderShapeKind::Cuboid as u8,
+                    flags: ColliderFlags::STATIC,
+                    half_extents: [5.0, 0.5, 5.0],
+                    ..Collider::default()
+                },
+            )
+            .expect("floor col");
+
+        let hero = world.spawn();
+        world.set_stable_name(hero, "hero").expect("name hero");
+        world
+            .insert(
+                hero,
+                Transform3D::from_pos_rot_scale(
+                    Vec3::new(0.0, 0.5, 0.0),
+                    Quat::IDENTITY,
+                    Vec3::ONE,
+                ),
+            )
+            .expect("hero tf");
+        world
+            .insert(
+                hero,
+                GlobalTransform3D::from_mat4(Mat4::from_translation(Vec3::new(0.0, 0.5, 0.0))),
+            )
+            .expect("hero gt");
+        world
+            .insert(
+                hero,
+                RigidBody::dynamic().with_linear_velocity(Vec3::new(3.0, 1.5, 0.0)),
+            )
+            .expect("hero rb");
+        world
+            .insert(
+                hero,
+                Collider {
+                    shape_kind: ColliderShapeKind::Ball as u8,
+                    flags: 0,
+                    half_extents: [0.8, 0.8, 0.8],
+                    ..Collider::default()
+                },
+            )
+            .expect("hero col");
+
+        let camera_spec = CameraSpec {
+            projection: CameraProjection::Perspective,
+            pos: [0.0, 2.5, 7.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_deg: Some(60.0),
+            ortho_height: None,
+            near: 0.1,
+            far: 200.0,
+        };
+        let environment = EnvironmentSpec::default();
+        let entity_assets = BTreeMap::new();
+        let geometry = SceneGeometrySummary {
+            scene_dir: "scenes/test".to_owned(),
+            scene_id: "test".to_owned(),
+            static_colliders: Vec::new(),
+            dynamic_colliders: Vec::new(),
+        };
+        let catalog = AssetCatalog::default();
+        let scene_ctx = RenderSceneContext {
+            camera_spec: &camera_spec,
+            environment: &environment,
+            world_profile: WorldProfile::Full3D,
+            physics_plane: PhysicsPlane::XY,
+            entity_assets: &entity_assets,
+            geometry: &geometry,
+            catalog: &catalog,
+            ui_tree: None,
+            scale_factor: 1.0,
+        };
+
+        let mut extractor = PresentationExtractor::new();
+        let toggles = DebugToggles {
+            show_colliders: true,
+            show_velocity: true,
+            show_set_of_mark: true,
+            debug_view: DebugView::Albedo,
+            show_metrics: true,
+        };
+
+        let (counters, som) = bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &scene_ctx,
+                &mut extractor,
+                0,
+                0.0,
+                &toggles,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render_world_to_target");
+
+        assert!(
+            counters.draw_calls > 0,
+            "expected non-zero draw_calls, got {}",
+            counters.draw_calls
+        );
+        assert!(
+            !som.entries.is_empty(),
+            "expected non-empty SetOfMarkTable with show_set_of_mark enabled"
+        );
+        assert!(
+            som.entries.iter().any(|e| e.entity == "hero"),
+            "expected 'hero' in SetOfMarkTable: {:?}",
+            som.entries
+        );
+
+        let rgba = target.readback_rgba8(&device).expect("readback_rgba8");
+        assert_eq!(rgba.len(), (width * height * 4) as usize);
+
+        // Verify pixels are not uniform/blank (multiple distinct RGB colors across geometry + overlays).
+        let first_px = [rgba[0], rgba[1], rgba[2], rgba[3]];
+        let non_bg_pixels = rgba.chunks_exact(4).filter(|px| *px != first_px).count();
+        assert!(
+            non_bg_pixels > 50,
+            "expected non-blank rendered image with visible proxy meshes and overlays, found only {non_bg_pixels} differing pixels"
+        );
+
+        // Discontinuity barrier clears transient caches without evicting content-addressed meshes.
+        let cached_before = bridge.cached_mesh_count();
+        assert!(cached_before >= 2);
+        bridge.on_timeline_discontinuity();
+        assert_eq!(bridge.cached_mesh_count(), cached_before);
+    }
+}

@@ -17,6 +17,9 @@ use tethys_mcp::{
     DEFAULT_MAX_RUNS_PER_SESSION, DEFAULT_MAX_SESSIONS, HttpServerConfig, McpResult, SessionPool,
     SharedProjectBase, serve_http, serve_stdio,
 };
+use tethys_player::{
+    DEFAULT_PLAYER_HEIGHT, DEFAULT_PLAYER_WIDTH, PlayerLaunchConfig, run_headless, run_windowed,
+};
 
 /// Environment variable read as a fallback when `--auth-token` is omitted.
 const AUTH_TOKEN_ENV_VAR: &str = "TETHYS_MCP_AUTH_TOKEN";
@@ -41,10 +44,27 @@ Usage: tethys <COMMAND> [OPTIONS]
 
 Commands:
   mcp        Run the Tethys Model Context Protocol (MCP) server
+  play       Launch the interactive Tethys player (or headless smoke runner)
 
 Options:
   -h, --help       Print help information
   -V, --version    Print version information
+";
+
+const PLAY_USAGE: &str = "\
+Usage: tethys play [OPTIONS]
+
+Options:
+  --project <dir>           Project directory to load (default: .)
+  --scene <path-or-id>      Scene path or semantic ID to open (optional)
+  --replay <path>           Path to a .tethys-replay file to load (optional)
+  --changeset <path>        Path to a staged *.changeset.json file (optional)
+  --seed <u64>              Deterministic simulation RNG seed (default: 0)
+  --width <px>              Window or offscreen width in pixels (default: 1280, >= 1)
+  --height <px>             Window or offscreen height in pixels (default: 720, >= 1)
+  --software                Force software fallback adapter (Lavapipe)
+  --headless-frames <n>     Run headlessly for <n> frames (>= 1) and print summary
+  -h, --help                Print help information
 ";
 
 const MCP_USAGE: &str = "\
@@ -117,13 +137,44 @@ impl fmt::Debug for McpCliArgs {
     }
 }
 
+/// Parsed CLI configuration for `tethys play`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PlayCliArgs {
+    project: PathBuf,
+    scene: Option<String>,
+    replay: Option<PathBuf>,
+    changeset: Option<PathBuf>,
+    seed: u64,
+    width: u32,
+    height: u32,
+    software: bool,
+    headless_frames: Option<u32>,
+}
+
+impl PlayCliArgs {
+    fn to_launch_config(&self) -> PlayerLaunchConfig {
+        let mut cfg = PlayerLaunchConfig::new(&self.project);
+        cfg.scene = self.scene.clone();
+        cfg.replay_path = self.replay.clone();
+        cfg.changeset_path = self.changeset.clone();
+        cfg.seed = self.seed;
+        cfg.width = self.width;
+        cfg.height = self.height;
+        cfg.prefer_software = self.software;
+        cfg.prefer_silent_audio = self.headless_frames.is_some();
+        cfg
+    }
+}
+
 /// Parsed top-level CLI command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CliCommand {
     HelpTopLevel,
     HelpMcp,
+    HelpPlay,
     Version,
     Mcp(McpCliArgs),
+    Play(PlayCliArgs),
 }
 
 /// Actionable CLI parsing error.
@@ -209,6 +260,16 @@ fn parse_positive_usize(flag: &str, raw: &str) -> Result<usize, CliParseError> {
     Ok(parsed)
 }
 
+fn parse_positive_u32(flag: &str, raw: &str) -> Result<u32, CliParseError> {
+    let parsed = raw
+        .parse::<u32>()
+        .map_err(|_| CliParseError(format!("invalid integer for '{flag}': '{raw}'")))?;
+    if parsed == 0 {
+        return Err(CliParseError(format!("'{flag}' must be >= 1, got 0")));
+    }
+    Ok(parsed)
+}
+
 fn parse_u64(flag: &str, raw: &str) -> Result<u64, CliParseError> {
     raw.parse::<u64>().map_err(|_| {
         CliParseError(format!(
@@ -228,7 +289,8 @@ where
     let mut iter = args.into_iter().map(Into::into);
     let Some(first) = iter.next() else {
         return Err(CliParseError(
-            "missing subcommand (expected 'mcp'; run 'tethys --help' for usage)".to_owned(),
+            "missing subcommand (expected 'mcp' or 'play'; run 'tethys --help' for usage)"
+                .to_owned(),
         ));
     };
 
@@ -236,10 +298,108 @@ where
         "-h" | "--help" => Ok(CliCommand::HelpTopLevel),
         "-V" | "--version" => Ok(CliCommand::Version),
         "mcp" => parse_mcp_args(iter, env_auth_token),
+        "play" => parse_play_args(iter),
         other => Err(CliParseError(format!(
             "unknown subcommand or option '{other}' (run 'tethys --help' for usage)"
         ))),
     }
+}
+
+fn parse_play_args<I>(mut iter: I) -> Result<CliCommand, CliParseError>
+where
+    I: Iterator<Item = String>,
+{
+    let mut project = PathBuf::from(".");
+    let mut scene: Option<String> = None;
+    let mut replay: Option<PathBuf> = None;
+    let mut changeset: Option<PathBuf> = None;
+    let mut seed: u64 = 0;
+    let mut width: u32 = DEFAULT_PLAYER_WIDTH;
+    let mut height: u32 = DEFAULT_PLAYER_HEIGHT;
+    let mut software = false;
+    let mut headless_frames: Option<u32> = None;
+
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = split_flag_arg(&arg);
+        match flag {
+            "-h" | "--help" => return Ok(CliCommand::HelpPlay),
+            "--project" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                if val.is_empty() {
+                    return Err(CliParseError(
+                        "'--project' path must not be empty".to_owned(),
+                    ));
+                }
+                project = PathBuf::from(val);
+            }
+            "--scene" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                if val.is_empty() {
+                    return Err(CliParseError("'--scene' must not be empty".to_owned()));
+                }
+                scene = Some(val);
+            }
+            "--replay" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                if val.is_empty() {
+                    return Err(CliParseError(
+                        "'--replay' path must not be empty".to_owned(),
+                    ));
+                }
+                replay = Some(PathBuf::from(val));
+            }
+            "--changeset" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                if val.is_empty() {
+                    return Err(CliParseError(
+                        "'--changeset' path must not be empty".to_owned(),
+                    ));
+                }
+                changeset = Some(PathBuf::from(val));
+            }
+            "--seed" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                seed = parse_u64(flag, &val)?;
+            }
+            "--width" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                width = parse_positive_u32(flag, &val)?;
+            }
+            "--height" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                height = parse_positive_u32(flag, &val)?;
+            }
+            "--software" => {
+                if let Some(val) = inline {
+                    return Err(CliParseError(format!(
+                        "'--software' is a boolean flag and does not take a value ('{val}')"
+                    )));
+                }
+                software = true;
+            }
+            "--headless-frames" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                headless_frames = Some(parse_positive_u32(flag, &val)?);
+            }
+            other => {
+                return Err(CliParseError(format!(
+                    "unknown option or unexpected argument '{other}' (run 'tethys play --help' for usage)"
+                )));
+            }
+        }
+    }
+
+    Ok(CliCommand::Play(PlayCliArgs {
+        project,
+        scene,
+        replay,
+        changeset,
+        seed,
+        width,
+        height,
+        software,
+        headless_frames,
+    }))
 }
 
 fn parse_mcp_args<I>(
@@ -407,13 +567,42 @@ fn dispatch_non_server_command<WOut: Write>(cmd: &CliCommand, out: &mut WOut) ->
             let _ = out.flush();
             Some(EXIT_OK)
         }
+        CliCommand::HelpPlay => {
+            let _ = out.write_all(PLAY_USAGE.as_bytes());
+            let _ = out.flush();
+            Some(EXIT_OK)
+        }
         CliCommand::Version => {
             let _ = writeln!(out, "tethys {CLI_VERSION}");
             let _ = out.flush();
             Some(EXIT_OK)
         }
-        CliCommand::Mcp(_) => None,
+        CliCommand::Mcp(_) | CliCommand::Play(_) => None,
     }
+}
+
+fn run_play<WOut: Write>(args: &PlayCliArgs, out: &mut WOut) -> Result<(), String> {
+    let config = args.to_launch_config();
+    if let Some(frames) = args.headless_frames {
+        let report = run_headless(config, frames).map_err(|e| e.to_string())?;
+        let _ = writeln!(
+            out,
+            "tethys play headless: frames={} tick={} size={}x{} draws={} cold_boot_ms={:.1} overlay={} adapter=\"{}\" software={}",
+            report.frames_rendered,
+            report.final_tick,
+            report.width,
+            report.height,
+            report.final_counters.draw_calls,
+            report.boot_metrics.total_cold_boot_ms,
+            report.overlay_rendered,
+            report.adapter_name,
+            report.adapter_is_software,
+        );
+        let _ = out.flush();
+    } else {
+        let _ = run_windowed(config).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn execute_cli<I, S, WOut, WErr>(
@@ -445,13 +634,20 @@ where
         return code;
     }
 
-    let CliCommand::Mcp(mcp_args) = command else {
-        return EXIT_OK;
-    };
-
-    if let Err(mcp_err) = run_mcp(&mcp_args) {
-        write_error_line(err, &mcp_err.to_string(), mcp_args.auth_token.as_deref());
-        return EXIT_RUNTIME_ERROR;
+    match command {
+        CliCommand::Mcp(mcp_args) => {
+            if let Err(mcp_err) = run_mcp(&mcp_args) {
+                write_error_line(err, &mcp_err.to_string(), mcp_args.auth_token.as_deref());
+                return EXIT_RUNTIME_ERROR;
+            }
+        }
+        CliCommand::Play(play_args) => {
+            if let Err(play_err) = run_play(&play_args, out) {
+                write_error_line(err, &play_err.to_string(), env_secret_for_errors.as_deref());
+                return EXIT_RUNTIME_ERROR;
+            }
+        }
+        _ => {}
     }
 
     EXIT_OK
@@ -706,5 +902,120 @@ mod tests {
         assert!(out.is_empty());
         let err_text = String::from_utf8(err).expect("stderr utf8");
         assert!(err_text.contains("--bogus-flag"));
+    }
+
+    #[test]
+    fn play_cli_parses_defaults_explicit_flags_equals_syntax_and_rejects_invalid_args() {
+        // Defaults
+        let cmd = parse(&["play"], None).expect("default `tethys play` should parse");
+        assert_eq!(
+            cmd,
+            CliCommand::Play(PlayCliArgs {
+                project: PathBuf::from("."),
+                scene: None,
+                replay: None,
+                changeset: None,
+                seed: 0,
+                width: DEFAULT_PLAYER_WIDTH,
+                height: DEFAULT_PLAYER_HEIGHT,
+                software: false,
+                headless_frames: None,
+            })
+        );
+
+        // Help output returns exit code 0
+        for help_args in [&["play", "--help"][..], &["play", "-h"][..]] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = execute_cli(help_args.iter().copied(), None, &mut out, &mut err);
+            assert_eq!(code, EXIT_OK);
+            assert!(
+                String::from_utf8(out)
+                    .unwrap()
+                    .contains("--headless-frames")
+            );
+            assert!(err.is_empty());
+        }
+
+        // Explicit flags
+        let explicit = parse(
+            &[
+                "play",
+                "--project",
+                "/tmp/game",
+                "--scene",
+                "scenes/level_01/scene.json",
+                "--replay",
+                "/tmp/game/run.tethys-replay",
+                "--changeset",
+                "/tmp/game/.tethys/changesets/cs1.changeset.json",
+                "--seed",
+                "42",
+                "--width",
+                "1920",
+                "--height",
+                "1080",
+                "--software",
+                "--headless-frames",
+                "3",
+            ],
+            None,
+        )
+        .expect("explicit play flags should parse");
+        let CliCommand::Play(args) = explicit else {
+            panic!("expected Play command");
+        };
+        assert_eq!(args.project, PathBuf::from("/tmp/game"));
+        assert_eq!(args.scene.as_deref(), Some("scenes/level_01/scene.json"));
+        assert_eq!(
+            args.replay.as_deref(),
+            Some(std::path::Path::new("/tmp/game/run.tethys-replay"))
+        );
+        assert_eq!(
+            args.changeset.as_deref(),
+            Some(std::path::Path::new(
+                "/tmp/game/.tethys/changesets/cs1.changeset.json"
+            ))
+        );
+        assert_eq!(args.seed, 42);
+        assert_eq!(args.width, 1920);
+        assert_eq!(args.height, 1080);
+        assert!(args.software);
+        assert_eq!(args.headless_frames, Some(3));
+
+        // `--flag=value` syntax
+        let equals = parse(
+            &[
+                "play",
+                "--project=/tmp/eq",
+                "--scene=arena",
+                "--seed=99",
+                "--width=640",
+                "--height=360",
+                "--headless-frames=2",
+            ],
+            None,
+        )
+        .expect("equals syntax should parse");
+        let CliCommand::Play(eq_args) = equals else {
+            panic!("expected Play command");
+        };
+        assert_eq!(eq_args.project, PathBuf::from("/tmp/eq"));
+        assert_eq!(eq_args.scene.as_deref(), Some("arena"));
+        assert_eq!(eq_args.seed, 99);
+        assert_eq!(eq_args.width, 640);
+        assert_eq!(eq_args.height, 360);
+        assert_eq!(eq_args.headless_frames, Some(2));
+
+        // Invalid values rejected
+        assert!(parse(&["play", "--width", "0"], None).is_err());
+        assert!(parse(&["play", "--height", "0"], None).is_err());
+        assert!(parse(&["play", "--seed", "not-a-number"], None).is_err());
+        assert!(parse(&["play", "--headless-frames", "0"], None).is_err());
+        assert!(parse(&["play", "--headless-frames", "abc"], None).is_err());
+        assert!(parse(&["play", "--software=true"], None).is_err());
+        assert!(parse(&["play", "--unknown-play-flag"], None).is_err());
+        assert!(parse(&["play", "--project", ""], None).is_err());
+        assert!(parse(&["play", "--scene", ""], None).is_err());
     }
 }
