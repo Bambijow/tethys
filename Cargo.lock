@@ -2815,16 +2815,20 @@ dependencies = [
 name = "tethys-mcp"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "png",
  "serde",
  "serde_json",
  "tethys-argus",
  "tethys-assets",
  "tethys-core",
  "tethys-ecs",
+ "tethys-render",
  "tethys-scene",
  "tethys-script",
  "tethys-sim",
  "thiserror 2.0.21",
+ "wgpu",
 ]
 
 [[package]]

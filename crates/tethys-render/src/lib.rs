@@ -10,18 +10,17 @@
 
 use {bytemuck as _, glam as _, glyphon as _, tethys_assets as _};
 
-#[cfg(test)]
-use png as _;
-
 pub mod counters;
 pub mod error;
 pub mod graph;
 pub mod hooks;
+pub mod overlay;
 pub mod pipeline;
 pub mod presentation;
 pub mod resource;
 pub mod rhi;
 pub mod scene;
+pub mod screenshot;
 
 pub use counters::{FrameBudget, FrameCounters};
 pub use error::{RenderError, RenderErrorCode, RenderResult};
@@ -37,34 +36,45 @@ pub use hooks::{
     TemporalUpscaler, UpscalerCapabilities, UpscalerFrameInputs, ZeroBakeRasterStub,
     camera_jitter_for_profile, halton_jitter_2d, halton_sequence,
 };
+pub use overlay::{
+    ARGUS_OVERLAY_SHADER_WGSL, ArgusOverlayInput, ArgusOverlayKind, ArgusOverlayPass,
+    ColliderOverlayCategory, ColliderOverlayItem, ColliderOverlayShape,
+    DEFAULT_OVERLAY_STROKE_WIDTH_PX, DEFAULT_VELOCITY_OVERLAY_COLOR,
+    OVERLAY_COLOR_COLLIDER_DYNAMIC, OVERLAY_COLOR_COLLIDER_STATIC, OVERLAY_COLOR_COLLIDER_TRIGGER,
+    OVERLAY_COLOR_SET_OF_MARK_BORDER, OVERLAY_COLOR_SET_OF_MARK_PILL_BG, OverlayVertex,
+    SetOfMarkEntry, SetOfMarkTable, SetOfMarkTarget, VelocityOverlayItem,
+    build_collider_proxy_cooked_mesh, build_collider_proxy_mesh, build_set_of_mark_table,
+    clip_segment_to_near_plane, project_world_aabb_to_screen, project_world_segment_to_screen,
+};
 pub use pipeline::{
     ALPHA_MODE_BLEND, ALPHA_MODE_MASK, ALPHA_MODE_OPAQUE, BILLBOARD_MODE_CYLINDRICAL_Y,
     BILLBOARD_MODE_NONE, BILLBOARD_MODE_SPHERICAL, CLUSTER_CULL_BODY_WGSL, CLUSTER_DISPATCH_X,
     CLUSTER_DISPATCH_Y, CLUSTER_DISPATCH_Z, CLUSTER_GRID_X, CLUSTER_GRID_Y, CLUSTER_GRID_Z,
     CLUSTER_LIGHT_INDICES_BUFFER_BYTES, CLUSTER_META_BUFFER_BYTES, CLUSTER_OVERFLOW_BUFFER_BYTES,
     CLUSTER_WORKGROUP_SIZE_X, CLUSTER_WORKGROUP_SIZE_Y, CLUSTER_WORKGROUP_SIZE_Z, CSM_PSSM_LAMBDA,
-    CascadedShadowPass, ClusterAabb, ClusterLightCullPass, ClusterMeta, DEFAULT_SCENE_EXPOSURE,
+    CascadedShadowPass, ClusterAabb, ClusterLightCullPass, ClusterMeta, DEBUG_VIEW_ALBEDO,
+    DEBUG_VIEW_DEPTH, DEBUG_VIEW_FINAL, DEBUG_VIEW_NORMALS, DEFAULT_SCENE_EXPOSURE,
     DEFAULT_UI_LINE_HEIGHT_RATIO, FORWARD_DEPTH_FORMAT, FORWARD_HDR_COLOR_FORMAT,
     ForwardFrameLightingBuffers, ForwardLightingResources, ForwardPass, ForwardPassGraphParams,
     ForwardPassRenderParams, ForwardPlusPipeline, FrameUniforms, GpuPunctualLight,
     MAX_LIGHTS_PER_CLUSTER, MAX_PUNCTUAL_LIGHTS, MAX_SHADOW_CASCADES, MIN_SHADOW_CASCADES,
-    MaterialUniform, MeshInstanceUniform, MeshShadowDraw, PASS_CLUSTER_LIGHT_CULL, PASS_CSM_SHADOW,
-    PASS_FORWARD_PLUS, PASS_TONEMAP_RESOLVE, PASS_UI_OVERLAY, PhysicalScissorRect,
-    SHADOW_CASTER_BODY_WGSL, SHARED_ABI_WGSL, SPRITE_QUAD_VERTEX_COUNT, ShadowCascadeData,
-    ShadowCascadePassUniform, ShadowUniforms, SharedPipelineLayouts, SkinningPaletteUniform,
-    SpriteCardGpuInstance, SpriteShadowDraw, TONEMAP_TRIANGLE_VERTEX_COUNT,
-    TOTAL_CLUSTER_LIGHT_INDICES, TOTAL_CLUSTERS, TRANSPARENT_SORT_KIND_MESH,
-    TRANSPARENT_SORT_KIND_SPRITE, TonemapPass, TonemapUniform, TransparentDrawItem,
-    UI_QUAD_SHADER_WGSL, UiPassPlan, UiPassRenderer, UiQuadBatch, UiQuadGeometry, UiQuadVertex,
-    UiRun, UiTextDrawItem, cluster_cull_wgsl_source, cluster_linear_index, color_mode_for_format,
-    compute_cluster_aabb, compute_cluster_z_bounds, compute_cluster_z_params,
-    compute_cluster_z_slice, compute_physical_scissor_rect, compute_shadow_cascades,
-    compute_sprite_model_and_world_center, create_shadow_array_view, forward_plus_shader_source,
-    generate_nine_slice_quads, linear_channel_to_srgb_iec61966, linear_to_srgb_u8_iec61966,
-    output_needs_srgb_encode_flag, partition_ui_primitives, shadow_caster_wgsl_source,
-    shadow_map_texture_desc, sort_transparent_draw_items, sphere_intersects_aabb,
-    spot_cone_bounding_sphere, spot_intersects_aabb, sprite_card_shader_source,
-    srgb_channel_to_linear, srgb_u8_to_linear, tonemap_shader_source,
+    MaterialUniform, MeshInstanceUniform, MeshShadowDraw, PASS_ARGUS_OVERLAY,
+    PASS_CLUSTER_LIGHT_CULL, PASS_CSM_SHADOW, PASS_FORWARD_PLUS, PASS_TONEMAP_RESOLVE,
+    PASS_UI_OVERLAY, PhysicalScissorRect, SHADOW_CASTER_BODY_WGSL, SHARED_ABI_WGSL,
+    SPRITE_QUAD_VERTEX_COUNT, ShadowCascadeData, ShadowCascadePassUniform, ShadowUniforms,
+    SharedPipelineLayouts, SkinningPaletteUniform, SpriteCardGpuInstance, SpriteShadowDraw,
+    TONEMAP_TRIANGLE_VERTEX_COUNT, TOTAL_CLUSTER_LIGHT_INDICES, TOTAL_CLUSTERS,
+    TRANSPARENT_SORT_KIND_MESH, TRANSPARENT_SORT_KIND_SPRITE, TonemapPass, TonemapUniform,
+    TransparentDrawItem, UI_QUAD_SHADER_WGSL, UiPassPlan, UiPassRenderer, UiQuadBatch,
+    UiQuadGeometry, UiQuadVertex, UiRun, UiTextDrawItem, cluster_cull_wgsl_source,
+    cluster_linear_index, color_mode_for_format, compute_cluster_aabb, compute_cluster_z_bounds,
+    compute_cluster_z_params, compute_cluster_z_slice, compute_physical_scissor_rect,
+    compute_shadow_cascades, compute_sprite_model_and_world_center, create_shadow_array_view,
+    forward_plus_shader_source, generate_nine_slice_quads, linear_channel_to_srgb_iec61966,
+    linear_to_srgb_u8_iec61966, output_needs_srgb_encode_flag, partition_ui_primitives,
+    shadow_caster_wgsl_source, shadow_map_texture_desc, sort_transparent_draw_items,
+    sphere_intersects_aabb, spot_cone_bounding_sphere, spot_intersects_aabb,
+    sprite_card_shader_source, srgb_channel_to_linear, srgb_u8_to_linear, tonemap_shader_source,
 };
 pub use presentation::{
     AlphaMode, AnimationPoseRef, AnimationPoseTag, AtlasTag, AudioCmd, BillboardMode,
@@ -91,4 +101,8 @@ pub use scene::{
     MIN_WEBGPU_UNIFORM_OFFSET_ALIGNMENT, RegisteredFlipbook, RenderCamera, ResolvedFlipbookFrame,
     SKIN_UNIFORM_SCALE_TOLERANCE, compute_skinning_matrices, effective_uniform_offset_alignment,
     snap_sprite_origin_to_pixel_grid, snap_world_origin_to_pixel_grid,
+};
+pub use screenshot::{
+    DebugView, MAX_WEBP_DIMENSION, ScreenshotFormat, encode_png_rgba8, encode_rgba8,
+    encode_webp_lossless_rgba8,
 };

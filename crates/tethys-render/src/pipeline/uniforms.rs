@@ -20,6 +20,7 @@ use crate::resource::RenderProfile;
 use crate::scene::camera::CameraMatrices;
 use crate::scene::gpu_assets::effective_uniform_offset_alignment;
 pub use crate::scene::skinning::MAX_SKIN_JOINTS;
+use crate::screenshot::DebugView;
 
 /// Clustered Forward+ screen-space tile count along X (`16`).
 pub const CLUSTER_GRID_X: u32 = 16;
@@ -86,6 +87,18 @@ pub const BILLBOARD_MODE_CYLINDRICAL_Y: u32 = 1;
 
 /// Numeric `BillboardMode` ABI discriminant: `Spherical` (`2`).
 pub const BILLBOARD_MODE_SPHERICAL: u32 = 2;
+
+/// Numeric `DebugView` ABI discriminant: `Final` (`0`).
+pub const DEBUG_VIEW_FINAL: u32 = 0;
+
+/// Numeric `DebugView` ABI discriminant: `Albedo` (`1`).
+pub const DEBUG_VIEW_ALBEDO: u32 = 1;
+
+/// Numeric `DebugView` ABI discriminant: `Normals` (`2`).
+pub const DEBUG_VIEW_NORMALS: u32 = 2;
+
+/// Numeric `DebugView` ABI discriminant: `Depth` (`3`).
+pub const DEBUG_VIEW_DEPTH: u32 = 3;
 
 #[inline]
 pub(crate) fn canon4(a: [f32; 4]) -> [f32; 4] {
@@ -187,7 +200,7 @@ pub fn compute_cluster_z_bounds(slice_z: u32, z_params: [f32; 4], is_ortho: bool
     [canonicalize_zero_f32(z0), canonicalize_zero_f32(z1)]
 }
 
-/// Frozen per-frame camera, lighting, and pass-guard uniform block (`400` bytes, `@group(0) @binding(0)`).
+/// Frozen per-frame camera, lighting, pass-guard, and debug-view uniform block (`416` bytes, `@group(0) @binding(0)`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct FrameUniforms {
@@ -218,10 +231,12 @@ pub struct FrameUniforms {
     /// Stale-buffer & format guard flags:
     /// `[punctual_light_count, directional_shadow_enabled, output_needs_srgb_encode, cascade_count]` (`16` B).
     pub flags: [u32; 4],
+    /// Debug visualization flags: `[debug_view (0..=3), 0, 0, 0]` (`16` B).
+    pub debug_flags: [u32; 4],
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<FrameUniforms>() == 400);
+    assert!(core::mem::size_of::<FrameUniforms>() == 416);
     assert!(core::mem::size_of::<FrameUniforms>() % 16 == 0);
 };
 
@@ -313,7 +328,15 @@ impl FrameUniforms {
                 output_needs_srgb_encode_flag(target_format),
                 cascade_count,
             ],
+            debug_flags: [DEBUG_VIEW_FINAL, 0, 0, 0],
         }
+    }
+
+    /// Returns a copy of `self` with `debug_flags[0]` configured for `debug_view`.
+    #[inline]
+    pub const fn with_debug_view(mut self, debug_view: DebugView) -> Self {
+        self.debug_flags[0] = debug_view.as_u32();
+        self
     }
 }
 
@@ -726,8 +749,8 @@ pub struct TonemapUniform {
     pub output_needs_srgb_encode: u32,
     /// Linear scene exposure multiplier prior to filmic tonemapping (`1.0` default; ignored when `is_pure_2d == 1`).
     pub exposure: f32,
-    /// Reserved 16-byte alignment padding.
-    pub _pad: u32,
+    /// Active [`DebugView`] ABI discriminant (`0 = Final`, `1 = Albedo`, `2 = Normals`, `3 = Depth`).
+    pub debug_view: u32,
 }
 
 const _: () = {
@@ -736,7 +759,8 @@ const _: () = {
 };
 
 impl TonemapUniform {
-    /// Constructs a canonicalized [`TonemapUniform`] for `world_profile`, `target_format`, and `exposure`.
+    /// Constructs a canonicalized [`TonemapUniform`] for `world_profile`, `target_format`, and
+    /// `exposure` in [`DebugView::Final`] mode.
     #[inline]
     pub fn new(
         world_profile: WorldProfile,
@@ -747,8 +771,15 @@ impl TonemapUniform {
             is_pure_2d: u32::from(world_profile == WorldProfile::Pure2D),
             output_needs_srgb_encode: output_needs_srgb_encode_flag(target_format),
             exposure: canonicalize_zero_f32(exposure),
-            _pad: 0,
+            debug_view: DEBUG_VIEW_FINAL,
         }
+    }
+
+    /// Returns a copy of `self` with [`Self::debug_view`] set to `debug_view`.
+    #[inline]
+    pub const fn with_debug_view(mut self, debug_view: DebugView) -> Self {
+        self.debug_view = debug_view.as_u32();
+        self
     }
 }
 
@@ -785,6 +816,11 @@ const BILLBOARD_MODE_NONE: u32 = 0u;
 const BILLBOARD_MODE_CYLINDRICAL_Y: u32 = 1u;
 const BILLBOARD_MODE_SPHERICAL: u32 = 2u;
 
+const DEBUG_VIEW_FINAL: u32 = 0u;
+const DEBUG_VIEW_ALBEDO: u32 = 1u;
+const DEBUG_VIEW_NORMALS: u32 = 2u;
+const DEBUG_VIEW_DEPTH: u32 = 3u;
+
 struct GpuVertexInput {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -808,6 +844,7 @@ struct FrameUniforms {
     dir_light_dir_intensity: vec4<f32>,
     dir_light_color_enabled: vec4<f32>,
     flags: vec4<u32>,
+    debug_flags: vec4<u32>,
 };
 
 struct ShadowUniforms {
@@ -871,7 +908,7 @@ struct TonemapUniform {
     is_pure_2d: u32,
     output_needs_srgb_encode: u32,
     exposure: f32,
-    _pad: u32,
+    debug_view: u32,
 };
 
 fn tethys_cluster_linear_index(cx: u32, cy: u32, cz: u32) -> u32 {
@@ -936,6 +973,22 @@ fn tethys_linear_to_srgb(rgb: vec3<f32>) -> vec3<f32> {
         tethys_linear_to_srgb_channel(rgb.x),
         tethys_linear_to_srgb_channel(rgb.y),
         tethys_linear_to_srgb_channel(rgb.z),
+    );
+}
+
+fn tethys_srgb_to_linear_channel(s: f32) -> f32 {
+    let x = clamp(s, 0.0, 1.0);
+    if (x <= 0.04045) {
+        return x / 12.92;
+    }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+
+fn tethys_srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        tethys_srgb_to_linear_channel(rgb.x),
+        tethys_srgb_to_linear_channel(rgb.y),
+        tethys_srgb_to_linear_channel(rgb.z),
     );
 }
 "#;
@@ -1240,7 +1293,7 @@ mod tests {
 
     #[test]
     fn pod_struct_sizes_and_16_byte_wgsl_alignments_match_frozen_abi() {
-        assert_eq!(core::mem::size_of::<FrameUniforms>(), 400);
+        assert_eq!(core::mem::size_of::<FrameUniforms>(), 416);
         assert_eq!(core::mem::size_of::<ShadowUniforms>(), 288);
         assert_eq!(core::mem::size_of::<GpuPunctualLight>(), 64);
         assert_eq!(core::mem::size_of::<ClusterMeta>(), 16);

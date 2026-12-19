@@ -12,15 +12,21 @@
 
 pub mod error;
 pub mod protocol;
+pub mod screenshot;
 pub mod session;
 pub mod tools;
 pub mod transport_http;
 pub mod transport_stdio;
 
-pub use error::{JSONRPC_ASSET_ERROR, McpError, McpResult};
+pub use error::{JSONRPC_ASSET_ERROR, JSONRPC_RENDER_ERROR, McpError, McpResult};
 pub use protocol::{
-    CallToolResult, DispatchOutcome, MCP_PROTOCOL_VERSION, ToolTextContent, build_error_response,
-    build_success_response, dispatch_json_rpc_str, dispatch_json_rpc_value,
+    CallToolResult, DispatchOutcome, MCP_PROTOCOL_VERSION, ToolContent, ToolTextContent,
+    build_error_response, build_success_response, dispatch_json_rpc_str, dispatch_json_rpc_value,
+};
+pub use screenshot::{
+    DEFAULT_SCREENSHOT_HEIGHT, DEFAULT_SCREENSHOT_WIDTH, MAX_CACHED_GPU_MESHES,
+    MAX_CACHED_GPU_TEXTURES, MAX_CACHED_VRAM_BYTES, MAX_SCREENSHOT_DIMENSION,
+    OffscreenScreenshotEngine, ScreenshotCameraOverride, ScreenshotCapture,
 };
 pub use session::{
     AssetStore, DEFAULT_MAX_RUNS_PER_SESSION, DEFAULT_MAX_SESSIONS, ScriptPutOutcome, SessionPool,
@@ -28,8 +34,9 @@ pub use session::{
     validate_script_path,
 };
 pub use tools::{
-    DEFAULT_ASSET_SEARCH_LIMIT, DEFAULT_SCENE_QUERY_LIMIT, ToolDefinition, call_tool, glob_matches,
-    is_known_tool, list_tool_definitions,
+    DEFAULT_ASSET_SEARCH_LIMIT, DEFAULT_SCENE_QUERY_LIMIT, ToolCallOutput, ToolDefinition,
+    ToolImageAttachment, call_tool, call_tool_with_attachments, glob_matches, is_known_tool,
+    list_tool_definitions,
 };
 pub use transport_http::{
     DEFAULT_HTTP_BIND, DEFAULT_HTTP_MAX_BODY_BYTES, DEFAULT_HTTP_MAX_CONNECTIONS,

@@ -262,6 +262,11 @@ fn shade_mesh_surface(
     normal_sample: vec3<f32>,
     emissive_sample: vec3<f32>,
 ) -> vec4<f32> {
+    let debug_view = frame.debug_flags.x;
+    if (debug_view == DEBUG_VIEW_ALBEDO) {
+        return vec4<f32>(albedo.rgb, clamp(albedo.a, 0.0, 1.0));
+    }
+
     let base_geo_n = safe_normalize_or(in.geo_normal_ws, vec3<f32>(0.0, 1.0, 0.0));
     let base_t = tethys_reorthogonalize_tangent(
         base_geo_n,
@@ -276,6 +281,19 @@ fn shade_mesh_surface(
         base_t * n_ts.x + base_b * n_ts.y + geo_n * n_ts.z,
         geo_n,
     );
+    if (debug_view == DEBUG_VIEW_NORMALS) {
+        return vec4<f32>(shading_n * 0.5 + vec3<f32>(0.5), 1.0);
+    }
+
+    let view_pos = (frame.view * vec4<f32>(in.world_pos, 1.0)).xyz;
+    let view_depth = -view_pos.z;
+    if (debug_view == DEBUG_VIEW_DEPTH) {
+        let near_z = frame.z_params.x;
+        let far_z = frame.z_params.y;
+        let t = clamp((view_depth - near_z) / max(far_z - near_z, 1e-5), 0.0, 1.0);
+        let vis = 1.0 - t;
+        return vec4<f32>(vis, vis, vis, 1.0);
+    }
 
     let is_ortho = frame.camera_right.w > 0.5;
     var view_dir: vec3<f32>;
@@ -290,9 +308,6 @@ fn shade_mesh_surface(
             vec3<f32>(0.0, 0.0, 1.0),
         );
     }
-
-    let view_pos = (frame.view * vec4<f32>(in.world_pos, 1.0)).xyz;
-    let view_depth = -view_pos.z;
 
     let receive_shadows = (instance.skin_flags.w != 0u) && (material.toon_shadow_tint.w > 0.5);
     var dir_shadow: f32 = 1.0;

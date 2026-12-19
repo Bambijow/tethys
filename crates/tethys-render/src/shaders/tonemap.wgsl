@@ -38,10 +38,24 @@ fn fs_tonemap(in: TonemapVaryings) -> @location(0) vec4<f32> {
     let exact_uv = in.clip_pos.xy / dims;
     let hdr = textureSampleLevel(hdr_color_tex, hdr_color_sampler, exact_uv, 0.0);
 
+    if (tonemap.debug_view == DEBUG_VIEW_NORMALS || tonemap.debug_view == DEBUG_VIEW_DEPTH) {
+        // Normals & Depth debug visualizations bypass ACES Filmic and sRGB gamma lift so
+        // framebuffer bytes represent exact linear `[0..255]` normal/depth encodings (and
+        // `0.0` background stays exact `0`). On hardware `*Srgb` targets
+        // (`output_needs_srgb_encode == 0u`), apply inverse-sRGB so hardware sRGB encoding
+        // writes the exact linear byte values.
+        let raw_rgb = clamp(hdr.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+        var out_rgb = raw_rgb;
+        if (tonemap.output_needs_srgb_encode == 0u) {
+            out_rgb = tethys_srgb_to_linear(raw_rgb);
+        }
+        return vec4<f32>(out_rgb, clamp(hdr.a, 0.0, 1.0));
+    }
+
     var linear_rgb: vec3<f32>;
-    if (tonemap.is_pure_2d != 0u) {
-        // Pure2D: bypass filmic tone-mapping unconditionally so `.tatlas` / RGBA8 sRGB textures
-        // round-trip across all 0..=255 byte values with exact 0-byte delta.
+    if (tonemap.debug_view == DEBUG_VIEW_ALBEDO || tonemap.is_pure_2d != 0u) {
+        // Albedo debug view and Pure2D bypass filmic tone-mapping unconditionally so surface
+        // albedo / `.tatlas` RGBA8 sRGB colors round-trip without ACES compression.
         linear_rgb = clamp(hdr.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     } else {
         let exposed = max(hdr.rgb, vec3<f32>(0.0)) * max(tonemap.exposure, 0.0);

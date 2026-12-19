@@ -35,6 +35,7 @@ use crate::scene::camera::{CameraMatrices, snap_sprite_origin_to_pixel_grid};
 use crate::scene::gpu_assets::{
     AlignedUniformPacker, GpuResourceRegistry, GpuVertex, GrowableGpuBuffer,
 };
+use crate::screenshot::DebugView;
 
 /// Default transient HDR color attachment format produced by [`ForwardPass`] (`Rgba16Float`).
 pub const FORWARD_HDR_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -156,7 +157,7 @@ pub fn sort_transparent_draw_items<T>(items: &mut [TransparentDrawItem<T>]) {
 /// (`SharedPipelineLayouts::frame_lighting_layout`) during [`ForwardPass`] execution.
 #[derive(Copy, Clone, Debug)]
 pub struct ForwardLightingResources<'a> {
-    /// Uniform buffer containing [`FrameUniforms`] (`400` B, `@binding(0)`).
+    /// Uniform buffer containing [`FrameUniforms`] (`416` B, `@binding(0)`).
     pub frame_uniform_buffer: &'a wgpu::Buffer,
     /// Uniform buffer containing [`ShadowUniforms`] (`288` B, `@binding(1)`).
     pub shadow_uniform_buffer: &'a wgpu::Buffer,
@@ -1401,19 +1402,26 @@ impl ForwardPass {
         }
 
         // 6. Open `forward_plus_pass` and record opaque -> alpha-masked -> unified transparent draws.
-        let clear = frame.environment.clear_color;
+        //    For non-Final debug views (`Albedo`, `Normals`, `Depth`), isolate empty background pixels
+        //    with exact `wgpu::Color::BLACK` so they deterministically read `0.0` after tonemap bypass.
+        let clear_color = if frame.debug_view == DebugView::Final {
+            let clear = frame.environment.clear_color;
+            wgpu::Color {
+                r: f64::from(clear[0]),
+                g: f64::from(clear[1]),
+                b: f64::from(clear[2]),
+                a: f64::from(clear[3]),
+            }
+        } else {
+            wgpu::Color::BLACK
+        };
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("forward_plus_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: params.hdr_color_view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: f64::from(clear[0]),
-                        g: f64::from(clear[1]),
-                        b: f64::from(clear[2]),
-                        a: f64::from(clear[3]),
-                    }),
+                    load: wgpu::LoadOp::Clear(clear_color),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -1792,7 +1800,7 @@ impl TonemapPass {
     }
 
     /// Executes `tonemap_pass` inside a [`PassExecutionContext`] callback, reading
-    /// `hdr_color_resource` and resolving into `target_resource`.
+    /// `hdr_color_resource` and resolving into `target_resource` in [`DebugView::Final`] mode.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_pass(
         &mut self,
@@ -1805,12 +1813,41 @@ impl TonemapPass {
         world_profile: WorldProfile,
         exposure: f32,
     ) -> RenderResult<()> {
+        self.execute_pass_with_debug_view(
+            ctx,
+            layouts,
+            registry,
+            hdr_color_resource,
+            target_resource,
+            target_format,
+            world_profile,
+            exposure,
+            DebugView::Final,
+        )
+    }
+
+    /// Executes `tonemap_pass` inside a [`PassExecutionContext`] callback with an explicit
+    /// [`DebugView`] visualization mode, reading `hdr_color_resource` and resolving into
+    /// `target_resource`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_pass_with_debug_view(
+        &mut self,
+        ctx: &mut PassExecutionContext<'_, '_>,
+        layouts: &SharedPipelineLayouts,
+        registry: &GpuResourceRegistry,
+        hdr_color_resource: ResourceId,
+        target_resource: ResourceId,
+        target_format: wgpu::TextureFormat,
+        world_profile: WorldProfile,
+        exposure: f32,
+        debug_view: DebugView,
+    ) -> RenderResult<()> {
         let hdr_view = ctx.texture_view(hdr_color_resource)?;
         let target_view = ctx.texture_view(target_resource)?;
         let device = ctx.device();
         let queue = ctx.queue();
         let mut local_counters = FrameCounters::default();
-        self.render(
+        self.render_with_debug_view(
             device,
             queue,
             ctx.encoder(),
@@ -1822,6 +1859,7 @@ impl TonemapPass {
             target_format,
             world_profile,
             exposure,
+            debug_view,
         );
         ctx.counters.draw_calls = ctx
             .counters
@@ -1834,8 +1872,9 @@ impl TonemapPass {
         Ok(())
     }
 
-    /// Uploads [`TonemapUniform`] for `(world_profile, target_format, exposure)` and records the
-    /// full-screen triangle resolve pass from `hdr_color_view` (`Rgba16Float`) to `target_view`.
+    /// Uploads [`TonemapUniform`] for `(world_profile, target_format, exposure)` in
+    /// [`DebugView::Final`] mode and records the full-screen triangle resolve pass from
+    /// `hdr_color_view` (`Rgba16Float`) to `target_view`.
     ///
     /// # Submission Contract
     /// The persistent [`TonemapUniform`] buffer is staged via `queue.write_buffer` at byte offset
@@ -1857,8 +1896,44 @@ impl TonemapPass {
         world_profile: WorldProfile,
         exposure: f32,
     ) {
+        self.render_with_debug_view(
+            device,
+            queue,
+            encoder,
+            counters,
+            layouts,
+            registry,
+            hdr_color_view,
+            target_view,
+            target_format,
+            world_profile,
+            exposure,
+            DebugView::Final,
+        );
+    }
+
+    /// Uploads [`TonemapUniform`] for `(world_profile, target_format, exposure, debug_view)` and
+    /// records the full-screen triangle resolve pass from `hdr_color_view` (`Rgba16Float`) to
+    /// `target_view`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_debug_view(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        counters: &mut FrameCounters,
+        layouts: &SharedPipelineLayouts,
+        registry: &GpuResourceRegistry,
+        hdr_color_view: &wgpu::TextureView,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        world_profile: WorldProfile,
+        exposure: f32,
+        debug_view: DebugView,
+    ) {
         self.ensure_format(device, target_format);
-        let uniform = TonemapUniform::new(world_profile, target_format, exposure);
+        let uniform =
+            TonemapUniform::new(world_profile, target_format, exposure).with_debug_view(debug_view);
         self.uniform_buffer
             .write_contiguous(device, queue, bytemuck::bytes_of(&uniform));
 
@@ -2191,6 +2266,7 @@ mod tests {
             ui_visuals: BTreeMap::new(),
             scale_factor: 1.0,
             render_profile: RenderProfile::IndieStandard,
+            debug_view: DebugView::Final,
         }
     }
 

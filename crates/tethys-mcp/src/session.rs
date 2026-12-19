@@ -31,6 +31,7 @@ use tethys_sim::{
 };
 
 use crate::error::{McpError, McpResult};
+use crate::screenshot::OffscreenScreenshotEngine;
 
 /// Default maximum concurrent `SimSession` slots in [`SessionPool`] (`16`).
 pub const DEFAULT_MAX_SESSIONS: usize = 16;
@@ -731,8 +732,9 @@ pub struct SimSession {
     static_colliders_cache: BTreeMap<String, (u64, Arc<StaticColliders>)>,
     /// Warm sandboxed Luau [`ScriptRuntime`] cached for `<= 5 ms` `script.put` hot-reloads.
     cached_runtime: Option<ScriptRuntime>,
-    /// Bounded FIFO/LRU map of retained [`RecordedRun`] artifacts keyed by `run_id`.
-    runs: BTreeMap<String, RecordedRun>,
+    /// Bounded FIFO/LRU map of retained [`RecordedRun`] artifacts paired with their play-time
+    /// `Arc<AssetCatalog>` snapshots, keyed by `run_id`.
+    runs: BTreeMap<String, (RecordedRun, Arc<AssetCatalog>)>,
     run_order: VecDeque<String>,
     max_runs_per_session: usize,
     next_run_seq: u64,
@@ -1097,13 +1099,18 @@ impl SimSession {
         self.cached_runtime.as_ref()
     }
 
-    /// Inserts a [`RecordedRun`] under a deterministic `"run_XXXX"` identifier, evicting the
-    /// oldest retained run when exceeding `max_runs_per_session`.
-    pub fn insert_run(&mut self, run: RecordedRun) -> String {
+    /// Inserts a [`RecordedRun`] paired with its play-time [`AssetCatalog`] snapshot under a
+    /// deterministic `"run_XXXX"` identifier, evicting the oldest retained run when exceeding
+    /// `max_runs_per_session`.
+    pub fn insert_run_with_catalog(
+        &mut self,
+        run: RecordedRun,
+        catalog: Arc<AssetCatalog>,
+    ) -> String {
         let run_id = format!("run_{:04}", self.next_run_seq);
         self.next_run_seq = self.next_run_seq.saturating_add(1);
 
-        self.runs.insert(run_id.clone(), run);
+        self.runs.insert(run_id.clone(), (run, catalog));
         self.run_order.push_back(run_id.clone());
 
         while self.runs.len() > self.max_runs_per_session {
@@ -1117,12 +1124,38 @@ impl SimSession {
         run_id
     }
 
+    /// Inserts a [`RecordedRun`] under a deterministic `"run_XXXX"` identifier using the current
+    /// published [`AssetCatalog`] snapshot, evicting the oldest retained run when exceeding
+    /// `max_runs_per_session`.
+    pub fn insert_run(&mut self, run: RecordedRun) -> String {
+        let catalog = self.asset_store.catalog_snapshot();
+        self.insert_run_with_catalog(run, catalog)
+    }
+
     /// Looks up a retained [`RecordedRun`] by `run_id`.
     pub fn get_run(&self, run_id: &str) -> McpResult<&RecordedRun> {
-        self.runs.get(run_id).ok_or_else(|| McpError::RunNotFound {
-            session_id: self.id.0.clone(),
-            run_id: run_id.to_owned(),
-        })
+        self.runs
+            .get(run_id)
+            .map(|(run, _)| run)
+            .ok_or_else(|| McpError::RunNotFound {
+                session_id: self.id.0.clone(),
+                run_id: run_id.to_owned(),
+            })
+    }
+
+    /// Looks up a retained [`RecordedRun`] and its immutable play-time [`AssetCatalog`] snapshot
+    /// by `run_id`.
+    pub fn get_run_with_catalog(
+        &self,
+        run_id: &str,
+    ) -> McpResult<(&RecordedRun, Arc<AssetCatalog>)> {
+        self.runs
+            .get(run_id)
+            .map(|(run, catalog)| (run, Arc::clone(catalog)))
+            .ok_or_else(|| McpError::RunNotFound {
+                session_id: self.id.0.clone(),
+                run_id: run_id.to_owned(),
+            })
     }
 
     /// Returns the number of currently retained [`RecordedRun`]s in this session.
@@ -1274,6 +1307,8 @@ pub struct SessionPool {
     next_session_seq: AtomicU64,
     next_transport_seq: AtomicU64,
     state: Mutex<PoolState>,
+    renderer: Mutex<Option<OffscreenScreenshotEngine>>,
+    renderer_initialized: AtomicBool,
 }
 
 impl fmt::Debug for SessionPool {
@@ -1283,6 +1318,7 @@ impl fmt::Debug for SessionPool {
             .field("max_sessions", &self.max_sessions)
             .field("max_runs_per_session", &self.max_runs_per_session)
             .field("active_sessions", &self.active_sessions())
+            .field("renderer_initialized", &self.has_initialized_renderer())
             .finish()
     }
 }
@@ -1307,7 +1343,52 @@ impl SessionPool {
             next_session_seq: AtomicU64::new(1),
             next_transport_seq: AtomicU64::new(1),
             state: Mutex::new(PoolState::default()),
+            renderer: Mutex::new(None),
+            renderer_initialized: AtomicBool::new(false),
         })
+    }
+
+    /// Returns `true` if the lazy offscreen `wgpu` screenshot engine has been initialized for
+    /// this pool (`false` on all purely headless sessions and failed pre-GPU validations).
+    #[inline]
+    pub fn has_initialized_renderer(&self) -> bool {
+        self.renderer_initialized.load(Ordering::Acquire)
+    }
+
+    /// Acquires the lazy offscreen [`OffscreenScreenshotEngine`], constructing it on first valid
+    /// use (or recovering cleanly if the mutex was previously poisoned) and executing `f`.
+    ///
+    /// Callers MUST release any [`SimSession`] lock before invoking this method.
+    pub(crate) fn with_offscreen_renderer<T, F>(
+        &self,
+        width: u32,
+        height: u32,
+        f: F,
+    ) -> McpResult<T>
+    where
+        F: FnOnce(&mut OffscreenScreenshotEngine) -> McpResult<T>,
+    {
+        let mut guard = match self.renderer.lock() {
+            Ok(g) => g,
+            Err(poisoned) => {
+                let mut g = poisoned.into_inner();
+                *g = None;
+                self.renderer_initialized.store(false, Ordering::Release);
+                self.renderer.clear_poison();
+                g
+            }
+        };
+
+        if guard.is_none() {
+            let engine = OffscreenScreenshotEngine::new(width, height)?;
+            *guard = Some(engine);
+            self.renderer_initialized.store(true, Ordering::Release);
+        }
+
+        let engine = guard.as_mut().ok_or_else(|| McpError::Internal {
+            reason: "offscreen screenshot renderer missing after initialization".to_owned(),
+        })?;
+        f(engine)
     }
 
     /// Returns a shared reference to the immutable [`SharedProjectBase`].
@@ -2986,5 +3067,140 @@ return M
         .unwrap();
         assert_eq!(manifest_latest["cook_quality"], "final");
         assert_eq!(manifest_latest["content_hash"], disk_latest.content_hash);
+    }
+
+    #[test]
+    fn offscreen_renderer_mutex_recovers_from_poison() {
+        let pool = build_test_pool();
+
+        let pool_poison = Arc::clone(&pool);
+        let handle = thread::spawn(move || {
+            let _guard = pool_poison.renderer.lock().unwrap();
+            panic!("simulated renderer panic while holding mutex");
+        });
+        assert!(handle.join().is_err(), "poisoning thread must panic");
+        assert!(
+            pool.renderer.is_poisoned(),
+            "renderer mutex must be poisoned after panic"
+        );
+
+        let result = pool.with_offscreen_renderer(64, 64, |_engine| Ok(42u32));
+        assert!(
+            !pool.renderer.is_poisoned(),
+            "with_offscreen_renderer must clear mutex poison on recovery"
+        );
+
+        match result {
+            Ok(val) => {
+                assert_eq!(val, 42);
+                assert!(pool.has_initialized_renderer());
+            }
+            Err(McpError::Render(ref render_err))
+                if render_err.code() == "ERR_RENDER_NO_ADAPTER"
+                    && std::env::var("TETHYS_REQUIRE_LAVAPIPE")
+                        .ok()
+                        .is_none_or(|v| v != "1") =>
+            {
+                assert!(!pool.has_initialized_renderer());
+            }
+            Err(other) => panic!(
+                "expected renderer poison recovery to succeed (or skip without adapter), got: {other:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn recorded_run_retains_immutable_play_time_asset_catalog_snapshot() {
+        use tethys_assets::{AssetKind, Bounds3M};
+
+        let pool = build_test_pool();
+        let (sim_id, _, _) = pool.fork_session(None, None, None).unwrap();
+
+        let rev_before_play = pool.asset_catalog_snapshot().catalog_rev();
+        let play_res = crate::tools::call_tool(
+            &pool,
+            None,
+            "critic.play",
+            json!({
+                "session_id": sim_id.as_str(),
+                "max_ticks": 5,
+                "seeds": [1],
+                "scenario": { "kind": "timeline", "entries": [] }
+            }),
+        )
+        .unwrap();
+        let run_id_v1 = play_res["run_id"].as_str().unwrap().to_owned();
+
+        // Mutate/publish a new manifest into `AssetStore` AFTER `critic.play`.
+        let post_play_manifest = AssetManifest {
+            asset_id: "props/post_play_crate.glb".to_owned(),
+            content_hash: "b3_1111111111111111111111111111111111111111111111111111111111111111"
+                .to_owned(),
+            kind: AssetKind::MeshStatic,
+            cook_quality: CookQuality::Final,
+            bounds_m: Some(Bounds3M::from_min_max([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5])),
+            pivot: Some("center".to_owned()),
+            lods: Vec::new(),
+            collider: None,
+            materials: Vec::new(),
+            skeleton: None,
+            animations: Vec::new(),
+            sprite: None,
+            texture: None,
+            audio: None,
+            cooked_artifacts: BTreeMap::from([(
+                "mesh".to_owned(),
+                ".tethys/cooked/post_play_crate/mesh.tmesh".to_owned(),
+            )]),
+            warnings: Vec::new(),
+        };
+        let rev_after_upsert = pool
+            .asset_store()
+            .upsert_manifest(post_play_manifest)
+            .unwrap();
+        assert!(rev_after_upsert > rev_before_play);
+
+        // Live catalog reflects the new asset...
+        let live_catalog = pool.asset_catalog_snapshot();
+        assert_eq!(live_catalog.catalog_rev(), rev_after_upsert);
+        assert!(live_catalog.get("props/post_play_crate.glb").is_some());
+
+        // ...while the historical `run_id_v1` still resolves its immutable play-time snapshot!
+        let historical_catalog = pool
+            .with_session(&sim_id, None, |session, _| {
+                let (_run, cat) = session.get_run_with_catalog(&run_id_v1)?;
+                Ok(cat)
+            })
+            .unwrap();
+        assert_eq!(historical_catalog.catalog_rev(), rev_before_play);
+        assert!(
+            historical_catalog
+                .get("props/post_play_crate.glb")
+                .is_none(),
+            "post-play AssetStore mutation must not alter historical run's play-time AssetCatalog"
+        );
+
+        // A subsequent `critic.play` captures the updated catalog snapshot.
+        let play_res_v2 = crate::tools::call_tool(
+            &pool,
+            None,
+            "critic.play",
+            json!({
+                "session_id": sim_id.as_str(),
+                "max_ticks": 5,
+                "seeds": [1],
+                "scenario": { "kind": "timeline", "entries": [] }
+            }),
+        )
+        .unwrap();
+        let run_id_v2 = play_res_v2["run_id"].as_str().unwrap().to_owned();
+        let v2_catalog = pool
+            .with_session(&sim_id, None, |session, _| {
+                let (_run, cat) = session.get_run_with_catalog(&run_id_v2)?;
+                Ok(cat)
+            })
+            .unwrap();
+        assert_eq!(v2_catalog.catalog_rev(), rev_after_upsert);
+        assert!(v2_catalog.get("props/post_play_crate.glb").is_some());
     }
 }

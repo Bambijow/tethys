@@ -26,7 +26,9 @@ use tethys_assets::AssetCatalog;
 use tethys_core::math::{Quat, Vec3, canonicalize_zero_f32};
 use tethys_core::{FixedTick, StateHash};
 use tethys_ecs::{ComponentId, EntityId, SimComponent, World};
-use tethys_scene::ProjectWorkspace;
+use tethys_scene::{
+    CameraSpec, EntityAssetBindings, EnvironmentSpec, LoadedScene, ProjectWorkspace,
+};
 use tethys_script::{
     ComponentCatalog, ComponentLayout, ComponentSchemaFile, PodFieldType, ScriptError,
     register_script_events,
@@ -34,7 +36,8 @@ use tethys_script::{
 use tethys_sim::{
     CharacterController2D, CharacterController3D, Collider, ColliderShapeKind, InputButtonState,
     InputEvent, PhysicsPlane, RigidBody, RigidBodyType, Rotation2D, SimClock, StaticColliders,
-    TickInputFrame, WorldProfile, WorldProfileConfig, decompose_quat_2d, register_sim_defaults,
+    TickInputFrame, UiDocument, WorldProfile, WorldProfileConfig, decompose_quat_2d,
+    register_sim_defaults,
 };
 
 pub(crate) use crate::bootstrap::resolve_world_pose_3d as resolve_live_world_pose_3d;
@@ -518,6 +521,25 @@ pub struct PlayReport {
     pub failed_assertions: Vec<AssertionResult>,
 }
 
+/// Immutable play-time presentation metadata captured at [`critic_play_with_assets`] startup so
+/// downstream inspection and screenshot rendering remain faithful to the recorded playtest scene
+/// even after subsequent workspace or `scene.patch` mutations.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecordedSceneSnapshot {
+    /// Active [`WorldProfileConfig`] (dimensionality, physics plane, and gravity) at play time.
+    pub world_profile: WorldProfileConfig,
+    /// Canonicalized scene camera specification at play time.
+    pub camera: CameraSpec,
+    /// Canonicalized scene lighting and backdrop environment specification at play time.
+    pub environment: EnvironmentSpec,
+    /// Materialized per-entity asset bindings (including prefab-inherited bindings and applied
+    /// `cleared` tombstones) in canonical entity-ID order for every entity with non-empty resolved
+    /// asset bindings.
+    pub entity_assets: BTreeMap<String, EntityAssetBindings>,
+    /// First declarative UI document referenced by the scene at play time, if any.
+    pub ui_document: Option<UiDocument>,
+}
+
 /// Self-contained flight-recorded simulation artifact retained by [`critic_play`] for downstream
 /// zero-resim causal queries (`diff_entity`, `trace_input`, `diagnose_failure`).
 #[derive(Clone, Debug)]
@@ -533,6 +555,9 @@ pub struct RecordedRun {
     pub catalog: ComponentCatalog,
     /// Frame-0 static and dynamic collider geometry summary for the executed scene.
     pub geometry: SceneGeometrySummary,
+    /// Immutable play-time presentation metadata snapshot (world profile, camera, environment,
+    /// resolved entity asset bindings, and UI document).
+    pub scene_snapshot: RecordedSceneSnapshot,
     /// Active [`WorldProfileConfig`] (dimensionality, plane, gravity).
     pub profile: WorldProfileConfig,
     /// Fixed simulation timestep duration in seconds (`f32`).
@@ -667,7 +692,7 @@ pub fn critic_play_with_assets(
     }
 
     let scene_target = resolve_target_scene_path(workspace, request, decoded_replay.as_ref())?;
-    let (scene_dir_ref, _) =
+    let (scene_dir_ref, loaded_scene) =
         workspace
             .lookup_scene(&scene_target)
             .ok_or_else(|| ArgusError::SceneNotFound {
@@ -683,6 +708,11 @@ pub fn critic_play_with_assets(
         .dt_secs_f32()
         .map_err(tethys_sim::SimError::from)?;
     let profile = workspace.config.to_world_profile_config()?;
+
+    // Capture immutable play-time presentation metadata ONCE before `par_iter` so downstream
+    // screenshot/inspection calls stay 100% faithful even after later `scene.patch` mutations.
+    let scene_snapshot =
+        build_recorded_scene_snapshot(workspace, &scene_dir, loaded_scene, profile)?;
 
     // Pre-build shared `Arc<StaticColliders>` and `SceneGeometrySummary` ONCE before `par_iter`!
     let (static_colliders, geometry) = match shared_static {
@@ -841,6 +871,7 @@ pub fn critic_play_with_assets(
         recorder: retained_winner.recorder,
         catalog: retained_winner.catalog,
         geometry,
+        scene_snapshot,
         profile,
         dt_secs,
         entity_ids: retained_winner.entity_ids,
@@ -853,6 +884,48 @@ pub fn critic_play_with_assets(
     Ok(PlayOutcome {
         report,
         recorded_run,
+    })
+}
+
+fn build_recorded_scene_snapshot(
+    workspace: &ProjectWorkspace,
+    scene_dir: &str,
+    loaded_scene: &LoadedScene,
+    world_profile: WorldProfileConfig,
+) -> ArgusResult<RecordedSceneSnapshot> {
+    let mut camera = loaded_scene.scene.camera.clone();
+    camera.canonicalize();
+
+    let mut environment = loaded_scene.scene.environment.clone();
+    environment.canonicalize();
+
+    let mut entity_assets = BTreeMap::new();
+    for resolved in workspace.resolve_scene_entities(scene_dir)? {
+        if !resolved.assets.is_empty() {
+            entity_assets.insert(resolved.id, resolved.assets);
+        }
+    }
+
+    let ui_document = match loaded_scene.scene.ui.first() {
+        Some(first_ui_path) => {
+            let ui_doc = workspace.ui_docs.get(first_ui_path).ok_or_else(|| {
+                ArgusError::InvalidConfig {
+                    reason: format!(
+                        "UI document '{first_ui_path}' referenced by scene '{scene_dir}' not loaded in workspace"
+                    ),
+                }
+            })?;
+            Some(ui_doc.clone())
+        }
+        None => None,
+    };
+
+    Ok(RecordedSceneSnapshot {
+        world_profile,
+        camera,
+        environment,
+        entity_assets,
+        ui_document,
     })
 }
 
@@ -4003,5 +4076,266 @@ return M
         let out_timeline = critic_play(&ws, &scripts, &req_timeline, None, None).unwrap();
         assert_eq!(out_timeline.report.retained_seed, 0);
         assert_eq!(out_timeline.report.seed_results[0].seed, 0);
+    }
+
+    #[test]
+    fn recorded_run_scene_snapshot_is_immune_to_post_play_workspace_patches() {
+        use tethys_scene::{CameraProjection, PhysicsPlaneConfig, ProjectProfile};
+        use tethys_sim::ColliderFlags;
+
+        let project_toml = r#"
+schema_version = 1
+name = "snapshot_immutability_test"
+profile = "Pure2D"
+physics_plane = "XY"
+gravity = [0.0, -9.81, 0.0]
+entry_scene = "scenes/arena/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+
+[scripts]
+pre_physics = []
+post_physics = []
+"#;
+
+        let knight_prefab = r#"{
+            "schema_version": 1,
+            "id": "KnightPrefab",
+            "components": {
+                "Transform3D": {
+                    "pos": [0.0, 2.0, 0.0]
+                },
+                "RigidBody": {
+                    "body_type": 0
+                },
+                "Collider": {
+                    "shape_kind": 1,
+                    "half_extents": [0.5, 0.5, 0.5]
+                }
+            },
+            "assets": {
+                "mesh": "meshes/knight.glb",
+                "materials": {
+                    "*": "materials/steel.mat"
+                },
+                "sound": "audio/footstep.ogg"
+            }
+        }"#;
+
+        let hud_ui = r#"{
+            "schema_version": 1,
+            "root": {
+                "id": "Root",
+                "style": {
+                    "width": { "px": 1280.0 },
+                    "height": { "px": 720.0 }
+                },
+                "children": [
+                    {
+                        "id": "HudBanner",
+                        "z_index": 10,
+                        "visible": true,
+                        "style": {
+                            "width": { "px": 240.0 },
+                            "height": { "px": 48.0 }
+                        }
+                    }
+                ]
+            }
+        }"#;
+
+        let scene_json = r#"{
+            "schema_version": 1,
+            "id": "arena",
+            "camera": {
+                "projection": "orthographic",
+                "pos": [-0.0, 3.0, 10.0],
+                "target": [0.0, 1.0, -0.0],
+                "ortho_height": 12.0,
+                "near": 0.2,
+                "far": 250.0
+            },
+            "environment": {
+                "ambient_color": [0.8, 0.85, 0.9],
+                "ambient_intensity": 0.4,
+                "clear_color": [0.1, 0.12, 0.18, 1.0],
+                "fog_enabled": true
+            },
+            "layers": ["main"],
+            "ui": ["ui/hud.ui.json"]
+        }"#;
+
+        let main_layer = format!(
+            r#"{{
+                "schema_version": 1,
+                "name": "main",
+                "entities": [
+                    {{
+                        "id": "floor",
+                        "components": {{
+                            "Transform3D": {{ "pos": [0.0, -1.0, 0.0] }},
+                            "Collider": {{
+                                "shape_kind": 0,
+                                "flags": {},
+                                "half_extents": [10.0, 0.5, 1.0]
+                            }}
+                        }}
+                    }},
+                    {{
+                        "id": "hero",
+                        "prefab": "prefabs/knight.prefab.json",
+                        "assets": {{
+                            "sprite": "sprites/hero_idle.png",
+                            "cleared": ["sound"]
+                        }}
+                    }}
+                ]
+            }}"#,
+            ColliderFlags::STATIC
+        );
+
+        let files = BTreeMap::from([
+            ("project.toml".to_owned(), project_toml.to_owned()),
+            (
+                "prefabs/knight.prefab.json".to_owned(),
+                knight_prefab.to_owned(),
+            ),
+            ("ui/hud.ui.json".to_owned(), hud_ui.to_owned()),
+            ("scenes/arena/scene.json".to_owned(), scene_json.to_owned()),
+            ("scenes/arena/layers/main.layer.json".to_owned(), main_layer),
+        ]);
+
+        let mut ws = ProjectWorkspace::load_from_files(&files).unwrap();
+        let scripts = BTreeMap::new();
+        let expected_profile = ws.config.to_world_profile_config().unwrap();
+        let expected_ui = ws.ui_docs.get("ui/hud.ui.json").cloned();
+        let mut expected_camera = ws.scenes["scenes/arena"].scene.camera.clone();
+        expected_camera.canonicalize();
+        let mut expected_env = ws.scenes["scenes/arena"].scene.environment.clone();
+        expected_env.canonicalize();
+
+        let req = PlayRequest {
+            scene: Some("scenes/arena".to_owned()),
+            scenario: PlayScenario::Timeline { entries: vec![] },
+            seeds: vec![7],
+            max_ticks: 10,
+            invariants: vec![],
+            budgets: PlayBudgets::default(),
+            recorder_config: None,
+            limits: None,
+        };
+
+        let outcome = critic_play(&ws, &scripts, &req, None, None).unwrap();
+        let run = outcome.recorded_run;
+
+        // 1. Verify initial play-time snapshot matches world_profile, canonical camera/environment,
+        //    fully materialized entity_assets (including prefab inheritance & `cleared` tombstones),
+        //    and UI document.
+        assert_eq!(run.scene_snapshot.world_profile, expected_profile);
+        assert_eq!(run.scene_snapshot.camera, expected_camera);
+        assert_eq!(
+            run.scene_snapshot.camera.pos[0].to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(
+            run.scene_snapshot.camera.target[2].to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(run.scene_snapshot.environment, expected_env);
+        assert_eq!(run.scene_snapshot.ui_document, expected_ui);
+        assert_eq!(run.scene_snapshot.entity_assets.len(), 1);
+        assert!(!run.scene_snapshot.entity_assets.contains_key("floor"));
+        let hero_assets = &run.scene_snapshot.entity_assets["hero"];
+        assert_eq!(hero_assets.mesh.as_deref(), Some("meshes/knight.glb"));
+        assert_eq!(
+            hero_assets.materials.get("*").map(String::as_str),
+            Some("materials/steel.mat")
+        );
+        assert_eq!(hero_assets.sprite.as_deref(), Some("sprites/hero_idle.png"));
+        assert_eq!(hero_assets.sound, None);
+        assert!(hero_assets.cleared.is_empty());
+
+        let snapshot_before_mutation = run.scene_snapshot.clone();
+        let geometry_before_mutation = run.geometry.clone();
+
+        // 2. Mutate workspace AFTER `critic_play` via `ScenePatch` (assets, colliders, UI) AND
+        //    direct scene/config mutations (camera, environment, profile/plane/gravity).
+        let base_rev = ws.revision_hash().unwrap();
+        let patch_json = serde_json::json!({
+            "base_rev": base_rev,
+            "scene": "scenes/arena",
+            "ops": [
+                {
+                    "op": "update_assets",
+                    "entity": "hero",
+                    "assets": {
+                        "mesh": "meshes/villain.glb",
+                        "sprite": "sprites/villain_idle.png"
+                    }
+                },
+                {
+                    "op": "update_component",
+                    "entity": "floor",
+                    "component": "Collider",
+                    "fields": {
+                        "half_extents": [42.0, 2.0, 4.0]
+                    }
+                },
+                {
+                    "op": "update_component",
+                    "entity": "hero",
+                    "component": "Collider",
+                    "fields": {
+                        "half_extents": [1.5, 1.5, 1.5]
+                    }
+                },
+                {
+                    "op": "update_ui_node",
+                    "ui": "ui/hud.ui.json",
+                    "node": "HudBanner",
+                    "visible": false,
+                    "z_index": 99
+                }
+            ]
+        })
+        .to_string();
+        ws.apply_patch_json(&patch_json).unwrap();
+
+        {
+            let loaded = ws.scenes.get_mut("scenes/arena").unwrap();
+            loaded.scene.camera.projection = CameraProjection::Perspective;
+            loaded.scene.camera.pos = [99.0, 88.0, 77.0];
+            loaded.scene.camera.fov_deg = Some(90.0);
+            loaded.scene.environment.ambient_color = [0.0, 0.0, 0.0];
+            loaded.scene.environment.clear_color = [1.0, 0.0, 0.0, 1.0];
+            loaded.scene.environment.fog_enabled = false;
+        }
+        ws.config.profile = ProjectProfile::Full3D;
+        ws.config.physics_plane = PhysicsPlaneConfig::XZ;
+        ws.config.gravity = [0.0, -20.0, 0.0];
+
+        // Confirm workspace actually diverged from play-time state.
+        assert_ne!(
+            ws.config.to_world_profile_config().unwrap(),
+            run.scene_snapshot.world_profile
+        );
+        assert_ne!(
+            ws.scenes["scenes/arena"].scene.camera,
+            run.scene_snapshot.camera
+        );
+        assert_ne!(
+            ws.scenes["scenes/arena"].scene.environment,
+            run.scene_snapshot.environment
+        );
+        assert_ne!(
+            ws.ui_docs.get("ui/hud.ui.json").cloned(),
+            run.scene_snapshot.ui_document
+        );
+
+        // 3. Assert `recorded_run.scene_snapshot` and `recorded_run.geometry` remain identical!
+        assert_eq!(run.scene_snapshot, snapshot_before_mutation);
+        assert_eq!(run.geometry, geometry_before_mutation);
     }
 }

@@ -10,8 +10,11 @@ use std::collections::BTreeMap;
 
 use tethys_core::Handle;
 use tethys_core::math::{Mat3, Mat4, Quat, Vec3, canonicalize_zero_f32};
-use tethys_ecs::EntityId;
-use tethys_sim::{GlobalTransform3D, SimError, SimWorld, Transform3D, UiRect, UiTextSpec};
+use tethys_ecs::{EntityId, World};
+use tethys_sim::{
+    GlobalTransform3D, PhysicsPlane, SimError, SimWorld, Transform3D, UiRect, UiTextSpec, UiTree,
+    WorldProfile,
+};
 
 use crate::error::{RenderError, RenderResult};
 use crate::presentation::frame::{
@@ -32,6 +35,10 @@ const TRS_ORTHO_EPSILON: f32 = 1e-3;
 
 /// Maximum allowed deviation from an affine bottom row `[0, 0, 0, 1]`.
 const TRS_AFFINE_ROW_EPSILON: f32 = 1e-4;
+
+/// Default logical UI viewport dimensions used when [`PresentationExtractor::extract_from_world`]
+/// is invoked with `ui_tree: None`.
+const DEFAULT_HEADLESS_VIEWPORT: [f32; 2] = [1280.0, 720.0];
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum TickTransition {
@@ -226,11 +233,49 @@ impl PresentationExtractor {
     /// Extracts an immutable [`PresentationFrame`] from `&SimWorld` and read-only
     /// [`PresentationAuxInputs`] at interpolation factor `alpha`.
     ///
+    /// Routes directly through [`Self::extract_from_world`] so `SimWorld` and reconstructed
+    /// `&tethys_ecs::World` extractions share one canonical implementation.
+    ///
     /// Returns [`RenderError::InvalidAlpha`] (`ERR_RENDER_INVALID_ALPHA`) if `alpha` is non-finite
     /// or outside `[0.0, 1.0]`.
     pub fn extract_with_aux(
         &mut self,
         sim: &SimWorld,
+        alpha: f32,
+        aux: &PresentationAuxInputs,
+    ) -> RenderResult<PresentationFrame> {
+        let tick = sim.tick()?;
+        let profile_cfg = sim.profile_config()?;
+        let profile = profile_cfg.world_profile()?;
+        let physics_plane = profile_cfg.plane()?;
+        self.extract_from_world(
+            sim.world(),
+            tick,
+            profile,
+            physics_plane,
+            Some(sim.ui_tree()),
+            alpha,
+            aux,
+        )
+    }
+
+    /// Extracts an immutable [`PresentationFrame`] directly from a read-only `&tethys_ecs::World`,
+    /// explicit simulation tick/profile metadata, optional `&tethys_sim::UiTree`, and
+    /// [`PresentationAuxInputs`] at interpolation factor `alpha`.
+    ///
+    /// When `ui_tree` is `None`, `viewport` defaults to `[1280.0, 720.0]` and `ui_primitives` is
+    /// empty.
+    ///
+    /// Returns [`RenderError::InvalidAlpha`] (`ERR_RENDER_INVALID_ALPHA`) if `alpha` is non-finite
+    /// or outside `[0.0, 1.0]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_from_world(
+        &mut self,
+        world: &World,
+        tick: u64,
+        profile: WorldProfile,
+        physics_plane: PhysicsPlane,
+        ui_tree: Option<&UiTree>,
         alpha: f32,
         aux: &PresentationAuxInputs,
     ) -> RenderResult<PresentationFrame> {
@@ -264,10 +309,7 @@ impl PresentationExtractor {
             }
         }
 
-        let new_tick = sim.tick()?;
-        let profile_cfg = sim.profile_config()?;
-        let profile = profile_cfg.world_profile()?;
-        let physics_plane = profile_cfg.plane()?;
+        let new_tick = tick;
 
         let transition = match self.last_tick {
             None => TickTransition::Reset,
@@ -283,7 +325,6 @@ impl PresentationExtractor {
         };
 
         let current_generation = self.extraction_generation.wrapping_add(1);
-        let world = sim.world();
 
         let mut entities = Vec::new();
         for entity in world.iter_entities() {
@@ -440,29 +481,32 @@ impl PresentationExtractor {
             Vec::new()
         };
 
-        let ui_tree = sim.ui_tree();
-        let raw_viewport = ui_tree.viewport();
-        let viewport = [
-            canonicalize_zero_f32(raw_viewport[0]),
-            canonicalize_zero_f32(raw_viewport[1]),
-        ];
-
-        let mut ui_primitives: Vec<UiRenderPrimitive> = ui_tree
-            .nodes()
-            .iter()
-            .filter(|node| node.effective_visible)
-            .map(|node| UiRenderPrimitive {
-                node_index: node.index,
-                node_id_hash: node.node_id_hash,
-                id: node.id.clone(),
-                rect: canonicalize_ui_rect(node.rect),
-                clip_rect: canonicalize_ui_rect(node.clip_rect),
-                effective_z_index: node.effective_z_index,
-                paint_order: node.paint_order,
-                text: node.text.clone().map(canonicalize_ui_text_spec),
-            })
-            .collect();
-        ui_primitives.sort_by_key(|prim| (prim.effective_z_index, prim.paint_order));
+        let (viewport, ui_primitives) = if let Some(tree) = ui_tree {
+            let raw_viewport = tree.viewport();
+            let vp = [
+                canonicalize_zero_f32(raw_viewport[0]),
+                canonicalize_zero_f32(raw_viewport[1]),
+            ];
+            let mut prims: Vec<UiRenderPrimitive> = tree
+                .nodes()
+                .iter()
+                .filter(|node| node.effective_visible)
+                .map(|node| UiRenderPrimitive {
+                    node_index: node.index,
+                    node_id_hash: node.node_id_hash,
+                    id: node.id.clone(),
+                    rect: canonicalize_ui_rect(node.rect),
+                    clip_rect: canonicalize_ui_rect(node.clip_rect),
+                    effective_z_index: node.effective_z_index,
+                    paint_order: node.paint_order,
+                    text: node.text.clone().map(canonicalize_ui_text_spec),
+                })
+                .collect();
+            prims.sort_by_key(|prim| (prim.effective_z_index, prim.paint_order));
+            (vp, prims)
+        } else {
+            (DEFAULT_HEADLESS_VIEWPORT, Vec::new())
+        };
 
         let camera = aux.camera.canonicalized();
         let environment = aux.environment.canonicalized();
@@ -510,6 +554,7 @@ impl PresentationExtractor {
             ui_visuals,
             scale_factor,
             render_profile: aux.render_profile,
+            debug_view: aux.debug_view,
         })
     }
 }
@@ -1101,5 +1146,67 @@ mod tests {
             2
         );
         assert_eq!(frame.entities[0].animation_pose.unwrap().joint_count, 2);
+    }
+
+    #[test]
+    fn extract_from_world_supports_standalone_world_and_matches_extract_with_aux() {
+        use crate::screenshot::DebugView;
+
+        let mut sim = SimWorld::builder()
+            .profile(WorldProfileConfig::hd_2d(PhysicsPlane::XZ))
+            .build()
+            .expect("build SimWorld");
+        let e = spawn_entity_at(&mut sim, Some("crystal"), Vec3::new(3.0, 4.0, -5.0));
+        let _ = sim.step().expect("step 1");
+
+        let aux = PresentationAuxInputs {
+            debug_view: DebugView::Normals,
+            ..PresentationAuxInputs::default()
+        };
+
+        let mut ext_sim = PresentationExtractor::new();
+        let frame_sim = ext_sim
+            .extract_with_aux(&sim, 0.5, &aux)
+            .expect("extract_with_aux");
+
+        let mut ext_world = PresentationExtractor::new();
+        let frame_world_with_ui = ext_world
+            .extract_from_world(
+                sim.world(),
+                sim.tick().expect("tick"),
+                WorldProfile::Hd2D,
+                PhysicsPlane::XZ,
+                Some(sim.ui_tree()),
+                0.5,
+                &aux,
+            )
+            .expect("extract_from_world with Some(ui_tree)");
+        assert_eq!(frame_sim, frame_world_with_ui);
+        assert_eq!(frame_world_with_ui.debug_view, DebugView::Normals);
+
+        // Standalone world extraction without a UiTree defaults viewport to [1280.0, 720.0].
+        let mut ext_headless = PresentationExtractor::new();
+        let frame_no_ui = ext_headless
+            .extract_from_world(
+                sim.world(),
+                42,
+                WorldProfile::Full3D,
+                PhysicsPlane::XZ,
+                None,
+                1.0,
+                &aux,
+            )
+            .expect("extract_from_world with ui_tree = None");
+        assert_eq!(frame_no_ui.tick, 42);
+        assert_eq!(frame_no_ui.profile, WorldProfile::Full3D);
+        assert_eq!(frame_no_ui.viewport, [1280.0, 720.0]);
+        assert!(frame_no_ui.ui_primitives.is_empty());
+        assert_eq!(frame_no_ui.debug_view, DebugView::Normals);
+        assert_eq!(frame_no_ui.entities.len(), 1);
+        assert_eq!(frame_no_ui.entities[0].entity, e);
+        assert_eq!(
+            frame_no_ui.entities[0].stable_name.as_deref(),
+            Some("crystal")
+        );
     }
 }
