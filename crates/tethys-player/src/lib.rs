@@ -48,7 +48,9 @@ pub use overlay::{
 };
 pub use scene_bridge::{
     DebugToggles, MAX_CACHED_GPU_MESHES, MAX_CACHED_GPU_TEXTURES, MAX_CACHED_VRAM_BYTES,
-    RenderSceneContext, SceneRenderBridge, build_render_camera,
+    RenderSceneContext, ResolvedSpriteUv, SceneRenderBridge, build_render_camera,
+    resolve_flipbook_uv_for_entity, resolve_flipbook_uv_for_entity_at_tick, select_flipbook_frame,
+    validate_flipbook_clip_hashes,
 };
 pub use session::{
     DEFAULT_CHECKPOINT_RING_SLOTS, MIN_CHECKPOINT_RING_SLOTS, PlaybackMode, PlayerAudioBackend,

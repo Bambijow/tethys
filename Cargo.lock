@@ -3164,8 +3164,13 @@ dependencies = [
 name = "tethys-cli"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
+ "tethys-argus",
+ "tethys-assets",
  "tethys-mcp",
  "tethys-player",
+ "tethys-render",
+ "tethys-scene",
 ]
 
 [[package]]

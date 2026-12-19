@@ -3,8 +3,8 @@
 //! Kira/silent audio backend wrapper ([`PlayerAudioBackend`]), and atomic ChangeSet review
 //! lifecycle integration.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,18 +12,21 @@ use tethys_argus::{
     BootstrappedSim, FlightRecorder, FlightRecorderConfig, ReplayFile, SceneGeometrySummary,
     StaticCollidersCache, build_scene_sim_with_assets,
 };
-use tethys_assets::AssetCatalog;
+use tethys_assets::{AssetCatalog, AssetKind, CookedAudio, normalize_and_validate_asset_path};
 use tethys_audio::{
     AudioBackend, AudioEngine, AudioListener, AudioResult, KiraAudioBackend, MixerConfig,
-    PlayVoiceParams, RecordingAudioBackend, SoundClip, SpatialConfig, VoiceId,
+    PlayVoiceParams, RecordingAudioBackend, SoundBank, SoundClip, SpatialConfig, VoiceId,
 };
 use tethys_core::{Handle, StateHash};
-use tethys_ecs::World;
+use tethys_ecs::{EntityId, World};
 use tethys_render::{FrameCounters, PresentationExtractor, RenderDevice, SetOfMarkTable};
 use tethys_scene::{
     CameraSpec, EntityAssetBindings, EnvironmentSpec, LoadedScene, ProjectWorkspace, resolve_entity,
 };
-use tethys_sim::{AudioBus, PhysicsPlane, SoundTag, TickInputFrame, WorldProfile};
+use tethys_sim::{
+    AudioBus, AudioCmd, PhysicsPlane, SoundTag, TickInputFrame, WorldProfile,
+    sound_handle_for_asset_id,
+};
 
 use crate::changeset::{
     ApproveReceipt, ChangeSetReviewManager, ChangeSetStatus, RevertReceipt, SemanticDiffReport,
@@ -49,6 +52,10 @@ const MAX_FRAME_DT_SECS: f64 = 0.25;
 
 /// Maximum fixed simulation ticks executed in a single [`PlayerSession::advance_real_time`] call.
 const MAX_CATCHUP_TICKS_PER_FRAME: u32 = 4;
+
+/// Maximum number of already-presented `(tick, entity_id, event_id)` audio cue entries retained
+/// by [`PlayerSession`] for rollback and Time-Travel scrub deduplication.
+const MAX_PRESENTED_AUDIO_DEDUP_ENTRIES: usize = 4096;
 
 /// Pluggable Presentation-Plane audio backend owned by [`PlayerSession`]: uses desktop Kira
 /// (`cpal`) when available and requested, or gracefully falls back to a silent deterministic
@@ -325,6 +332,9 @@ pub struct PlayerSession {
 
     extractor: PresentationExtractor,
     audio: AudioEngine<PlayerAudioBackend>,
+    presented_audio_high_water: Option<u64>,
+    presented_audio_cues: BTreeSet<(u64, EntityId, u32)>,
+    presented_audio_cue_order: VecDeque<(u64, EntityId, u32)>,
     paused_audio_muted: bool,
     user_master_muted: bool,
     input: InputState,
@@ -402,7 +412,12 @@ impl PlayerSession {
 
         let mixer = MixerConfig::default();
         let backend = PlayerAudioBackend::new(&mixer, config.prefer_silent_audio);
-        let audio = AudioEngine::new(backend, mixer, SpatialConfig::default())?;
+        let mut audio = AudioEngine::new(backend, mixer, SpatialConfig::default())?;
+        let _ = hydrate_sound_bank_from_catalog(
+            &config.project_root,
+            asset_catalog.as_ref(),
+            audio.sound_bank_mut(),
+        )?;
 
         let metrics = PlayerMetrics {
             entity_count: booted.sim.world().entity_count(),
@@ -438,6 +453,9 @@ impl PlayerSession {
             scratch_world,
             extractor: PresentationExtractor::new(),
             audio,
+            presented_audio_high_water: None,
+            presented_audio_cues: BTreeSet::new(),
+            presented_audio_cue_order: VecDeque::new(),
             paused_audio_muted: false,
             user_master_muted: false,
             input: InputState::new(),
@@ -968,6 +986,20 @@ impl PlayerSession {
         &mut self.audio
     }
 
+    /// Returns the highest simulation tick whose audio commands have been presented since the
+    /// last full project/scene reload.
+    #[must_use]
+    pub const fn presented_audio_high_water(&self) -> Option<u64> {
+        self.presented_audio_high_water
+    }
+
+    /// Returns the number of already-presented `(tick, entity_id, event_id)` audio cue entries
+    /// retained for rollback and time-travel deduplication.
+    #[must_use]
+    pub fn presented_audio_dedup_count(&self) -> usize {
+        self.presented_audio_cues.len()
+    }
+
     /// Returns a shared reference to the memory-bounded [`FlightRecorder`].
     #[must_use]
     pub const fn recorder(&self) -> &FlightRecorder {
@@ -1240,6 +1272,9 @@ impl PlayerSession {
         self.input.discard_pending();
         self.extractor = PresentationExtractor::new();
         self.discontinuity_generation = self.discontinuity_generation.saturating_add(1);
+        self.presented_audio_high_water = None;
+        self.presented_audio_cues.clear();
+        self.presented_audio_cue_order.clear();
         self.audio.begin_rollback(0);
         let _ = self.audio.finish_rollback(0)?;
         self.user_master_muted = prior_user_muted;
@@ -1272,11 +1307,77 @@ impl PlayerSession {
             self.scene_camera.target,
             self.scene_camera.up,
         );
-        let _ = self.audio.process_sim_world(&self.booted.sim, listener)?;
+        self.process_live_audio_tick(new_tick, listener)?;
 
         self.metrics.entity_count = self.booted.sim.world().entity_count();
         self.metrics.recorder_bytes = self.recorder.total_bytes();
         Ok(new_tick)
+    }
+
+    fn process_live_audio_tick(
+        &mut self,
+        new_tick: u64,
+        listener: AudioListener,
+    ) -> PlayerResult<()> {
+        let cmds: Vec<AudioCmd> = self
+            .booted
+            .sim
+            .world()
+            .events::<AudioCmd>()
+            .map_err(tethys_sim::SimError::from)?
+            .iter_current()
+            .copied()
+            .collect();
+
+        let audio_tick = cmds
+            .first()
+            .map(|c| c.tick)
+            .unwrap_or_else(|| new_tick.saturating_sub(1));
+
+        let mut suppressed_any = false;
+        let mut filtered: Vec<AudioCmd> = Vec::with_capacity(cmds.len());
+        let mut newly_presented: Vec<(u64, EntityId, u32)> = Vec::new();
+
+        for cmd in cmds {
+            if cmd.is_stop() {
+                filtered.push(cmd);
+                continue;
+            }
+            let key = (cmd.tick, cmd.entity_id, cmd.event_id);
+            if self.presented_audio_cues.contains(&key) {
+                suppressed_any = true;
+            } else {
+                filtered.push(cmd);
+                newly_presented.push(key);
+            }
+        }
+
+        for key in newly_presented {
+            self.record_presented_audio_cue(key);
+        }
+        self.presented_audio_high_water = Some(
+            self.presented_audio_high_water
+                .map_or(audio_tick, |hw| hw.max(audio_tick)),
+        );
+
+        if suppressed_any {
+            let _ = self.audio.set_listener(listener)?;
+            let _ = self.audio.process_tick(audio_tick, &filtered)?;
+        } else {
+            let _ = self.audio.process_sim_world(&self.booted.sim, listener)?;
+        }
+        Ok(())
+    }
+
+    fn record_presented_audio_cue(&mut self, key: (u64, EntityId, u32)) {
+        if self.presented_audio_cues.insert(key) {
+            self.presented_audio_cue_order.push_back(key);
+            while self.presented_audio_cue_order.len() > MAX_PRESENTED_AUDIO_DEDUP_ENTRIES {
+                if let Some(evicted) = self.presented_audio_cue_order.pop_front() {
+                    self.presented_audio_cues.remove(&evicted);
+                }
+            }
+        }
     }
 
     fn sync_checkpoint_ring_after_step(&mut self, new_tick: u64) -> PlayerResult<()> {
@@ -1375,10 +1476,68 @@ impl PlayerSession {
         self.next_checkpoint_slot = 1 % effective_checkpoint_slots;
         self.recorder = recorder;
         self.scratch_world = scratch_world;
+        let _ = hydrate_sound_bank_from_catalog(
+            &self.project_root,
+            self.asset_catalog.as_ref(),
+            self.audio.sound_bank_mut(),
+        )?;
         self.metrics.entity_count = self.booted.sim.world().entity_count();
         self.metrics.recorder_bytes = self.recorder.total_bytes();
         Ok(())
     }
+}
+
+fn hydrate_sound_bank_from_catalog(
+    project_root: &Path,
+    catalog: &AssetCatalog,
+    sound_bank: &mut SoundBank,
+) -> PlayerResult<usize> {
+    sound_bank.clear();
+    let root = catalog.project_root().unwrap_or(project_root);
+    let canonical_root = std::fs::canonicalize(root)?;
+    let mut loaded = 0usize;
+
+    for entry in catalog.entries().values() {
+        let manifest = &entry.manifest;
+        if manifest.kind != AssetKind::Audio {
+            continue;
+        }
+        let Some(audio_rel) = manifest.cooked_artifacts.get("audio") else {
+            continue;
+        };
+        let norm_rel = normalize_and_validate_asset_path(audio_rel).map_err(|err| {
+            PlayerError::PathEscape {
+                path: audio_rel.clone(),
+                reason: format!(
+                    "invalid cooked audio artifact path for asset '{}': {err}",
+                    manifest.asset_id
+                ),
+            }
+        })?;
+        let candidate = root.join(&norm_rel);
+        let canonical_file =
+            std::fs::canonicalize(&candidate).map_err(|err| PlayerError::Config {
+                reason: format!(
+                    "failed to resolve cooked audio artifact '{}' for asset '{}': {err}",
+                    norm_rel, manifest.asset_id
+                ),
+            })?;
+        if !canonical_file.starts_with(&canonical_root) {
+            return Err(PlayerError::PathEscape {
+                path: norm_rel,
+                reason: format!(
+                    "cooked audio artifact for asset '{}' escapes project root",
+                    manifest.asset_id
+                ),
+            });
+        }
+        let cooked = CookedAudio::read_from_file(&canonical_file)?;
+        let handle = sound_handle_for_asset_id(&manifest.asset_id)?;
+        sound_bank.insert_cooked(handle, &cooked)?;
+        loaded += 1;
+    }
+
+    Ok(loaded)
 }
 
 fn extract_scene_meta(
@@ -2282,6 +2441,208 @@ return M
                 .held_keys()
                 .contains(&tethys_sim::KeyCode::KeyW),
             "KeyW must be released in UiInputRouter on live tick 9 after take_control()"
+        );
+    }
+
+    fn write_cooked_audio_asset(
+        root: &Path,
+        asset_id: &str,
+        taudio_rel: &str,
+        manifest_name: &str,
+    ) {
+        use tethys_assets::{AssetManifest, AudioEncoding, AudioManifest, CookQuality};
+
+        let mut payload = Vec::with_capacity(480 * 4);
+        for i in 0..480_i16 {
+            let s = i.wrapping_mul(32);
+            payload.extend_from_slice(&s.to_le_bytes());
+            payload.extend_from_slice(&s.to_le_bytes());
+        }
+        let cooked = CookedAudio {
+            sample_rate: CANONICAL_AUDIO_SAMPLE_RATE,
+            channels: 2,
+            total_frames: 480,
+            duration_s: 480.0 / CANONICAL_AUDIO_SAMPLE_RATE as f32,
+            loop_start_frame: None,
+            loop_end_frame: None,
+            encoding: AudioEncoding::Pcm16,
+            payload,
+        };
+        let taudio_path = root.join(taudio_rel);
+        std::fs::create_dir_all(taudio_path.parent().expect("taudio parent")).expect("mkdir");
+        cooked.write_to_file(&taudio_path).expect("write .taudio");
+
+        let hash_hex = blake3::hash(asset_id.as_bytes()).to_hex();
+        let manifest = AssetManifest {
+            asset_id: asset_id.to_owned(),
+            content_hash: format!("b3_{hash_hex}"),
+            kind: AssetKind::Audio,
+            cook_quality: CookQuality::Final,
+            bounds_m: None,
+            pivot: None,
+            lods: Vec::new(),
+            collider: None,
+            materials: Vec::new(),
+            skeleton: None,
+            animations: Vec::new(),
+            sprite: None,
+            texture: None,
+            audio: Some(AudioManifest {
+                sample_rate: CANONICAL_AUDIO_SAMPLE_RATE,
+                channels: 2,
+                duration_s: 480.0 / CANONICAL_AUDIO_SAMPLE_RATE as f32,
+                encoding: AudioEncoding::Pcm16,
+                loop_points: None,
+            }),
+            cooked_artifacts: BTreeMap::from([("audio".to_owned(), taudio_rel.to_owned())]),
+            warnings: Vec::new(),
+        };
+        let manifest_path = root.join(".tethys/manifests").join(manifest_name);
+        std::fs::create_dir_all(manifest_path.parent().expect("manifest parent")).expect("mkdir");
+        let json = serde_json::to_string_pretty(&manifest).expect("serialize audio manifest");
+        std::fs::write(&manifest_path, json).expect("write audio manifest");
+    }
+
+    #[test]
+    fn sound_bank_auto_hydrates_cooked_taudio_and_plays_luau_emit_audio_without_missing_sounds() {
+        let dir = TempProjectDir::new("soundbank_hydrate");
+        write_sample_project(dir.path());
+        write_cooked_audio_asset(
+            dir.path(),
+            "audio/jump.wav",
+            ".tethys/cooked/audio/jump.taudio",
+            "jump.manifest.json",
+        );
+
+        let script = r#"
+--!strict
+local M = {}
+local JUMP_CUE: number = tethys.audio.cue_id("audio/jump.wav")
+
+function M.on_pre_physics(_world: World, cmd: CommandBuffer): ()
+    if tethys.input.just_pressed("jump") then
+        cmd:emit_audio(JUMP_CUE, { 0.0, 2.0, 0.0 })
+    end
+end
+
+return M
+"#;
+        std::fs::write(dir.path().join("scripts/controller.luau"), script).expect("write script");
+
+        let mut cfg = PlayerSessionConfig::new(dir.path());
+        cfg.prefer_silent_audio = true;
+        let mut session = PlayerSession::open(cfg, None).expect("open session");
+
+        // SoundBank must have auto-loaded the cooked audio asset under its deterministic handle.
+        let expected_handle =
+            sound_handle_for_asset_id("audio/jump.wav").expect("sound handle for audio/jump.wav");
+        assert!(
+            session.audio().sound_bank().contains(expected_handle),
+            "expected SoundBank to auto-hydrate cooked .taudio under handle {expected_handle:?}"
+        );
+
+        // Trigger the jump action so Luau emits `cmd:emit_audio(tethys.audio.cue_id(...), ...)`.
+        session
+            .input_mut()
+            .on_key_event(WinitKeyCode::Space, true, false);
+        let dt = session.fixed_dt_secs();
+        assert_eq!(session.advance_real_time(dt + 0.0001).expect("step"), 1);
+
+        let stats = session.audio().stats();
+        assert!(
+            stats.played_count > 0,
+            "expected Luau cmd:emit_audio to play hydrated .taudio clip (stats={stats:?})"
+        );
+        assert_eq!(
+            stats.missing_sound_count, 0,
+            "expected zero missing sounds after auto-hydration (stats={stats:?})"
+        );
+    }
+
+    #[test]
+    fn scrub_back_30_ticks_and_take_control_deduplicates_already_heard_audio_cues() {
+        let dir = TempProjectDir::new("audio_rollback_dedup");
+        write_sample_project(dir.path());
+        write_cooked_audio_asset(
+            dir.path(),
+            "audio/chime.wav",
+            ".tethys/cooked/audio/chime.taudio",
+            "chime.manifest.json",
+        );
+        write_cooked_audio_asset(
+            dir.path(),
+            "audio/jump.wav",
+            ".tethys/cooked/audio/jump.taudio",
+            "jump.manifest.json",
+        );
+
+        // Emit a deterministic cue at tick 25 and a player-triggered jump cue on Space.
+        let script = r#"
+--!strict
+local M = {}
+local CHIME_CUE: number = tethys.audio.cue_id("audio/chime.wav")
+local JUMP_CUE: number = tethys.audio.cue_id("audio/jump.wav")
+
+function M.on_pre_physics(_world: World, cmd: CommandBuffer): ()
+    if tethys.tick() == 25 then
+        cmd:emit_audio(CHIME_CUE, { 0.0, 2.0, 0.0 })
+    end
+    if tethys.input.just_pressed("jump") then
+        cmd:emit_audio(JUMP_CUE, { 0.0, 2.0, 0.0 })
+    end
+end
+
+return M
+"#;
+        std::fs::write(dir.path().join("scripts/controller.luau"), script).expect("write script");
+
+        let mut cfg = PlayerSessionConfig::new(dir.path());
+        cfg.prefer_silent_audio = true;
+        let mut session = PlayerSession::open(cfg, None).expect("open session");
+        let dt = session.fixed_dt_secs();
+
+        // Advance 45 ticks (crossing tick 25's chime cue once).
+        for _ in 0..45 {
+            assert_eq!(session.advance_real_time(dt + 0.0001).expect("step"), 1);
+        }
+        assert_eq!(session.audio().stats().played_count, 1);
+        assert_eq!(session.audio().stats().missing_sound_count, 0);
+        assert_eq!(session.presented_audio_dedup_count(), 1);
+
+        // Scrub back 30 ticks (45 -> 15) and take control at tick 15.
+        assert_eq!(session.scrub_to(15).expect("scrub to 15"), 15);
+        assert_eq!(session.take_control().expect("take control at 15"), 15);
+        assert_eq!(
+            session.audio().stats().played_count,
+            1,
+            "scrub and take_control rollback replay must not play extra voices"
+        );
+
+        // Re-step across tick 25 (ticks 15 -> 30): the already-heard tick-25 chime MUST NOT
+        // duplicate or multiply `played_count`!
+        for _ in 15..30 {
+            assert_eq!(session.advance_real_time(dt + 0.0001).expect("re-step"), 1);
+        }
+        assert_eq!(
+            session.audio().stats().played_count,
+            1,
+            "re-stepping across an already-presented cue after 30-tick scrub must NOT duplicate played_count"
+        );
+
+        // Trigger a genuinely NEW branched jump cue at tick 30 -> MUST play cleanly!
+        session
+            .input_mut()
+            .on_key_event(WinitKeyCode::Space, true, false);
+        assert_eq!(
+            session
+                .advance_real_time(dt + 0.0001)
+                .expect("branched cue step"),
+            1
+        );
+        assert_eq!(
+            session.audio().stats().played_count,
+            2,
+            "genuinely new branched audio cue must still play"
         );
     }
 }
