@@ -17,7 +17,8 @@ use tethys_core::Handle;
 use tethys_sim::{AudioBus, SoundTag};
 
 use crate::bus::{
-    ALL_BUSES, MixerConfig, linear_to_kira_volume, panning_to_kira, sanitize_bus_volume,
+    ALL_BUSES, BusConfig, MixerConfig, linear_to_kira_volume, panning_to_kira, sanitize_bus_volume,
+    validate_bus_volume,
 };
 use crate::dedup::VoiceId;
 use crate::error::{AudioError, AudioResult};
@@ -184,43 +185,23 @@ where
                 message: format!("failed to allocate kira master sub-track: {err}"),
             })?;
 
-        let sfx_track = manager
-            .add_sub_track(
-                TrackBuilder::new()
-                    .volume(linear_to_kira_volume(mixer.sfx.effective_linear_gain()))
-                    .routes(TrackRoutes::parent(&master_track)),
-            )
-            .map_err(|err| AudioError::BackendInit {
-                message: format!("failed to allocate kira sfx sub-track: {err}"),
-            })?;
+        let mut add_child_track = |name: &str, cfg: &BusConfig| -> AudioResult<TrackHandle> {
+            manager
+                .add_sub_track(
+                    TrackBuilder::new()
+                        .volume(linear_to_kira_volume(cfg.effective_linear_gain()))
+                        .routes(TrackRoutes::parent(&master_track)),
+                )
+                .map_err(|err| AudioError::BackendInit {
+                    message: format!("failed to allocate kira {name} sub-track: {err}"),
+                })
+        };
 
-        let music_track = manager
-            .add_sub_track(
-                TrackBuilder::new()
-                    .volume(linear_to_kira_volume(mixer.music.effective_linear_gain()))
-                    .routes(TrackRoutes::parent(&master_track)),
-            )
-            .map_err(|err| AudioError::BackendInit {
-                message: format!("failed to allocate kira music sub-track: {err}"),
-            })?;
+        let sfx_track = add_child_track("sfx", &mixer.sfx)?;
+        let music_track = add_child_track("music", &mixer.music)?;
+        let ui_track = add_child_track("ui", &mixer.ui)?;
 
-        let ui_track = manager
-            .add_sub_track(
-                TrackBuilder::new()
-                    .volume(linear_to_kira_volume(mixer.ui.effective_linear_gain()))
-                    .routes(TrackRoutes::parent(&master_track)),
-            )
-            .map_err(|err| AudioError::BackendInit {
-                message: format!("failed to allocate kira ui sub-track: {err}"),
-            })?;
-
-        let mut bus_volumes = BTreeMap::new();
-        let mut bus_muted = BTreeMap::new();
-        for bus in ALL_BUSES {
-            let cfg = mixer.bus(bus);
-            bus_volumes.insert(bus, sanitize_bus_volume(cfg.volume));
-            bus_muted.insert(bus, cfg.muted);
-        }
+        let (bus_volumes, bus_muted) = init_bus_state(mixer);
 
         Ok(Self {
             manager,
@@ -432,15 +413,7 @@ impl<B: Backend> AudioBackend for KiraAudioBackend<B> {
     }
 
     fn set_bus_volume(&mut self, bus: AudioBus, volume: f32, tween_ms: u64) -> AudioResult<()> {
-        if !volume.is_finite() || !(0.0..=crate::bus::MAX_BUS_VOLUME).contains(&volume) {
-            return Err(AudioError::InvalidBusConfig {
-                bus,
-                reason: format!(
-                    "volume {volume} must be finite and within 0.0..={}",
-                    crate::bus::MAX_BUS_VOLUME
-                ),
-            });
-        }
+        validate_bus_volume(bus, volume)?;
         self.bus_volumes.insert(bus, volume);
         self.apply_bus_gain(bus, tween_ms)
     }
@@ -462,6 +435,17 @@ fn make_tween(duration: Duration) -> Tween {
         duration,
         easing: Easing::Linear,
     }
+}
+
+fn init_bus_state(mixer: &MixerConfig) -> (BTreeMap<AudioBus, f32>, BTreeMap<AudioBus, bool>) {
+    let mut bus_volumes = BTreeMap::new();
+    let mut bus_muted = BTreeMap::new();
+    for bus in ALL_BUSES {
+        let cfg = mixer.bus(bus);
+        bus_volumes.insert(bus, sanitize_bus_volume(cfg.volume));
+        bus_muted.insert(bus, cfg.muted);
+    }
+    (bus_volumes, bus_muted)
 }
 
 // =============================================================================
@@ -567,13 +551,7 @@ pub struct RecordingAudioBackend {
 impl RecordingAudioBackend {
     /// Creates a [`RecordingAudioBackend`] initialized with bus state from `mixer`.
     pub fn new(mixer: &MixerConfig) -> Self {
-        let mut bus_volumes = BTreeMap::new();
-        let mut bus_muted = BTreeMap::new();
-        for bus in ALL_BUSES {
-            let cfg = mixer.bus(bus);
-            bus_volumes.insert(bus, sanitize_bus_volume(cfg.volume));
-            bus_muted.insert(bus, cfg.muted);
-        }
+        let (bus_volumes, bus_muted) = init_bus_state(mixer);
         Self {
             actions: Vec::new(),
             active_voices: BTreeSet::new(),
@@ -678,15 +656,7 @@ impl AudioBackend for RecordingAudioBackend {
     }
 
     fn set_bus_volume(&mut self, bus: AudioBus, volume: f32, tween_ms: u64) -> AudioResult<()> {
-        if !volume.is_finite() || !(0.0..=crate::bus::MAX_BUS_VOLUME).contains(&volume) {
-            return Err(AudioError::InvalidBusConfig {
-                bus,
-                reason: format!(
-                    "volume {volume} must be finite and within 0.0..={}",
-                    crate::bus::MAX_BUS_VOLUME
-                ),
-            });
-        }
+        validate_bus_volume(bus, volume)?;
         self.bus_volumes.insert(bus, volume);
         self.actions.push(AudioAction::SetBusVolume {
             bus,

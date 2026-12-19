@@ -339,14 +339,7 @@ impl<B: AudioBackend> AudioEngine<B> {
                 faded += self.reconcile_skipped_tick_range(gap_start, end_exclusive)?;
             }
         }
-        faded += self.cancel_entries_after_tick(settled_tick)?;
-        if let Some(hw) = self.high_water_tick
-            && settled_tick < hw
-        {
-            self.high_water_tick = Some(settled_tick);
-        }
-        self.rollback_active_from = None;
-        self.rollback_reconciled_through = None;
+        faded += self.scrub_to_tick(settled_tick)?;
         Ok(faded)
     }
 
@@ -628,10 +621,7 @@ impl<B: AudioBackend> AudioEngine<B> {
 
         // 5. Advance high-water tick and evict expired entries from the 128-tick dedup window.
         //    CRITICAL INVARIANT: Evicting dedup entries NEVER touches `self.looping_voices`!
-        let new_high_water = match self.high_water_tick {
-            Some(prev) => prev.max(tick),
-            None => tick,
-        };
+        let new_high_water = self.high_water_tick.map_or(tick, |prev| prev.max(tick));
         self.high_water_tick = Some(new_high_water);
         if self.rollback_active_from.is_some() && tick >= new_high_water {
             self.rollback_active_from = None;
@@ -735,16 +725,20 @@ impl<B: AudioBackend> AudioEngine<B> {
             if let Some(voice) = self.active_voices.remove(&vid) {
                 self.backend.cleanup_voice(vid);
                 self.dedup.clear_voice_id(vid);
-                if voice.is_looping {
-                    let key = (voice.entity_id, voice.sound_tag);
-                    if self
-                        .looping_voices
-                        .get(&key)
-                        .is_some_and(|entry| entry.voice_id == vid)
-                    {
-                        self.looping_voices.remove(&key);
-                    }
-                }
+                self.remove_looping_entry_if_matches(&voice);
+            }
+        }
+    }
+
+    fn remove_looping_entry_if_matches(&mut self, voice: &ActiveVoice) {
+        if voice.is_looping {
+            let key = (voice.entity_id, voice.sound_tag);
+            if self
+                .looping_voices
+                .get(&key)
+                .is_some_and(|entry| entry.voice_id == voice.voice_id)
+            {
+                self.looping_voices.remove(&key);
             }
         }
     }
@@ -812,16 +806,7 @@ impl<B: AudioBackend> AudioEngine<B> {
     ) -> AudioResult<()> {
         if let Some(victim) = self.active_voices.remove(&victim_id) {
             self.dedup.clear_voice_id(victim_id);
-            if victim.is_looping {
-                let key = (victim.entity_id, victim.sound_tag);
-                if self
-                    .looping_voices
-                    .get(&key)
-                    .is_some_and(|entry| entry.voice_id == victim_id)
-                {
-                    self.looping_voices.remove(&key);
-                }
-            }
+            self.remove_looping_entry_if_matches(&victim);
             self.backend.stop_voice(victim_id)?;
             self.backend.cleanup_voice(victim_id);
             self.backend.on_voice_stolen(victim_id, bus, replacement_id);
@@ -841,20 +826,42 @@ impl<B: AudioBackend> AudioEngine<B> {
             .looping_voices
             .get(&loop_key)
             .is_some_and(|loop_entry| loop_entry.dedup_key == entry.key)
+            && let Some(loop_entry) = self.looping_voices.remove(&loop_key)
+            && self.fade_out_tracked_voice(loop_entry.voice_id, fade)?
         {
-            if let Some(loop_entry) = self.looping_voices.remove(&loop_key) {
-                if self.fade_out_tracked_voice(loop_entry.voice_id, fade)? {
-                    faded = true;
-                }
-            }
+            faded = true;
         }
 
-        if let Some(voice_id) = entry.voice_id {
-            if self.fade_out_tracked_voice(voice_id, fade)? {
-                faded = true;
-            }
+        if let Some(voice_id) = entry.voice_id
+            && self.fade_out_tracked_voice(voice_id, fade)?
+        {
+            faded = true;
         }
         Ok(faded)
+    }
+
+    fn cancel_looping_voices_where(
+        &mut self,
+        fade: Duration,
+        predicate: impl Fn(&LoopingVoiceEntry) -> bool,
+    ) -> AudioResult<usize> {
+        let stale_loop_keys: Vec<(EntityId, AudioSoundTag)> = self
+            .looping_voices
+            .iter()
+            .filter(|(_, entry)| predicate(entry))
+            .map(|(k, _)| *k)
+            .collect();
+
+        let mut cancelled = 0;
+        for key in stale_loop_keys {
+            if let Some(loop_entry) = self.looping_voices.remove(&key)
+                && self.fade_out_tracked_voice(loop_entry.voice_id, fade)?
+            {
+                cancelled += 1;
+                self.stats.cancelled_fade_out_count += 1;
+            }
+        }
+        Ok(cancelled)
     }
 
     fn reconcile_skipped_tick_range(
@@ -883,23 +890,9 @@ impl<B: AudioBackend> AudioEngine<B> {
 
         // Also fade out any active LOOPING voices whose `origin_tick` falls within the skipped
         // range `[start_inclusive, end_exclusive)` (covers loops whose dedup entry was evicted).
-        let stale_loop_keys: Vec<(EntityId, AudioSoundTag)> = self
-            .looping_voices
-            .iter()
-            .filter(|(_, entry)| {
-                entry.origin_tick >= start_inclusive && entry.origin_tick < end_exclusive
-            })
-            .map(|(k, _)| *k)
-            .collect();
-
-        for key in stale_loop_keys {
-            if let Some(loop_entry) = self.looping_voices.remove(&key) {
-                if self.fade_out_tracked_voice(loop_entry.voice_id, fade)? {
-                    cancelled += 1;
-                    self.stats.cancelled_fade_out_count += 1;
-                }
-            }
-        }
+        cancelled += self.cancel_looping_voices_where(fade, |entry| {
+            entry.origin_tick >= start_inclusive && entry.origin_tick < end_exclusive
+        })?;
 
         Ok(cancelled)
     }
@@ -918,21 +911,8 @@ impl<B: AudioBackend> AudioEngine<B> {
 
         // Also fade out any active LOOPING voices whose origin_tick > settled_tick (even if
         // their dedup record was already evicted or cleared).
-        let stale_loop_keys: Vec<(EntityId, AudioSoundTag)> = self
-            .looping_voices
-            .iter()
-            .filter(|(_, entry)| entry.origin_tick > settled_tick)
-            .map(|(k, _)| *k)
-            .collect();
-
-        for key in stale_loop_keys {
-            if let Some(loop_entry) = self.looping_voices.remove(&key) {
-                if self.fade_out_tracked_voice(loop_entry.voice_id, fade)? {
-                    faded_count += 1;
-                    self.stats.cancelled_fade_out_count += 1;
-                }
-            }
-        }
+        faded_count +=
+            self.cancel_looping_voices_where(fade, |entry| entry.origin_tick > settled_tick)?;
 
         Ok(faded_count)
     }

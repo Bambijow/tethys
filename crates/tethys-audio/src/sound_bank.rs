@@ -29,18 +29,16 @@ const MAX_PITCH: f32 = 16.0;
 pub struct SoundClip {
     /// Sample rate in Hz (canonically `48_000` Hz for cooked `.taudio` assets).
     pub sample_rate: u32,
-    /// Interleaved stereo `f32` PCM frames (`[left, right]`) shared via [`Arc`].
-    pub frames: Arc<[[f32; 2]]>,
     /// Optional loop region `[start_frame, end_frame)` in sample frames.
     pub loop_region: Option<(u64, u64)>,
-    /// Pre-converted `Arc<[kira::dsp::Frame]>` view so repeated playback never copies sample buffers.
+    /// Shared `Arc<[kira::dsp::Frame]>` PCM buffer so cloning and playback never copy samples.
     kira_frames: Arc<[Frame]>,
 }
 
 impl PartialEq for SoundClip {
     fn eq(&self, other: &Self) -> bool {
         self.sample_rate == other.sample_rate
-            && self.frames == other.frames
+            && self.kira_frames == other.kira_frames
             && self.loop_region == other.loop_region
     }
 }
@@ -80,13 +78,10 @@ impl SoundClip {
             }
         }
 
-        let kira_vec: Vec<Frame> = frames.iter().map(|&[l, r]| Frame::new(l, r)).collect();
-        let frames: Arc<[[f32; 2]]> = Arc::from(frames);
-        let kira_frames: Arc<[Frame]> = Arc::from(kira_vec);
+        let kira_frames: Arc<[Frame]> = frames.into_iter().map(|[l, r]| Frame::new(l, r)).collect();
 
         Ok(Self {
             sample_rate,
-            frames,
             loop_region,
             kira_frames,
         })
@@ -95,13 +90,29 @@ impl SoundClip {
     /// Returns the number of stereo sample frames in this clip.
     #[inline]
     pub fn num_frames(&self) -> usize {
-        self.frames.len()
+        self.kira_frames.len()
+    }
+
+    /// Returns the stereo `[left, right]` sample frame at `index`, or `None` if out of bounds.
+    #[inline]
+    pub fn frame_at(&self, index: usize) -> Option<[f32; 2]> {
+        self.kira_frames
+            .get(index)
+            .map(|frame| [frame.left, frame.right])
+    }
+
+    /// Returns an iterator over all stereo `[left, right]` sample frames in this clip.
+    #[inline]
+    pub fn iter_frames(&self) -> impl Iterator<Item = [f32; 2]> + '_ {
+        self.kira_frames
+            .iter()
+            .map(|frame| [frame.left, frame.right])
     }
 
     /// Returns the playback duration in seconds.
     #[inline]
     pub fn duration_seconds(&self) -> f64 {
-        self.frames.len() as f64 / f64::from(self.sample_rate)
+        self.kira_frames.len() as f64 / f64::from(self.sample_rate)
     }
 
     /// Returns a pointer to the underlying shared Kira frame buffer (useful for zero-copy
@@ -359,6 +370,9 @@ mod tests {
         assert_eq!(clip.sample_rate, CANONICAL_AUDIO_SAMPLE_RATE);
         assert_eq!(clip.num_frames(), 16);
         assert_eq!(clip.loop_region, Some((4, 12)));
+        assert_eq!(clip.frame_at(0), Some([0.0, 0.0]));
+        assert_eq!(clip.frame_at(16), None);
+        assert_eq!(clip.iter_frames().count(), 16);
 
         // Repeated conversions into StaticSoundData share the exact Arc<[Frame]> allocation.
         let s1 = clip.to_kira_static_sound_data(true, 1.0, 0.0, 1.0, TrackId::Main);

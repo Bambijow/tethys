@@ -201,14 +201,11 @@ impl DedupRegistry {
         let Some(split_tick) = settled_tick.checked_add(1) else {
             return Vec::new();
         };
-        let tail = self.entries_by_tick.split_off(&split_tick);
-        let mut drained = Vec::new();
-        for (_tick, bucket) in tail {
-            for (_key, entry) in bucket {
-                drained.push(entry);
-            }
-        }
-        drained
+        self.entries_by_tick
+            .split_off(&split_tick)
+            .into_values()
+            .flat_map(BTreeMap::into_values)
+            .collect()
     }
 
     /// Evicts all tick buckets where `tick + window_ticks <= high_water_tick`.

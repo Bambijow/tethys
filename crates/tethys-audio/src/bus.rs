@@ -79,6 +79,17 @@ pub fn panning_to_kira(panning: f32) -> f64 {
     }
 }
 
+/// Validates that `volume` is finite and within `0.0..=MAX_BUS_VOLUME` for `bus`.
+pub(crate) fn validate_bus_volume(bus: AudioBus, volume: f32) -> AudioResult<()> {
+    if !volume.is_finite() || !(0.0..=MAX_BUS_VOLUME).contains(&volume) {
+        return Err(AudioError::InvalidBusConfig {
+            bus,
+            reason: format!("volume {volume} must be finite and within 0.0..={MAX_BUS_VOLUME}"),
+        });
+    }
+    Ok(())
+}
+
 /// Sanitizes a linear bus volume multiplier into `[0.0, MAX_BUS_VOLUME]`, replacing NaN with
 /// `0.0`.
 #[inline]
@@ -124,16 +135,7 @@ impl BusConfig {
 
     /// Validates that `volume` is finite and within `0.0..=MAX_BUS_VOLUME`.
     pub fn validate(&self, bus: AudioBus) -> AudioResult<()> {
-        if !self.volume.is_finite() || self.volume < 0.0 || self.volume > MAX_BUS_VOLUME {
-            return Err(AudioError::InvalidBusConfig {
-                bus,
-                reason: format!(
-                    "volume {} must be finite and within 0.0..={MAX_BUS_VOLUME}",
-                    self.volume
-                ),
-            });
-        }
-        Ok(())
+        validate_bus_volume(bus, self.volume)
     }
 }
 

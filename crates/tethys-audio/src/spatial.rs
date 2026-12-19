@@ -206,11 +206,6 @@ impl SpatialConfig {
                 ),
             });
         }
-        if !self.rolloff.is_finite() || self.rolloff < 0.0 {
-            return Err(AudioError::InvalidSpatialConfig {
-                reason: format!("rolloff ({}) must be finite and >= 0", self.rolloff),
-            });
-        }
         if !self.audibility_floor_db.is_finite() || self.audibility_floor_db > 0.0 {
             return Err(AudioError::InvalidSpatialConfig {
                 reason: format!(
@@ -219,27 +214,10 @@ impl SpatialConfig {
                 ),
             });
         }
-        if !self.pan_epsilon.is_finite() || self.pan_epsilon < 0.0 {
-            return Err(AudioError::InvalidSpatialConfig {
-                reason: format!("pan_epsilon ({}) must be finite and >= 0", self.pan_epsilon),
-            });
-        }
-        if !self.gain_db_epsilon.is_finite() || self.gain_db_epsilon < 0.0 {
-            return Err(AudioError::InvalidSpatialConfig {
-                reason: format!(
-                    "gain_db_epsilon ({}) must be finite and >= 0",
-                    self.gain_db_epsilon
-                ),
-            });
-        }
-        if !self.transform_epsilon.is_finite() || self.transform_epsilon < 0.0 {
-            return Err(AudioError::InvalidSpatialConfig {
-                reason: format!(
-                    "transform_epsilon ({}) must be finite and >= 0",
-                    self.transform_epsilon
-                ),
-            });
-        }
+        validate_non_negative("rolloff", self.rolloff)?;
+        validate_non_negative("pan_epsilon", self.pan_epsilon)?;
+        validate_non_negative("gain_db_epsilon", self.gain_db_epsilon)?;
+        validate_non_negative("transform_epsilon", self.transform_epsilon)?;
         Ok(())
     }
 }
@@ -336,6 +314,15 @@ pub fn compute_spatial(
     compute_spatial_with_basis(&basis, source_pos, base_volume, config)
 }
 
+const SILENT_SPATIAL_RESULT: SpatialResult = SpatialResult {
+    distance: f32::INFINITY,
+    panning: 0.0,
+    attenuation: 0.0,
+    effective_gain: 0.0,
+    effective_gain_db: f32::NEG_INFINITY,
+    audible: false,
+};
+
 /// Computes spatialization parameters using a precomputed [`ListenerBasis`].
 pub fn compute_spatial_with_basis(
     basis: &ListenerBasis,
@@ -345,27 +332,13 @@ pub fn compute_spatial_with_basis(
 ) -> SpatialResult {
     let volume = sanitize_volume(base_volume);
     if !source_pos[0].is_finite() || !source_pos[1].is_finite() || !source_pos[2].is_finite() {
-        return SpatialResult {
-            distance: f32::INFINITY,
-            panning: 0.0,
-            attenuation: 0.0,
-            effective_gain: 0.0,
-            effective_gain_db: f32::NEG_INFINITY,
-            audible: false,
-        };
+        return SILENT_SPATIAL_RESULT;
     }
 
     let delta = Vec3::from_array(source_pos) - basis.position;
     let distance = delta.length();
     if !distance.is_finite() {
-        return SpatialResult {
-            distance: f32::INFINITY,
-            panning: 0.0,
-            attenuation: 0.0,
-            effective_gain: 0.0,
-            effective_gain_db: f32::NEG_INFINITY,
-            audible: false,
-        };
+        return SILENT_SPATIAL_RESULT;
     }
 
     let (panning, attenuation) = if distance < COINCIDENT_DISTANCE_EPSILON {
@@ -449,6 +422,15 @@ pub fn spatial_params_changed_beyond(
         clamp_floor
     };
     (next_clamped - prev_clamped).abs() > config.gain_db_epsilon
+}
+
+fn validate_non_negative(name: &str, value: f32) -> AudioResult<()> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(AudioError::InvalidSpatialConfig {
+            reason: format!("{name} ({value}) must be finite and >= 0"),
+        });
+    }
+    Ok(())
 }
 
 #[inline]
