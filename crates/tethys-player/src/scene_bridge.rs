@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use tethys_argus::{ColliderShapeSummary, SceneColliderSummary, SceneGeometrySummary};
 use tethys_assets::{
     AssetCatalog, AssetManifest, CookedAtlas, CookedFlipbook, CookedMesh,
-    KTX2_SUPERCOMPRESSION_NONE, Ktx2HeaderSummary, TextureColorSpace, TextureFilter,
-    normalize_and_validate_asset_path,
+    KTX2_SUPERCOMPRESSION_NONE, KTX2_SUPERCOMPRESSION_ZSTD, Ktx2HeaderSummary, TextureColorSpace,
+    TextureFilter, decode_ktx2_zstd_to_uncompressed, normalize_and_validate_asset_path,
 };
 use tethys_core::Handle;
 use tethys_core::math::{Mat4, Quat, Vec3, canonicalize_zero_f32};
@@ -1232,11 +1232,17 @@ impl SceneRenderBridge {
         let bytes = std::fs::read(&full_path).ok()?;
         let header = Ktx2HeaderSummary::parse_bytes(&bytes).ok()?;
 
-        // Runtime player links `tethys-assets` with `default-features = false` (zero ingest at
-        // boot), so only uncompressed cooked `.ktx2` textures are uploaded directly.
-        if header.supercompression_scheme != KTX2_SUPERCOMPRESSION_NONE {
+        // Decode Zstd-supercompressed final cooked `.ktx2` artifacts to uncompressed KTX2 in
+        // memory via the lightweight `ktx2-zstd` runtime decoder (zero ingest dependencies).
+        let decoded_owned: Vec<u8>;
+        let upload_bytes: &[u8] = if header.supercompression_scheme == KTX2_SUPERCOMPRESSION_NONE {
+            &bytes
+        } else if header.supercompression_scheme == KTX2_SUPERCOMPRESSION_ZSTD {
+            decoded_owned = decode_ktx2_zstd_to_uncompressed(&bytes).ok()?;
+            &decoded_owned
+        } else {
             return None;
-        }
+        };
 
         let filter = if world_profile == WorldProfile::Pure2D {
             TextureFilter::Nearest
@@ -1250,7 +1256,7 @@ impl SceneRenderBridge {
                 device.device(),
                 device.queue(),
                 &label,
-                &bytes,
+                upload_bytes,
                 Some(color_space),
                 filter,
             )

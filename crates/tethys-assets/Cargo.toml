@@ -9,7 +9,9 @@ authors.workspace = true
 
 [features]
 default = ["ingest"]
+ktx2-zstd = ["dep:zstd"]
 ingest = [
+    "ktx2-zstd",
     "dep:base64",
     "dep:flate2",
     "dep:gltf",
@@ -17,7 +19,6 @@ ingest = [
     "dep:lewton",
     "dep:png",
     "dep:rayon",
-    "dep:zstd",
 ]
 
 [dependencies]

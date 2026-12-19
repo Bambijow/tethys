@@ -17,7 +17,7 @@ tethys-ecs = { path = "../tethys-ecs" }
 tethys-sim = { path = "../tethys-sim" }
 tethys-script = { path = "../tethys-script" }
 tethys-scene = { path = "../tethys-scene" }
-tethys-assets = { path = "../tethys-assets", default-features = false }
+tethys-assets = { path = "../tethys-assets", default-features = false, features = ["ktx2-zstd"] }
 tethys-argus = { path = "../tethys-argus" }
 tethys-render = { path = "../tethys-render" }
 tethys-audio = { path = "../tethys-audio" }

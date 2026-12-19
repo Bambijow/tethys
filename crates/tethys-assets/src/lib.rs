@@ -5,6 +5,8 @@
 //! # Feature Split
 //! - `default = ["ingest"]`: enables dev/build-time asset quarantine (`gltf`, `png`, `flate2`,
 //!   `hound`, `lewton`, `base64`, `zstd`, `rayon`) under [`ingest`] and [`pipeline`].
+//! - `ktx2-zstd`: enables lightweight runtime Zstd supercompressed KTX2 decoding
+//!   ([`decode_ktx2_zstd_to_uncompressed`]) without pulling heavy ingest dependencies.
 //! - `--no-default-features`: links only the lightweight standalone runtime loader (`cooked`,
 //!   `qoa`, `manifest`, `schema`, `options`, `cache`, `catalog`, `error`).
 
@@ -31,6 +33,8 @@ pub use catalog::{
     AssetCatalog, CatalogEntry, MAX_CATALOG_AXIS_SCALE, SCALE_QUANTIZATION_FACTOR,
     quantize_world_scale,
 };
+#[cfg(feature = "ktx2-zstd")]
+pub use cooked::decode_ktx2_zstd_to_uncompressed;
 pub use cooked::{
     AnimChannelTrack, AnimInterpolation, AnimMarker, AnimTargetProperty, AtlasSpriteEntry,
     AudioEncoding, CANONICAL_AUDIO_SAMPLE_RATE, COOKED_FORMAT_VERSION, COOKED_HEADER_BYTES,
