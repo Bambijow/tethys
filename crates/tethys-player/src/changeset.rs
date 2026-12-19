@@ -386,34 +386,13 @@ impl ChangeSetReviewManager {
     pub fn discover_latest_pending(project_root: &Path) -> PlayerResult<Option<Self>> {
         let canonical_root = canonicalize_project_root(project_root)?;
         let tethys_dir = canonical_root.join(".tethys");
-        match std::fs::symlink_metadata(&tethys_dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(PlayerError::PathEscape {
-                        path: ".tethys".to_owned(),
-                        reason: "'.tethys' must be a real directory, not a symlink or file"
-                            .to_owned(),
-                    });
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(PlayerError::Io(err)),
+        if !check_optional_real_dir(&tethys_dir, ".tethys")? {
+            return Ok(None);
         }
 
         let changesets_dir = tethys_dir.join("changesets");
-        match std::fs::symlink_metadata(&changesets_dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(PlayerError::PathEscape {
-                        path: DEFAULT_CHANGESETS_DIR.to_owned(),
-                        reason: format!(
-                            "'{DEFAULT_CHANGESETS_DIR}' must be a real directory, not a symlink or file"
-                        ),
-                    });
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(PlayerError::Io(err)),
+        if !check_optional_real_dir(&changesets_dir, DEFAULT_CHANGESETS_DIR)? {
+            return Ok(None);
         }
 
         let canonical_dir = std::fs::canonicalize(&changesets_dir)?;
@@ -627,15 +606,17 @@ impl ChangeSetReviewManager {
 
         // Execute atomic same-volume writes; on any failure mid-commit, roll back to baseline and
         // preserve any secondary rollback error so callers know if disk may be inconsistent.
-        if let Err(commit_err) = commit_workspace_and_scripts(
+        if let Err(commit_err) = apply_workspace_and_scripts_to_disk(
             &canonical_root,
             &snapshot.approved_workspace,
             &self.changeset.script_puts,
             &self.changeset.removed_scripts,
         ) {
-            return Err(rollback_to_baseline_or_combine(
+            return Err(recover_workspace_and_scripts_or_combine(
                 &canonical_root,
-                &snapshot,
+                &snapshot.baseline_workspace,
+                &snapshot.baseline_scripts,
+                &snapshot.added_scripts,
                 "approve",
                 commit_err,
             ));
@@ -647,9 +628,11 @@ impl ChangeSetReviewManager {
         if let Some(ref sp) = self.source_path
             && let Err(persist_err) = persist_changeset_atomic(sp, &updated_changeset)
         {
-            return Err(rollback_to_baseline_or_combine(
+            return Err(recover_workspace_and_scripts_or_combine(
                 &canonical_root,
-                &snapshot,
+                &snapshot.baseline_workspace,
+                &snapshot.baseline_scripts,
+                &snapshot.added_scripts,
                 "approve",
                 persist_err,
             ));
@@ -752,12 +735,17 @@ impl ChangeSetReviewManager {
                     let _ = validate_contained_script_path(&canonical_root, path)?;
                 }
 
-                if let Err(revert_err) =
-                    restore_baseline_workspace_and_scripts(&canonical_root, snapshot)
-                {
-                    return Err(roll_forward_to_approved_or_combine(
+                if let Err(revert_err) = apply_workspace_and_scripts_to_disk(
+                    &canonical_root,
+                    &snapshot.baseline_workspace,
+                    &snapshot.baseline_scripts,
+                    &snapshot.added_scripts,
+                ) {
+                    return Err(recover_workspace_and_scripts_or_combine(
                         &canonical_root,
-                        snapshot,
+                        &snapshot.approved_workspace,
+                        &snapshot.approved_scripts,
+                        &snapshot.removed_scripts,
                         "revert",
                         revert_err,
                     ));
@@ -768,9 +756,11 @@ impl ChangeSetReviewManager {
                 if let Some(ref sp) = self.source_path
                     && let Err(persist_err) = persist_changeset_atomic(sp, &updated_changeset)
                 {
-                    return Err(roll_forward_to_approved_or_combine(
+                    return Err(recover_workspace_and_scripts_or_combine(
                         &canonical_root,
-                        snapshot,
+                        &snapshot.approved_workspace,
+                        &snapshot.approved_scripts,
+                        &snapshot.removed_scripts,
                         "revert",
                         persist_err,
                     ));
@@ -1419,73 +1409,54 @@ fn remove_script_checked(canonical_root: &Path, rel_path: &str) -> PlayerResult<
     }
 }
 
-fn commit_workspace_and_scripts(
+fn check_optional_real_dir(path: &Path, display_rel: &str) -> PlayerResult<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(PlayerError::PathEscape {
+                    path: display_rel.to_owned(),
+                    reason: format!(
+                        "'{display_rel}' must be a real directory, not a symlink or file"
+                    ),
+                });
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(PlayerError::Io(err)),
+    }
+}
+
+fn apply_workspace_and_scripts_to_disk(
     canonical_root: &Path,
-    proposed_workspace: &ProjectWorkspace,
-    script_puts: &BTreeMap<String, String>,
-    removed_scripts: &BTreeSet<String>,
+    workspace: &ProjectWorkspace,
+    scripts_to_write: &BTreeMap<String, String>,
+    scripts_to_remove: &BTreeSet<String>,
 ) -> PlayerResult<()> {
-    proposed_workspace.save_to_dir(canonical_root)?;
-    for (rel_path, content) in script_puts {
+    workspace.save_to_dir(canonical_root)?;
+    for (rel_path, content) in scripts_to_write {
         write_script_atomic(canonical_root, rel_path, content)?;
     }
-    for rel_path in removed_scripts {
+    for rel_path in scripts_to_remove {
         remove_script_checked(canonical_root, rel_path)?;
     }
     Ok(())
 }
 
-fn restore_baseline_workspace_and_scripts(
+fn recover_workspace_and_scripts_or_combine(
     canonical_root: &Path,
-    snapshot: &PreApproveSnapshot,
-) -> PlayerResult<()> {
-    snapshot.baseline_workspace.save_to_dir(canonical_root)?;
-    for (rel_path, content) in &snapshot.baseline_scripts {
-        write_script_atomic(canonical_root, rel_path, content)?;
-    }
-    for rel_path in &snapshot.added_scripts {
-        remove_script_checked(canonical_root, rel_path)?;
-    }
-    Ok(())
-}
-
-fn restore_approved_workspace_and_scripts(
-    canonical_root: &Path,
-    snapshot: &PreApproveSnapshot,
-) -> PlayerResult<()> {
-    snapshot.approved_workspace.save_to_dir(canonical_root)?;
-    for (rel_path, content) in &snapshot.approved_scripts {
-        write_script_atomic(canonical_root, rel_path, content)?;
-    }
-    for rel_path in &snapshot.removed_scripts {
-        remove_script_checked(canonical_root, rel_path)?;
-    }
-    Ok(())
-}
-
-fn rollback_to_baseline_or_combine(
-    canonical_root: &Path,
-    snapshot: &PreApproveSnapshot,
+    recovery_workspace: &ProjectWorkspace,
+    recovery_scripts_to_write: &BTreeMap<String, String>,
+    recovery_scripts_to_remove: &BTreeSet<String>,
     operation: &'static str,
     cause: PlayerError,
 ) -> PlayerError {
-    match restore_baseline_workspace_and_scripts(canonical_root, snapshot) {
-        Ok(()) => cause,
-        Err(rollback_err) => PlayerError::RollbackFailed {
-            operation,
-            cause: cause.to_string(),
-            rollback_error: rollback_err.to_string(),
-        },
-    }
-}
-
-fn roll_forward_to_approved_or_combine(
-    canonical_root: &Path,
-    snapshot: &PreApproveSnapshot,
-    operation: &'static str,
-    cause: PlayerError,
-) -> PlayerError {
-    match restore_approved_workspace_and_scripts(canonical_root, snapshot) {
+    match apply_workspace_and_scripts_to_disk(
+        canonical_root,
+        recovery_workspace,
+        recovery_scripts_to_write,
+        recovery_scripts_to_remove,
+    ) {
         Ok(()) => cause,
         Err(rollback_err) => PlayerError::RollbackFailed {
             operation,

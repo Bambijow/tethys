@@ -543,6 +543,9 @@ impl PlayerSession {
     /// simulation from the currently inspected historical `view_tick` instead, call
     /// [`Self::take_control`].
     pub fn resume(&mut self) -> PlayerResult<()> {
+        if self.mode == PlaybackMode::Live {
+            return Ok(());
+        }
         let (_, latest) = self.require_tick_range()?;
         let jumped = matches!(self.mode, PlaybackMode::Paused { view_tick } if view_tick != latest);
         self.accumulator_secs = 0.0;
@@ -647,13 +650,11 @@ impl PlayerSession {
         if let Err(err) =
             self.restore_and_replay_sim_to(checkpoint_tick, slot, view_tick, Some(expected_hash))
         {
-            let _ = self.recover_sim_to_tick(oldest, latest);
-            return Err(err);
+            return Err(self.recover_sim_or_combine(oldest, latest, err));
         }
 
         if let Err(err) = self.recorder.truncate_after(view_tick) {
-            let _ = self.recover_sim_to_tick(oldest, latest);
-            return Err(err.into());
+            return Err(self.recover_sim_or_combine(oldest, latest, err.into()));
         }
 
         self.checkpoint_slots.retain(|&tick, _| tick <= view_tick);
@@ -737,31 +738,11 @@ impl PlayerSession {
         };
 
         let receipt = mgr.approve_atomic(&self.project_root)?;
-        self.baseline_workspace = ProjectWorkspace::load_from_dir(&self.project_root)?;
-        self.baseline_scripts = load_project_scripts(&self.project_root)?;
-        self.active_workspace = self.baseline_workspace.clone();
-        self.active_scripts = self.baseline_scripts.clone();
-        self.asset_catalog = Arc::new(AssetCatalog::load_from_project_root(&self.project_root)?);
-        self.changeset_diff = Some(receipt.diff.clone());
-        self.last_changeset_notice = Some(format!(
+        let notice = format!(
             "Approved ChangeSet '{}' (rev {})",
             receipt.changeset_id, receipt.approved_rev
-        ));
-
-        let preferred_scene = self.scene_dir.clone();
-        let target_scene = if self
-            .active_workspace
-            .lookup_scene(&preferred_scene)
-            .is_some()
-        {
-            Some(preferred_scene)
-        } else {
-            None
-        };
-        self.reload_scene_runtime(target_scene.as_deref(), self.seed)?;
-        self.mode = PlaybackMode::Live;
-        self.accumulator_secs = 0.0;
-        self.reset_audio_and_discontinuity_for_scene_reload(false)?;
+        );
+        self.reload_workspace_from_disk_after_changeset(Some(receipt.diff.clone()), notice)?;
 
         Ok(receipt)
     }
@@ -778,13 +759,7 @@ impl PlayerSession {
         };
 
         let receipt = mgr.revert_atomic(&self.project_root)?;
-        self.baseline_workspace = ProjectWorkspace::load_from_dir(&self.project_root)?;
-        self.baseline_scripts = load_project_scripts(&self.project_root)?;
-        self.active_workspace = self.baseline_workspace.clone();
-        self.active_scripts = self.baseline_scripts.clone();
-        self.asset_catalog = Arc::new(AssetCatalog::load_from_project_root(&self.project_root)?);
-        self.changeset_diff = None;
-        self.last_changeset_notice = Some(if receipt.disk_restored {
+        let notice = if receipt.disk_restored {
             format!(
                 "Reverted approved ChangeSet '{}' and restored baseline disk state (rev {})",
                 receipt.changeset_id, receipt.restored_rev
@@ -794,22 +769,8 @@ impl PlayerSession {
                 "Discarded pending ChangeSet '{}' preview overlay (zero disk writes)",
                 receipt.changeset_id
             )
-        });
-
-        let preferred_scene = self.scene_dir.clone();
-        let target_scene = if self
-            .active_workspace
-            .lookup_scene(&preferred_scene)
-            .is_some()
-        {
-            Some(preferred_scene)
-        } else {
-            None
         };
-        self.reload_scene_runtime(target_scene.as_deref(), self.seed)?;
-        self.mode = PlaybackMode::Live;
-        self.accumulator_secs = 0.0;
-        self.reset_audio_and_discontinuity_for_scene_reload(false)?;
+        self.reload_workspace_from_disk_after_changeset(None, notice)?;
 
         Ok(receipt)
     }
@@ -833,60 +794,48 @@ impl PlayerSession {
         bridge.sync_discontinuity_generation(self.discontinuity_generation);
 
         let alpha = self.presentation_alpha();
+        let ctx = RenderSceneContext {
+            camera_spec: &self.scene_camera,
+            environment: &self.scene_environment,
+            world_profile: self.world_profile,
+            physics_plane: self.physics_plane,
+            entity_assets: &self.entity_assets,
+            geometry: &self.scene_geometry,
+            catalog: self.asset_catalog.as_ref(),
+            ui_tree: match self.mode {
+                PlaybackMode::Live => Some(self.booted.sim.ui_tree()),
+                PlaybackMode::Paused { .. } => None,
+            },
+            scale_factor,
+        };
         let (counters, som) = match self.mode {
-            PlaybackMode::Live => {
-                let ctx = RenderSceneContext {
-                    camera_spec: &self.scene_camera,
-                    environment: &self.scene_environment,
-                    world_profile: self.world_profile,
-                    physics_plane: self.physics_plane,
-                    entity_assets: &self.entity_assets,
-                    geometry: &self.scene_geometry,
-                    catalog: self.asset_catalog.as_ref(),
-                    ui_tree: Some(self.booted.sim.ui_tree()),
-                    scale_factor,
-                };
-                bridge.render_sim_to_target(
-                    device,
-                    &self.booted.sim,
-                    &ctx,
-                    &mut self.extractor,
-                    alpha,
-                    &self.debug_toggles,
-                    target_texture,
-                    target_view,
-                    width,
-                    height,
-                    format,
-                )?
-            }
-            PlaybackMode::Paused { view_tick } => {
-                let ctx = RenderSceneContext {
-                    camera_spec: &self.scene_camera,
-                    environment: &self.scene_environment,
-                    world_profile: self.world_profile,
-                    physics_plane: self.physics_plane,
-                    entity_assets: &self.entity_assets,
-                    geometry: &self.scene_geometry,
-                    catalog: self.asset_catalog.as_ref(),
-                    ui_tree: None,
-                    scale_factor,
-                };
-                bridge.render_world_to_target(
-                    device,
-                    &self.scratch_world,
-                    &ctx,
-                    &mut self.extractor,
-                    view_tick,
-                    0.0,
-                    &self.debug_toggles,
-                    target_texture,
-                    target_view,
-                    width,
-                    height,
-                    format,
-                )?
-            }
+            PlaybackMode::Live => bridge.render_sim_to_target(
+                device,
+                &self.booted.sim,
+                &ctx,
+                &mut self.extractor,
+                alpha,
+                &self.debug_toggles,
+                target_texture,
+                target_view,
+                width,
+                height,
+                format,
+            )?,
+            PlaybackMode::Paused { view_tick } => bridge.render_world_to_target(
+                device,
+                &self.scratch_world,
+                &ctx,
+                &mut self.extractor,
+                view_tick,
+                0.0,
+                &self.debug_toggles,
+                target_texture,
+                target_view,
+                width,
+                height,
+                format,
+            )?,
         };
 
         self.metrics.draw_calls = u32::try_from(counters.draw_calls).unwrap_or(u32::MAX);
@@ -1213,6 +1162,47 @@ impl PlayerSession {
     fn recover_sim_to_tick(&mut self, oldest: u64, target_tick: u64) -> PlayerResult<()> {
         let (checkpoint_tick, slot) = self.find_checkpoint_for_tick(oldest, target_tick)?;
         self.restore_and_replay_sim_to(checkpoint_tick, slot, target_tick, None)
+    }
+
+    fn recover_sim_or_combine(
+        &mut self,
+        oldest: u64,
+        latest: u64,
+        cause: PlayerError,
+    ) -> PlayerError {
+        match self.recover_sim_to_tick(oldest, latest) {
+            Ok(()) => cause,
+            Err(rollback_err) => PlayerError::RollbackFailed {
+                operation: "take_control",
+                cause: cause.to_string(),
+                rollback_error: rollback_err.to_string(),
+            },
+        }
+    }
+
+    fn reload_workspace_from_disk_after_changeset(
+        &mut self,
+        diff: Option<SemanticDiffReport>,
+        notice: String,
+    ) -> PlayerResult<()> {
+        self.baseline_workspace = ProjectWorkspace::load_from_dir(&self.project_root)?;
+        self.baseline_scripts = load_project_scripts(&self.project_root)?;
+        self.active_workspace = self.baseline_workspace.clone();
+        self.active_scripts = self.baseline_scripts.clone();
+        self.asset_catalog = Arc::new(AssetCatalog::load_from_project_root(&self.project_root)?);
+        self.changeset_diff = diff;
+        self.last_changeset_notice = Some(notice);
+
+        let preferred_scene = self.scene_dir.clone();
+        let target_scene = self
+            .active_workspace
+            .lookup_scene(&preferred_scene)
+            .map(|_| preferred_scene);
+        self.reload_scene_runtime(target_scene.as_deref(), self.seed)?;
+        self.mode = PlaybackMode::Live;
+        self.accumulator_secs = 0.0;
+        self.reset_audio_and_discontinuity_for_scene_reload(false)?;
+        Ok(())
     }
 
     fn mute_audio_for_pause(&mut self) -> PlayerResult<()> {

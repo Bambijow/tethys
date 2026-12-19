@@ -71,26 +71,18 @@ impl OverlayLayoutReport {
             return true;
         }
 
-        let panels: Vec<Rect> = [
+        let raw_panels = [
             self.time_travel_bar,
             self.debug_panel,
             self.changeset_panel,
             self.diff_drawer,
-        ]
-        .into_iter()
-        .flatten()
-        .filter_map(rect_from_array)
-        .collect();
-
-        let expected_count = [
-            self.time_travel_bar.is_some(),
-            self.debug_panel.is_some(),
-            self.changeset_panel.is_some(),
-            self.diff_drawer.is_some(),
-        ]
-        .into_iter()
-        .filter(|&present| present)
-        .count();
+        ];
+        let panels: Vec<Rect> = raw_panels
+            .into_iter()
+            .flatten()
+            .filter_map(rect_from_array)
+            .collect();
+        let expected_count = raw_panels.into_iter().flatten().count();
         if panels.len() != expected_count {
             return true;
         }
@@ -727,39 +719,8 @@ fn draw_diff_drawer(ui: &mut egui::Ui, diff: Option<&SemanticDiffReport>, panel_
                 }
             }
 
-            if !report.prefabs.is_empty() {
-                if rendered_section {
-                    ui.separator();
-                }
-                rendered_section = true;
-                ui.label(RichText::new(format!("Prefabs ({})", report.prefabs.len())).strong());
-                for doc in &report.prefabs {
-                    let kind_tag = match doc.kind {
-                        DocumentDiffKind::Added => "+",
-                        DocumentDiffKind::Removed => "-",
-                        DocumentDiffKind::Modified => "~",
-                    };
-                    ui.monospace(format!("[{kind_tag}] {}", doc.path));
-                }
-            }
-
-            if !report.ui_docs.is_empty() {
-                if rendered_section {
-                    ui.separator();
-                }
-                rendered_section = true;
-                ui.label(
-                    RichText::new(format!("UI Documents ({})", report.ui_docs.len())).strong(),
-                );
-                for doc in &report.ui_docs {
-                    let kind_tag = match doc.kind {
-                        DocumentDiffKind::Added => "+",
-                        DocumentDiffKind::Removed => "-",
-                        DocumentDiffKind::Modified => "~",
-                    };
-                    ui.monospace(format!("[{kind_tag}] {}", doc.path));
-                }
-            }
+            draw_document_diff_section(ui, "Prefabs", &report.prefabs, &mut rendered_section);
+            draw_document_diff_section(ui, "UI Documents", &report.ui_docs, &mut rendered_section);
 
             if !report.scripts.is_empty() {
                 if rendered_section {
@@ -777,6 +738,30 @@ fn draw_diff_drawer(ui: &mut egui::Ui, diff: Option<&SemanticDiffReport>, panel_
                 }
             }
         });
+}
+
+fn draw_document_diff_section(
+    ui: &mut egui::Ui,
+    title: &str,
+    docs: &[crate::changeset::DocumentDiffSummary],
+    rendered_section: &mut bool,
+) {
+    if docs.is_empty() {
+        return;
+    }
+    if *rendered_section {
+        ui.separator();
+    }
+    *rendered_section = true;
+    ui.label(RichText::new(format!("{title} ({})", docs.len())).strong());
+    for doc in docs {
+        let kind_tag = match doc.kind {
+            DocumentDiffKind::Added => "+",
+            DocumentDiffKind::Removed => "-",
+            DocumentDiffKind::Modified => "~",
+        };
+        ui.monospace(format!("[{kind_tag}] {}", doc.path));
+    }
 }
 
 #[inline]
