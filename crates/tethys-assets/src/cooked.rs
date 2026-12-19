@@ -1917,9 +1917,9 @@ impl CookedAudio {
             ));
         }
 
-        let mut out = Vec::with_capacity(total_frames_usize);
         match self.encoding {
             AudioEncoding::Pcm16 => {
+                let mut out = Vec::with_capacity(total_frames_usize);
                 let frame_bytes = ch * 2;
                 let mut frame_buf = [0.0_f32; 8];
                 for chunk in self.payload.chunks_exact(frame_bytes) {
@@ -1931,12 +1931,14 @@ impl CookedAudio {
                     }
                     out.push(fold_channels_to_stereo(&frame_buf[..ch]));
                 }
+                Ok(out)
             }
             AudioEncoding::Qoa => {
                 let max_samples = usize::try_from(expected_samples_u64)
                     .unwrap_or(MAX_RUNTIME_DECODED_AUDIO_SAMPLES)
                     .min(MAX_RUNTIME_DECODED_AUDIO_SAMPLES);
                 let pcm = self.decode_pcm_i16_with_max_samples(max_samples)?;
+                let mut out = Vec::with_capacity(total_frames_usize);
                 let mut frame_buf = [0.0_f32; 8];
                 for frame in pcm.chunks_exact(ch) {
                     for (slot, &s) in frame_buf[..ch].iter_mut().zip(frame.iter()) {
@@ -1944,9 +1946,9 @@ impl CookedAudio {
                     }
                     out.push(fold_channels_to_stereo(&frame_buf[..ch]));
                 }
+                Ok(out)
             }
         }
-        Ok(out)
     }
 }
 
@@ -2713,5 +2715,34 @@ mod tests {
             huge_4ch.decode_stereo_f32().unwrap_err().error_code(),
             AssetErrorCode::ErrAssetMemoryLimit
         );
+    }
+
+    #[test]
+    fn cooked_audio_truncated_qoa_within_cap_fails_before_stereo_prealloc() {
+        // 24-byte QOA payload claiming 8_388_608 stereo frames (exact cap boundary).
+        let mut truncated = Vec::with_capacity(24);
+        truncated.extend_from_slice(&crate::qoa::QOA_MAGIC);
+        truncated.extend_from_slice(&8_388_608_u32.to_be_bytes());
+        truncated.push(2); // channels
+        truncated.extend_from_slice(&[0x00, 0xBB, 0x80]); // 48_000 Hz
+        truncated.extend_from_slice(&(QOA_FRAME_SAMPLES as u16).to_be_bytes());
+        truncated
+            .extend_from_slice(&(qoa_frame_byte_size(2, QOA_FRAME_SAMPLES) as u16).to_be_bytes());
+        truncated.extend_from_slice(&[0u8; 8]);
+        assert_eq!(truncated.len(), 24);
+
+        let audio = CookedAudio {
+            sample_rate: CANONICAL_AUDIO_SAMPLE_RATE,
+            channels: 2,
+            total_frames: 8_388_608,
+            duration_s: 8_388_608.0 / (CANONICAL_AUDIO_SAMPLE_RATE as f32),
+            loop_start_frame: None,
+            loop_end_frame: None,
+            encoding: AudioEncoding::Qoa,
+            payload: truncated,
+        };
+
+        let err = audio.decode_stereo_f32().unwrap_err();
+        assert_eq!(err.error_code(), AssetErrorCode::ErrAssetCorruptCooked);
     }
 }

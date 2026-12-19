@@ -161,7 +161,7 @@ pub fn qoa_seek_frame_offset(bytes: &[u8], target_frame: u64) -> AssetResult<(us
     if first_channels == 0
         || first_channels > QOA_MAX_CHANNELS
         || first_fsamples == 0
-        || first_fsize < QOA_FRAME_HEADER_BYTES
+        || first_fsize != qoa_frame_byte_size(first_channels, first_fsamples)
     {
         return Err(AssetError::corrupt_cooked(
             "QOA",
@@ -189,6 +189,30 @@ pub fn qoa_seek_frame_offset(bytes: &[u8], target_frame: u64) -> AssetResult<(us
             ),
         ));
     }
+
+    let target_channels = u16::from(bytes[byte_offset]);
+    let target_fsamples = usize::from(u16::from_be_bytes([
+        bytes[byte_offset + 4],
+        bytes[byte_offset + 5],
+    ]));
+    let target_fsize = usize::from(u16::from_be_bytes([
+        bytes[byte_offset + 6],
+        bytes[byte_offset + 7],
+    ]));
+    if target_channels != first_channels
+        || target_fsamples == 0
+        || sample_in_frame >= target_fsamples
+        || target_fsize != qoa_frame_byte_size(target_channels, target_fsamples)
+        || !byte_offset
+            .checked_add(target_fsize)
+            .is_some_and(|end| end <= bytes.len())
+    {
+        return Err(AssetError::corrupt_cooked(
+            "QOA",
+            format!("invalid target QOA frame header at byte offset {byte_offset}"),
+        ));
+    }
+
     Ok((byte_offset, sample_in_frame))
 }
 
@@ -248,6 +272,25 @@ pub fn decode_qoa_samples_with_max(bytes: &[u8], max_samples: usize) -> AssetRes
             "qoa decode",
             expected_samples as u64,
             max_samples as u64,
+        ));
+    }
+
+    let min_slices = total_frames.div_ceil(QOA_SLICE_LEN);
+    let min_bytes = min_slices
+        .checked_mul(8)
+        .and_then(|slice_bytes| slice_bytes.checked_add(QOA_LMS_LEN * 4))
+        .and_then(|per_ch| per_ch.checked_mul(first_channels))
+        .and_then(|payload_bytes| {
+            payload_bytes.checked_add(QOA_HEADER_BYTES + QOA_FRAME_HEADER_BYTES)
+        })
+        .ok_or_else(|| AssetError::corrupt_cooked("QOA", "QOA minimum byte length overflow"))?;
+    if bytes.len() < min_bytes {
+        return Err(AssetError::corrupt_cooked(
+            "QOA",
+            format!(
+                "truncated QOA payload: {} bytes < minimum {min_bytes} bytes for {total_frames} frames x {first_channels} ch",
+                bytes.len()
+            ),
         ));
     }
 
@@ -529,5 +572,74 @@ mod tests {
         let small = test_support::encode_test_qoa(&[100_i16; 64], 2, 48_000);
         let cap_err = decode_qoa_samples_with_max(&small, 32).unwrap_err();
         assert_eq!(cap_err.error_code(), AssetErrorCode::ErrAssetMemoryLimit);
+    }
+
+    #[test]
+    fn qoa_truncated_payload_within_sample_cap_rejected_before_prealloc() {
+        // 24-byte QOA buffer claiming 8_388_608 stereo frames (16_777_216 samples, within cap).
+        let mut truncated = Vec::with_capacity(24);
+        truncated.extend_from_slice(&QOA_MAGIC);
+        truncated.extend_from_slice(&8_388_608_u32.to_be_bytes());
+        truncated.push(2); // channels
+        truncated.extend_from_slice(&[0x00, 0xBB, 0x80]); // 48_000 Hz
+        truncated.extend_from_slice(&(QOA_FRAME_SAMPLES as u16).to_be_bytes());
+        truncated
+            .extend_from_slice(&(qoa_frame_byte_size(2, QOA_FRAME_SAMPLES) as u16).to_be_bytes());
+        truncated.extend_from_slice(&[0u8; 8]); // pad to 24 bytes
+        assert_eq!(truncated.len(), 24);
+
+        let err = decode_qoa_samples(&truncated).unwrap_err();
+        assert_eq!(err.error_code(), AssetErrorCode::ErrAssetCorruptCooked);
+    }
+
+    #[test]
+    fn qoa_seek_rejects_corrupt_first_and_target_frame_headers() {
+        let frames = 600usize; // 2 full 256-sample frames + 1 partial 88-sample frame
+        let channels = 2u16;
+        let sample_rate = 48_000u32;
+        let src = vec![1000_i16; frames * usize::from(channels)];
+        let valid_qoa = test_support::encode_test_qoa(&src, channels, sample_rate);
+        let full_fsize = qoa_frame_byte_size(channels, QOA_FRAME_SAMPLES);
+        let second_frame_off = QOA_HEADER_BYTES + full_fsize;
+        let third_frame_off = QOA_HEADER_BYTES + 2 * full_fsize;
+
+        // 1. Bogus first_fsize (not equal to qoa_frame_byte_size).
+        let mut bad_first_fsize = valid_qoa.clone();
+        let bogus_fsize = (full_fsize as u16) - 8;
+        bad_first_fsize[QOA_HEADER_BYTES + 6..QOA_HEADER_BYTES + 8]
+            .copy_from_slice(&bogus_fsize.to_be_bytes());
+        let err = qoa_seek_frame_offset(&bad_first_fsize, 300).unwrap_err();
+        assert_eq!(err.error_code(), AssetErrorCode::ErrAssetCorruptCooked);
+
+        // 2. Corrupt target_fsamples <= sample_in_frame on target frame (seek to 512 + 50 = 562,
+        //    but corrupt 3rd frame header to declare only 40 samples).
+        let mut bad_target_fsamples = valid_qoa.clone();
+        bad_target_fsamples[third_frame_off + 4..third_frame_off + 6]
+            .copy_from_slice(&40_u16.to_be_bytes());
+        bad_target_fsamples[third_frame_off + 6..third_frame_off + 8]
+            .copy_from_slice(&(qoa_frame_byte_size(channels, 40) as u16).to_be_bytes());
+        let err = qoa_seek_frame_offset(&bad_target_fsamples, 562).unwrap_err();
+        assert_eq!(err.error_code(), AssetErrorCode::ErrAssetCorruptCooked);
+
+        // 3. Mismatched target_channels on target frame.
+        let mut bad_target_ch = valid_qoa.clone();
+        bad_target_ch[second_frame_off] = 1;
+        bad_target_ch[second_frame_off + 6..second_frame_off + 8]
+            .copy_from_slice(&(qoa_frame_byte_size(1, QOA_FRAME_SAMPLES) as u16).to_be_bytes());
+        let err = qoa_seek_frame_offset(&bad_target_ch, 300).unwrap_err();
+        assert_eq!(err.error_code(), AssetErrorCode::ErrAssetCorruptCooked);
+
+        // 4. Bogus target_fsize on target frame.
+        let mut bad_target_fsize = valid_qoa.clone();
+        bad_target_fsize[second_frame_off + 6..second_frame_off + 8]
+            .copy_from_slice(&((full_fsize as u16) + 8).to_be_bytes());
+        let err = qoa_seek_frame_offset(&bad_target_fsize, 300).unwrap_err();
+        assert_eq!(err.error_code(), AssetErrorCode::ErrAssetCorruptCooked);
+
+        // 5. Truncated buffer where target frame header fits, but target_fsize extends past EOF.
+        let mut truncated_target = valid_qoa;
+        truncated_target.truncate(third_frame_off + QOA_FRAME_HEADER_BYTES);
+        let err = qoa_seek_frame_offset(&truncated_target, 520).unwrap_err();
+        assert_eq!(err.error_code(), AssetErrorCode::ErrAssetCorruptCooked);
     }
 }
