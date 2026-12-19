@@ -139,6 +139,34 @@ pub struct AudioCmd {
     pub pitch: f32,
 }
 
+/// Error returned when a [`tethys_sim::AudioCmd`] cannot be losslessly represented as a legacy
+/// presentation-plane one-shot spatial [`AudioCmd`].
+///
+/// Legacy [`AudioCmd`] only represents [`tethys_sim::AudioBus::Sfx`] commands with exact flags
+/// [`tethys_sim::AudioCmdFlags::SPATIAL`]. Commands targeting other buses (`Music`, `Ui`,
+/// `Master`, or unknown discriminants) or carrying different flags (`NONE`, `LOOPING`, `STOP`, or
+/// unknown bits) are rejected to prevent silent semantic loss.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct AudioCmdBridgeError {
+    /// Raw [`tethys_sim::AudioBus`] discriminant from the source simulation command.
+    pub bus: u8,
+    /// Typed [`tethys_sim::AudioCmdFlags`] bitmask from the source simulation command.
+    pub flags: tethys_sim::AudioCmdFlags,
+}
+
+impl core::fmt::Display for AudioCmdBridgeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "cannot losslessly convert tethys_sim::AudioCmd (bus={}, flags={:#04x}) into legacy \
+             spatial SFX tethys_render::AudioCmd",
+            self.bus, self.flags.0
+        )
+    }
+}
+
+impl std::error::Error for AudioCmdBridgeError {}
+
 impl AudioCmd {
     /// Returns a copy of `self` with all floating-point fields canonicalized (`-0.0 -> +0.0`).
     #[inline]
@@ -148,11 +176,14 @@ impl AudioCmd {
         self.pitch = canonicalize_zero_f32(self.pitch);
         self
     }
-}
 
-impl From<tethys_sim::AudioCmd> for AudioCmd {
+    /// Lossily converts a [`tethys_sim::AudioCmd`] into a legacy presentation-plane [`AudioCmd`],
+    /// intentionally dropping `bus` and `flags` for legacy render-only inspection.
+    ///
+    /// Prefer [`TryFrom<tethys_sim::AudioCmd>`] whenever preserving `bus` and `flags` semantics
+    /// (`STOP`, `LOOPING`, `Ui`, `Music`, or non-spatial playback) matters.
     #[inline]
-    fn from(cmd: tethys_sim::AudioCmd) -> Self {
+    pub fn from_sim_lossy(cmd: tethys_sim::AudioCmd) -> Self {
         Self {
             tick: cmd.tick,
             entity_id: cmd.entity_id,
@@ -163,6 +194,24 @@ impl From<tethys_sim::AudioCmd> for AudioCmd {
             pitch: cmd.pitch,
         }
         .canonicalized()
+    }
+}
+
+impl TryFrom<tethys_sim::AudioCmd> for AudioCmd {
+    type Error = AudioCmdBridgeError;
+
+    #[inline]
+    fn try_from(cmd: tethys_sim::AudioCmd) -> Result<Self, Self::Error> {
+        if tethys_sim::AudioBus::from_u8(cmd.bus) == Some(tethys_sim::AudioBus::Sfx)
+            && cmd.flags_typed() == tethys_sim::AudioCmdFlags::SPATIAL
+        {
+            Ok(Self::from_sim_lossy(cmd))
+        } else {
+            Err(AudioCmdBridgeError {
+                bus: cmd.bus,
+                flags: cmd.flags_typed(),
+            })
+        }
     }
 }
 
@@ -1008,20 +1057,14 @@ mod tests {
         );
 
         let handle: Handle<tethys_sim::SoundTag> = Handle::new(11, 2).expect("valid handle");
-        let sim_cmd = tethys_sim::AudioCmd::spatial(
-            42,
-            EntityId {
-                index: 9,
-                generation: 3,
-            },
-            777,
-            handle,
-            [-0.0, 2.25, -4.5],
-            0.85,
-            1.15,
-        );
+        let entity = EntityId {
+            index: 9,
+            generation: 3,
+        };
+        let sim_cmd =
+            tethys_sim::AudioCmd::spatial(42, entity, 777, handle, [-0.0, 2.25, -4.5], 0.85, 1.15);
 
-        let render_cmd: AudioCmd = sim_cmd.into();
+        let render_cmd = AudioCmd::try_from(sim_cmd).expect("spatial SFX command converts cleanly");
         assert_eq!(render_cmd.tick, sim_cmd.tick);
         assert_eq!(render_cmd.entity_id, sim_cmd.entity_id);
         assert_eq!(render_cmd.event_id, sim_cmd.event_id);
@@ -1039,5 +1082,94 @@ mod tests {
             tethys_sim::AudioCmdFlags::SPATIAL
         );
         assert_eq!(back_to_sim._reserved, [0, 0]);
+    }
+
+    #[test]
+    fn audio_cmd_try_from_rejects_lossy_sim_commands_and_lossy_helper_inspects_fields() {
+        let handle: Handle<tethys_sim::SoundTag> = Handle::new(14, 1).expect("valid handle");
+        let entity = EntityId {
+            index: 3,
+            generation: 2,
+        };
+
+        let stop_cmd =
+            tethys_sim::AudioCmd::stop(10, entity, 100, handle, tethys_sim::AudioBus::Sfx);
+        assert_eq!(
+            AudioCmd::try_from(stop_cmd),
+            Err(AudioCmdBridgeError {
+                bus: tethys_sim::AUDIO_BUS_SFX,
+                flags: tethys_sim::AudioCmdFlags::STOP,
+            })
+        );
+
+        let ui_cmd = tethys_sim::AudioCmd::ui(11, entity, 101, handle, 0.5, 1.0);
+        assert_eq!(
+            AudioCmd::try_from(ui_cmd),
+            Err(AudioCmdBridgeError {
+                bus: tethys_sim::AUDIO_BUS_UI,
+                flags: tethys_sim::AudioCmdFlags::NONE,
+            })
+        );
+
+        let music_cmd = tethys_sim::AudioCmd::music(12, entity, 102, handle, 0.7, 1.0, true);
+        assert_eq!(
+            AudioCmd::try_from(music_cmd),
+            Err(AudioCmdBridgeError {
+                bus: tethys_sim::AUDIO_BUS_MUSIC,
+                flags: tethys_sim::AudioCmdFlags::LOOPING,
+            })
+        );
+
+        let looping_spatial =
+            tethys_sim::AudioCmd::spatial(13, entity, 103, handle, [1.0, 2.0, 3.0], 0.9, 1.0)
+                .with_looping(true);
+        assert_eq!(
+            AudioCmd::try_from(looping_spatial),
+            Err(AudioCmdBridgeError {
+                bus: tethys_sim::AUDIO_BUS_SFX,
+                flags: tethys_sim::AudioCmdFlags::SPATIAL.union(tethys_sim::AudioCmdFlags::LOOPING),
+            })
+        );
+
+        let non_spatial_sfx = tethys_sim::AudioCmd::new(
+            14,
+            entity,
+            104,
+            handle,
+            [0.0, 0.0, 0.0],
+            0.8,
+            1.0,
+            tethys_sim::AudioBus::Sfx,
+            tethys_sim::AudioCmdFlags::NONE,
+        );
+        assert_eq!(
+            AudioCmd::try_from(non_spatial_sfx),
+            Err(AudioCmdBridgeError {
+                bus: tethys_sim::AUDIO_BUS_SFX,
+                flags: tethys_sim::AudioCmdFlags::NONE,
+            })
+        );
+
+        let unknown_bus = tethys_sim::AudioCmd {
+            bus: 99,
+            ..tethys_sim::AudioCmd::spatial(15, entity, 105, handle, [0.0; 3], 0.5, 1.0)
+        };
+        assert_eq!(
+            AudioCmd::try_from(unknown_bus),
+            Err(AudioCmdBridgeError {
+                bus: 99,
+                flags: tethys_sim::AudioCmdFlags::SPATIAL,
+            })
+        );
+
+        // Explicit lossy helper preserves payload fields while dropping bus/flags.
+        let inspected = AudioCmd::from_sim_lossy(looping_spatial);
+        assert_eq!(inspected.tick, 13);
+        assert_eq!(inspected.entity_id, entity);
+        assert_eq!(inspected.event_id, 103);
+        assert_eq!(inspected.sound_handle, handle);
+        assert_eq!(inspected.pos, [1.0, 2.0, 3.0]);
+        assert_eq!(inspected.volume, 0.9);
+        assert_eq!(inspected.pitch, 1.0);
     }
 }

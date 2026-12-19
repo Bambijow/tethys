@@ -184,7 +184,7 @@ const _: () = {
 
 impl SimEvent for AudioCmd {
     const EVENT_ID: EventId = AUDIO_CMD_EVENT_ID;
-    const NAME: &'static str = "AudioCmd";
+    const NAME: &'static str = "SimAudioCmd";
 }
 
 impl AudioCmd {
@@ -398,7 +398,7 @@ mod tests {
         assert_eq!(align_of::<AudioCmd>(), 8);
         assert_eq!(AudioCmd::EVENT_ID, AUDIO_CMD_EVENT_ID);
         assert_eq!(AudioCmd::EVENT_ID, EventId(3));
-        assert_eq!(AudioCmd::NAME, "AudioCmd");
+        assert_eq!(AudioCmd::NAME, "SimAudioCmd");
 
         let cmd = AudioCmd::spatial(
             12,
