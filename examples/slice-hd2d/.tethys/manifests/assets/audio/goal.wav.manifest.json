@@ -1,0 +1,15 @@
+{
+  "asset_id": "assets/audio/goal.wav",
+  "audio": {
+    "channels": 1,
+    "duration_s": 0.35,
+    "encoding": "pcm16",
+    "sample_rate": 48000
+  },
+  "content_hash": "b3_5cc6efbae2484244244da212143e62ffe828fc95d50a2d6cd0dc0013461a65e7",
+  "cook_quality": "final",
+  "cooked_artifacts": {
+    "audio": ".tethys/cooked/5cc6efbae2484244/final/audio.taudio"
+  },
+  "kind": "audio"
+}

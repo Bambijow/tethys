@@ -1,0 +1,15 @@
+{
+  "asset_id": "assets/audio/jump.wav",
+  "audio": {
+    "channels": 1,
+    "duration_s": 0.16,
+    "encoding": "pcm16",
+    "sample_rate": 48000
+  },
+  "content_hash": "b3_c54eaffd0bfc6bdb0e760f9c9df9391869ae29f390a5b494389421ed4f55f678",
+  "cook_quality": "final",
+  "cooked_artifacts": {
+    "audio": ".tethys/cooked/c54eaffd0bfc6bdb/final/audio.taudio"
+  },
+  "kind": "audio"
+}

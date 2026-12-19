@@ -1,0 +1,70 @@
+{
+  "scene": "scenes/diorama/scene.json",
+  "scenario": {
+    "kind": "timeline",
+    "entries": [
+      { "tick_start": 0, "tick_end": 56, "action": "move_right" },
+      { "tick_start": 37, "tick_end": 39, "action": "jump" },
+      { "tick_start": 90, "tick_end": 122, "action": "move_right" },
+      { "tick_start": 110, "tick_end": 112, "action": "jump" },
+      { "tick_start": 125, "tick_end": 155, "action": "move_right" }
+    ]
+  },
+  "seeds": [0, 1],
+  "max_ticks": 185,
+  "invariants": [
+    {
+      "id": "reach_goal_beacon",
+      "kind": "reach_entity_or_zone",
+      "entity": "hero",
+      "target_entity": "goal_beacon",
+      "before_tick": 180
+    },
+    {
+      "id": "collect_shards",
+      "kind": "component_predicate",
+      "entity": "game_controller",
+      "component": "GameState",
+      "field": "shards_collected",
+      "op": "ge",
+      "value": 2,
+      "mode": "eventually"
+    },
+    {
+      "id": "complete_objective",
+      "kind": "component_predicate",
+      "entity": "game_controller",
+      "component": "GameState",
+      "field": "objective_complete",
+      "op": "eq",
+      "value": 1,
+      "mode": "eventually"
+    },
+    {
+      "id": "stay_in_diorama_bounds",
+      "kind": "stay_within_bounds",
+      "entity": "hero",
+      "aabb": {
+        "min": [-3.0, -2.0, -2.0],
+        "max": [13.0, 6.0, 2.0]
+      }
+    },
+    {
+      "id": "no_script_errors",
+      "kind": "no_script_errors"
+    },
+    {
+      "id": "no_fuel_exhausted",
+      "kind": "no_fuel_exhausted"
+    },
+    {
+      "id": "determinism_30t",
+      "kind": "determinism_check",
+      "rollback_every_n_ticks": 30
+    }
+  ],
+  "budgets": {
+    "max_script_fuel_per_tick": 250000,
+    "max_active_entities": 64
+  }
+}

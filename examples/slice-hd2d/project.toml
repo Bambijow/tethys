@@ -1,0 +1,32 @@
+schema_version = 1
+name = "slice_hd2d"
+profile = "Hd2D"
+physics_plane = "XY"
+gravity = [0.0, -24.0, 0.0]
+entry_scene = "scenes/diorama/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+
+[input]
+include_default_ui_bindings = true
+
+[input.actions.move_left]
+keys = ["key_a"]
+
+[input.actions.move_right]
+keys = ["key_d"]
+
+[input.actions.jump]
+keys = ["space", "key_w"]
+
+[input.actions.pause]
+keys = ["key_p"]
+
+[scripts]
+pre_physics = [
+  "scripts/pause_ui.luau",
+  "scripts/player_movement.luau",
+  "scripts/collect_and_goal.luau",
+]

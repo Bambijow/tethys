@@ -1,0 +1,17 @@
+{
+  "asset_id": "assets/textures/diorama_backdrop.png",
+  "content_hash": "b3_e836eb0e8a5c5fa91f22ed33234b07e871f842f2d98ab28b58c837ad05525fa2",
+  "cook_quality": "final",
+  "cooked_artifacts": {
+    "texture": ".tethys/cooked/e836eb0e8a5c5fa9/final/texture.ktx2"
+  },
+  "kind": "texture",
+  "texture": {
+    "color_space": "srgb",
+    "filter": "linear",
+    "height": 64,
+    "mip_levels": 8,
+    "supercompression": "zstd",
+    "width": 128
+  }
+}

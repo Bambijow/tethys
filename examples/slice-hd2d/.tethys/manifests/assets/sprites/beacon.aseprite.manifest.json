@@ -1,0 +1,31 @@
+{
+  "asset_id": "assets/sprites/beacon.aseprite",
+  "content_hash": "b3_2cc81370b820f97378936946655d3b949a7b2b507013be06d5ce15bc5e35a399",
+  "cook_quality": "final",
+  "cooked_artifacts": {
+    "albedo": ".tethys/cooked/2cc81370b820f973/final/albedo.ktx2",
+    "atlas": ".tethys/cooked/2cc81370b820f973/final/atlas.tatlas",
+    "emissive": ".tethys/cooked/2cc81370b820f973/final/emissive.ktx2",
+    "flipbook": ".tethys/cooked/2cc81370b820f973/final/flipbook.tflipbook",
+    "normal": ".tethys/cooked/2cc81370b820f973/final/normal.ktx2"
+  },
+  "kind": "sprite_atlas",
+  "sprite": {
+    "atlas_height": 64,
+    "atlas_width": 128,
+    "frames": 2,
+    "layers": [
+      "albedo",
+      "normal",
+      "emissive"
+    ],
+    "tags": [
+      {
+        "duration_ms": 400,
+        "frames": 2,
+        "loop": true,
+        "name": "pulse"
+      }
+    ]
+  }
+}

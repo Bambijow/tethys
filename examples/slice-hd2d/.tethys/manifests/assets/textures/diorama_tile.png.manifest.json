@@ -1,0 +1,17 @@
+{
+  "asset_id": "assets/textures/diorama_tile.png",
+  "content_hash": "b3_69151f4324c8cd69abd47bca70fe2121ce2b3af8039f0954b17a6a50d09129b2",
+  "cook_quality": "final",
+  "cooked_artifacts": {
+    "texture": ".tethys/cooked/69151f4324c8cd69/final/texture.ktx2"
+  },
+  "kind": "texture",
+  "texture": {
+    "color_space": "srgb",
+    "filter": "linear",
+    "height": 64,
+    "mip_levels": 7,
+    "supercompression": "zstd",
+    "width": 64
+  }
+}

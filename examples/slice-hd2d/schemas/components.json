@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "components": {
+    "Collectible": {
+      "fields": [
+        { "name": "collected", "type": "u8", "default": 0 },
+        { "name": "value", "type": "u32", "default": 1 }
+      ]
+    },
+    "GameState": {
+      "fields": [
+        { "name": "paused", "type": "u8", "default": 0 },
+        { "name": "shards_collected", "type": "u32", "default": 0 },
+        { "name": "shards_total", "type": "u32", "default": 3 },
+        { "name": "objective_complete", "type": "u8", "default": 0 },
+        { "name": "hud_initialized", "type": "u8", "default": 0 },
+        { "name": "last_hud_shards", "type": "u32", "default": 0 },
+        { "name": "last_hud_complete", "type": "u8", "default": 0 }
+      ]
+    },
+    "GoalState": {
+      "fields": [
+        { "name": "reached", "type": "u8", "default": 0 }
+      ]
+    },
+    "PlayerState": {
+      "fields": [
+        { "name": "vel_x", "type": "f32", "default": 0.0 },
+        { "name": "vel_y", "type": "f32", "default": 0.0 },
+        { "name": "facing_right", "type": "u8", "default": 1 },
+        { "name": "coyote_saved_ticks", "type": "u16", "default": 0 },
+        { "name": "was_paused", "type": "u8", "default": 0 },
+        { "name": "jump_count", "type": "u32", "default": 0 }
+      ]
+    }
+  }
+}

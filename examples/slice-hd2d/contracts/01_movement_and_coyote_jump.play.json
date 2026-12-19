@@ -1,0 +1,61 @@
+{
+  "scene": "scenes/diorama/scene.json",
+  "scenario": {
+    "kind": "timeline",
+    "entries": [
+      { "tick_start": 0, "tick_end": 75, "action": "move_right" },
+      { "tick_start": 37, "tick_end": 39, "action": "jump" },
+      { "tick_start": 88, "tick_end": 100, "action": "move_right" }
+    ]
+  },
+  "seeds": [0, 1, 2],
+  "max_ticks": 120,
+  "invariants": [
+    {
+      "id": "reach_mid_ledge",
+      "kind": "reach_entity_or_zone",
+      "entity": "hero",
+      "target_zone": {
+        "min": [4.4, 0.2, -1.0],
+        "max": [7.4, 2.0, 1.0]
+      },
+      "before_tick": 115
+    },
+    {
+      "id": "coyote_jump_executed",
+      "kind": "component_predicate",
+      "entity": "hero",
+      "component": "PlayerState",
+      "field": "jump_count",
+      "op": "ge",
+      "value": 1,
+      "mode": "eventually"
+    },
+    {
+      "id": "stay_in_diorama_bounds",
+      "kind": "stay_within_bounds",
+      "entity": "hero",
+      "aabb": {
+        "min": [-3.0, -2.0, -2.0],
+        "max": [13.0, 6.0, 2.0]
+      }
+    },
+    {
+      "id": "no_script_errors",
+      "kind": "no_script_errors"
+    },
+    {
+      "id": "no_fuel_exhausted",
+      "kind": "no_fuel_exhausted"
+    },
+    {
+      "id": "determinism_30t",
+      "kind": "determinism_check",
+      "rollback_every_n_ticks": 30
+    }
+  ],
+  "budgets": {
+    "max_script_fuel_per_tick": 250000,
+    "max_active_entities": 64
+  }
+}
