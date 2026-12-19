@@ -1,0 +1,33 @@
+[package]
+name = "tethys-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+# `native-audio` enables desktop hardware output via `kira/cpal` (on Linux, requires
+# `libasound2-dev` + `pkg-config`, which are present on this host; CI must install
+# `libasound2-dev` and `pkg-config` or build with `--no-default-features`).
+# `web-audio` enables wasm32 WebAudio output via `kira/cpal` (`cpal`'s `wasm-bindgen` backend).
+# Building with `--no-default-features` links zero hardware audio dependencies while keeping
+# `OfflineKiraBackend`, `KiraAudioBackend<kira::backend::mock::MockBackend>`, and
+# `RecordingAudioBackend` available.
+default = ["native-audio", "web-audio"]
+native-audio = ["kira/cpal"]
+web-audio = ["kira/cpal"]
+
+[dependencies]
+tethys-core = { path = "../tethys-core" }
+tethys-ecs = { path = "../tethys-ecs" }
+tethys-sim = { path = "../tethys-sim" }
+tethys-assets = { path = "../tethys-assets", default-features = false }
+glam.workspace = true
+kira = { version = "0.8", default-features = false }
+serde = { version = "1", features = ["derive"] }
+thiserror.workspace = true
+
+[lints]
+workspace = true
