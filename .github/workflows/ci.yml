@@ -91,6 +91,16 @@ jobs:
           TETHYS_REQUIRE_LAVAPIPE: "1"
         run: cargo run --locked --bin tethys -- play --project examples/slice-hd2d --headless --software --screenshot-out target/slice-hd2d-ci.png --overlays set_of_mark,colliders
 
+      - name: Verify slice-3d project check
+        env:
+          TETHYS_REQUIRE_LAVAPIPE: "1"
+        run: cargo run --locked --bin tethys -- check --project examples/slice-3d
+
+      - name: Verify slice-3d headless play contracts and Lavapipe screenshot
+        env:
+          TETHYS_REQUIRE_LAVAPIPE: "1"
+        run: cargo run --locked --bin tethys -- play --project examples/slice-3d --headless --software --screenshot-out target/slice-3d-ci.png --overlays set_of_mark,colliders
+
   determinism-arm64:
     name: Determinism (ARM64)
     runs-on: ubuntu-24.04-arm
