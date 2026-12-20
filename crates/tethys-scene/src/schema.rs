@@ -18,8 +18,8 @@ use crate::error::{
 use crate::model::{
     LAYER_SCHEMA_VERSION, MAX_ASSET_PATH_LEN, MAX_SEMANTIC_ID_LEN, PATCH_SCHEMA_VERSION,
     PREFAB_SCHEMA_VERSION, SCENE_SCHEMA_VERSION, validate_and_normalize_material_value,
-    validate_asset_cleared_entry, validate_asset_path, validate_asset_symbol_id,
-    validate_prefab_ref, validate_relative_path, validate_semantic_id,
+    validate_asset_cleared_entry, validate_asset_path, validate_asset_shading,
+    validate_asset_symbol_id, validate_prefab_ref, validate_relative_path, validate_semantic_id,
 };
 use crate::registry::ComponentTypeRegistry;
 
@@ -341,7 +341,7 @@ impl SchemaRegistry {
         }
     }
 
-    /// Builds a [`SchemaRegistry`] containing only the 7 native `tethys-sim` components.
+    /// Builds a [`SchemaRegistry`] containing only the 11 native `tethys-sim` components.
     pub fn with_native_components() -> Self {
         let registry = ComponentTypeRegistry::new(None)
             .expect("native component registry construction is infallible");
@@ -475,6 +475,13 @@ impl SchemaRegistry {
                                 &field_path,
                             )?;
                         }
+                        self.component_registry
+                            .validate_component_invariants_from_lookup(
+                                comp_name,
+                                &fields_base,
+                                op_name == "update_component",
+                                |name| fields.get(name),
+                            )?;
                     }
                 }
                 "remove_component" => {
@@ -557,6 +564,14 @@ impl SchemaRegistry {
                     &field_path,
                 )?;
             }
+            let is_override = json_path.ends_with("/overrides");
+            self.component_registry
+                .validate_component_invariants_from_lookup(
+                    comp_name,
+                    &comp_path,
+                    is_override,
+                    |name| field_obj.get(name),
+                )?;
         }
         Ok(())
     }
@@ -1602,6 +1617,10 @@ fn validate_asset_bindings_object_semantics(
         }
     }
 
+    if let Some(Value::String(shading)) = obj.get("shading") {
+        validate_asset_shading(shading, &join_json_pointer(json_path, "shading"))?;
+    }
+
     if let Some(mat_val) = obj.get("material") {
         let mat_ptr = join_json_pointer(json_path, "material");
         if let Some(s) = mat_val.as_str() {
@@ -1707,6 +1726,10 @@ fn entity_asset_bindings_def() -> Value {
                     "maxLength": MAX_ASSET_PATH_LEN
                 }
             },
+            "shading": {
+                "type": "string",
+                "enum": ["pbr", "toon"]
+            },
             "anim_clip": nullable_symbol,
             "bone_socket": nullable_symbol,
             "sound": nullable_asset_path,
@@ -1785,6 +1808,12 @@ fn asset_bindings_patch_def() -> Value {
                 }
             },
             "clear_materials": { "type": "boolean" },
+            "shading": {
+                "oneOf": [
+                    { "type": "null" },
+                    { "type": "string", "enum": ["pbr", "toon"] }
+                ]
+            },
             "anim_clip": nullable_symbol,
             "bone_socket": nullable_symbol,
             "sound": nullable_asset_path,
@@ -3572,5 +3601,106 @@ mod tests {
         let err = matches_supported_pattern("^[0-9]+$", "123", "/code").unwrap_err();
         assert_eq!(err.code, SceneErrorCode::ErrSchemaValidation);
         assert_eq!(err.json_path, "/code");
+    }
+
+    #[test]
+    fn schema_validates_asset_shading_enum_and_camera3d_constraints() {
+        let schemas = SchemaRegistry::with_native_components();
+
+        // Check `shading` JSON schema definition.
+        let layer_schema = schemas.schema(SchemaKind::Layer);
+        assert_eq!(
+            layer_schema["$defs"]["entity_asset_bindings"]["properties"]["shading"],
+            json!({ "type": "string", "enum": ["pbr", "toon"] })
+        );
+
+        // Accepts `"pbr"`, `"toon"`, and omitted `shading`.
+        for assets in [
+            json!({ "mesh": "hero.glb", "shading": "pbr" }),
+            json!({ "mesh": "hero.glb", "shading": "toon" }),
+            json!({ "mesh": "hero.glb" }),
+        ] {
+            let doc = json!({
+                "schema_version": 1,
+                "name": "main",
+                "entities": [
+                    {
+                        "id": "hero",
+                        "assets": assets,
+                        "components": {
+                            "Camera3D": {
+                                "target": [0.0, 1.0, 0.0],
+                                "up": [0.0, 1.0, 0.0],
+                                "fov_deg": 55.0,
+                                "near": 0.1,
+                                "far": 200.0,
+                                "flags": 1
+                            },
+                            "SkeletalAnimState": {
+                                "start_tick": 0,
+                                "clip_hash": 0,
+                                "flags": 1
+                            },
+                            "PointLight": {
+                                "color": [1.0, 0.9, 0.8],
+                                "intensity": 12.0,
+                                "range": 15.0,
+                                "flags": 1
+                            }
+                        }
+                    }
+                ]
+            });
+            schemas.validate_value(SchemaKind::Layer, &doc).unwrap();
+        }
+
+        // Rejects unknown shading mode.
+        let bad_shading = json!({
+            "schema_version": 1,
+            "name": "main",
+            "entities": [
+                {
+                    "id": "hero",
+                    "assets": { "mesh": "hero.glb", "shading": "cel_flat" }
+                }
+            ]
+        });
+        let err = schemas
+            .validate_value(SchemaKind::Layer, &bad_shading)
+            .unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+        assert_eq!(err.json_path, "/entities/0/assets/shading");
+
+        // Rejects invalid Camera3D constraints (`far <= near`, `fov_deg >= 180.0`, `near <= 0.0`).
+        for (cam, expected_path) in [
+            (
+                json!({ "near": 10.0, "far": 5.0 }),
+                "/entities/0/components/Camera3D/far",
+            ),
+            (
+                json!({ "fov_deg": 180.0 }),
+                "/entities/0/components/Camera3D/fov_deg",
+            ),
+            (
+                json!({ "near": 0.0 }),
+                "/entities/0/components/Camera3D/near",
+            ),
+        ] {
+            let bad_cam = json!({
+                "schema_version": 1,
+                "name": "main",
+                "entities": [
+                    {
+                        "id": "cam",
+                        "components": { "Camera3D": cam }
+                    }
+                ]
+            });
+            let err = schemas
+                .validate_value(SchemaKind::Layer, &bad_cam)
+                .unwrap_err();
+            assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+            assert_eq!(err.json_path, expected_path);
+        }
     }
 }

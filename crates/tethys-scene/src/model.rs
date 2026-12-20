@@ -191,9 +191,22 @@ pub fn validate_and_normalize_material_value(raw: &str, json_path: &str) -> Scen
     }
 }
 
+/// Validates an optional [`EntityAssetBindings::shading`] mode (`"pbr"` or `"toon"`).
+pub fn validate_asset_shading(raw: &str, json_path: &str) -> SceneResult<()> {
+    match raw {
+        "pbr" | "toon" => Ok(()),
+        _ => Err(SceneError::new(
+            SceneErrorCode::ErrInvalidFieldValue,
+            json_path,
+            format!("invalid asset shading mode '{raw}': expected 'pbr' or 'toon'"),
+        )),
+    }
+}
+
 /// Valid scalar field names permitted in [`EntityAssetBindings::cleared`] tombstones.
 const CLEARABLE_ASSET_FIELDS: &[&str] = &[
     "mesh",
+    "shading",
     "anim_clip",
     "bone_socket",
     "sound",
@@ -241,6 +254,9 @@ pub struct EntityAssetBindings {
     /// Canonical material slot overrides (`slot_name` or `"*"` -> material name or asset path).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub materials: BTreeMap<String, String>,
+    /// Optional surface shading model override (`"pbr"` or `"toon"`; `None` defaults to `"pbr"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shading: Option<String>,
     /// Optional initial or active 3D animation clip identifier (allows `:` / `|`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anim_clip: Option<String>,
@@ -291,6 +307,8 @@ struct RawEntityAssetBindingsWire {
     #[serde(default)]
     materials: BTreeMap<String, String>,
     #[serde(default)]
+    shading: Option<String>,
+    #[serde(default)]
     anim_clip: Option<String>,
     #[serde(default)]
     bone_socket: Option<String>,
@@ -333,6 +351,7 @@ impl<'de> Deserialize<'de> for EntityAssetBindings {
         Ok(Self {
             mesh: raw.mesh,
             materials: raw.materials,
+            shading: raw.shading,
             anim_clip: raw.anim_clip,
             bone_socket: raw.bone_socket,
             sound: raw.sound,
@@ -359,6 +378,7 @@ impl EntityAssetBindings {
     pub fn is_empty(&self) -> bool {
         self.mesh.is_none()
             && self.materials.is_empty()
+            && self.shading.is_none()
             && self.anim_clip.is_none()
             && self.bone_socket.is_none()
             && self.sound.is_none()
@@ -375,6 +395,7 @@ impl EntityAssetBindings {
     fn has_field_or_slot_set(&self, entry: &str) -> bool {
         match entry {
             "mesh" => self.mesh.is_some(),
+            "shading" => self.shading.is_some(),
             "anim_clip" => self.anim_clip.is_some(),
             "bone_socket" => self.bone_socket.is_some(),
             "sound" => self.sound.is_some(),
@@ -417,6 +438,9 @@ impl EntityAssetBindings {
             materials.insert(slot.clone(), norm_val);
         }
 
+        if let Some(shading) = &self.shading {
+            validate_asset_shading(shading, &join_json_pointer(base_path, "shading"))?;
+        }
         if let Some(clip) = &self.anim_clip {
             validate_asset_symbol_id(clip, &join_json_pointer(base_path, "anim_clip"))?;
         }
@@ -469,6 +493,7 @@ impl EntityAssetBindings {
         Ok(Self {
             mesh,
             materials,
+            shading: self.shading.clone(),
             anim_clip: self.anim_clip.clone(),
             bone_socket: self.bone_socket.clone(),
             sound,
@@ -540,6 +565,7 @@ impl EntityAssetBindings {
         Self {
             mesh: resolve_opt("mesh", &child.mesh, &parent.mesh),
             materials,
+            shading: resolve_opt("shading", &child.shading, &parent.shading),
             anim_clip: resolve_opt("anim_clip", &child.anim_clip, &parent.anim_clip),
             bone_socket: resolve_opt("bone_socket", &child.bone_socket, &parent.bone_socket),
             sound: resolve_opt("sound", &child.sound, &parent.sound),
@@ -605,6 +631,7 @@ impl EntityAssetBindings {
             };
 
         let mesh = min_opt_str("mesh", &self.mesh, &p.mesh);
+        let shading = min_opt_str("shading", &self.shading, &p.shading);
         let anim_clip = min_opt_str("anim_clip", &self.anim_clip, &p.anim_clip);
         let bone_socket = min_opt_str("bone_socket", &self.bone_socket, &p.bone_socket);
         let sound = min_opt_str("sound", &self.sound, &p.sound);
@@ -648,6 +675,7 @@ impl EntityAssetBindings {
         Self {
             mesh,
             materials,
+            shading,
             anim_clip,
             bone_socket,
             sound,
@@ -1703,5 +1731,62 @@ mod tests {
             clean_blender.materials.get("Trim.002").map(String::as_str),
             Some("Material.001")
         );
+    }
+
+    #[test]
+    fn entity_asset_bindings_shading_accepts_pbr_toon_omits_none_and_rejects_unknown() {
+        // Default `None` is omitted cleanly on serialization.
+        let none_bindings = EntityAssetBindings {
+            mesh: Some("props/crate.glb".to_owned()),
+            ..EntityAssetBindings::default()
+        };
+        let none_json = crate::canonical::format_canonical_serializable(&none_bindings).unwrap();
+        assert!(!none_json.contains("\"shading\""));
+
+        // `"pbr"` and `"toon"` validate and round-trip cleanly.
+        for mode in ["pbr", "toon"] {
+            let parsed: EntityAssetBindings = serde_json::from_str(&format!(
+                r#"{{ "mesh": "props/crate.glb", "shading": "{mode}" }}"#
+            ))
+            .unwrap();
+            let clean = parsed.validate_and_canonicalize("/assets").unwrap();
+            assert_eq!(clean.shading.as_deref(), Some(mode));
+            let serialized = crate::canonical::format_canonical_serializable(&clean).unwrap();
+            assert!(serialized.contains(&format!("\"shading\": \"{mode}\"")));
+            let rt: EntityAssetBindings = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(rt, clean);
+        }
+
+        // Unknown shading mode is rejected with ErrInvalidFieldValue at `/assets/shading`.
+        let bad = EntityAssetBindings {
+            shading: Some("lambert".to_owned()),
+            ..EntityAssetBindings::default()
+        };
+        let err = bad.validate_and_canonicalize("/assets").unwrap_err();
+        assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+        assert_eq!(err.json_path, "/assets/shading");
+
+        // Inheritance and tombstone minimization preserve shading semantics.
+        let parent = EntityAssetBindings {
+            mesh: Some("props/crate.glb".to_owned()),
+            shading: Some("toon".to_owned()),
+            ..EntityAssetBindings::default()
+        };
+        let child_override = EntityAssetBindings {
+            shading: Some("pbr".to_owned()),
+            ..EntityAssetBindings::default()
+        };
+        let inherited = EntityAssetBindings::inherit_from(&parent, &child_override);
+        assert_eq!(inherited.shading.as_deref(), Some("pbr"));
+
+        let cleared_child = EntityAssetBindings {
+            mesh: Some("props/crate.glb".to_owned()),
+            shading: None,
+            ..EntityAssetBindings::default()
+        };
+        let diff = cleared_child.minimize_against_parent(Some(&parent));
+        assert!(diff.cleared.contains("shading"));
+        let rebuilt = EntityAssetBindings::inherit_from(&parent, &diff);
+        assert_eq!(rebuilt.shading, None);
     }
 }

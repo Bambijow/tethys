@@ -37,6 +37,7 @@ pub fn generate_tethys_definitions(catalog: Option<&ComponentCatalog>) -> String
          }\n\
          \n\
          export type AnimHelpers = {\n\
+         \tFLAG_LOOP: number,\n\
          \tclip_id: (tag_name: string) -> number,\n\
          }\n\
          \n\

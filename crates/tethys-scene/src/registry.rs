@@ -1,4 +1,4 @@
-//! Single-source [`ComponentTypeRegistry`] covering all 8 native `tethys-sim` components and
+//! Single-source [`ComponentTypeRegistry`] covering all 11 native `tethys-sim` components and
 //! optional custom gameplay components from `schemas/components.json`.
 
 use std::collections::BTreeMap;
@@ -8,8 +8,8 @@ use tethys_core::math::canonicalize_zero_f32;
 use tethys_ecs::SimComponent;
 use tethys_script::{ComponentSchemaFile, PodFieldType};
 use tethys_sim::{
-    CharacterController2D, CharacterController3D, Collider, FlipbookState, GlobalTransform3D,
-    Parent, RigidBody, Transform3D,
+    Camera3D, CharacterController2D, CharacterController3D, Collider, FlipbookState,
+    GlobalTransform3D, Parent, PointLight, RigidBody, SkeletalAnimState, Transform3D,
 };
 
 use crate::error::{
@@ -37,7 +37,7 @@ pub struct ComponentFieldSpec {
 pub struct ComponentTypeSpec {
     /// Canonical component name.
     pub name: String,
-    /// `true` for the 8 native `tethys-sim` components; `false` for custom gameplay components.
+    /// `true` for the 11 native `tethys-sim` components; `false` for custom gameplay components.
     pub is_native: bool,
     /// Deterministic map of field names to their POD type and canonical JSON default.
     pub fields: BTreeMap<String, ComponentFieldSpec>,
@@ -53,7 +53,7 @@ pub struct ComponentTypeRegistry {
 }
 
 impl ComponentTypeRegistry {
-    /// Constructs a [`ComponentTypeRegistry`] populated with all 8 native `tethys-sim` components
+    /// Constructs a [`ComponentTypeRegistry`] populated with all 11 native `tethys-sim` components
     /// and any custom gameplay components declared in `custom_schema`.
     pub fn new(custom_schema: Option<&ComponentSchemaFile>) -> SceneResult<Self> {
         let mut components = BTreeMap::new();
@@ -241,9 +241,63 @@ impl ComponentTypeRegistry {
                 )?;
                 canonical_fields.insert(field_name.clone(), norm);
             }
+            let is_override = base_json_path.ends_with("/overrides");
+            self.validate_component_invariants_from_lookup(
+                comp_name,
+                &comp_path,
+                is_override,
+                |name| canonical_fields.get(name),
+            )?;
             canonical.insert(comp_name.clone(), canonical_fields);
         }
         Ok(canonical)
+    }
+
+    /// Validates cross-field native component invariants (such as [`Camera3D`] `far > near`)
+    /// over a field-lookup closure.
+    ///
+    /// When `is_override` is `false`, omitted `Camera3D.near` / `Camera3D.far` fields fall back
+    /// to [`Camera3D::default`]; when `is_override` is `true`, cross-field `far > near` is
+    /// enforced whenever both fields are present in the override map (and final resolved entities
+    /// are also validated upon hydration/bootstrap).
+    pub(crate) fn validate_component_invariants_from_lookup<'a, F>(
+        &self,
+        comp_name: &str,
+        comp_path: &str,
+        is_override: bool,
+        get_field: F,
+    ) -> SceneResult<()>
+    where
+        F: Fn(&str) -> Option<&'a Value>,
+    {
+        if comp_name == Camera3D::NAME {
+            let defaults = Camera3D::default();
+            let near_opt = get_field("near").and_then(Value::as_f64).map(|v| v as f32);
+            let far_opt = get_field("far").and_then(Value::as_f64).map(|v| v as f32);
+            let pair = if is_override {
+                match (near_opt, far_opt) {
+                    (Some(near), Some(far)) => Some((near, far)),
+                    _ => None,
+                }
+            } else {
+                Some((
+                    near_opt.unwrap_or(defaults.near),
+                    far_opt.unwrap_or(defaults.far),
+                ))
+            };
+            if let Some((near, far)) = pair
+                && far <= near
+            {
+                return Err(SceneError::new(
+                    SceneErrorCode::ErrInvalidFieldValue,
+                    join_json_pointer(comp_path, "far"),
+                    format!(
+                        "component 'Camera3D' field 'far' ({far}) must be strictly greater than 'near' ({near})"
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Generates a Draft 2020-12 JSON Schema object describing a [`ComponentMap`] for all
@@ -253,10 +307,9 @@ impl ComponentTypeRegistry {
         for (comp_name, comp_spec) in &self.components {
             let mut field_props = Map::new();
             for (field_name, field_spec) in &comp_spec.fields {
-                field_props.insert(
-                    field_name.clone(),
-                    pod_type_to_json_schema(field_spec.field_type),
-                );
+                let mut field_schema = pod_type_to_json_schema(field_spec.field_type);
+                apply_native_field_schema_metadata(comp_name, field_name, &mut field_schema);
+                field_props.insert(field_name.clone(), field_schema);
             }
             let mut comp_schema = Map::new();
             comp_schema.insert("type".to_owned(), Value::String("object".to_owned()));
@@ -588,9 +641,9 @@ fn canonicalize_and_validate_pod_value(
     value: &Value,
     json_path: &str,
 ) -> SceneResult<Value> {
-    match field_type {
-        PodFieldType::F32 => canonicalize_f32_value(comp, field, value, json_path),
-        PodFieldType::F64 => canonicalize_f64_value(comp, field, value, json_path),
+    let canonical = match field_type {
+        PodFieldType::F32 => canonicalize_f32_value(comp, field, value, json_path)?,
+        PodFieldType::F64 => canonicalize_f64_value(comp, field, value, json_path)?,
         PodFieldType::I8 => canonicalize_signed_int(
             comp,
             field,
@@ -599,9 +652,9 @@ fn canonicalize_and_validate_pod_value(
             i64::from(i8::MAX),
             value,
             json_path,
-        ),
+        )?,
         PodFieldType::U8 => {
-            canonicalize_unsigned_int(comp, field, "u8", u64::from(u8::MAX), value, json_path)
+            canonicalize_unsigned_int(comp, field, "u8", u64::from(u8::MAX), value, json_path)?
         }
         PodFieldType::I16 => canonicalize_signed_int(
             comp,
@@ -611,9 +664,9 @@ fn canonicalize_and_validate_pod_value(
             i64::from(i16::MAX),
             value,
             json_path,
-        ),
+        )?,
         PodFieldType::U16 => {
-            canonicalize_unsigned_int(comp, field, "u16", u64::from(u16::MAX), value, json_path)
+            canonicalize_unsigned_int(comp, field, "u16", u64::from(u16::MAX), value, json_path)?
         }
         PodFieldType::I32 => canonicalize_signed_int(
             comp,
@@ -623,31 +676,33 @@ fn canonicalize_and_validate_pod_value(
             i64::from(i32::MAX),
             value,
             json_path,
-        ),
+        )?,
         PodFieldType::U32 => {
-            canonicalize_unsigned_int(comp, field, "u32", u64::from(u32::MAX), value, json_path)
+            canonicalize_unsigned_int(comp, field, "u32", u64::from(u32::MAX), value, json_path)?
         }
         PodFieldType::I64 => {
-            canonicalize_signed_int(comp, field, "i64", i64::MIN, i64::MAX, value, json_path)
+            canonicalize_signed_int(comp, field, "i64", i64::MIN, i64::MAX, value, json_path)?
         }
         PodFieldType::U64 => {
-            canonicalize_unsigned_int(comp, field, "u64", u64::MAX, value, json_path)
+            canonicalize_unsigned_int(comp, field, "u64", u64::MAX, value, json_path)?
         }
         PodFieldType::Bool => match value.as_bool() {
-            Some(b) => Ok(Value::Bool(b)),
-            None => Err(SceneError::new(
-                SceneErrorCode::ErrInvalidFieldValue,
-                json_path,
-                format!("component '{comp}' field '{field}' expected boolean"),
-            )),
+            Some(b) => Value::Bool(b),
+            None => {
+                return Err(SceneError::new(
+                    SceneErrorCode::ErrInvalidFieldValue,
+                    json_path,
+                    format!("component '{comp}' field '{field}' expected boolean"),
+                ));
+            }
         },
-        PodFieldType::Vec2 => canonicalize_f32_vec(comp, field, 2, value, json_path),
-        PodFieldType::Vec3 => canonicalize_f32_vec(comp, field, 3, value, json_path),
+        PodFieldType::Vec2 => canonicalize_f32_vec(comp, field, 2, value, json_path)?,
+        PodFieldType::Vec3 => canonicalize_f32_vec(comp, field, 3, value, json_path)?,
         PodFieldType::Vec4 | PodFieldType::Quat => {
-            canonicalize_f32_vec(comp, field, 4, value, json_path)
+            canonicalize_f32_vec(comp, field, 4, value, json_path)?
         }
         PodFieldType::Entity => match value {
-            Value::Null => Ok(Value::Null),
+            Value::Null => Value::Null,
             Value::Array(arr) if arr.len() == 2 => {
                 let idx = canonicalize_unsigned_int(
                     comp,
@@ -665,7 +720,7 @@ fn canonicalize_and_validate_pod_value(
                     &arr[1],
                     &join_json_pointer_index(json_path, 1),
                 )?;
-                Ok(Value::Array(vec![idx, gen_val]))
+                Value::Array(vec![idx, gen_val])
             }
             Value::Object(map) => {
                 if map.len() != 2 || !map.contains_key("index") || !map.contains_key("generation") {
@@ -696,22 +751,176 @@ fn canonicalize_and_validate_pod_value(
                 let mut out = Map::new();
                 out.insert("index".to_owned(), idx);
                 out.insert("generation".to_owned(), gen_val);
-                Ok(Value::Object(out))
+                Value::Object(out)
             }
-            _ => Err(SceneError::new(
-                SceneErrorCode::ErrInvalidFieldValue,
-                json_path,
-                format!(
-                    "component '{comp}' field '{field}' expected null, [index, generation], or {{index, generation}}"
-                ),
-            )),
+            _ => {
+                return Err(SceneError::new(
+                    SceneErrorCode::ErrInvalidFieldValue,
+                    json_path,
+                    format!(
+                        "component '{comp}' field '{field}' expected null, [index, generation], or {{index, generation}}"
+                    ),
+                ));
+            }
         },
         PodFieldType::Handle => match value {
-            Value::Null => Ok(json!(0u32)),
-            other => {
-                canonicalize_unsigned_int(comp, field, "u32", u64::from(u32::MAX), other, json_path)
-            }
+            Value::Null => json!(0u32),
+            other => canonicalize_unsigned_int(
+                comp,
+                field,
+                "u32",
+                u64::from(u32::MAX),
+                other,
+                json_path,
+            )?,
         },
+    };
+    validate_native_field_domain(comp, field, &canonical, json_path)?;
+    Ok(canonical)
+}
+
+fn validate_native_field_domain(
+    comp: &str,
+    field: &str,
+    canonical: &Value,
+    json_path: &str,
+) -> SceneResult<()> {
+    match (comp, field) {
+        ("Camera3D", "fov_deg") => {
+            let v = canonical.as_f64().unwrap_or(0.0) as f32;
+            if v <= 0.0 || v >= 180.0 {
+                return Err(SceneError::new(
+                    SceneErrorCode::ErrInvalidFieldValue,
+                    json_path,
+                    format!(
+                        "component 'Camera3D' field 'fov_deg' ({v}) must be strictly between 0.0 and 180.0"
+                    ),
+                ));
+            }
+        }
+        ("Camera3D", "near") => {
+            let v = canonical.as_f64().unwrap_or(0.0) as f32;
+            if v <= 0.0 {
+                return Err(SceneError::new(
+                    SceneErrorCode::ErrInvalidFieldValue,
+                    json_path,
+                    format!("component 'Camera3D' field 'near' ({v}) must be strictly positive"),
+                ));
+            }
+        }
+        ("Camera3D", "far") => {
+            let v = canonical.as_f64().unwrap_or(0.0) as f32;
+            if v <= 0.0 {
+                return Err(SceneError::new(
+                    SceneErrorCode::ErrInvalidFieldValue,
+                    json_path,
+                    format!("component 'Camera3D' field 'far' ({v}) must be strictly positive"),
+                ));
+            }
+        }
+        ("Camera3D", "up") => {
+            if let Some(arr) = canonical.as_array()
+                && arr.len() == 3
+            {
+                let x = arr[0].as_f64().unwrap_or(0.0) as f32;
+                let y = arr[1].as_f64().unwrap_or(0.0) as f32;
+                let z = arr[2].as_f64().unwrap_or(0.0) as f32;
+                let len_sq = x * x + y * y + z * z;
+                if !len_sq.is_finite() || len_sq == 0.0 {
+                    return Err(SceneError::new(
+                        SceneErrorCode::ErrInvalidFieldValue,
+                        json_path,
+                        "component 'Camera3D' field 'up' must be a non-zero vector",
+                    ));
+                }
+            }
+        }
+        ("PointLight", "color") => {
+            if let Some(arr) = canonical.as_array() {
+                for (idx, elem) in arr.iter().enumerate() {
+                    let c = elem.as_f64().unwrap_or(0.0) as f32;
+                    if c < 0.0 {
+                        return Err(SceneError::new(
+                            SceneErrorCode::ErrInvalidFieldValue,
+                            join_json_pointer_index(json_path, idx),
+                            format!(
+                                "component 'PointLight' field 'color' channel ({c}) must be non-negative"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        ("PointLight", "intensity") => {
+            let v = canonical.as_f64().unwrap_or(0.0) as f32;
+            if v < 0.0 {
+                return Err(SceneError::new(
+                    SceneErrorCode::ErrInvalidFieldValue,
+                    json_path,
+                    format!("component 'PointLight' field 'intensity' ({v}) must be non-negative"),
+                ));
+            }
+        }
+        ("PointLight", "range") => {
+            let v = canonical.as_f64().unwrap_or(0.0) as f32;
+            if v <= 0.0 {
+                return Err(SceneError::new(
+                    SceneErrorCode::ErrInvalidFieldValue,
+                    json_path,
+                    format!("component 'PointLight' field 'range' ({v}) must be strictly positive"),
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_native_field_schema_metadata(comp_name: &str, field_name: &str, field_schema: &mut Value) {
+    let Some(obj) = field_schema.as_object_mut() else {
+        return;
+    };
+    match (comp_name, field_name) {
+        ("Camera3D", "fov_deg") => {
+            obj.insert("exclusiveMinimum".to_owned(), json!(0));
+            obj.insert("exclusiveMaximum".to_owned(), json!(180));
+        }
+        ("Camera3D", "near") => {
+            obj.insert("exclusiveMinimum".to_owned(), json!(0));
+        }
+        ("Camera3D", "far") => {
+            obj.insert("exclusiveMinimum".to_owned(), json!(0));
+        }
+        ("Camera3D", "flags") => {
+            obj.insert(
+                "description".to_owned(),
+                Value::String("Bitflag mask for Camera3D (CAMERA3D_FLAG_ACTIVE = 1).".to_owned()),
+            );
+        }
+        ("SkeletalAnimState", "flags") => {
+            obj.insert(
+                "description".to_owned(),
+                Value::String(
+                    "Bitflag mask for SkeletalAnimState (SKELETAL_ANIM_FLAG_LOOP = 1; cleared clamps one-shot clips at clip duration)."
+                        .to_owned(),
+                ),
+            );
+        }
+        ("PointLight", "intensity") => {
+            obj.insert("minimum".to_owned(), json!(0));
+        }
+        ("PointLight", "range") => {
+            obj.insert("exclusiveMinimum".to_owned(), json!(0));
+        }
+        ("PointLight", "flags") => {
+            obj.insert(
+                "description".to_owned(),
+                Value::String(
+                    "Bitflag mask for PointLight (POINT_LIGHT_FLAG_ACTIVE = 1).".to_owned(),
+                ),
+            );
+        }
+        _ => {}
     }
 }
 
@@ -795,7 +1004,7 @@ fn field_spec(
     )
 }
 
-fn build_native_component_specs() -> [ComponentTypeSpec; 8] {
+fn build_native_component_specs() -> [ComponentTypeSpec; 11] {
     let tf = Transform3D::default();
     let transform = ComponentTypeSpec {
         name: Transform3D::NAME.to_owned(),
@@ -1053,6 +1262,55 @@ fn build_native_component_specs() -> [ComponentTypeSpec; 8] {
         ]),
     };
 
+    let cam = Camera3D::default();
+    let camera_3d = ComponentTypeSpec {
+        name: Camera3D::NAME.to_owned(),
+        is_native: true,
+        fields: BTreeMap::from([
+            field_spec("target", PodFieldType::Vec3, f32_array_to_json(cam.target)),
+            field_spec("up", PodFieldType::Vec3, f32_array_to_json(cam.up)),
+            field_spec(
+                "fov_deg",
+                PodFieldType::F32,
+                f32_to_canonical_json(cam.fov_deg),
+            ),
+            field_spec("near", PodFieldType::F32, f32_to_canonical_json(cam.near)),
+            field_spec("far", PodFieldType::F32, f32_to_canonical_json(cam.far)),
+            field_spec("flags", PodFieldType::U32, json!(cam.flags)),
+        ]),
+    };
+
+    let skel = SkeletalAnimState::default();
+    let skeletal_anim_state = ComponentTypeSpec {
+        name: SkeletalAnimState::NAME.to_owned(),
+        is_native: true,
+        fields: BTreeMap::from([
+            field_spec("start_tick", PodFieldType::U64, json!(skel.start_tick)),
+            field_spec("clip_hash", PodFieldType::U32, json!(skel.clip_hash)),
+            field_spec("flags", PodFieldType::U32, json!(skel.flags)),
+        ]),
+    };
+
+    let light = PointLight::default();
+    let point_light = ComponentTypeSpec {
+        name: PointLight::NAME.to_owned(),
+        is_native: true,
+        fields: BTreeMap::from([
+            field_spec("color", PodFieldType::Vec3, f32_array_to_json(light.color)),
+            field_spec(
+                "intensity",
+                PodFieldType::F32,
+                f32_to_canonical_json(light.intensity),
+            ),
+            field_spec(
+                "range",
+                PodFieldType::F32,
+                f32_to_canonical_json(light.range),
+            ),
+            field_spec("flags", PodFieldType::U32, json!(light.flags)),
+        ]),
+    };
+
     [
         transform,
         global_transform,
@@ -1062,6 +1320,9 @@ fn build_native_component_specs() -> [ComponentTypeSpec; 8] {
         cc2d,
         cc3d,
         flipbook_state,
+        camera_3d,
+        skeletal_anim_state,
+        point_light,
     ]
 }
 
@@ -1105,7 +1366,7 @@ mod tests {
         let catalog = ComponentCatalog::from_sealed_world(&world, Some(&schema)).unwrap();
 
         assert_eq!(registry.len(), catalog.len());
-        assert_eq!(registry.len(), 8 + 2);
+        assert_eq!(registry.len(), 11 + 2);
 
         for layout in catalog.iter() {
             let spec = registry
@@ -1234,12 +1495,33 @@ mod tests {
         assert_eq!(map_schema["type"], "object");
         assert_eq!(map_schema["additionalProperties"], false);
         let props = map_schema["properties"].as_object().unwrap();
-        assert_eq!(props.len(), 10);
+        assert_eq!(props.len(), 13);
         assert!(props.contains_key("Transform3D"));
         assert!(props.contains_key("CharacterController3D"));
         assert!(props.contains_key("FlipbookState"));
+        assert!(props.contains_key("Camera3D"));
+        assert!(props.contains_key("SkeletalAnimState"));
+        assert!(props.contains_key("PointLight"));
         assert!(props.contains_key("Health"));
         assert!(props.contains_key("TargetLink"));
+        assert!(
+            props["Camera3D"]["properties"]["flags"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("CAMERA3D_FLAG_ACTIVE = 1")
+        );
+        assert!(
+            props["SkeletalAnimState"]["properties"]["flags"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("SKELETAL_ANIM_FLAG_LOOP = 1")
+        );
+        assert!(
+            props["PointLight"]["properties"]["flags"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("POINT_LIGHT_FLAG_ACTIVE = 1")
+        );
         assert_eq!(props["Health"]["additionalProperties"], false);
         assert_eq!(props["Health"]["properties"]["hp"]["type"], "number");
         assert_eq!(props["Health"]["properties"]["shield"]["type"], "integer");
@@ -1320,5 +1602,165 @@ mod tests {
                 flags: 3,
             }
         );
+    }
+
+    #[test]
+    fn camera3d_skeletal_anim_and_point_light_validate_canonicalize_and_hydrate() {
+        let registry = ComponentTypeRegistry::new(None).unwrap();
+
+        // 1. Valid hydration with -0.0 canonicalization.
+        let clip = tethys_sim::anim_clip_id("idle");
+        let mut comp_map = ComponentMap::new();
+        comp_map.insert(
+            "Camera3D".to_owned(),
+            BTreeMap::from([
+                ("target".to_owned(), json!([-0.0, 1.5, -0.0])),
+                ("up".to_owned(), json!([-0.0, 1.0, -0.0])),
+                ("fov_deg".to_owned(), json!(60.0)),
+                ("near".to_owned(), json!(0.2)),
+                ("far".to_owned(), json!(150.0)),
+                ("flags".to_owned(), json!(tethys_sim::CAMERA3D_FLAG_ACTIVE)),
+            ]),
+        );
+        comp_map.insert(
+            "SkeletalAnimState".to_owned(),
+            BTreeMap::from([
+                ("start_tick".to_owned(), json!(17)),
+                ("clip_hash".to_owned(), json!(clip)),
+                (
+                    "flags".to_owned(),
+                    json!(tethys_sim::SKELETAL_ANIM_FLAG_LOOP),
+                ),
+            ]),
+        );
+        comp_map.insert(
+            "PointLight".to_owned(),
+            BTreeMap::from([
+                ("color".to_owned(), json!([-0.0, 0.8, 1.0])),
+                ("intensity".to_owned(), json!(-0.0)),
+                ("range".to_owned(), json!(8.5)),
+                (
+                    "flags".to_owned(),
+                    json!(tethys_sim::POINT_LIGHT_FLAG_ACTIVE),
+                ),
+            ]),
+        );
+
+        let canonical = registry
+            .validate_and_canonicalize_component_map(&comp_map, "/components")
+            .unwrap();
+        assert_eq!(canonical["Camera3D"]["target"].to_string(), "[0.0,1.5,0.0]");
+        assert_eq!(canonical["Camera3D"]["up"].to_string(), "[0.0,1.0,0.0]");
+        assert_eq!(
+            canonical["PointLight"]["color"].to_string(),
+            "[0.0,0.8,1.0]"
+        );
+        assert_eq!(canonical["PointLight"]["intensity"].to_string(), "0.0");
+
+        let mut world = World::new();
+        register_sim_defaults(&mut world, SimClock::HZ_60, WorldProfileConfig::full_3d()).unwrap();
+        world.seal().unwrap();
+        let catalog = ComponentCatalog::from_sealed_world(&world, None).unwrap();
+
+        let ent = world.spawn();
+        for name in ["Camera3D", "SkeletalAnimState", "PointLight"] {
+            let layout = catalog.by_name(name).unwrap();
+            let mut row = layout.default_bytes.clone();
+            catalog
+                .encode_field_overrides(layout.id, &mut row, &canonical[name])
+                .unwrap();
+            world.insert_raw(ent, layout.id, &row).unwrap();
+        }
+
+        let cam = *world.get::<Camera3D>(ent).unwrap().unwrap();
+        assert_eq!(cam.target[0].to_bits(), 0);
+        assert_eq!(cam.target[2].to_bits(), 0);
+        assert_eq!(cam.up[0].to_bits(), 0);
+        assert_eq!(cam.up[2].to_bits(), 0);
+        assert!(cam.validate().is_ok());
+
+        let skel = *world.get::<SkeletalAnimState>(ent).unwrap().unwrap();
+        assert_eq!(skel.start_tick, 17);
+        assert_eq!(skel.clip_hash, clip);
+        assert!(skel.is_looping());
+
+        let light = *world.get::<PointLight>(ent).unwrap().unwrap();
+        assert_eq!(light.color[0].to_bits(), 0);
+        assert_eq!(light.intensity.to_bits(), 0);
+        assert!(light.validate().is_ok());
+
+        // 2. Reject invalid Camera3D constraints during scene component validation.
+        for (bad_fields, expected_path) in [
+            (
+                BTreeMap::from([("near".to_owned(), json!(0.0))]),
+                "/components/Camera3D/near",
+            ),
+            (
+                BTreeMap::from([("near".to_owned(), json!(-1.0))]),
+                "/components/Camera3D/near",
+            ),
+            (
+                BTreeMap::from([
+                    ("near".to_owned(), json!(10.0)),
+                    ("far".to_owned(), json!(10.0)),
+                ]),
+                "/components/Camera3D/far",
+            ),
+            (
+                BTreeMap::from([
+                    ("near".to_owned(), json!(10.0)),
+                    ("far".to_owned(), json!(5.0)),
+                ]),
+                "/components/Camera3D/far",
+            ),
+            (
+                BTreeMap::from([("far".to_owned(), json!(0.05))]),
+                "/components/Camera3D/far",
+            ),
+            (
+                BTreeMap::from([("fov_deg".to_owned(), json!(0.0))]),
+                "/components/Camera3D/fov_deg",
+            ),
+            (
+                BTreeMap::from([("fov_deg".to_owned(), json!(180.0))]),
+                "/components/Camera3D/fov_deg",
+            ),
+            (
+                BTreeMap::from([("up".to_owned(), json!([0.0, 0.0, 0.0]))]),
+                "/components/Camera3D/up",
+            ),
+        ] {
+            let mut bad_map = ComponentMap::new();
+            bad_map.insert("Camera3D".to_owned(), bad_fields);
+            let err = registry
+                .validate_and_canonicalize_component_map(&bad_map, "/components")
+                .unwrap_err();
+            assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+            assert_eq!(err.json_path, expected_path);
+        }
+
+        // 3. Reject invalid PointLight constraints.
+        for (bad_fields, expected_path) in [
+            (
+                BTreeMap::from([("color".to_owned(), json!([1.0, -0.1, 1.0]))]),
+                "/components/PointLight/color/1",
+            ),
+            (
+                BTreeMap::from([("intensity".to_owned(), json!(-0.5))]),
+                "/components/PointLight/intensity",
+            ),
+            (
+                BTreeMap::from([("range".to_owned(), json!(0.0))]),
+                "/components/PointLight/range",
+            ),
+        ] {
+            let mut bad_map = ComponentMap::new();
+            bad_map.insert("PointLight".to_owned(), bad_fields);
+            let err = registry
+                .validate_and_canonicalize_component_map(&bad_map, "/components")
+                .unwrap_err();
+            assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+            assert_eq!(err.json_path, expected_path);
+        }
     }
 }

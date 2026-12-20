@@ -2,7 +2,7 @@
 //!
 //! [`ComponentSchemaFile`] parses and validates `schemas/components.json` files into deterministic
 //! C-style plain-old-data layouts for gameplay components (`ComponentId >= 1024`).
-//! [`ComponentCatalog`] combines exact `offset_of!`-verified layouts for all 8 native `tethys-sim`
+//! [`ComponentCatalog`] combines exact `offset_of!`-verified layouts for all 11 native `tethys-sim`
 //! components with sealed gameplay component layouts, exposing zero-`unsafe` float canonicalization
 //! (`-0.0 -> +0.0`, canonical `NaN`) and padding zeroing.
 
@@ -17,8 +17,8 @@ use tethys_ecs::{
     MAX_COMPONENT_SIZE, SimComponent, World, validate_component_layout,
 };
 use tethys_sim::{
-    CharacterController2D, CharacterController3D, Collider, FlipbookState, GlobalTransform3D,
-    Parent, RigidBody, Transform3D,
+    Camera3D, CharacterController2D, CharacterController3D, Collider, FlipbookState,
+    GlobalTransform3D, Parent, PointLight, RigidBody, SkeletalAnimState, Transform3D,
 };
 
 use crate::error::{ScriptError, ScriptResult};
@@ -51,6 +51,9 @@ const NATIVE_SIM_COMPONENT_NAMES: &[&str] = &[
     CharacterController2D::NAME,
     CharacterController3D::NAME,
     FlipbookState::NAME,
+    Camera3D::NAME,
+    SkeletalAnimState::NAME,
+    PointLight::NAME,
 ];
 
 /// Supported plain-old-data field types for gameplay and native component schemas.
@@ -463,7 +466,8 @@ impl ComponentCatalog {
     ///
     /// Populates `offset_of!`-verified layouts for all registered native `tethys-sim` components
     /// (`Transform3D`, `GlobalTransform3D`, `Parent`, `RigidBody`, `Collider`,
-    /// `CharacterController2D`, `CharacterController3D`, `FlipbookState`) and resolves all gameplay schema
+    /// `CharacterController2D`, `CharacterController3D`, `FlipbookState`, `Camera3D`,
+    /// `SkeletalAnimState`, `PointLight`) and resolves all gameplay schema
     /// components (`ComponentId >= 1024`), verifying every layout against the world's registry.
     pub fn from_sealed_world(
         world: &World,
@@ -1198,7 +1202,7 @@ fn native_field(name: &str, field_type: PodFieldType, offset: usize) -> FieldLay
     }
 }
 
-fn native_sim_layouts() -> [ComponentLayout; 8] {
+fn native_sim_layouts() -> [ComponentLayout; 11] {
     let transform = build_native_layout::<Transform3D>(
         vec![
             native_field("pos", PodFieldType::Vec3, offset_of!(Transform3D, pos)),
@@ -1455,6 +1459,53 @@ fn native_sim_layouts() -> [ComponentLayout; 8] {
         Vec::new(),
     );
 
+    let camera_3d = build_native_layout::<Camera3D>(
+        vec![
+            native_field("target", PodFieldType::Vec3, offset_of!(Camera3D, target)),
+            native_field("up", PodFieldType::Vec3, offset_of!(Camera3D, up)),
+            native_field("fov_deg", PodFieldType::F32, offset_of!(Camera3D, fov_deg)),
+            native_field("near", PodFieldType::F32, offset_of!(Camera3D, near)),
+            native_field("far", PodFieldType::F32, offset_of!(Camera3D, far)),
+            native_field("flags", PodFieldType::U32, offset_of!(Camera3D, flags)),
+        ],
+        Vec::new(),
+    );
+
+    let skeletal_anim_state = build_native_layout::<SkeletalAnimState>(
+        vec![
+            native_field(
+                "start_tick",
+                PodFieldType::U64,
+                offset_of!(SkeletalAnimState, start_tick),
+            ),
+            native_field(
+                "clip_hash",
+                PodFieldType::U32,
+                offset_of!(SkeletalAnimState, clip_hash),
+            ),
+            native_field(
+                "flags",
+                PodFieldType::U32,
+                offset_of!(SkeletalAnimState, flags),
+            ),
+        ],
+        Vec::new(),
+    );
+
+    let point_light = build_native_layout::<PointLight>(
+        vec![
+            native_field("color", PodFieldType::Vec3, offset_of!(PointLight, color)),
+            native_field(
+                "intensity",
+                PodFieldType::F32,
+                offset_of!(PointLight, intensity),
+            ),
+            native_field("range", PodFieldType::F32, offset_of!(PointLight, range)),
+            native_field("flags", PodFieldType::U32, offset_of!(PointLight, flags)),
+        ],
+        Vec::new(),
+    );
+
     [
         transform,
         global_transform,
@@ -1464,6 +1515,9 @@ fn native_sim_layouts() -> [ComponentLayout; 8] {
         cc2d,
         cc3d,
         flipbook_state,
+        camera_3d,
+        skeletal_anim_state,
+        point_light,
     ]
 }
 
@@ -1514,8 +1568,8 @@ mod tests {
         world.seal().unwrap();
         let catalog = ComponentCatalog::from_sealed_world(&world, Some(&schema)).unwrap();
 
-        // 8 native + 3 gameplay = 11 catalog entries.
-        assert_eq!(catalog.len(), 11);
+        // 11 native + 3 gameplay = 14 catalog entries.
+        assert_eq!(catalog.len(), 14);
         assert!(!catalog.is_empty());
 
         // Lexicographical gameplay ComponentId >= 1024 assignment.
@@ -1797,13 +1851,13 @@ mod tests {
     }
 
     #[test]
-    fn all_eight_native_components_match_exact_sizes_and_float_counts() {
+    fn all_eleven_native_components_match_exact_sizes_and_float_counts() {
         let mut world = World::new();
         register_sim_defaults(&mut world, SimClock::HZ_60, WorldProfileConfig::full_3d()).unwrap();
         world.seal().unwrap();
 
         let catalog = ComponentCatalog::from_sealed_world(&world, None).unwrap();
-        assert_eq!(catalog.len(), 8);
+        assert_eq!(catalog.len(), 11);
 
         let expected: &[(&str, ComponentId, usize, usize, usize, usize)] = &[
             ("Transform3D", Transform3D::COMPONENT_ID, 40, 4, 10, 0),
@@ -1835,6 +1889,16 @@ mod tests {
                 0,
             ),
             ("FlipbookState", FlipbookState::COMPONENT_ID, 16, 8, 0, 0),
+            ("Camera3D", Camera3D::COMPONENT_ID, 40, 4, 9, 0),
+            (
+                "SkeletalAnimState",
+                SkeletalAnimState::COMPONENT_ID,
+                16,
+                8,
+                0,
+                0,
+            ),
+            ("PointLight", PointLight::COMPONENT_ID, 24, 4, 5, 0),
         ];
 
         for &(name, id, size, align, float_count, pad_count) in expected {
