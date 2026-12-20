@@ -1047,6 +1047,11 @@ impl ForwardPass {
         registry: &GpuResourceRegistry,
         required: &BTreeSet<(Handle<ShaderTag>, MeshPipelineVariant)>,
     ) {
+        // Prune any cached custom pipelines whose shader handle is no longer registered so
+        // `unload_custom_shader*` + re-register cycles never leak orphaned pipelines.
+        self.custom_pipelines
+            .retain(|(handle, _), _| registry.custom_shader(*handle).is_some());
+
         let mut stale_by_handle: BTreeMap<Handle<ShaderTag>, Vec<MeshPipelineVariant>> =
             BTreeMap::new();
         for &(handle, variant) in required {
@@ -1076,10 +1081,21 @@ impl ForwardPass {
                 "tethys-custom-shader:{}:gen{}",
                 registered.path, registered.generation
             );
+
+            #[cfg(not(target_arch = "wasm32"))]
+            device.push_error_scope(wgpu::ErrorFilter::Validation);
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(&mod_label),
                 source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(&registered.wgsl)),
             });
+            #[cfg(not(target_arch = "wasm32"))]
+            if pollster::block_on(device.pop_error_scope()).is_some() {
+                for variant in variants {
+                    self.custom_pipelines.remove(&(handle, variant));
+                }
+                continue;
+            }
+
             for variant in variants {
                 let (alpha_mode, front_face, cull_mode, depth_write_enabled, blend) =
                     variant.pipeline_state();
@@ -1093,6 +1109,9 @@ impl ForwardPass {
                     "tethys-custom-pipe:{}:{variant:?}:gen{}",
                     registered.path, registered.generation
                 );
+
+                #[cfg(not(target_arch = "wasm32"))]
+                device.push_error_scope(wgpu::ErrorFilter::Validation);
                 let pipe = build_mesh_pipeline(
                     device,
                     &pipe_label,
@@ -1107,6 +1126,12 @@ impl ForwardPass {
                     depth_write_enabled,
                     blend,
                 );
+                #[cfg(not(target_arch = "wasm32"))]
+                if pollster::block_on(device.pop_error_scope()).is_some() {
+                    self.custom_pipelines.remove(&(handle, variant));
+                    continue;
+                }
+
                 // In-place O(1) overwrite drops any previous-generation pipeline immediately.
                 self.custom_pipelines
                     .insert((handle, variant), (registered.generation, pipe));
@@ -1649,8 +1674,9 @@ impl ForwardPass {
             sprite_bind_groups.push(bg);
         }
 
-        // 5b. Lazily build or overwrite stale custom shader pipelines in-place before opening `rpass`.
-        if !required_custom_pipelines.is_empty() {
+        // 5b. Prune unloaded custom shader pipelines and lazily build or overwrite stale variants
+        //     in-place before opening `rpass`.
+        if !required_custom_pipelines.is_empty() || !self.custom_pipelines.is_empty() {
             self.ensure_custom_pipelines(device, registry, &required_custom_pipelines);
         }
 

@@ -3,7 +3,8 @@
 //!
 //! Normalizes `\r\n` -> `\n` (1:1 line preservation), tracks exact 1-based line numbers across
 //! multi-line comments and `\` line continuations, and rejects:
-//! - External `#include` and `import` directives (`ERR_SLANG_INCLUDE_FORBIDDEN`)
+//! - External `#include`, `import`, `__include`, `__import`, `implementing`, and `__implementing`
+//!   module-composition directives (`ERR_SLANG_INCLUDE_FORBIDDEN`)
 //! - `Slang-RT` ray-tracing stages and types (`ERR_SLANG_UNSUPPORTED_PROFILE`)
 //! - Non-WebGPU constructs (`double`/`float64_t`, `[[vk::push_constant]]`, `Wave*` subgroup
 //!   intrinsics, `NonUniformResourceIndex`, unsized descriptor arrays, 64-bit atomics,
@@ -30,6 +31,9 @@ struct LexToken {
     line: u32,
     at_line_start: bool,
 }
+
+const FORBIDDEN_MODULE_COMPOSITION_IDENTIFIERS: &[&str] =
+    &["__include", "__import", "__implementing"];
 
 const SLANG_RT_IDENTIFIERS: &[&str] = &[
     "RayQuery",
@@ -181,13 +185,16 @@ fn tokenize_slang(source: &str) -> Vec<LexToken> {
             while i < len {
                 let c = bytes[i];
                 if c == b'\\' && i + 1 < len {
-                    let next = bytes[i + 1];
-                    if next == b'\n' {
-                        line = line.saturating_add(1);
+                    if let Some(ch) = source[i + 1..].chars().next() {
+                        if ch == '\n' {
+                            line = line.saturating_add(1);
+                        } else {
+                            val.push(ch);
+                        }
+                        i += 1 + ch.len_utf8();
                     } else {
-                        val.push(next as char);
+                        i += 1;
                     }
-                    i += 2;
                     continue;
                 }
                 if c == b'"' {
@@ -217,10 +224,14 @@ fn tokenize_slang(source: &str) -> Vec<LexToken> {
             i += 1;
             while i < len {
                 if bytes[i] == b'\\' && i + 1 < len {
-                    if bytes[i + 1] == b'\n' {
-                        line = line.saturating_add(1);
+                    if let Some(ch) = source[i + 1..].chars().next() {
+                        if ch == '\n' {
+                            line = line.saturating_add(1);
+                        }
+                        i += 1 + ch.len_utf8();
+                    } else {
+                        i += 1;
                     }
-                    i += 2;
                     continue;
                 }
                 if bytes[i] == b'\'' {
@@ -232,7 +243,8 @@ fn tokenize_slang(source: &str) -> Vec<LexToken> {
                     i += 1;
                     break;
                 }
-                i += 1;
+                let ch = source[i..].chars().next().unwrap_or('\0');
+                i += ch.len_utf8();
             }
             continue;
         }
@@ -412,8 +424,25 @@ pub fn scan_slang_core_portability(path: &str, user_source: &str) -> Vec<ShaderD
         }
 
         if let TokenKind::Ident(ref id) = tok.kind {
-            // 4. Module `import` directive (avoid false positive on member access `x.import`)
-            if id == "import" {
+            // 4a. Unconditionally forbidden Slang module-composition identifiers (`__include`,
+            //     `__import`, `__implementing`)
+            if FORBIDDEN_MODULE_COMPOSITION_IDENTIFIERS.contains(&id.as_str()) {
+                diagnostics.push(ShaderDiagnostic::error(
+                    ERR_SLANG_INCLUDE_FORBIDDEN,
+                    path,
+                    Some(tok.line),
+                    format!("forbidden `{id}` module composition directive in Slang-Core shader"),
+                    Some(
+                        "Slang-Core shaders are self-contained single-file modules; external #include, import, __include, __import, implementing, and __implementing are forbidden."
+                            .to_owned(),
+                    ),
+                ));
+                i += 1;
+                continue;
+            }
+
+            // 4b. Module `import` / `implementing` directive (avoid false positive on member access)
+            if id == "import" || id == "implementing" {
                 let preceded_by_member_op = i > 0
                     && matches!(
                         tokens[i - 1].kind,
@@ -430,9 +459,9 @@ pub fn scan_slang_core_portability(path: &str, user_source: &str) -> Vec<ShaderD
                         ERR_SLANG_INCLUDE_FORBIDDEN,
                         path,
                         Some(tok.line),
-                        "forbidden `import` statement in Slang-Core shader",
+                        format!("forbidden `{id}` statement in Slang-Core shader"),
                         Some(
-                            "Slang-Core shaders are self-contained single-file modules; external #include and import are forbidden."
+                            "Slang-Core shaders are self-contained single-file modules; external #include, import, __include, __import, implementing, and __implementing are forbidden."
                                 .to_owned(),
                         ),
                     ));

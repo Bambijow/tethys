@@ -790,3 +790,127 @@ pub fn reconcile_reflections(
     merged.canonicalize();
     merged
 }
+
+/// Cross-checks lowered SPIR-V and WGSL [`ShaderReflection`] summaries to verify that both targets
+/// agree on entry points `(name, stage)` and binding `(group, binding)` slots.
+///
+/// Emits `ERR_SLANG_COMPILE` diagnostics whenever SPIR-V and WGSL disagree on entry points or
+/// resource binding slots.
+pub fn cross_check_spirv_wgsl_reflection(
+    path: &str,
+    wgsl_reflection: &ShaderReflection,
+    spirv_reflection: &ShaderReflection,
+) -> Vec<ShaderDiagnostic> {
+    let mut diagnostics = Vec::new();
+
+    let wgsl_eps: BTreeSet<(ShaderStageKind, &str)> = wgsl_reflection
+        .entry_points
+        .iter()
+        .map(|ep| (ep.stage, ep.name.as_str()))
+        .collect();
+    let spv_eps: BTreeSet<(ShaderStageKind, &str)> = spirv_reflection
+        .entry_points
+        .iter()
+        .map(|ep| (ep.stage, ep.name.as_str()))
+        .collect();
+
+    for &(stage, name) in wgsl_eps.difference(&spv_eps) {
+        diagnostics.push(ShaderDiagnostic::error(
+            ERR_SLANG_COMPILE,
+            path,
+            None,
+            format!(
+                "WGSL/SPIR-V reflection mismatch: entry point '{}' ({}) exists in WGSL but is missing from SPIR-V",
+                name,
+                stage.as_str()
+            ),
+            Some(
+                "Ensure both SPIR-V and WGSL compilation targets emit identical entry points and stages."
+                    .to_owned(),
+            ),
+        ));
+    }
+    for &(stage, name) in spv_eps.difference(&wgsl_eps) {
+        diagnostics.push(ShaderDiagnostic::error(
+            ERR_SLANG_COMPILE,
+            path,
+            None,
+            format!(
+                "WGSL/SPIR-V reflection mismatch: entry point '{}' ({}) exists in SPIR-V but is missing from WGSL",
+                name,
+                stage.as_str()
+            ),
+            Some(
+                "Ensure both SPIR-V and WGSL compilation targets emit identical entry points and stages."
+                    .to_owned(),
+            ),
+        ));
+    }
+
+    let wgsl_slots: BTreeMap<(u32, u32), ReflectedBindingKind> = wgsl_reflection
+        .bindings
+        .iter()
+        .map(|b| ((b.group, b.binding), b.kind))
+        .collect();
+    let spv_slots: BTreeMap<(u32, u32), ReflectedBindingKind> = spirv_reflection
+        .bindings
+        .iter()
+        .map(|b| ((b.group, b.binding), b.kind))
+        .collect();
+
+    for (&(group, binding), &wgsl_kind) in &wgsl_slots {
+        match spv_slots.get(&(group, binding)) {
+            None => {
+                diagnostics.push(ShaderDiagnostic::error(
+                    ERR_SLANG_COMPILE,
+                    path,
+                    None,
+                    format!(
+                        "WGSL/SPIR-V reflection mismatch: binding @group({group}) @binding({binding}) ({}) exists in WGSL but is missing from SPIR-V",
+                        wgsl_kind.as_str()
+                    ),
+                    Some(
+                        "Ensure SPIR-V and WGSL outputs bind identical (@group, @binding) slots."
+                            .to_owned(),
+                    ),
+                ));
+            }
+            Some(&spv_kind) if spv_kind != wgsl_kind => {
+                diagnostics.push(ShaderDiagnostic::error(
+                    ERR_SLANG_COMPILE,
+                    path,
+                    None,
+                    format!(
+                        "WGSL/SPIR-V reflection mismatch at @group({group}) @binding({binding}): WGSL has '{}' but SPIR-V has '{}'",
+                        wgsl_kind.as_str(),
+                        spv_kind.as_str()
+                    ),
+                    Some(
+                        "Ensure SPIR-V and WGSL outputs lower each binding slot to matching resource kinds."
+                            .to_owned(),
+                    ),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    for (&(group, binding), &spv_kind) in &spv_slots {
+        if !wgsl_slots.contains_key(&(group, binding)) {
+            diagnostics.push(ShaderDiagnostic::error(
+                ERR_SLANG_COMPILE,
+                path,
+                None,
+                format!(
+                    "WGSL/SPIR-V reflection mismatch: binding @group({group}) @binding({binding}) ({}) exists in SPIR-V but is missing from WGSL",
+                    spv_kind.as_str()
+                ),
+                Some(
+                    "Ensure SPIR-V and WGSL outputs bind identical (@group, @binding) slots."
+                        .to_owned(),
+                ),
+            ));
+        }
+    }
+
+    diagnostics
+}

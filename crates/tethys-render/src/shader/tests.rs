@@ -347,6 +347,107 @@ mod compiler_tests {
         words
     }
 
+    /// Builds a minimal valid SPIR-V 1.3 ForwardMesh shader with `vs_forward_mesh` (Vertex) and
+    /// `fs_forward_opaque` (Fragment) and zero bindings, matching `minimal_matching_forward_wgsl`.
+    pub(super) fn build_minimal_spirv_forward_mesh() -> Vec<u32> {
+        let mut words = Vec::new();
+        words.extend_from_slice(&[SPIRV_MAGIC, 0x0001_0300, 0, 32, 0]);
+
+        let push_op = |buf: &mut Vec<u32>, opcode: u16, operands: &[u32]| {
+            let count = (1 + operands.len()) as u32;
+            buf.push((count << 16) | u32::from(opcode));
+            buf.extend_from_slice(operands);
+        };
+        let str_words = |s: &str| -> Vec<u32> {
+            let mut bytes = s.as_bytes().to_vec();
+            bytes.push(0);
+            while bytes.len() % 4 != 0 {
+                bytes.push(0);
+            }
+            bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+
+        // OpCapability Shader (1)
+        push_op(&mut words, 17, &[1]);
+        // OpMemoryModel Logical (0) GLSL450 (1)
+        push_op(&mut words, 14, &[0, 1]);
+
+        // OpEntryPoint Vertex (0) %10 "vs_forward_mesh" %12
+        let mut vs_ep = vec![0, 10];
+        vs_ep.extend(str_words("vs_forward_mesh"));
+        vs_ep.push(12);
+        push_op(&mut words, 15, &vs_ep);
+
+        // OpEntryPoint Fragment (4) %20 "fs_forward_opaque" %22
+        let mut fs_ep = vec![4, 20];
+        fs_ep.extend(str_words("fs_forward_opaque"));
+        fs_ep.push(22);
+        push_op(&mut words, 15, &fs_ep);
+
+        // OpExecutionMode %20 OriginUpperLeft (7)
+        push_op(&mut words, 16, &[20, 7]);
+
+        // OpDecorate %12 BuiltIn (11) Position (0)
+        push_op(&mut words, 71, &[12, 11, 0]);
+        // OpDecorate %22 Location (30) 0
+        push_op(&mut words, 71, &[22, 30, 0]);
+
+        // %1 = OpTypeVoid
+        push_op(&mut words, 19, &[1]);
+        // %2 = OpTypeFunction %1
+        push_op(&mut words, 33, &[2, 1]);
+        // %3 = OpTypeFloat 32
+        push_op(&mut words, 22, &[3, 32]);
+        // %4 = OpTypeVector %3 4
+        push_op(&mut words, 23, &[4, 3, 4]);
+        // %5 = OpTypePointer Output (3) %4
+        push_op(&mut words, 32, &[5, 3, 4]);
+        // %6 = OpConstant %3 0.0
+        push_op(&mut words, 43, &[3, 6, 0.0_f32.to_bits()]);
+        // %7 = OpConstant %3 1.0
+        push_op(&mut words, 43, &[3, 7, 1.0_f32.to_bits()]);
+        // %8 = OpConstantComposite %4 (0, 0, 0, 1)
+        push_op(&mut words, 44, &[4, 8, 6, 6, 6, 7]);
+        // %9 = OpConstantComposite %4 (1, 0, 0, 1)
+        push_op(&mut words, 44, &[4, 9, 7, 6, 6, 7]);
+
+        // %12 = OpVariable %5 Output (3)
+        push_op(&mut words, 59, &[5, 12, 3]);
+        // %22 = OpVariable %5 Output (3)
+        push_op(&mut words, 59, &[5, 22, 3]);
+
+        // vs_forward_mesh
+        push_op(&mut words, 54, &[1, 10, 0, 2]);
+        push_op(&mut words, 248, &[11]);
+        push_op(&mut words, 62, &[12, 8]);
+        push_op(&mut words, 253, &[]);
+        push_op(&mut words, 56, &[]);
+
+        // fs_forward_opaque
+        push_op(&mut words, 54, &[1, 20, 0, 2]);
+        push_op(&mut words, 248, &[21]);
+        push_op(&mut words, 62, &[22, 9]);
+        push_op(&mut words, 253, &[]);
+        push_op(&mut words, 56, &[]);
+
+        words
+    }
+
+    pub(super) const MINIMAL_MATCHING_FORWARD_WGSL: &str = r#"
+@vertex
+fn vs_forward_mesh() -> @builtin(position) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_forward_opaque() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}
+"#;
+
     #[test]
     fn lexical_prescanner_rejects_forbidden_constructs_with_exact_crlf_lines() {
         let src = concat!(
@@ -390,6 +491,41 @@ mod compiler_tests {
                 && !by_line.contains_key(&15),
             "comments and string literals must not trigger diagnostics: {diags:?}"
         );
+    }
+
+    #[test]
+    fn lexical_prescanner_handles_utf8_escapes_and_rejects_slang_module_composition() {
+        // Must not panic on escaped multi-byte UTF-8 characters inside double/single quotes.
+        let utf8_src = concat!(
+            "static const char* s = \"\\é\";\r\n", // line 1
+            "static const int c = '\\é';\r\n",     // line 2
+            "// __include implementing __implementing __import\r\n", // line 3 (comment)
+            "static const char* lit = \"__include implementing __implementing __import\";\r\n", // line 4 (string)
+            "__include helper_mod;\r\n",      // line 5
+            "implementing parent_mod;\r\n",   // line 6
+            "__implementing parent_mod;\r\n", // line 7
+            "__import external_mod;\r\n",     // line 8
+        );
+
+        let diags = scan_slang_core_portability("shaders/utf8_mod.slang", utf8_src);
+        let by_line: BTreeMap<u32, &str> = diags
+            .iter()
+            .filter_map(|d| d.line.map(|l| (l, d.code.as_str())))
+            .collect();
+
+        assert_eq!(by_line.get(&5), Some(&ERR_SLANG_INCLUDE_FORBIDDEN));
+        assert_eq!(by_line.get(&6), Some(&ERR_SLANG_INCLUDE_FORBIDDEN));
+        assert_eq!(by_line.get(&7), Some(&ERR_SLANG_INCLUDE_FORBIDDEN));
+        assert_eq!(by_line.get(&8), Some(&ERR_SLANG_INCLUDE_FORBIDDEN));
+        assert_eq!(
+            diags.len(),
+            4,
+            "only lines 5..=8 should emit diagnostics, got: {diags:?}"
+        );
+
+        // Minimal standalone snippets from the repair spec must never panic either.
+        assert!(scan_slang_core_portability("shaders/s.slang", "\"\\é\"").is_empty());
+        assert!(scan_slang_core_portability("shaders/c.slang", "'\\é'").is_empty());
     }
 
     #[test]
@@ -466,16 +602,18 @@ mod compiler_tests {
                 canonical_path: &str,
                 composed_source: &str,
                 _profile: ShaderPipelineProfile,
-            ) -> Result<RawSlangCompileOutput, Vec<ShaderDiagnostic>> {
+            ) -> Result<RawSlangCompileOutput, SlangBackendError> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 if composed_source.contains("TRIGGER_BACKEND_ERROR") {
-                    return Err(vec![ShaderDiagnostic::error(
-                        ERR_SLANG_SYNTAX,
-                        canonical_path,
-                        Some(1),
-                        "mock syntax error",
-                        None,
-                    )]);
+                    return Err(SlangBackendError::Diagnostics(vec![
+                        ShaderDiagnostic::error(
+                            ERR_SLANG_SYNTAX,
+                            canonical_path,
+                            Some(1),
+                            "mock syntax error",
+                            None,
+                        ),
+                    ]));
                 }
                 Ok(RawSlangCompileOutput {
                     spirv: self.spirv.clone(),
@@ -531,6 +669,266 @@ mod compiler_tests {
             .expect_err("cached failure must still fail");
         assert_eq!(compiler.backend().calls.load(Ordering::SeqCst), 2);
         assert_eq!(err1, err2);
+    }
+
+    #[test]
+    fn transient_infra_failure_is_never_negatively_cached() {
+        struct FlakyInfraBackend {
+            calls: AtomicUsize,
+            spirv: Vec<u32>,
+            wgsl: String,
+        }
+        impl SlangCompilerBackend for FlakyInfraBackend {
+            fn version_fingerprint(&self) -> &str {
+                "flaky-mock:1.0"
+            }
+
+            fn compile_slang_source(
+                &self,
+                canonical_path: &str,
+                _composed_source: &str,
+                _profile: ShaderPipelineProfile,
+            ) -> Result<RawSlangCompileOutput, SlangBackendError> {
+                let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    return Err(SlangBackendError::Infra(ShaderDiagnostic::error(
+                        ERR_SLANG_COMPILE,
+                        canonical_path,
+                        None,
+                        "transient slangc spawn failure",
+                        None,
+                    )));
+                }
+                Ok(RawSlangCompileOutput {
+                    spirv: self.spirv.clone(),
+                    wgsl: self.wgsl.clone(),
+                    reflection_json: None,
+                })
+            }
+        }
+
+        let backend = FlakyInfraBackend {
+            calls: AtomicUsize::new(0),
+            spirv: build_minimal_spirv_compute(false),
+            wgsl: "@compute @workgroup_size(8, 1, 1) fn cs_main() {}".to_owned(),
+        };
+        let mut compiler = SlangShaderCompiler::new(backend, SlangShaderCache::new_in_memory());
+        let src = "[shader(\"compute\")] [numthreads(8,1,1)] void cs_main() {}";
+
+        // First call fails with Infra -> MUST NOT populate cache.
+        let err = compiler
+            .compile("shaders/flaky.slang", src, ShaderPipelineProfile::Compute)
+            .expect_err("first call should fail with Infra");
+        assert_eq!(err.len(), 1);
+        assert_eq!(err[0].code, ERR_SLANG_COMPILE);
+        assert_eq!(compiler.backend().calls.load(Ordering::SeqCst), 1);
+        assert!(
+            compiler.cache().is_empty(),
+            "Infra failure must never be inserted into RAM cache"
+        );
+
+        // Second call with identical source invokes backend again and succeeds!
+        let ok = compiler
+            .compile("shaders/flaky.slang", src, ShaderPipelineProfile::Compute)
+            .expect("second call must retry backend and succeed");
+        assert_eq!(compiler.backend().calls.load(Ordering::SeqCst), 2);
+        assert_eq!(ok.path, "shaders/flaky.slang");
+        assert_eq!(compiler.cache().len(), 1);
+
+        // Third call serves warm cache hit without invoking backend again.
+        let ok2 = compiler
+            .compile("shaders/flaky.slang", src, ShaderPipelineProfile::Compute)
+            .expect("third call hits cache");
+        assert_eq!(compiler.backend().calls.load(Ordering::SeqCst), 2);
+        assert_eq!(ok, ok2);
+    }
+
+    #[test]
+    fn cache_hit_stamps_canonical_path_for_ok_and_err() {
+        struct PathStampMockBackend {
+            calls: AtomicUsize,
+            spirv: Vec<u32>,
+            wgsl: String,
+        }
+        impl SlangCompilerBackend for PathStampMockBackend {
+            fn version_fingerprint(&self) -> &str {
+                "path-stamp-mock:1.0"
+            }
+
+            fn compile_slang_source(
+                &self,
+                canonical_path: &str,
+                composed_source: &str,
+                _profile: ShaderPipelineProfile,
+            ) -> Result<RawSlangCompileOutput, SlangBackendError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if composed_source.contains("BAD_SYNTAX") {
+                    return Err(SlangBackendError::Diagnostics(vec![
+                        ShaderDiagnostic::error(
+                            ERR_SLANG_SYNTAX,
+                            canonical_path,
+                            Some(1),
+                            "syntax error",
+                            None,
+                        ),
+                    ]));
+                }
+                Ok(RawSlangCompileOutput {
+                    spirv: self.spirv.clone(),
+                    wgsl: self.wgsl.clone(),
+                    reflection_json: None,
+                })
+            }
+        }
+
+        let backend = PathStampMockBackend {
+            calls: AtomicUsize::new(0),
+            spirv: build_minimal_spirv_compute(false),
+            wgsl: "@compute @workgroup_size(8, 1, 1) fn cs_main() {}".to_owned(),
+        };
+        let mut compiler = SlangShaderCompiler::new(backend, SlangShaderCache::new_in_memory());
+
+        let valid_src = "[shader(\"compute\")] [numthreads(8,1,1)] void cs_main() {}";
+        let art_a = compiler
+            .compile("shaders/a.slang", valid_src, ShaderPipelineProfile::Compute)
+            .expect("compile a");
+        let art_b = compiler
+            .compile("shaders/b.slang", valid_src, ShaderPipelineProfile::Compute)
+            .expect("compile b (cache hit)");
+        assert_eq!(compiler.backend().calls.load(Ordering::SeqCst), 1);
+        assert_eq!(art_a.path, "shaders/a.slang");
+        assert_eq!(art_b.path, "shaders/b.slang");
+
+        let invalid_src = "BAD_SYNTAX";
+        let err_a = compiler
+            .compile(
+                "shaders/a.slang",
+                invalid_src,
+                ShaderPipelineProfile::Compute,
+            )
+            .expect_err("invalid a");
+        let err_b = compiler
+            .compile(
+                "shaders/b.slang",
+                invalid_src,
+                ShaderPipelineProfile::Compute,
+            )
+            .expect_err("invalid b (cache hit)");
+        assert_eq!(compiler.backend().calls.load(Ordering::SeqCst), 2);
+        assert!(err_a.iter().all(|d| d.file == "shaders/a.slang"));
+        assert!(err_b.iter().all(|d| d.file == "shaders/b.slang"));
+    }
+
+    #[test]
+    fn schema_version_prelude_shadow_helper_and_spirv_wgsl_cross_check() {
+        // 1. Pinned v3 schema version reflecting -matrix-layout-column-major ABI.
+        assert_eq!(SLANG_CACHE_SCHEMA_VERSION, "tethys.slang_core_cache.v3");
+
+        // 2. Prelude retains shadow_map_array + shadow_sampler and provides tethys_sample_shadow_cmp.
+        assert!(
+            TETHYS_CORE_SLANG_PRELUDE
+                .contains("[[vk::binding(5, 0)]] Texture2DArray shadow_map_array;")
+        );
+        assert!(
+            TETHYS_CORE_SLANG_PRELUDE
+                .contains("[[vk::binding(6, 0)]] SamplerComparisonState shadow_sampler;")
+        );
+        assert!(
+            TETHYS_CORE_SLANG_PRELUDE
+                .contains("float tethys_sample_shadow_cmp(float2 uv, int layer, float depth_ref)")
+        );
+        assert!(TETHYS_CORE_SLANG_PRELUDE.contains(
+            "shadow_map_array.SampleCmpLevelZero(shadow_sampler, float3(uv, float(layer)), depth_ref)"
+        ));
+
+        // 3. SPIR-V vs WGSL cross-check rejects mismatched entry points and mismatched binding slots.
+        struct MismatchMockBackend {
+            spirv: Vec<u32>,
+            wgsl: String,
+        }
+        impl SlangCompilerBackend for MismatchMockBackend {
+            fn version_fingerprint(&self) -> &str {
+                "mismatch-mock:1.0"
+            }
+
+            fn compile_slang_source(
+                &self,
+                _canonical_path: &str,
+                _composed_source: &str,
+                _profile: ShaderPipelineProfile,
+            ) -> Result<RawSlangCompileOutput, SlangBackendError> {
+                Ok(RawSlangCompileOutput {
+                    spirv: self.spirv.clone(),
+                    wgsl: self.wgsl.clone(),
+                    reflection_json: None,
+                })
+            }
+        }
+
+        // Entry-point mismatch: SPIR-V has `cs_main`, WGSL has `cs_other`.
+        let mut ep_compiler = SlangShaderCompiler::new(
+            MismatchMockBackend {
+                spirv: build_minimal_spirv_compute(false),
+                wgsl: "@compute @workgroup_size(8, 1, 1) fn cs_other() {}".to_owned(),
+            },
+            SlangShaderCache::new_in_memory(),
+        );
+        let ep_err = ep_compiler
+            .compile(
+                "shaders/ep_mismatch.slang",
+                "void cs_other() {}",
+                ShaderPipelineProfile::Compute,
+            )
+            .expect_err("entry point mismatch must fail");
+        assert!(
+            ep_err.iter().any(|d| d.code == ERR_SLANG_COMPILE),
+            "expected ERR_SLANG_COMPILE on entry point mismatch, got: {ep_err:?}"
+        );
+
+        // Binding slot mismatch: WGSL declares @group(0) @binding(0), SPIR-V has zero bindings.
+        let mut slot_compiler = SlangShaderCompiler::new(
+            MismatchMockBackend {
+                spirv: build_minimal_spirv_compute(false),
+                wgsl: "@group(0) @binding(0) var<uniform> extra: vec4<f32>;\n\
+                       @compute @workgroup_size(8, 1, 1) fn cs_main() { let _x = extra.x; }"
+                    .to_owned(),
+            },
+            SlangShaderCache::new_in_memory(),
+        );
+        let slot_err = slot_compiler
+            .compile(
+                "shaders/slot_mismatch.slang",
+                "void cs_main() {}",
+                ShaderPipelineProfile::Compute,
+            )
+            .expect_err("binding slot mismatch must fail");
+        assert!(
+            slot_err.iter().any(|d| d.code == ERR_SLANG_COMPILE),
+            "expected ERR_SLANG_COMPILE on binding slot mismatch, got: {slot_err:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn slangc_flags_pin_column_major_and_scoped_temp_dir_uses_exclusive_create() {
+        assert!(
+            crate::shader::compiler::SLANGC_SPIRV_ARGS.contains(&"-matrix-layout-column-major")
+        );
+        assert!(crate::shader::compiler::SLANGC_WGSL_ARGS.contains(&"-matrix-layout-column-major"));
+
+        let root = crate::shader::compiler::ScopedTempDir::create("tethys_temp_test_root")
+            .expect("create root dir");
+        let dir_a = crate::shader::compiler::ScopedTempDir::create_in(root.path(), "slot")
+            .expect("create dir_a");
+        let dir_b = crate::shader::compiler::ScopedTempDir::create_in(root.path(), "slot")
+            .expect("create dir_b");
+        assert_ne!(dir_a.path(), dir_b.path());
+        assert!(dir_a.path().is_dir());
+        assert!(dir_b.path().is_dir());
+
+        let path_a = dir_a.path().to_path_buf();
+        drop(dir_a);
+        assert!(!path_a.exists(), "ScopedTempDir must remove dir on Drop");
     }
 
     #[test]
@@ -1143,5 +1541,166 @@ mod lavapipe_gpu_tests {
 
         assert_eq!(digest_none, digest_missing);
         assert_eq!(pipeline.custom_pipeline_cache_len(), 0);
+    }
+
+    #[cfg(feature = "slang-compiler")]
+    #[test]
+    fn identical_source_under_distinct_paths_cache_hits_and_registers_distinct_handles() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let Some((_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device() else {
+            return;
+        };
+
+        struct ForwardMockBackend {
+            calls: AtomicUsize,
+            spirv: Vec<u32>,
+            wgsl: String,
+        }
+        impl SlangCompilerBackend for ForwardMockBackend {
+            fn version_fingerprint(&self) -> &str {
+                "fwd-path-stamp-mock:1.0"
+            }
+
+            fn compile_slang_source(
+                &self,
+                _canonical_path: &str,
+                _composed_source: &str,
+                _profile: ShaderPipelineProfile,
+            ) -> Result<RawSlangCompileOutput, SlangBackendError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(RawSlangCompileOutput {
+                    spirv: self.spirv.clone(),
+                    wgsl: self.wgsl.clone(),
+                    reflection_json: None,
+                })
+            }
+        }
+
+        let backend = ForwardMockBackend {
+            calls: AtomicUsize::new(0),
+            spirv: compiler_tests::build_minimal_spirv_forward_mesh(),
+            wgsl: compiler_tests::MINIMAL_MATCHING_FORWARD_WGSL.to_owned(),
+        };
+        let mut compiler = SlangShaderCompiler::new(backend, SlangShaderCache::new_in_memory());
+        let shared_src = "[shader(\"vertex\")] void vs_forward_mesh() {}\n[shader(\"fragment\")] void fs_forward_opaque() {}";
+
+        let art_a = compiler
+            .compile(
+                "shaders/a.slang",
+                shared_src,
+                ShaderPipelineProfile::ForwardMesh,
+            )
+            .expect("compile shaders/a.slang");
+        let art_b = compiler
+            .compile(
+                "shaders/b.slang",
+                shared_src,
+                ShaderPipelineProfile::ForwardMesh,
+            )
+            .expect("compile shaders/b.slang (cache hit)");
+
+        assert_eq!(compiler.backend().calls.load(Ordering::SeqCst), 1);
+        assert_eq!(art_a.path, "shaders/a.slang");
+        assert_eq!(art_b.path, "shaders/b.slang");
+
+        let mut registry = GpuResourceRegistry::new(dev.device(), dev.queue());
+        let mut pipeline =
+            ForwardPlusPipeline::new(&dev, wgpu::TextureFormat::Rgba8Unorm).expect("init pipeline");
+
+        let (handle_a, gen_a) = pipeline
+            .stage_and_hot_reload_custom_shader(&dev, &mut registry, &art_a)
+            .expect("register shaders/a.slang");
+        let (handle_b, gen_b) = pipeline
+            .stage_and_hot_reload_custom_shader(&dev, &mut registry, &art_b)
+            .expect("register shaders/b.slang");
+
+        assert_ne!(
+            handle_a, handle_b,
+            "byte-identical source under distinct paths must register distinct Handle<ShaderTag> entries"
+        );
+        assert_eq!(gen_a, 1);
+        assert_eq!(gen_b, 1);
+        assert_eq!(
+            registry.custom_shader_handle("shaders/a.slang"),
+            Some(handle_a)
+        );
+        assert_eq!(
+            registry.custom_shader_handle("shaders/b.slang"),
+            Some(handle_b)
+        );
+    }
+
+    #[test]
+    fn unloaded_custom_shader_pipelines_are_pruned_across_unload_reregister_cycles() {
+        let Some((_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device() else {
+            return;
+        };
+
+        let mut registry = GpuResourceRegistry::new(dev.device(), dev.queue());
+        let mut pipeline =
+            ForwardPlusPipeline::new(&dev, wgpu::TextureFormat::Rgba8Unorm).expect("init pipeline");
+        let target = OffscreenTarget::new(&dev, 32, 32, wgpu::TextureFormat::Rgba8Unorm)
+            .expect("create target");
+
+        let mesh = registry
+            .upload_mesh(
+                dev.device(),
+                dev.queue(),
+                "quad",
+                &make_fullscreen_quad_mesh(),
+            )
+            .expect("upload quad");
+
+        // 1. Register v1 (red) -> render
+        let art_v1 = make_solid_artifact("shaders/unload_cycle.slang", [1.0, 0.0, 0.0]);
+        let (handle_1, _) = pipeline
+            .stage_and_hot_reload_custom_shader(&dev, &mut registry, &art_v1)
+            .expect("stage v1");
+        let mat_1 = registry
+            .register_material(RenderMaterial {
+                custom_shader: Some(handle_1),
+                ..RenderMaterial::default()
+            })
+            .expect("register mat 1");
+        pipeline
+            .render_offscreen(&dev, &registry, &make_frame(mesh, mat_1), &target)
+            .expect("render v1");
+        assert_eq!(pipeline.custom_pipeline_cache_len(), 1);
+
+        // 2. Unload handle_1 directly in registry, then re-register same path (gets fresh handle_2)
+        //    and render -> orphaned handle_1 pipeline must be pruned immediately!
+        assert!(registry.unload_custom_shader(handle_1));
+        let art_v2 = make_solid_artifact("shaders/unload_cycle.slang", [0.0, 1.0, 0.0]);
+        let (handle_2, _) = pipeline
+            .stage_and_hot_reload_custom_shader(&dev, &mut registry, &art_v2)
+            .expect("re-register v2");
+        assert_ne!(handle_1, handle_2);
+
+        let mat_2 = registry
+            .register_material(RenderMaterial {
+                custom_shader: Some(handle_2),
+                ..RenderMaterial::default()
+            })
+            .expect("register mat 2");
+        pipeline
+            .render_offscreen(&dev, &registry, &make_frame(mesh, mat_2), &target)
+            .expect("render v2");
+        assert_eq!(
+            pipeline.custom_pipeline_cache_len(),
+            1,
+            "orphaned pipeline for unloaded handle_1 must be pruned on render"
+        );
+
+        // 3. Unload handle_2 by path and render with fallback material -> cache drops to 0!
+        assert!(registry.unload_custom_shader_by_path("shaders/unload_cycle.slang"));
+        pipeline
+            .render_offscreen(&dev, &registry, &make_frame(mesh, mat_2), &target)
+            .expect("render after unload falls back cleanly");
+        assert_eq!(
+            pipeline.custom_pipeline_cache_len(),
+            0,
+            "unloaded custom shader pipeline must be pruned even when no custom shaders remain active"
+        );
     }
 }

@@ -19,7 +19,8 @@ use crate::shader::model::{
     ShaderDiagnosticSeverity, ShaderPipelineProfile,
 };
 use crate::shader::naga_audit::{
-    parse_and_audit_spirv, parse_and_audit_wgsl, parse_slang_reflection_json, reconcile_reflections,
+    cross_check_spirv_wgsl_reflection, parse_and_audit_spirv, parse_and_audit_wgsl,
+    parse_slang_reflection_json, reconcile_reflections,
 };
 use crate::shader::prelude::{
     compose_slang_core_source, normalize_shader_line_endings, prelude_for_profile,
@@ -28,6 +29,31 @@ use crate::shader::scanner::scan_slang_core_portability;
 
 /// SPIR-V binary magic word (`0x07230203`).
 pub const SPIRV_MAGIC: u32 = 0x0723_0203;
+
+/// Base CLI arguments passed to `slangc` for SPIR-V compilation (column-major matrix ABI pinned).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const SLANGC_SPIRV_ARGS: &[&str] = &[
+    "-target",
+    "spirv",
+    "-emit-spirv-directly",
+    "-fvk-use-entrypoint-name",
+    "-matrix-layout-column-major",
+];
+
+/// Base CLI arguments passed to `slangc` for WebGPU Core WGSL compilation (column-major matrix ABI pinned).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const SLANGC_WGSL_ARGS: &[&str] = &["-target", "wgsl", "-matrix-layout-column-major"];
+
+/// Backend failure classification distinguishing deterministic source diagnostics (safe to
+/// negatively cache) from transient infrastructure/I/O failures (never cached).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SlangBackendError {
+    /// Deterministic source-caused compiler diagnostics (e.g. parsed `slangc` syntax/semantic errors).
+    Diagnostics(Vec<ShaderDiagnostic>),
+    /// Transient infrastructure, process-spawn, missing-tool, or filesystem I/O failure.
+    /// Never inserted into RAM or disk caches.
+    Infra(ShaderDiagnostic),
+}
 
 /// Raw compiler output produced by a [`SlangCompilerBackend`] prior to dual `naga` ground-truth
 /// verification and `SharedPipelineLayouts` reflection checking.
@@ -53,7 +79,7 @@ pub trait SlangCompilerBackend: Send + Sync {
         canonical_path: &str,
         composed_source: &str,
         profile: ShaderPipelineProfile,
-    ) -> Result<RawSlangCompileOutput, Vec<ShaderDiagnostic>>;
+    ) -> Result<RawSlangCompileOutput, SlangBackendError>;
 }
 
 /// High-level `Slang-Core` compiler orchestrating:
@@ -109,7 +135,9 @@ impl<B: SlangCompilerBackend> SlangShaderCompiler<B> {
     }
 
     /// Compiles `user_source` (identified by `canonical_path`) for `profile`, serving cached
-    /// `Ok`/`Err` outcomes in O(1) on warm cache hits and persisting new outcomes automatically.
+    /// `Ok`/deterministic-`Err` outcomes in O(1) on warm cache hits (stamping `canonical_path`
+    /// onto every returned artifact or diagnostic) and never negatively caching transient
+    /// [`SlangBackendError::Infra`] failures.
     pub fn compile(
         &mut self,
         canonical_path: &str,
@@ -126,13 +154,33 @@ impl<B: SlangCompilerBackend> SlangShaderCompiler<B> {
         );
 
         if let Some(hit) = self.cache.get(&cache_key) {
-            return hit.to_result();
+            return hit.to_result_for_path(canonical_path);
         }
 
-        let outcome = self.compile_uncached(canonical_path, &normalized, profile);
-        self.cache
-            .insert(cache_key, CachedCompileOutcome::from(outcome.clone()));
-        outcome
+        match self.compile_uncached(canonical_path, &normalized, profile) {
+            Ok(artifact) => {
+                self.cache.insert(
+                    cache_key,
+                    CachedCompileOutcome::Ok {
+                        artifact: artifact.clone(),
+                    },
+                );
+                Ok(artifact)
+            }
+            Err(SlangBackendError::Diagnostics(diags)) => {
+                self.cache.insert(
+                    cache_key,
+                    CachedCompileOutcome::Err {
+                        diagnostics: diags.clone(),
+                    },
+                );
+                Err(diags)
+            }
+            Err(SlangBackendError::Infra(diag)) => {
+                // Never insert transient infrastructure/I/O errors into RAM or disk cache.
+                Err(vec![diag])
+            }
+        }
     }
 
     fn compile_uncached(
@@ -140,14 +188,14 @@ impl<B: SlangCompilerBackend> SlangShaderCompiler<B> {
         canonical_path: &str,
         normalized_user_source: &str,
         profile: ShaderPipelineProfile,
-    ) -> Result<CompiledShaderArtifact, Vec<ShaderDiagnostic>> {
+    ) -> Result<CompiledShaderArtifact, SlangBackendError> {
         // 1. Hermetic lexical pre-scanner (exact 1-based line numbers).
         let scan_diags = scan_slang_core_portability(canonical_path, normalized_user_source);
         if scan_diags
             .iter()
             .any(|d| d.severity == ShaderDiagnosticSeverity::Error)
         {
-            return Err(scan_diags);
+            return Err(SlangBackendError::Diagnostics(scan_diags));
         }
 
         // 2. Compose prelude + `#line 1 "<canonical_path>"` + user source.
@@ -159,7 +207,7 @@ impl<B: SlangCompilerBackend> SlangShaderCompiler<B> {
             .compile_slang_source(canonical_path, &composed, profile)?;
 
         if raw.spirv.first().copied() != Some(SPIRV_MAGIC) {
-            return Err(vec![ShaderDiagnostic::error(
+            return Err(SlangBackendError::Infra(ShaderDiagnostic::error(
                 ERR_SLANG_COMPILE,
                 canonical_path,
                 None,
@@ -168,18 +216,27 @@ impl<B: SlangCompilerBackend> SlangShaderCompiler<B> {
                     "Verify `slangc -target spirv` succeeded and produced a valid SPIR-V binary."
                         .to_owned(),
                 ),
-            )]);
+            )));
         }
 
         // 4. Dual `naga 25.0.1` (`Capabilities::empty()`) lowered-IR ground-truth verification.
-        let wgsl_report = parse_and_audit_wgsl(canonical_path, &raw.wgsl, profile)?;
-        let spv_report = parse_and_audit_spirv(canonical_path, &raw.spirv, profile)?;
+        let wgsl_report = parse_and_audit_wgsl(canonical_path, &raw.wgsl, profile)
+            .map_err(SlangBackendError::Diagnostics)?;
+        let spv_report = parse_and_audit_spirv(canonical_path, &raw.spirv, profile)
+            .map_err(SlangBackendError::Diagnostics)?;
+
+        let cross_diags = cross_check_spirv_wgsl_reflection(
+            canonical_path,
+            &wgsl_report.reflection,
+            &spv_report.reflection,
+        );
 
         let mut all_diags = Vec::new();
         for diag in wgsl_report
             .diagnostics
             .into_iter()
             .chain(spv_report.diagnostics)
+            .chain(cross_diags)
         {
             if !all_diags.contains(&diag) {
                 all_diags.push(diag);
@@ -189,7 +246,7 @@ impl<B: SlangCompilerBackend> SlangShaderCompiler<B> {
             .iter()
             .any(|d| d.severity == ShaderDiagnosticSeverity::Error)
         {
-            return Err(all_diags);
+            return Err(SlangBackendError::Diagnostics(all_diags));
         }
 
         // 5. Reconcile authoritative lowered-IR reflection with optional Slang JSON reflection.
@@ -214,9 +271,9 @@ impl<B: SlangCompilerBackend> SlangShaderCompiler<B> {
     }
 }
 
-/// Parses `slangc` stderr diagnostic lines (`<path>(<line>): error <id>: <msg>` and
-/// `<path>:<line>:<col>: error: <msg>`) into structured [`ShaderDiagnostic`] entries.
-pub fn parse_slangc_stderr(default_file: &str, stderr: &str) -> Vec<ShaderDiagnostic> {
+/// Parses only structured `slangc` diagnostic lines (`<path>(<line>): ...` or
+/// `<path>:<line>:<col>: ...`) without synthesizing a fallback entry for unstructured stderr.
+fn parse_structured_slangc_stderr(default_file: &str, stderr: &str) -> Vec<ShaderDiagnostic> {
     let mut diagnostics = Vec::new();
     for raw_line in stderr.lines() {
         let trimmed = raw_line.trim();
@@ -227,6 +284,13 @@ pub fn parse_slangc_stderr(default_file: &str, stderr: &str) -> Vec<ShaderDiagno
             diagnostics.push(diag);
         }
     }
+    diagnostics
+}
+
+/// Parses `slangc` stderr diagnostic lines (`<path>(<line>): error <id>: <msg>` and
+/// `<path>:<line>:<col>: error: <msg>`) into structured [`ShaderDiagnostic`] entries.
+pub fn parse_slangc_stderr(default_file: &str, stderr: &str) -> Vec<ShaderDiagnostic> {
+    let mut diagnostics = parse_structured_slangc_stderr(default_file, stderr);
     if diagnostics.is_empty() && !stderr.trim().is_empty() {
         diagnostics.push(ShaderDiagnostic::error(
             ERR_SLANG_COMPILE,
@@ -379,21 +443,38 @@ pub fn discover_slangc_binary() -> Option<PathBuf> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-struct ScopedTempDir {
+pub(crate) struct ScopedTempDir {
     path: PathBuf,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ScopedTempDir {
-    fn create(prefix: &str) -> std::io::Result<Self> {
-        static NONCE: AtomicU64 = AtomicU64::new(0);
-        let seq = NONCE.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{prefix}_{}_{seq}", std::process::id()));
-        std::fs::create_dir_all(&path)?;
-        Ok(Self { path })
+    pub(crate) fn create(prefix: &str) -> std::io::Result<Self> {
+        Self::create_in(&std::env::temp_dir(), prefix)
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn create_in(base_dir: &Path, prefix: &str) -> std::io::Result<Self> {
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        const MAX_ATTEMPTS: usize = 1024;
+        let pid = std::process::id();
+        for _ in 0..MAX_ATTEMPTS {
+            let seq = NONCE.fetch_add(1, Ordering::Relaxed);
+            let path = base_dir.join(format!("{prefix}_{pid}_{seq}"));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "failed to exclusively create scoped temp dir with prefix '{prefix}' after {MAX_ATTEMPTS} attempts"
+            ),
+        ))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -488,15 +569,15 @@ impl SlangCompilerBackend for LibSlangCliBackend {
         canonical_path: &str,
         composed_source: &str,
         _profile: ShaderPipelineProfile,
-    ) -> Result<RawSlangCompileOutput, Vec<ShaderDiagnostic>> {
+    ) -> Result<RawSlangCompileOutput, SlangBackendError> {
         let temp_dir = ScopedTempDir::create("tethys_slangc").map_err(|err| {
-            vec![ShaderDiagnostic::error(
+            SlangBackendError::Infra(ShaderDiagnostic::error(
                 ERR_SLANG_COMPILE,
                 canonical_path,
                 None,
                 format!("failed to create scoped temp dir for slangc: {err}"),
                 None,
-            )]
+            ))
         })?;
 
         let input_path = temp_dir.path().join("shader.slang");
@@ -505,97 +586,108 @@ impl SlangCompilerBackend for LibSlangCliBackend {
         let refl_path = temp_dir.path().join("shader.reflection.json");
 
         std::fs::write(&input_path, composed_source).map_err(|err| {
-            vec![ShaderDiagnostic::error(
+            SlangBackendError::Infra(ShaderDiagnostic::error(
                 ERR_SLANG_COMPILE,
                 canonical_path,
                 None,
                 format!("failed to write temporary slang input: {err}"),
                 None,
-            )]
+            ))
         })?;
 
-        // 1. Emit SPIR-V + official Slang JSON reflection.
+        // 1. Emit SPIR-V + official Slang JSON reflection with pinned column-major matrix layout.
         let spv_out = Command::new(&self.slangc_path)
             .arg(&input_path)
-            .args([
-                "-target",
-                "spirv",
-                "-emit-spirv-directly",
-                "-fvk-use-entrypoint-name",
-            ])
+            .args(SLANGC_SPIRV_ARGS)
             .arg("-o")
             .arg(&spv_path)
             .arg("-reflection-json")
             .arg(&refl_path)
             .output()
             .map_err(|err| {
-                vec![ShaderDiagnostic::error(
+                SlangBackendError::Infra(ShaderDiagnostic::error(
                     ERR_SLANG_COMPILE,
                     canonical_path,
                     None,
                     format!("failed to execute slangc (spirv target): {err}"),
                     None,
-                )]
+                ))
             })?;
         if !spv_out.status.success() {
             let stderr = String::from_utf8_lossy(&spv_out.stderr);
-            let diags = parse_slangc_stderr(canonical_path, &stderr);
-            return Err(if diags.is_empty() {
-                vec![ShaderDiagnostic::error(
-                    ERR_SLANG_COMPILE,
-                    canonical_path,
-                    None,
-                    format!("slangc SPIR-V compilation exited with {}", spv_out.status),
-                    None,
-                )]
+            let diags = parse_structured_slangc_stderr(canonical_path, &stderr);
+            if !diags.is_empty() {
+                return Err(SlangBackendError::Diagnostics(diags));
+            }
+            let detail = if stderr.trim().is_empty() {
+                format!("slangc SPIR-V compilation exited with {}", spv_out.status)
             } else {
-                diags
-            });
+                format!(
+                    "slangc SPIR-V compilation exited with {} without structured diagnostics: {}",
+                    spv_out.status,
+                    stderr.trim()
+                )
+            };
+            return Err(SlangBackendError::Infra(ShaderDiagnostic::error(
+                ERR_SLANG_COMPILE,
+                canonical_path,
+                None,
+                detail,
+                None,
+            )));
         }
 
-        // 2. Emit WebGPU Core WGSL.
+        // 2. Emit WebGPU Core WGSL with pinned column-major matrix layout.
         let wgsl_out = Command::new(&self.slangc_path)
             .arg(&input_path)
-            .args(["-target", "wgsl"])
+            .args(SLANGC_WGSL_ARGS)
             .arg("-o")
             .arg(&wgsl_path)
             .output()
             .map_err(|err| {
-                vec![ShaderDiagnostic::error(
+                SlangBackendError::Infra(ShaderDiagnostic::error(
                     ERR_SLANG_COMPILE,
                     canonical_path,
                     None,
                     format!("failed to execute slangc (wgsl target): {err}"),
                     None,
-                )]
+                ))
             })?;
         if !wgsl_out.status.success() {
             let stderr = String::from_utf8_lossy(&wgsl_out.stderr);
-            let diags = parse_slangc_stderr(canonical_path, &stderr);
-            return Err(if diags.is_empty() {
-                vec![ShaderDiagnostic::error(
-                    ERR_SLANG_COMPILE,
-                    canonical_path,
-                    None,
-                    format!("slangc WGSL compilation exited with {}", wgsl_out.status),
-                    None,
-                )]
+            let diags = parse_structured_slangc_stderr(canonical_path, &stderr);
+            if !diags.is_empty() {
+                return Err(SlangBackendError::Diagnostics(diags));
+            }
+            let detail = if stderr.trim().is_empty() {
+                format!("slangc WGSL compilation exited with {}", wgsl_out.status)
             } else {
-                diags
-            });
+                format!(
+                    "slangc WGSL compilation exited with {} without structured diagnostics: {}",
+                    wgsl_out.status,
+                    stderr.trim()
+                )
+            };
+            return Err(SlangBackendError::Infra(ShaderDiagnostic::error(
+                ERR_SLANG_COMPILE,
+                canonical_path,
+                None,
+                detail,
+                None,
+            )));
         }
 
         let spv_bytes = std::fs::read(&spv_path).map_err(|err| {
-            vec![ShaderDiagnostic::error(
+            SlangBackendError::Infra(ShaderDiagnostic::error(
                 ERR_SLANG_COMPILE,
                 canonical_path,
                 None,
                 format!("failed to read compiled SPIR-V output: {err}"),
                 None,
-            )]
+            ))
         })?;
         if spv_bytes.len() % 4 != 0 || spv_bytes.is_empty() {
-            return Err(vec![ShaderDiagnostic::error(
+            return Err(SlangBackendError::Infra(ShaderDiagnostic::error(
                 ERR_SLANG_COMPILE,
                 canonical_path,
                 None,
@@ -604,7 +696,7 @@ impl SlangCompilerBackend for LibSlangCliBackend {
                     spv_bytes.len()
                 ),
                 None,
-            )]);
+            )));
         }
         let spirv: Vec<u32> = spv_bytes
             .chunks_exact(4)
@@ -612,13 +704,13 @@ impl SlangCompilerBackend for LibSlangCliBackend {
             .collect();
 
         let wgsl = std::fs::read_to_string(&wgsl_path).map_err(|err| {
-            vec![ShaderDiagnostic::error(
+            SlangBackendError::Infra(ShaderDiagnostic::error(
                 ERR_SLANG_COMPILE,
                 canonical_path,
                 None,
                 format!("failed to read compiled WGSL output: {err}"),
                 None,
-            )]
+            ))
         })?;
 
         let reflection_json = std::fs::read_to_string(&refl_path).ok();

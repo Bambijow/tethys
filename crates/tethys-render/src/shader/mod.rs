@@ -28,8 +28,8 @@ pub use cache::{
 pub use compiler::{LibSlangCliBackend, discover_slangc_binary};
 #[cfg(feature = "slang-compiler")]
 pub use compiler::{
-    RawSlangCompileOutput, SPIRV_MAGIC, SlangCompilerBackend, SlangShaderCompiler,
-    parse_slangc_stderr,
+    RawSlangCompileOutput, SPIRV_MAGIC, SlangBackendError, SlangCompilerBackend,
+    SlangShaderCompiler, parse_slangc_stderr,
 };
 pub use model::{
     CompiledShaderArtifact, ERR_SHADER_BINDING_INCOMPATIBLE, ERR_SLANG_COMPILE,
@@ -43,8 +43,9 @@ pub use model::{
 };
 #[cfg(feature = "slang-compiler")]
 pub use naga_audit::{
-    NagaAuditReport, audit_and_validate_naga_module, audit_naga_module, parse_and_audit_spirv,
-    parse_and_audit_wgsl, parse_slang_reflection_json, reconcile_reflections,
+    NagaAuditReport, audit_and_validate_naga_module, audit_naga_module,
+    cross_check_spirv_wgsl_reflection, parse_and_audit_spirv, parse_and_audit_wgsl,
+    parse_slang_reflection_json, reconcile_reflections,
 };
 #[cfg(feature = "slang-compiler")]
 pub use prelude::{

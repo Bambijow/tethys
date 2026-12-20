@@ -17,7 +17,7 @@ use crate::shader::model::{CompiledShaderArtifact, ShaderDiagnostic, ShaderPipel
 /// Schema version mixed into every [`compute_slang_cache_key`] digest.
 ///
 /// Bump this constant whenever cache serialization, reflection layout, or validation rules change.
-pub const SLANG_CACHE_SCHEMA_VERSION: &str = "tethys.slang_core_cache.v2";
+pub const SLANG_CACHE_SCHEMA_VERSION: &str = "tethys.slang_core_cache.v3";
 
 /// Cached compilation result stored for both successful and failed `Slang-Core` compilations.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -50,6 +50,28 @@ impl CachedCompileOutcome {
         match self {
             Self::Ok { artifact } => Ok(artifact.clone()),
             Self::Err { diagnostics } => Err(diagnostics.clone()),
+        }
+    }
+
+    /// Converts this cached entry back into `Result<CompiledShaderArtifact, Vec<ShaderDiagnostic>>`,
+    /// stamping `canonical_path` onto `artifact.path` or every diagnostic's `file` field.
+    pub fn to_result_for_path(
+        &self,
+        canonical_path: &str,
+    ) -> Result<CompiledShaderArtifact, Vec<ShaderDiagnostic>> {
+        match self {
+            Self::Ok { artifact } => {
+                let mut stamped = artifact.clone();
+                stamped.path = canonical_path.to_owned();
+                Ok(stamped)
+            }
+            Self::Err { diagnostics } => {
+                let mut stamped = diagnostics.clone();
+                for diag in &mut stamped {
+                    diag.file = canonical_path.to_owned();
+                }
+                Err(stamped)
+            }
         }
     }
 }

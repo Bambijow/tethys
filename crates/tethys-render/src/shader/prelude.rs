@@ -91,6 +91,10 @@ struct TethysVertexInput {
 
 [[vk::binding(0, 2)]] ConstantBuffer<MeshInstanceUniform> instance;
 [[vk::binding(1, 2)]] ConstantBuffer<SkinningPaletteUniform> skinning;
+
+float tethys_sample_shadow_cmp(float2 uv, int layer, float depth_ref) {
+    return shadow_map_array.SampleCmpLevelZero(shadow_sampler, float3(uv, float(layer)), depth_ref);
+}
 "#;
 
 /// Bundled `Slang-Core` post-process prelude matching `SharedPipelineLayouts::tonemap_layout`.
