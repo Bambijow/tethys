@@ -18,7 +18,9 @@ pub mod tools;
 pub mod transport_http;
 pub mod transport_stdio;
 
-pub use error::{JSONRPC_ASSET_ERROR, JSONRPC_RENDER_ERROR, McpError, McpResult};
+pub use error::{
+    JSONRPC_ASSET_ERROR, JSONRPC_RENDER_ERROR, JSONRPC_SHADER_ERROR, McpError, McpResult,
+};
 pub use protocol::{
     CallToolResult, DispatchOutcome, MCP_PROTOCOL_VERSION, ToolContent, ToolTextContent,
     build_error_response, build_success_response, dispatch_json_rpc_str, dispatch_json_rpc_value,
@@ -29,9 +31,11 @@ pub use screenshot::{
     OffscreenScreenshotEngine, ScreenshotCameraOverride, ScreenshotCapture,
 };
 pub use session::{
-    AssetStore, DEFAULT_MAX_RUNS_PER_SESSION, DEFAULT_MAX_SESSIONS, ScriptPutOutcome, SessionPool,
-    SharedProjectBase, SimSession, SimSessionId, TransportLeaseGuard, TransportSessionId,
-    validate_script_path,
+    AssetStore, DEFAULT_MAX_RUNS_PER_SESSION, DEFAULT_MAX_SESSIONS, DynamicSlangBackend,
+    ScriptPutOutcome, SessionPool, SharedProjectBase, SimSession, SimSessionId,
+    SlangPreFlightValidator, TransportLeaseGuard, TransportSessionId,
+    collect_project_slang_shaders, collect_slang_shaders_recursive, validate_script_path,
+    validate_shader_path,
 };
 pub use tools::{
     DEFAULT_ASSET_SEARCH_LIMIT, DEFAULT_SCENE_QUERY_LIMIT, ToolCallOutput, ToolDefinition,

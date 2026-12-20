@@ -522,7 +522,7 @@ mod tests {
             panic!("expected tools/list response");
         };
         let tools_arr = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools_arr.len(), 16);
+        assert_eq!(tools_arr.len(), 17);
 
         let expected_names = [
             "project.info",
@@ -541,6 +541,7 @@ mod tests {
             "asset.ingest",
             "asset.manifest",
             "asset.search",
+            "shader.put",
         ];
         for (idx, expected) in expected_names.iter().enumerate() {
             let tool = &tools_arr[idx];

@@ -15,7 +15,7 @@ tethys-script = { path = "../tethys-script" }
 tethys-scene = { path = "../tethys-scene" }
 tethys-assets = { path = "../tethys-assets" }
 tethys-argus = { path = "../tethys-argus" }
-tethys-render = { path = "../tethys-render", default-features = false }
+tethys-render = { path = "../tethys-render", default-features = false, features = ["slang-compiler"] }
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["unbounded_depth"] }

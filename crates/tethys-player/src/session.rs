@@ -20,7 +20,9 @@ use tethys_audio::{
 use tethys_core::math::{Vec3, canonicalize_zero_f32};
 use tethys_core::{Handle, StateHash};
 use tethys_ecs::{EntityId, World};
-use tethys_render::{FrameCounters, PresentationExtractor, RenderDevice, SetOfMarkTable};
+use tethys_render::{
+    CompiledShaderArtifact, FrameCounters, PresentationExtractor, RenderDevice, SetOfMarkTable,
+};
 use tethys_scene::{
     CameraSpec, EntityAssetBindings, EnvironmentSpec, LoadedScene, ProjectWorkspace, resolve_entity,
 };
@@ -321,6 +323,7 @@ pub struct PlayerSession {
     scene_camera: CameraSpec,
     scene_environment: EnvironmentSpec,
     entity_assets: BTreeMap<String, EntityAssetBindings>,
+    compiled_shaders: BTreeMap<String, CompiledShaderArtifact>,
     world_profile: WorldProfile,
     physics_plane: PhysicsPlane,
 
@@ -444,6 +447,7 @@ impl PlayerSession {
             scene_camera: meta.camera_spec,
             scene_environment: meta.environment,
             entity_assets: meta.entity_assets,
+            compiled_shaders: BTreeMap::new(),
             world_profile: meta.world_profile,
             physics_plane: meta.physics_plane,
             booted,
@@ -794,6 +798,24 @@ impl PlayerSession {
         Ok(receipt)
     }
 
+    /// Returns the map of precompiled runtime custom shaders staged on this session.
+    #[must_use]
+    pub fn compiled_shaders(&self) -> &BTreeMap<String, CompiledShaderArtifact> {
+        &self.compiled_shaders
+    }
+
+    /// Registers or updates a precompiled [`CompiledShaderArtifact`] on this session so the next
+    /// [`Self::render_to_target`] call synchronizes it into [`SceneRenderBridge`].
+    pub fn register_compiled_shader(&mut self, artifact: CompiledShaderArtifact) {
+        self.compiled_shaders
+            .insert(artifact.path.clone(), artifact);
+    }
+
+    /// Removes a precompiled [`CompiledShaderArtifact`] from this session's shader map.
+    pub fn remove_compiled_shader(&mut self, path: &str) -> Option<CompiledShaderArtifact> {
+        self.compiled_shaders.remove(path)
+    }
+
     /// Renders the active displayed world (live interpolated [`SimWorld`] when
     /// [`PlaybackMode::Live`], or reconstructed `scratch_world` with `alpha = 0.0` when
     /// [`PlaybackMode::Paused`]) through `bridge` into `target_texture`/`target_view`, updating
@@ -811,6 +833,9 @@ impl PlayerSession {
         scale_factor: f32,
     ) -> PlayerResult<(FrameCounters, SetOfMarkTable)> {
         bridge.sync_discontinuity_generation(self.discontinuity_generation);
+        if !self.compiled_shaders.is_empty() {
+            bridge.sync_compiled_shaders(device, &self.compiled_shaders)?;
+        }
 
         let alpha = self.presentation_alpha();
         let ctx = RenderSceneContext {

@@ -4,7 +4,11 @@
 use serde_json::{Value, json};
 use tethys_argus::ArgusError;
 use tethys_assets::AssetError;
-use tethys_render::RenderError;
+use tethys_render::{
+    ERR_SHADER_BINDING_INCOMPATIBLE, ERR_SLANG_COMPILE, ERR_SLANG_INCLUDE_FORBIDDEN,
+    ERR_SLANG_NON_PORTABLE_WEBGPU, ERR_SLANG_SYNTAX, ERR_SLANG_UNSUPPORTED_PROFILE, RenderError,
+    ShaderDiagnostic, ShaderDiagnosticSeverity,
+};
 use tethys_scene::{SceneError, SceneErrorCode};
 use tethys_script::{DiagnosticSeverity, ScriptError};
 
@@ -46,6 +50,9 @@ pub const JSONRPC_IO_ERROR: i32 = -32014;
 pub const JSONRPC_ASSET_ERROR: i32 = -32015;
 /// Server-defined JSON-RPC code for upstream `tethys-render` offscreen rendering errors (`-32016`).
 pub const JSONRPC_RENDER_ERROR: i32 = -32016;
+/// Server-defined JSON-RPC code for `Slang-Core` shader compilation, portability, reflection, or
+/// GPU error-scope staging failures (`-32017`).
+pub const JSONRPC_SHADER_ERROR: i32 = -32017;
 
 /// Structured error returned by `tethys-mcp` session management, tool execution, JSON-RPC
 /// protocol dispatch, and stdio/HTTP transports.
@@ -135,6 +142,22 @@ pub enum McpError {
     #[error("render error: {0}")]
     Render(Box<RenderError>),
 
+    /// `Slang-Core` shader compilation, portability, reflection, or transactional GPU staging
+    /// failure carrying structured file/line diagnostics.
+    #[error("shader error ({code}): {message}")]
+    ShaderCompile {
+        /// Primary stable `ERR_*` machine-readable shader diagnostic code.
+        code: String,
+        /// Canonical shader source file path associated with the primary diagnostic.
+        file: String,
+        /// Optional 1-based user source line number for the primary diagnostic.
+        line: Option<u32>,
+        /// Human-readable primary failure explanation.
+        message: String,
+        /// Ordered list of structured [`ShaderDiagnostic`] findings.
+        diagnostics: Vec<ShaderDiagnostic>,
+    },
+
     /// Cooperative cancellation triggered (e.g. session closed or transport lease reclaimed).
     #[error("operation cancelled: {reason}")]
     Cancelled {
@@ -179,8 +202,39 @@ pub enum McpError {
 }
 
 impl McpError {
+    /// Builds a structured [`Self::ShaderCompile`] error from one or more [`ShaderDiagnostic`]
+    /// entries, selecting the first error-severity diagnostic (or the first diagnostic) as the
+    /// primary top-level `code`/`file`/`line`/`message`.
+    pub fn from_shader_diagnostics(
+        default_file: impl Into<String>,
+        diagnostics: Vec<ShaderDiagnostic>,
+    ) -> Self {
+        let default_file = default_file.into();
+        if let Some(primary) = diagnostics
+            .iter()
+            .find(|d| d.severity == ShaderDiagnosticSeverity::Error)
+            .or_else(|| diagnostics.first())
+        {
+            Self::ShaderCompile {
+                code: primary.code.clone(),
+                file: primary.file.clone(),
+                line: primary.line,
+                message: primary.message.clone(),
+                diagnostics,
+            }
+        } else {
+            Self::ShaderCompile {
+                code: ERR_SLANG_COMPILE.to_owned(),
+                file: default_file,
+                line: None,
+                message: "shader compilation failed with no diagnostics".to_owned(),
+                diagnostics,
+            }
+        }
+    }
+
     /// Returns the stable `SCREAMING_SNAKE_CASE` machine error code for this error.
-    pub const fn code(&self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::SessionPoolFull { .. } => "ERR_SESSION_POOL_FULL",
             Self::SessionNotFound { .. } => "ERR_SESSION_NOT_FOUND",
@@ -195,6 +249,16 @@ impl McpError {
             Self::Argus(_) => "ERR_ARGUS_ERROR",
             Self::Asset(err) => err.code(),
             Self::Render(_) => "ERR_RENDER_ERROR",
+            Self::ShaderCompile { code, .. } => match code.as_str() {
+                ERR_SLANG_SYNTAX => ERR_SLANG_SYNTAX,
+                ERR_SLANG_COMPILE => ERR_SLANG_COMPILE,
+                ERR_SLANG_INCLUDE_FORBIDDEN => ERR_SLANG_INCLUDE_FORBIDDEN,
+                ERR_SLANG_NON_PORTABLE_WEBGPU => ERR_SLANG_NON_PORTABLE_WEBGPU,
+                ERR_SLANG_UNSUPPORTED_PROFILE => ERR_SLANG_UNSUPPORTED_PROFILE,
+                ERR_SHADER_BINDING_INCOMPATIBLE => ERR_SHADER_BINDING_INCOMPATIBLE,
+                "ERR_RENDER_SHADER_COMPILE" => "ERR_RENDER_SHADER_COMPILE",
+                _ => "ERR_SHADER_ERROR",
+            },
             Self::Cancelled { .. } => "ERR_CANCELLED",
             Self::Io { .. } => "ERR_IO",
             Self::ParseError { .. } => "ERR_PARSE_ERROR",
@@ -224,6 +288,7 @@ impl McpError {
             Self::Argus(_) => JSONRPC_ARGUS_ERROR,
             Self::Asset(_) => JSONRPC_ASSET_ERROR,
             Self::Render(_) => JSONRPC_RENDER_ERROR,
+            Self::ShaderCompile { .. } => JSONRPC_SHADER_ERROR,
             Self::Cancelled { .. } => JSONRPC_CANCELLED,
             Self::Io { .. } => JSONRPC_IO_ERROR,
         }
@@ -293,6 +358,39 @@ impl McpError {
                 "json_rpc_code": self.json_rpc_code(),
                 "message": render_err.to_string(),
             }),
+            Self::ShaderCompile {
+                code,
+                file,
+                line,
+                message,
+                diagnostics,
+            } => {
+                let diags: Vec<Value> = diagnostics
+                    .iter()
+                    .map(|d| {
+                        json!({
+                            "code": d.code,
+                            "severity": match d.severity {
+                                ShaderDiagnosticSeverity::Error => "error",
+                                ShaderDiagnosticSeverity::Warning => "warning",
+                            },
+                            "file": d.file,
+                            "line": d.line,
+                            "message": d.message,
+                            "hint": d.hint,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "code": code,
+                    "upstream_code": code,
+                    "json_rpc_code": self.json_rpc_code(),
+                    "file": file,
+                    "line": line,
+                    "message": message,
+                    "diagnostics": diags,
+                })
+            }
             Self::BaseRevMismatch { expected, actual } => json!({
                 "code": self.code(),
                 "json_rpc_code": self.json_rpc_code(),
@@ -473,6 +571,20 @@ mod tests {
                 McpError::from(RenderError::invalid_camera("collinear up")),
                 "ERR_RENDER_ERROR",
                 -32016,
+            ),
+            (
+                McpError::from_shader_diagnostics(
+                    "shaders/bad.slang",
+                    vec![ShaderDiagnostic::error(
+                        ERR_SLANG_NON_PORTABLE_WEBGPU,
+                        "shaders/bad.slang",
+                        Some(4),
+                        "double precision f64 is forbidden in Slang-Core",
+                        Some("Use float (f32) instead.".to_owned()),
+                    )],
+                ),
+                ERR_SLANG_NON_PORTABLE_WEBGPU,
+                -32017,
             ),
             (
                 McpError::Cancelled {

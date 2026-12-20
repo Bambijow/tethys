@@ -11,13 +11,22 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tethys_argus::{RecordedRun, build_static_colliders, build_static_colliders_with_assets};
+use tethys_argus::{
+    CheckDiagnostic, CheckSeverity, RecordedRun, ShaderMaterialBindingUsage,
+    ShaderPreFlightValidator, build_static_colliders, build_static_colliders_with_assets,
+};
 use tethys_assets::pipeline::{CatalogPublishHook, IngestBatchOutcome};
 use tethys_assets::{
     AssetCatalog, AssetError, AssetManifest, AssetPipeline, CookQuality, IngestOptions,
 };
 use tethys_core::StateHasher;
 use tethys_ecs::World;
+use tethys_render::shader::SlangBackendError;
+use tethys_render::{
+    CompiledShaderArtifact, ERR_SLANG_COMPILE, LibSlangCliBackend, RawSlangCompileOutput,
+    ShaderDiagnostic, ShaderDiagnosticSeverity, ShaderPipelineProfile, SlangCompilerBackend,
+    SlangShaderCache, SlangShaderCompiler, validate_reflection_against_pipeline,
+};
 use tethys_scene::{
     ComponentMap, EntityAssetBindings, PatchReceipt, ProjectWorkspace, ScenePatch, resolve_entity,
     validate_relative_path,
@@ -133,6 +142,199 @@ pub fn validate_script_path(path: &str) -> McpResult<()> {
         });
     }
     Ok(())
+}
+
+/// Validates a workspace-relative `Slang-Core` shader path (`shaders/**/*.slang`), delegating
+/// traversal, prefix, suffix, and stem checks to [`tethys_scene::validate_shader_path`].
+pub fn validate_shader_path(path: &str) -> McpResult<String> {
+    tethys_scene::validate_shader_path(path, "/path").map_err(|err| McpError::InvalidPath {
+        path: path.to_owned(),
+        reason: err.message,
+    })
+}
+
+/// Fallback [`SlangCompilerBackend`] used when native `slangc` is unavailable on the host.
+///
+/// The lexical `Slang-Core` pre-scanner still executes before this backend is reached; any
+/// shader reaching backend compilation receives a non-cached [`SlangBackendError::Infra`]
+/// diagnostic with code [`ERR_SLANG_COMPILE`].
+#[derive(Clone, Debug)]
+struct UnavailableSlangBackend {
+    reason: String,
+    hint: Option<String>,
+}
+
+impl SlangCompilerBackend for UnavailableSlangBackend {
+    fn version_fingerprint(&self) -> &str {
+        "slangc:unavailable"
+    }
+
+    fn compile_slang_source(
+        &self,
+        canonical_path: &str,
+        _composed_source: &str,
+        _profile: ShaderPipelineProfile,
+    ) -> Result<RawSlangCompileOutput, SlangBackendError> {
+        Err(SlangBackendError::Infra(ShaderDiagnostic::error(
+            ERR_SLANG_COMPILE,
+            canonical_path,
+            None,
+            self.reason.clone(),
+            self.hint.clone(),
+        )))
+    }
+}
+
+/// Cloneable type-erased [`SlangCompilerBackend`] wrapper supporting both auto-discovered native
+/// `slangc` ([`LibSlangCliBackend`]) and deterministic mock backends in tests.
+#[derive(Clone)]
+pub struct DynamicSlangBackend(Arc<dyn SlangCompilerBackend>);
+
+impl fmt::Debug for DynamicSlangBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DynamicSlangBackend")
+            .field("version_fingerprint", &self.0.version_fingerprint())
+            .finish()
+    }
+}
+
+impl DynamicSlangBackend {
+    /// Wraps an arbitrary [`SlangCompilerBackend`] implementation.
+    pub fn new<B: SlangCompilerBackend + 'static>(backend: B) -> Self {
+        Self(Arc::new(backend))
+    }
+
+    /// Auto-discovers native `slangc` via [`LibSlangCliBackend::discover`], falling back cleanly
+    /// to a structured non-cached [`ERR_SLANG_COMPILE`] backend when `slangc` is absent.
+    pub fn discover_or_unavailable() -> Self {
+        match LibSlangCliBackend::discover() {
+            Ok(cli) => Self::new(cli),
+            Err(diag) => Self::new(UnavailableSlangBackend {
+                reason: diag.message,
+                hint: diag.hint,
+            }),
+        }
+    }
+}
+
+impl SlangCompilerBackend for DynamicSlangBackend {
+    fn version_fingerprint(&self) -> &str {
+        self.0.version_fingerprint()
+    }
+
+    fn compile_slang_source(
+        &self,
+        canonical_path: &str,
+        composed_source: &str,
+        profile: ShaderPipelineProfile,
+    ) -> Result<RawSlangCompileOutput, SlangBackendError> {
+        self.0
+            .compile_slang_source(canonical_path, composed_source, profile)
+    }
+}
+
+/// Converts a [`ShaderDiagnostic`] into a [`CheckDiagnostic`], preserving exact `code`,
+/// `severity`, `file`, `line`, `message`, `hint`, and optional `entity`.
+fn shader_diag_to_check_diag(diag: ShaderDiagnostic, entity: Option<String>) -> CheckDiagnostic {
+    CheckDiagnostic {
+        code: diag.code,
+        severity: match diag.severity {
+            ShaderDiagnosticSeverity::Error => CheckSeverity::Error,
+            ShaderDiagnosticSeverity::Warning => CheckSeverity::Warning,
+        },
+        file: diag.file,
+        entity,
+        line: diag.line,
+        message: diag.message,
+        hint: diag.hint,
+    }
+}
+
+/// Shared [`ShaderPreFlightValidator`] backed by [`SlangShaderCompiler`] and its composite BLAKE3
+/// [`SlangShaderCache`], consumed by both MCP `critic.check` and CLI `tethys check`.
+#[derive(Clone, Debug)]
+pub struct SlangPreFlightValidator {
+    compiler: Arc<Mutex<SlangShaderCompiler<DynamicSlangBackend>>>,
+}
+
+impl SlangPreFlightValidator {
+    /// Creates a [`SlangPreFlightValidator`] sharing an existing `compiler` mutex.
+    pub fn new(compiler: Arc<Mutex<SlangShaderCompiler<DynamicSlangBackend>>>) -> Self {
+        Self { compiler }
+    }
+
+    /// Creates a [`SlangPreFlightValidator`] using auto-discovered `slangc` (or clean unavailable
+    /// fallback) and `cache`.
+    pub fn discover_with_cache(cache: SlangShaderCache) -> Self {
+        Self::with_backend_and_cache(DynamicSlangBackend::discover_or_unavailable(), cache)
+    }
+
+    /// Creates a [`SlangPreFlightValidator`] backed by an explicit [`SlangCompilerBackend`] and
+    /// [`SlangShaderCache`] (useful for deterministic unit and integration testing).
+    pub fn with_backend_and_cache<B: SlangCompilerBackend + 'static>(
+        backend: B,
+        cache: SlangShaderCache,
+    ) -> Self {
+        let compiler = SlangShaderCompiler::new(DynamicSlangBackend::new(backend), cache);
+        Self {
+            compiler: Arc::new(Mutex::new(compiler)),
+        }
+    }
+
+    /// Returns a shared handle to the underlying [`SlangShaderCompiler`].
+    #[inline]
+    pub fn compiler(&self) -> &Arc<Mutex<SlangShaderCompiler<DynamicSlangBackend>>> {
+        &self.compiler
+    }
+}
+
+impl ShaderPreFlightValidator for SlangPreFlightValidator {
+    fn validate_shaders(
+        &self,
+        shaders: &BTreeMap<String, String>,
+        usages: &[ShaderMaterialBindingUsage],
+    ) -> Vec<CheckDiagnostic> {
+        let mut compiler = self.compiler.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut diagnostics = Vec::new();
+        let mut compiled_artifacts: BTreeMap<String, CompiledShaderArtifact> = BTreeMap::new();
+
+        for (path, source) in shaders {
+            // Invalid shader path keys are already reported by `tethys-argus` as
+            // `ERR_INVALID_SHADER_PATH`; skip them cleanly to avoid duplicate diagnostics.
+            if tethys_scene::validate_shader_path(path, "/shaders").is_err() {
+                continue;
+            }
+            match compiler.compile(path, source, ShaderPipelineProfile::ForwardMesh) {
+                Ok(artifact) => {
+                    compiled_artifacts.insert(path.clone(), artifact);
+                }
+                Err(diags) => {
+                    for diag in diags {
+                        diagnostics.push(shader_diag_to_check_diag(diag, None));
+                    }
+                }
+            }
+        }
+
+        for usage in usages {
+            if tethys_scene::validate_shader_path(&usage.shader, "/assets/shader").is_err() {
+                continue;
+            }
+            if let Some(artifact) = compiled_artifacts.get(&usage.shader) {
+                let refl_diags = validate_reflection_against_pipeline(
+                    &usage.shader,
+                    &artifact.reflection,
+                    ShaderPipelineProfile::ForwardMesh,
+                    Some(&usage.material_slots),
+                );
+                for diag in refl_diags {
+                    diagnostics.push(shader_diag_to_check_diag(diag, Some(usage.entity.clone())));
+                }
+            }
+        }
+
+        diagnostics
+    }
 }
 
 /// Non-blocking, generation-fenced asset quarantine and atomic `Arc<AssetCatalog>` publication
@@ -339,6 +541,12 @@ pub struct SharedProjectBase {
     pub workspace: ProjectWorkspace,
     /// Baseline Luau source map keyed by canonical workspace-relative path (`scripts/**/*.luau`).
     pub scripts: BTreeMap<String, String>,
+    /// Baseline `Slang-Core` shader source map keyed by canonical workspace-relative path
+    /// (`shaders/**/*.slang`).
+    pub shaders: BTreeMap<String, String>,
+    /// Shared composite BLAKE3 cached [`SlangShaderCompiler`] backing both `shader.put` and
+    /// `critic.check`.
+    shader_compiler: Arc<Mutex<SlangShaderCompiler<DynamicSlangBackend>>>,
     /// Precomputed baseline workspace revision hash (`"rev_..."`).
     pub base_rev: String,
     /// Precomputed BLAKE3 digest of canonical `(script_path, source)` pairs.
@@ -352,8 +560,8 @@ pub struct SharedProjectBase {
 
 impl SharedProjectBase {
     /// Loads a [`SharedProjectBase`] once from a project directory `root` on disk, discovering
-    /// all `ProjectWorkspace` files, `scripts/**/*.luau`, and `.tethys/manifests/` with strict
-    /// symlink and root-escape rejection.
+    /// all `ProjectWorkspace` files, `scripts/**/*.luau`, `shaders/**/*.slang`, and
+    /// `.tethys/manifests/` with strict symlink and root-escape rejection.
     pub fn load_from_dir(root: &Path) -> McpResult<Arc<Self>> {
         let workspace = ProjectWorkspace::load_from_dir(root)?;
         let root_label = root.display().to_string();
@@ -367,8 +575,32 @@ impl SharedProjectBase {
             collect_luau_scripts_recursive(&scripts_dir, "scripts", &canonical_root, &mut scripts)?;
         }
 
+        let mut shaders = BTreeMap::new();
+        let shaders_dir = root.join("shaders");
+        if std::fs::symlink_metadata(&shaders_dir).is_ok() {
+            collect_slang_shaders_recursive(
+                &shaders_dir,
+                "shaders",
+                &canonical_root,
+                &mut shaders,
+            )?;
+        }
+
+        let shader_cache_dir = canonical_root.join(".tethys").join("cache").join("shaders");
+        let shader_compiler = Arc::new(Mutex::new(SlangShaderCompiler::new(
+            DynamicSlangBackend::discover_or_unavailable(),
+            SlangShaderCache::with_disk_dir(shader_cache_dir),
+        )));
+
         let asset_store = AssetStore::open(canonical_root.clone())?;
-        Self::build_with_assets(workspace, scripts, Some(canonical_root), asset_store)
+        Self::build_with_assets_and_shaders(
+            workspace,
+            scripts,
+            shaders,
+            Some(canonical_root),
+            asset_store,
+            shader_compiler,
+        )
     }
 
     /// Constructs a [`SharedProjectBase`] purely in memory from an already validated
@@ -378,7 +610,44 @@ impl SharedProjectBase {
         workspace: ProjectWorkspace,
         scripts: BTreeMap<String, String>,
     ) -> McpResult<Arc<Self>> {
-        Self::build_with_assets(workspace, scripts, None, AssetStore::empty_in_memory())
+        Self::from_in_memory_with_shaders(workspace, scripts, BTreeMap::new())
+    }
+
+    /// Constructs a [`SharedProjectBase`] purely in memory with explicit `shaders`
+    /// (`shaders/**/*.slang`).
+    pub fn from_in_memory_with_shaders(
+        workspace: ProjectWorkspace,
+        scripts: BTreeMap<String, String>,
+        shaders: BTreeMap<String, String>,
+    ) -> McpResult<Arc<Self>> {
+        Self::from_in_memory_with_shaders_and_backend(
+            workspace,
+            scripts,
+            shaders,
+            DynamicSlangBackend::discover_or_unavailable(),
+        )
+    }
+
+    /// Constructs a [`SharedProjectBase`] purely in memory with explicit `shaders` and a custom
+    /// [`SlangCompilerBackend`] (e.g. a deterministic mock backend for tests).
+    pub fn from_in_memory_with_shaders_and_backend<B: SlangCompilerBackend + 'static>(
+        workspace: ProjectWorkspace,
+        scripts: BTreeMap<String, String>,
+        shaders: BTreeMap<String, String>,
+        backend: B,
+    ) -> McpResult<Arc<Self>> {
+        let shader_compiler = Arc::new(Mutex::new(SlangShaderCompiler::new(
+            DynamicSlangBackend::new(backend),
+            SlangShaderCache::new_in_memory(),
+        )));
+        Self::build_with_assets_and_shaders(
+            workspace,
+            scripts,
+            shaders,
+            None,
+            AssetStore::empty_in_memory(),
+            shader_compiler,
+        )
     }
 
     /// Constructs a [`SharedProjectBase`] in memory seeded with a pre-populated [`AssetCatalog`].
@@ -388,18 +657,58 @@ impl SharedProjectBase {
         catalog: AssetCatalog,
     ) -> McpResult<Arc<Self>> {
         let root = catalog.project_root().map(Path::to_path_buf);
-        Self::build_with_assets(workspace, scripts, root, AssetStore::from_catalog(catalog))
+        let shader_compiler = Arc::new(Mutex::new(SlangShaderCompiler::new(
+            DynamicSlangBackend::discover_or_unavailable(),
+            SlangShaderCache::new_in_memory(),
+        )));
+        Self::build_with_assets_and_shaders(
+            workspace,
+            scripts,
+            BTreeMap::new(),
+            root,
+            AssetStore::from_catalog(catalog),
+            shader_compiler,
+        )
     }
 
-    fn build_with_assets(
+    /// Constructs a [`SharedProjectBase`] in memory seeded with a pre-populated [`AssetCatalog`],
+    /// explicit `shaders`, and a custom [`SlangCompilerBackend`].
+    pub fn from_in_memory_with_assets_shaders_and_backend<B: SlangCompilerBackend + 'static>(
+        workspace: ProjectWorkspace,
+        scripts: BTreeMap<String, String>,
+        shaders: BTreeMap<String, String>,
+        catalog: AssetCatalog,
+        backend: B,
+    ) -> McpResult<Arc<Self>> {
+        let root = catalog.project_root().map(Path::to_path_buf);
+        let shader_compiler = Arc::new(Mutex::new(SlangShaderCompiler::new(
+            DynamicSlangBackend::new(backend),
+            SlangShaderCache::new_in_memory(),
+        )));
+        Self::build_with_assets_and_shaders(
+            workspace,
+            scripts,
+            shaders,
+            root,
+            AssetStore::from_catalog(catalog),
+            shader_compiler,
+        )
+    }
+
+    fn build_with_assets_and_shaders(
         mut workspace: ProjectWorkspace,
         scripts: BTreeMap<String, String>,
+        shaders: BTreeMap<String, String>,
         project_root: Option<PathBuf>,
         asset_store: Arc<AssetStore>,
+        shader_compiler: Arc<Mutex<SlangShaderCompiler<DynamicSlangBackend>>>,
     ) -> McpResult<Arc<Self>> {
         workspace.validate_and_canonicalize()?;
         for path in scripts.keys() {
             validate_script_path(path)?;
+        }
+        for path in shaders.keys() {
+            let _ = validate_shader_path(path)?;
         }
 
         let base_rev = workspace.revision_hash()?;
@@ -432,11 +741,26 @@ impl SharedProjectBase {
             asset_store,
             workspace,
             scripts,
+            shaders,
+            shader_compiler,
             base_rev,
             scripts_rev,
             static_colliders,
             static_colliders_catalog_rev,
         }))
+    }
+
+    /// Returns a shared reference to the backing [`SlangShaderCompiler`] mutex.
+    #[inline]
+    pub fn shader_compiler(&self) -> &Arc<Mutex<SlangShaderCompiler<DynamicSlangBackend>>> {
+        &self.shader_compiler
+    }
+
+    /// Returns a [`SlangPreFlightValidator`] backed by this project's shared cached shader
+    /// compiler.
+    #[inline]
+    pub fn shader_validator(&self) -> SlangPreFlightValidator {
+        SlangPreFlightValidator::new(Arc::clone(&self.shader_compiler))
     }
 
     /// Returns a shared reference to the backing [`AssetStore`].
@@ -537,6 +861,111 @@ fn collect_luau_scripts_recursive(
                 return Err(McpError::InvalidPath {
                     path: rel_path,
                     reason: "script file escapes workspace root".to_owned(),
+                });
+            }
+            let content = std::fs::read_to_string(&entry_path).map_err(|err| McpError::Io {
+                reason: format!("failed to read '{rel_path}': {err}"),
+            })?;
+            out.insert(rel_path, content);
+        }
+    }
+
+    Ok(())
+}
+
+/// Safely discovers all `shaders/**/*.slang` files under `project_root/shaders`, rejecting
+/// symlinks, non-UTF-8 filenames, invalid shader paths, and canonical-root escapes.
+///
+/// Returns an empty map cleanly when `project_root/shaders` does not exist.
+pub fn collect_project_slang_shaders(project_root: &Path) -> McpResult<BTreeMap<String, String>> {
+    let root_label = project_root.display().to_string();
+    let canonical_root = std::fs::canonicalize(project_root).map_err(|err| McpError::Io {
+        reason: format!("failed to canonicalize workspace root '{root_label}': {err}"),
+    })?;
+
+    let mut shaders = BTreeMap::new();
+    let shaders_dir = project_root.join("shaders");
+    if std::fs::symlink_metadata(&shaders_dir).is_ok() {
+        collect_slang_shaders_recursive(&shaders_dir, "shaders", &canonical_root, &mut shaders)?;
+    }
+    Ok(shaders)
+}
+
+/// Safely walks `dir` (`rel_dir` relative to `canonical_root`) collecting all `shaders/**/*.slang`
+/// source files while strictly rejecting symlinks, non-UTF-8 filenames, and root escapes.
+pub fn collect_slang_shaders_recursive(
+    dir: &Path,
+    rel_dir: &str,
+    canonical_root: &Path,
+    out: &mut BTreeMap<String, String>,
+) -> McpResult<()> {
+    let dir_meta = std::fs::symlink_metadata(dir).map_err(|err| McpError::Io {
+        reason: format!("failed to inspect directory '{rel_dir}': {err}"),
+    })?;
+    if dir_meta.file_type().is_symlink() {
+        return Err(McpError::InvalidPath {
+            path: rel_dir.to_owned(),
+            reason: "symlink directories are forbidden inside workspace 'shaders/'".to_owned(),
+        });
+    }
+    if !dir_meta.is_dir() {
+        return Err(McpError::InvalidPath {
+            path: rel_dir.to_owned(),
+            reason: "expected directory inside workspace 'shaders/'".to_owned(),
+        });
+    }
+    let canonical_dir = std::fs::canonicalize(dir).map_err(|err| McpError::Io {
+        reason: format!("failed to canonicalize directory '{rel_dir}': {err}"),
+    })?;
+    if !canonical_dir.starts_with(canonical_root) {
+        return Err(McpError::InvalidPath {
+            path: rel_dir.to_owned(),
+            reason: "directory escapes workspace root".to_owned(),
+        });
+    }
+
+    let read_dir = std::fs::read_dir(dir).map_err(|err| McpError::Io {
+        reason: format!("failed to read directory '{rel_dir}': {err}"),
+    })?;
+
+    let mut sorted_entries = BTreeMap::new();
+    for entry_res in read_dir {
+        let entry = entry_res.map_err(|err| McpError::Io {
+            reason: format!("failed reading directory entry in '{rel_dir}': {err}"),
+        })?;
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            return Err(McpError::InvalidPath {
+                path: rel_dir.to_owned(),
+                reason: "non-UTF-8 filename inside 'shaders/' is forbidden".to_owned(),
+            });
+        };
+        sorted_entries.insert(name_str.to_owned(), entry.path());
+    }
+
+    for (name, entry_path) in sorted_entries {
+        let rel_path = format!("{rel_dir}/{name}");
+        let meta = std::fs::symlink_metadata(&entry_path).map_err(|err| McpError::Io {
+            reason: format!("failed to stat '{rel_path}': {err}"),
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(McpError::InvalidPath {
+                path: rel_path,
+                reason: "symlink files are forbidden inside workspace 'shaders/'".to_owned(),
+            });
+        }
+        if meta.is_dir() {
+            collect_slang_shaders_recursive(&entry_path, &rel_path, canonical_root, out)?;
+        } else if meta.is_file() && rel_path.ends_with(".slang") {
+            let _ = validate_shader_path(&rel_path)?;
+            let canonical_file =
+                std::fs::canonicalize(&entry_path).map_err(|err| McpError::Io {
+                    reason: format!("failed to canonicalize '{rel_path}': {err}"),
+                })?;
+            if !canonical_file.starts_with(canonical_root) {
+                return Err(McpError::InvalidPath {
+                    path: rel_path,
+                    reason: "shader file escapes workspace root".to_owned(),
                 });
             }
             let content = std::fs::read_to_string(&entry_path).map_err(|err| McpError::Io {
@@ -723,6 +1152,12 @@ pub struct SimSession {
     pub workspace: ProjectWorkspace,
     /// Private CoW Luau script source overlay.
     pub scripts: BTreeMap<String, String>,
+    /// Private CoW `Slang-Core` shader source overlay (`shaders/**/*.slang`).
+    pub shaders: BTreeMap<String, String>,
+    /// Private RAM-only compiled shader artifacts committed via `shader.put`.
+    pub compiled_shaders: BTreeMap<String, Arc<CompiledShaderArtifact>>,
+    /// Monotonic per-session revision counter bumped on every committed `shader.put`.
+    pub shader_rev: u64,
     /// Active default canonical scene directory (e.g. `"scenes/arena"`).
     pub scene: String,
     asset_store: Arc<AssetStore>,
@@ -762,6 +1197,9 @@ impl SimSession {
             id,
             workspace: base.workspace.clone(),
             scripts: base.scripts.clone(),
+            shaders: base.shaders.clone(),
+            compiled_shaders: BTreeMap::new(),
+            shader_rev: 0,
             scene: active_scene,
             asset_store: Arc::clone(&base.asset_store),
             static_colliders_cache,
@@ -1353,6 +1791,15 @@ impl SessionPool {
     #[inline]
     pub fn has_initialized_renderer(&self) -> bool {
         self.renderer_initialized.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of cached custom shader render pipelines currently retained by the
+    /// pool's lazy [`OffscreenScreenshotEngine`] (`0` if uninitialized).
+    pub fn custom_pipeline_cache_len(&self) -> usize {
+        let guard = self.renderer.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .as_ref()
+            .map_or(0, OffscreenScreenshotEngine::custom_pipeline_cache_len)
     }
 
     /// Acquires the lazy offscreen [`OffscreenScreenshotEngine`], constructing it on first valid
@@ -3223,5 +3670,39 @@ return M
             .unwrap();
         assert_eq!(v2_catalog.catalog_rev(), rev_after_upsert);
         assert!(v2_catalog.get("props/post_play_crate.glb").is_some());
+    }
+
+    #[test]
+    fn collect_project_slang_shaders_discovers_nested_and_rejects_symlinks() {
+        let tmp = TempTestDir::new("slang_collect");
+        let shaders_dir = tmp.path.join("shaders").join("water");
+        std::fs::create_dir_all(&shaders_dir).unwrap();
+        std::fs::write(
+            tmp.path.join("shaders").join("toon.slang"),
+            "// toon shader\n",
+        )
+        .unwrap();
+        std::fs::write(shaders_dir.join("ripples.slang"), "// ripples shader\n").unwrap();
+        std::fs::write(tmp.path.join("shaders").join("README.txt"), "ignored\n").unwrap();
+
+        let collected = collect_project_slang_shaders(&tmp.path).unwrap();
+        assert_eq!(collected.len(), 2);
+        assert_eq!(collected["shaders/toon.slang"], "// toon shader\n");
+        assert_eq!(
+            collected["shaders/water/ripples.slang"],
+            "// ripples shader\n"
+        );
+
+        #[cfg(unix)]
+        {
+            let outside = TempTestDir::new("slang_outside");
+            let secret = outside.path.join("escape.slang");
+            std::fs::write(&secret, "// escaped\n").unwrap();
+            let link_path = tmp.path.join("shaders").join("link.slang");
+            std::os::unix::fs::symlink(&secret, &link_path).unwrap();
+
+            let err = collect_project_slang_shaders(&tmp.path).unwrap_err();
+            assert_eq!(err.code(), "ERR_INVALID_PATH");
+        }
     }
 }

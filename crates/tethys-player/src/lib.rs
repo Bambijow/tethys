@@ -63,6 +63,13 @@ pub const fn overlay_enabled() -> bool {
     cfg!(feature = "player-overlay")
 }
 
+/// Returns `true` when compiled with the `standalone-runtime` feature enabled (strictly excluding
+/// `egui*`, `tethys-render/slang-compiler`, and `libslang`).
+#[must_use]
+pub const fn standalone_runtime_enabled() -> bool {
+    cfg!(feature = "standalone-runtime")
+}
+
 /// Builds deterministic [`egui::FontDefinitions`] populated with `tethys-render`'s bundled
 /// [`tethys_render::DEFAULT_UI_FONT_BYTES`] (Noto Mono Regular) so the overlay renders crisp text
 /// without pulling `epaint_default_fonts` (`Ubuntu-font-1.0`).
@@ -88,6 +95,33 @@ pub fn default_overlay_font_definitions() -> egui::FontDefinitions {
         .or_default()
         .push(font_key);
     fonts
+}
+
+#[cfg(test)]
+mod runtime_feature_tests {
+    use super::*;
+
+    #[test]
+    fn standalone_runtime_feature_excludes_slang_compiler_and_matches_render() {
+        assert_eq!(
+            standalone_runtime_enabled(),
+            cfg!(feature = "standalone-runtime")
+        );
+        assert_eq!(
+            standalone_runtime_enabled(),
+            tethys_render::standalone_runtime_enabled()
+        );
+        assert!(
+            !tethys_render::slang_compiler_enabled(),
+            "tethys-player must never enable tethys-render/slang-compiler"
+        );
+        if standalone_runtime_enabled() {
+            assert!(
+                !overlay_enabled(),
+                "standalone-runtime builds must exclude player-overlay / egui*"
+            );
+        }
+    }
 }
 
 #[cfg(all(test, feature = "player-overlay"))]

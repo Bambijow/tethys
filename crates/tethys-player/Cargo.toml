@@ -10,6 +10,7 @@ authors.workspace = true
 [features]
 default = ["player-overlay"]
 player-overlay = ["dep:egui", "dep:egui-wgpu", "dep:egui-winit"]
+standalone-runtime = ["tethys-render/standalone-runtime"]
 
 [dependencies]
 tethys-core = { path = "../tethys-core" }
