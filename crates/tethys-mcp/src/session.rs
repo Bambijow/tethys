@@ -2898,6 +2898,20 @@ return M
         png
     }
 
+    fn write_file_atomic(path: &std::path::Path, bytes: &[u8]) {
+        let parent = path
+            .parent()
+            .expect("atomic write target must have a parent");
+        let file_name = path
+            .file_name()
+            .expect("atomic write target must have a file name")
+            .to_string_lossy();
+        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+        std::fs::write(&tmp_path, bytes).unwrap();
+        std::fs::rename(&tmp_path, path).unwrap();
+    }
+
     #[test]
     fn asset_store_ingest_batch_never_downgrades_final_to_preview_or_overwrites_newer_generation() {
         let tmp = TempTestDir::new("asset_batch_fence");
@@ -3017,6 +3031,8 @@ return M
         //    disk manifest (never reverted to Preview or a superseded generation).
         std::fs::write(tex_dir.join("a_small.png"), make_test_rgba_png(4, 4, 101)).unwrap();
         std::fs::write(tex_dir.join("e_large.png"), make_test_rgba_png(64, 64, 97)).unwrap();
+        let pipeline_ref = store.pipeline.as_ref().unwrap();
+        let gen_before_v2 = pipeline_ref.current_generation("textures/a_small.png");
         let store_bg = Arc::clone(&store);
         let batch_handle = thread::spawn(move || {
             store_bg
@@ -3033,7 +3049,12 @@ return M
                 .unwrap()
         });
 
-        std::fs::write(tex_dir.join("a_small.png"), make_test_rgba_png(4, 4, 202)).unwrap();
+        // Ensure the gen-1 batch has read v2 and claimed its generation before v3 (gen-2) starts.
+        while pipeline_ref.current_generation("textures/a_small.png") == gen_before_v2 {
+            thread::yield_now();
+        }
+
+        write_file_atomic(&tex_dir.join("a_small.png"), &make_test_rgba_png(4, 4, 202));
         let (v3_batch, _) = store
             .ingest_batch(
                 &["textures/a_small.png".to_owned()],
