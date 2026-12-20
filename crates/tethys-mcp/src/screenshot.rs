@@ -3,7 +3,6 @@
 //! reconfiguration for MCP tool #16 (`argus.screenshot`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::Path;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -12,25 +11,23 @@ use tethys_argus::{
     ColliderShapeSummary, RecordedSceneSnapshot, SceneColliderSummary, SceneGeometrySummary,
 };
 use tethys_assets::{
-    AssetCatalog, AssetManifest, CookedAnimSet, CookedAtlas, CookedFlipbook, CookedMesh,
-    CookedSkeleton, KTX2_SUPERCOMPRESSION_NONE, KTX2_SUPERCOMPRESSION_ZSTD, Ktx2HeaderSummary,
-    TextureColorSpace, TextureFilter, decode_ktx2_zstd_to_uncompressed,
-    normalize_and_validate_asset_path,
+    AssetCatalog, AssetManifest, CookedAtlas, CookedFlipbook, CookedMesh, TextureColorSpace,
+    decode_ktx2_zstd_to_uncompressed, normalize_and_validate_asset_path,
 };
 use tethys_core::Handle;
 use tethys_core::math::{Mat4, Quat, Vec3, canonicalize_zero_f32};
 use tethys_ecs::{EntityId, World};
 use tethys_render::{
     AdapterPreference, AlphaMode, ArgusOverlayInput, ArgusOverlayKind, BillboardMode,
-    CameraProjectionMode, ColliderOverlayCategory, ColliderOverlayItem, ColliderOverlayShape,
-    DebugView, DirectionalLight, Entity3DBindingInput, ForwardPlusPipeline, FrameCounters,
-    GpuResourceRegistry, MaterialTag, MeshTag, OffscreenTarget, PresentationAuxInputs,
-    PresentationExtractor, RenderCamera, RenderDevice, RenderDeviceConfig, RenderEnvironment,
-    RenderMaterial, ResolvedMaterialBindingSpec, ScreenshotFormat, SetOfMarkTable, SetOfMarkTarget,
-    SpriteCardInstance, TextureTag, VelocityOverlayItem, World3DAssetResolver, WorldCameraPolicy,
-    blake3_rgba8_digest, build_collider_proxy_cooked_mesh, decompose_signed_trs, encode_rgba8,
-    get_or_register_entity_material, populate_3d_world_aux, resolve_active_camera_3d,
-    validate_skeletal_clip_hashes,
+    CachedGpuTexture, CameraProjectionMode, ColliderOverlayCategory, ColliderOverlayItem,
+    ColliderOverlayShape, DEFAULT_MAX_CACHED_MATERIALS, DebugView, DirectionalLight,
+    Entity3DBindingInput, ForwardPlusPipeline, FrameCounters, GpuResourceRegistry, MaterialTag,
+    MeshTag, OffscreenTarget, PresentationAuxInputs, PresentationExtractor, RenderCamera,
+    RenderDevice, RenderDeviceConfig, RenderEnvironment, RenderMaterial, ScreenshotFormat,
+    SetOfMarkTable, SetOfMarkTarget, Shared3DAssetCache, Shared3DAssetResolver, SpriteCardInstance,
+    TextureTag, VelocityOverlayItem, WorldCameraPolicy, blake3_rgba8_digest,
+    build_collider_proxy_cooked_mesh, decompose_signed_trs, encode_rgba8, populate_3d_world_aux,
+    resolve_active_camera_3d, resolve_safe_cooked_path, touch_lru,
 };
 use tethys_scene::{CameraProjection, CameraSpec, EntityAssetBindings};
 use tethys_sim::{
@@ -507,13 +504,6 @@ struct CachedGpuMesh {
 }
 
 #[derive(Copy, Clone, Debug)]
-struct CachedGpuTexture {
-    handle: Handle<TextureTag>,
-    width: u32,
-    height: u32,
-}
-
-#[derive(Copy, Clone, Debug)]
 struct BoundSpriteResources {
     albedo: CachedGpuTexture,
     normal_handle: Handle<TextureTag>,
@@ -541,10 +531,7 @@ pub struct OffscreenScreenshotEngine {
 
     mesh_cache: BTreeMap<String, CachedGpuMesh>,
     mesh_lru: VecDeque<String>,
-    texture_cache: BTreeMap<String, CachedGpuTexture>,
-    texture_lru: VecDeque<String>,
-    material_cache: BTreeMap<String, Handle<MaterialTag>>,
-    rig_cache: BTreeMap<String, Arc<(CookedSkeleton, CookedAnimSet)>>,
+    asset_cache: Shared3DAssetCache,
     atlas_cache: BTreeMap<String, CookedAtlas>,
     flipbook_cache: BTreeMap<String, CookedFlipbook>,
 }
@@ -611,10 +598,12 @@ impl OffscreenScreenshotEngine {
             mat_proxy_trigger,
             mesh_cache: BTreeMap::new(),
             mesh_lru: VecDeque::new(),
-            texture_cache: BTreeMap::new(),
-            texture_lru: VecDeque::new(),
-            material_cache: BTreeMap::new(),
-            rig_cache: BTreeMap::new(),
+            asset_cache: Shared3DAssetCache::new(
+                MAX_CACHED_GPU_TEXTURES,
+                DEFAULT_MAX_CACHED_MATERIALS,
+                MAX_CACHED_GPU_MESHES,
+                MAX_CACHED_VRAM_BYTES,
+            ),
             atlas_cache: BTreeMap::new(),
             flipbook_cache: BTreeMap::new(),
         })
@@ -694,7 +683,7 @@ impl OffscreenScreenshotEngine {
         };
 
         let mut protected_meshes = BTreeSet::new();
-        let mut protected_textures = BTreeSet::new();
+        self.asset_cache.clear_frame_protections();
         let mut collider_items: Vec<ColliderOverlayItem> = Vec::new();
         let mut velocity_items: Vec<VelocityOverlayItem> = Vec::new();
         let mut som_targets: Vec<SetOfMarkTarget> = Vec::new();
@@ -770,7 +759,6 @@ impl OffscreenScreenshotEngine {
                         asset_bindings.anim_clip.as_deref(),
                         req.tick,
                         world_profile,
-                        &mut protected_textures,
                     ) {
                         let aspect =
                             (sprite.frame_width as f32) / (sprite.frame_height.max(1) as f32);
@@ -903,12 +891,14 @@ impl OffscreenScreenshotEngine {
         }
 
         {
-            let mut resolver = ScreenshotEngine3DResolver {
-                engine: self,
-                catalog: &req.catalog,
+            let mut resolver = Shared3DAssetResolver::new(
+                &mut self.asset_cache,
+                &mut self.registry,
+                &self.device,
+                &req.catalog,
                 world_profile,
-                protected_textures: &mut protected_textures,
-            };
+                Some(decode_ktx2_zstd_to_uncompressed),
+            );
             let _ = populate_3d_world_aux(
                 &req.world,
                 req.tick,
@@ -1046,7 +1036,6 @@ impl OffscreenScreenshotEngine {
         anim_clip: Option<&str>,
         tick: u64,
         world_profile: WorldProfile,
-        protected_textures: &mut BTreeSet<String>,
     ) -> Option<BoundSpriteResources> {
         let manifest = catalog.get(sprite_id)?;
 
@@ -1092,28 +1081,32 @@ impl OffscreenScreenshotEngine {
             ("albedo", rel)
         };
 
-        let albedo = self.try_load_cached_ktx2_artifact(
+        let albedo = self.asset_cache.try_load_cached_ktx2_artifact(
+            &self.device,
+            &mut self.registry,
             catalog,
             manifest,
             albedo_rel,
             albedo_role,
             TextureColorSpace::Srgb,
             world_profile,
-            protected_textures,
+            Some(decode_ktx2_zstd_to_uncompressed),
         )?;
 
         let normal_handle = manifest
             .cooked_artifacts
             .get("normal")
             .and_then(|rel| {
-                self.try_load_cached_ktx2_artifact(
+                self.asset_cache.try_load_cached_ktx2_artifact(
+                    &self.device,
+                    &mut self.registry,
                     catalog,
                     manifest,
                     rel,
                     "normal",
                     TextureColorSpace::Linear,
                     world_profile,
-                    protected_textures,
+                    Some(decode_ktx2_zstd_to_uncompressed),
                 )
             })
             .map_or(Handle::INVALID, |t| t.handle);
@@ -1122,14 +1115,16 @@ impl OffscreenScreenshotEngine {
             .cooked_artifacts
             .get("emissive")
             .and_then(|rel| {
-                self.try_load_cached_ktx2_artifact(
+                self.asset_cache.try_load_cached_ktx2_artifact(
+                    &self.device,
+                    &mut self.registry,
                     catalog,
                     manifest,
                     rel,
                     "emissive",
                     TextureColorSpace::Srgb,
                     world_profile,
-                    protected_textures,
+                    Some(decode_ktx2_zstd_to_uncompressed),
                 )
             })
             .map_or(Handle::INVALID, |t| t.handle);
@@ -1192,187 +1187,6 @@ impl OffscreenScreenshotEngine {
         Some(flipbook)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn try_load_cached_ktx2_artifact(
-        &mut self,
-        catalog: &AssetCatalog,
-        manifest: &AssetManifest,
-        rel_tex: &str,
-        role_name: &str,
-        color_space: TextureColorSpace,
-        world_profile: WorldProfile,
-        protected_textures: &mut BTreeSet<String>,
-    ) -> Option<CachedGpuTexture> {
-        let norm_rel = normalize_and_validate_asset_path(rel_tex).ok()?;
-        let cs_tag = match color_space {
-            TextureColorSpace::Srgb => "srgb",
-            TextureColorSpace::Linear => "linear",
-        };
-        let key = format!("ktx2:{}:{}:{}", manifest.content_hash, norm_rel, cs_tag);
-
-        if let Some(&cached) = self.texture_cache.get(&key) {
-            touch_lru(&mut self.texture_lru, &key);
-            protected_textures.insert(key);
-            return Some(cached);
-        }
-
-        let root = catalog.project_root()?;
-        let full_path = resolve_safe_cooked_path(root, &norm_rel)?;
-        let bytes = std::fs::read(&full_path).ok()?;
-        let header = Ktx2HeaderSummary::parse_bytes(&bytes).ok()?;
-
-        // Decode Zstd-supercompressed final cooked `.ktx2` artifacts to uncompressed KTX2 in
-        // memory via `tethys_assets::decode_ktx2_zstd_to_uncompressed`.
-        let decoded_owned: Vec<u8>;
-        let ktx2_bytes: &[u8] = if header.supercompression_scheme == KTX2_SUPERCOMPRESSION_NONE {
-            &bytes
-        } else if header.supercompression_scheme == KTX2_SUPERCOMPRESSION_ZSTD {
-            decoded_owned = decode_ktx2_zstd_to_uncompressed(&bytes).ok()?;
-            &decoded_owned
-        } else {
-            return None;
-        };
-
-        let filter = if world_profile == WorldProfile::Pure2D {
-            TextureFilter::Nearest
-        } else {
-            TextureFilter::Linear
-        };
-        let label = format!("{}:{role_name}", manifest.asset_id);
-        let handle = self
-            .registry
-            .upload_ktx2_texture(
-                self.device.device(),
-                self.device.queue(),
-                &label,
-                ktx2_bytes,
-                Some(color_space),
-                filter,
-            )
-            .ok()?;
-        let tex_meta = self.registry.texture(handle)?;
-        let cached = CachedGpuTexture {
-            handle,
-            width: tex_meta.width,
-            height: tex_meta.height,
-        };
-        self.texture_cache.insert(key.clone(), cached);
-        self.texture_lru.push_back(key.clone());
-        protected_textures.insert(key);
-        self.evict_textures_if_needed(protected_textures);
-        Some(cached)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn try_load_material_texture(
-        &mut self,
-        catalog: &AssetCatalog,
-        asset_id: &str,
-        preferred_role: &str,
-        color_space: TextureColorSpace,
-        world_profile: WorldProfile,
-        protected_textures: &mut BTreeSet<String>,
-    ) -> Option<Handle<TextureTag>> {
-        let manifest = catalog.get(asset_id)?;
-        let (role_name, rel_tex) = if let Some(rel) = manifest.cooked_artifacts.get("texture") {
-            ("texture", rel)
-        } else if let Some(rel) = manifest.cooked_artifacts.get(preferred_role) {
-            (preferred_role, rel)
-        } else if preferred_role == "albedo"
-            && let Some(rel) = manifest.cooked_artifacts.get("albedo")
-        {
-            ("albedo", rel)
-        } else {
-            return None;
-        };
-        self.try_load_cached_ktx2_artifact(
-            catalog,
-            manifest,
-            rel_tex,
-            role_name,
-            color_space,
-            world_profile,
-            protected_textures,
-        )
-        .map(|t| t.handle)
-    }
-
-    fn resolve_entity_material(
-        &mut self,
-        catalog: &AssetCatalog,
-        spec: &ResolvedMaterialBindingSpec,
-        world_profile: WorldProfile,
-        protected_textures: &mut BTreeSet<String>,
-    ) -> Option<Handle<MaterialTag>> {
-        let albedo = spec.albedo_asset.as_deref().and_then(|id| {
-            self.try_load_material_texture(
-                catalog,
-                id,
-                "albedo",
-                TextureColorSpace::Srgb,
-                world_profile,
-                protected_textures,
-            )
-        });
-        let normal = spec.normal_asset.as_deref().and_then(|id| {
-            self.try_load_material_texture(
-                catalog,
-                id,
-                "normal",
-                TextureColorSpace::Linear,
-                world_profile,
-                protected_textures,
-            )
-        });
-        let emissive = spec.emissive_asset.as_deref().and_then(|id| {
-            self.try_load_material_texture(
-                catalog,
-                id,
-                "emissive",
-                TextureColorSpace::Srgb,
-                world_profile,
-                protected_textures,
-            )
-        });
-        get_or_register_entity_material(
-            &mut self.registry,
-            &mut self.material_cache,
-            spec,
-            albedo,
-            normal,
-            emissive,
-        )
-        .ok()
-    }
-
-    fn try_load_cached_rig(
-        &mut self,
-        catalog: &AssetCatalog,
-        mesh_id: &str,
-    ) -> Option<Arc<(CookedSkeleton, CookedAnimSet)>> {
-        let manifest = catalog.get(mesh_id)?;
-        let skel_rel = manifest.cooked_artifacts.get("skeleton")?;
-        let anim_rel = manifest.cooked_artifacts.get("animations")?;
-        let norm_skel = normalize_and_validate_asset_path(skel_rel).ok()?;
-        let norm_anim = normalize_and_validate_asset_path(anim_rel).ok()?;
-        let key = format!("rig:{}:{norm_skel}:{norm_anim}", manifest.content_hash);
-        if let Some(cached) = self.rig_cache.get(&key) {
-            return Some(Arc::clone(cached));
-        }
-        let root = catalog.project_root()?;
-        let skel_path = resolve_safe_cooked_path(root, &norm_skel)?;
-        let anim_path = resolve_safe_cooked_path(root, &norm_anim)?;
-        let skeleton = CookedSkeleton::read_from_file(&skel_path).ok()?;
-        let anim_set = CookedAnimSet::read_from_file(&anim_path).ok()?;
-        validate_skeletal_clip_hashes(&anim_set).ok()?;
-        if self.rig_cache.len() >= MAX_CACHED_GPU_MESHES {
-            self.rig_cache.clear();
-        }
-        let arc = Arc::new((skeleton, anim_set));
-        self.rig_cache.insert(key, Arc::clone(&arc));
-        Some(arc)
-    }
-
     fn get_or_upload_proxy_mesh(
         &mut self,
         shape: ColliderOverlayShape,
@@ -1415,64 +1229,6 @@ impl OffscreenScreenshotEngine {
             }
         }
     }
-
-    fn evict_textures_if_needed(&mut self, protected: &BTreeSet<String>) {
-        while self.texture_cache.len() > MAX_CACHED_GPU_TEXTURES
-            || self.registry.uploaded_vram_bytes() > MAX_CACHED_VRAM_BYTES
-        {
-            let Some(pos) = self.texture_lru.iter().position(|k| !protected.contains(k)) else {
-                break;
-            };
-            if let Some(evict_key) = self.texture_lru.remove(pos)
-                && let Some(entry) = self.texture_cache.remove(&evict_key)
-            {
-                let _ = self.registry.unload_texture(entry.handle);
-            }
-        }
-    }
-}
-
-struct ScreenshotEngine3DResolver<'a> {
-    engine: &'a mut OffscreenScreenshotEngine,
-    catalog: &'a AssetCatalog,
-    world_profile: WorldProfile,
-    protected_textures: &'a mut BTreeSet<String>,
-}
-
-impl World3DAssetResolver for ScreenshotEngine3DResolver<'_> {
-    fn resolve_material(
-        &mut self,
-        spec: &ResolvedMaterialBindingSpec,
-    ) -> Option<Handle<MaterialTag>> {
-        self.engine.resolve_entity_material(
-            self.catalog,
-            spec,
-            self.world_profile,
-            self.protected_textures,
-        )
-    }
-
-    fn resolve_rig(&mut self, mesh_asset_id: &str) -> Option<Arc<(CookedSkeleton, CookedAnimSet)>> {
-        self.engine.try_load_cached_rig(self.catalog, mesh_asset_id)
-    }
-}
-
-fn touch_lru(lru: &mut VecDeque<String>, key: &str) {
-    if let Some(pos) = lru.iter().position(|k| k == key)
-        && let Some(moved) = lru.remove(pos)
-    {
-        lru.push_back(moved);
-    }
-}
-
-fn resolve_safe_cooked_path(root: &Path, norm_rel: &str) -> Option<std::path::PathBuf> {
-    let candidate = root.join(norm_rel);
-    let canonical_root = std::fs::canonicalize(root).ok()?;
-    let canonical_file = std::fs::canonicalize(&candidate).ok()?;
-    if !canonical_file.starts_with(&canonical_root) {
-        return None;
-    }
-    Some(canonical_file)
 }
 
 fn quantize_extent_i32(v: f32) -> i32 {

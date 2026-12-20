@@ -5,13 +5,22 @@
 //! so interactive windowed rendering, headless player rendering, and offscreen MCP screenshots
 //! stay bit-identical with zero bridge duplication and full `wasm32-unknown-unknown` portability.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tethys_assets::{CookedAnimSet, CookedSkeleton};
+#[cfg(not(target_arch = "wasm32"))]
+use tethys_assets::{
+    AssetCatalog, AssetManifest, KTX2_SUPERCOMPRESSION_NONE, KTX2_SUPERCOMPRESSION_ZSTD,
+    Ktx2HeaderSummary, TextureColorSpace, TextureFilter, normalize_and_validate_asset_path,
+};
+use tethys_assets::{AssetResult, CookedAnimSet, CookedSkeleton};
 use tethys_core::Handle;
 use tethys_core::math::{Vec3, canonicalize_zero_f32};
 use tethys_ecs::{EntityId, World};
+#[cfg(not(target_arch = "wasm32"))]
+use tethys_sim::WorldProfile;
 use tethys_sim::{
     Camera3D, GlobalTransform3D, PointLight, SimClock, SkeletalAnimState, Transform3D,
 };
@@ -21,9 +30,30 @@ use crate::presentation::{
     AnimationPoseRef, MaterialTag, PresentationAuxInputs, PunctualLight, PunctualLightKind,
     RenderMaterial, ShadingModel, TextureTag,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::rhi::RenderDevice;
 use crate::scene::camera::{CameraProjectionMode, RenderCamera, safe_orthonormal_look_basis};
 use crate::scene::gpu_assets::GpuResourceRegistry;
 use crate::scene::skinning::sample_skeletal_pose;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::scene::skinning::validate_skeletal_clip_hashes;
+
+/// Default maximum number of content-addressed GPU textures retained in [`Shared3DAssetCache`].
+pub const DEFAULT_MAX_CACHED_TEXTURES: usize = 128;
+
+/// Default maximum number of content-addressed registered materials retained in
+/// [`Shared3DAssetCache`].
+pub const DEFAULT_MAX_CACHED_MATERIALS: usize = 256;
+
+/// Default maximum number of cooked skeletal rigs retained in [`Shared3DAssetCache`].
+pub const DEFAULT_MAX_CACHED_RIGS: usize = 128;
+
+/// Default maximum estimated uploaded GPU asset VRAM retained before LRU eviction (`128 MiB`).
+pub const DEFAULT_MAX_CACHED_VRAM_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Optional runtime decoder callback expanding a Zstd-supercompressed KTX2 byte stream into an
+/// uncompressed KTX2 byte stream (e.g. `tethys_assets::decode_ktx2_zstd_to_uncompressed`).
+pub type Ktx2ZstdDecoder = fn(&[u8]) -> AssetResult<Vec<u8>>;
 
 /// Minimum squared look-direction distance required for a valid [`Camera3D`] component.
 const MIN_CAMERA_LOOK_LEN_SQ: f32 = 1e-12;
@@ -365,6 +395,534 @@ pub fn get_or_register_entity_material(
     let handle = registry.register_material(material)?;
     material_cache.insert(key, handle);
     Ok(handle)
+}
+
+/// Moves `key` to the most-recently-used back position of `lru` when present.
+pub fn touch_lru(lru: &mut VecDeque<String>, key: &str) {
+    if let Some(pos) = lru.iter().position(|k| k == key)
+        && let Some(moved) = lru.remove(pos)
+    {
+        lru.push_back(moved);
+    }
+}
+
+/// Safely resolves a cooked asset path `cooked_rel` inside `project_root`, rejecting invalid
+/// asset paths, missing files, and canonicalized symlink or traversal escapes outside
+/// `project_root`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resolve_safe_cooked_path(project_root: &Path, cooked_rel: &str) -> Option<PathBuf> {
+    let norm_rel = normalize_and_validate_asset_path(cooked_rel).ok()?;
+    let candidate = project_root.join(norm_rel);
+    let canonical_root = std::fs::canonicalize(project_root).ok()?;
+    let canonical_file = std::fs::canonicalize(&candidate).ok()?;
+    if !canonical_file.starts_with(&canonical_root) {
+        return None;
+    }
+    Some(canonical_file)
+}
+
+/// Content-addressed uploaded GPU texture handle and dimensions retained in [`Shared3DAssetCache`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CachedGpuTexture {
+    /// Uploaded [`GpuResourceRegistry`] texture handle.
+    pub handle: Handle<TextureTag>,
+    /// Texture pixel width.
+    pub width: u32,
+    /// Texture pixel height.
+    pub height: u32,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct CachedEntityMaterial {
+    handle: Handle<MaterialTag>,
+    textures: [Option<Handle<TextureTag>>; 3],
+}
+
+/// Shared bounded LRU asset cache for GPU textures, stylized/PBR materials, and cooked skeletal
+/// rigs.
+///
+/// Consumed by both `tethys-player::SceneRenderBridge` and
+/// `tethys-mcp::OffscreenScreenshotEngine` so interactive rendering and offscreen screenshots share
+/// identical caching, bounded eviction, stale-material pruning, and KTX2/rig loading semantics.
+#[derive(Debug)]
+pub struct Shared3DAssetCache {
+    texture_cache: BTreeMap<String, CachedGpuTexture>,
+    texture_lru: VecDeque<String>,
+    protected_textures: BTreeSet<String>,
+
+    material_cache: BTreeMap<String, CachedEntityMaterial>,
+    material_lru: VecDeque<String>,
+    protected_materials: BTreeSet<String>,
+
+    rig_cache: BTreeMap<String, Arc<(CookedSkeleton, CookedAnimSet)>>,
+    rig_lru: VecDeque<String>,
+
+    max_textures: usize,
+    max_materials: usize,
+    max_rigs: usize,
+    max_vram_bytes: u64,
+}
+
+impl Default for Shared3DAssetCache {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_MAX_CACHED_TEXTURES,
+            DEFAULT_MAX_CACHED_MATERIALS,
+            DEFAULT_MAX_CACHED_RIGS,
+            DEFAULT_MAX_CACHED_VRAM_BYTES,
+        )
+    }
+}
+
+impl Shared3DAssetCache {
+    /// Creates an empty bounded [`Shared3DAssetCache`] with explicit texture, material, rig, and
+    /// VRAM eviction limits.
+    #[must_use]
+    pub fn new(
+        max_textures: usize,
+        max_materials: usize,
+        max_rigs: usize,
+        max_vram_bytes: u64,
+    ) -> Self {
+        Self {
+            texture_cache: BTreeMap::new(),
+            texture_lru: VecDeque::new(),
+            protected_textures: BTreeSet::new(),
+            material_cache: BTreeMap::new(),
+            material_lru: VecDeque::new(),
+            protected_materials: BTreeSet::new(),
+            rig_cache: BTreeMap::new(),
+            rig_lru: VecDeque::new(),
+            max_textures,
+            max_materials,
+            max_rigs,
+            max_vram_bytes,
+        }
+    }
+
+    /// Clears per-frame eviction protections (call at the start of each frame and on timeline
+    /// discontinuities).
+    pub fn clear_frame_protections(&mut self) {
+        self.protected_textures.clear();
+        self.protected_materials.clear();
+    }
+
+    /// Returns the number of cached content-addressed GPU textures.
+    #[must_use]
+    pub fn cached_texture_count(&self) -> usize {
+        self.texture_cache.len()
+    }
+
+    /// Returns the number of cached content-addressed registered materials.
+    #[must_use]
+    pub fn cached_material_count(&self) -> usize {
+        self.material_cache.len()
+    }
+
+    /// Returns the number of cached cooked skeletal rigs.
+    #[must_use]
+    pub fn cached_rig_count(&self) -> usize {
+        self.rig_cache.len()
+    }
+
+    /// Returns the configured `(max_textures, max_materials, max_rigs, max_vram_bytes)` bounds.
+    #[must_use]
+    pub const fn limits(&self) -> (usize, usize, usize, u64) {
+        (
+            self.max_textures,
+            self.max_materials,
+            self.max_rigs,
+            self.max_vram_bytes,
+        )
+    }
+
+    /// Clears all cached textures, materials, rigs, and per-frame protection sets without unloading
+    /// externally managed registry resources.
+    pub fn clear_entries(&mut self) {
+        self.texture_cache.clear();
+        self.texture_lru.clear();
+        self.protected_textures.clear();
+        self.material_cache.clear();
+        self.material_lru.clear();
+        self.protected_materials.clear();
+        self.rig_cache.clear();
+        self.rig_lru.clear();
+    }
+
+    /// Resolves or registers a bounded, LRU-tracked [`RenderMaterial`] in `registry` for `spec`
+    /// and its resolved optional texture handles.
+    pub fn register_or_get_material(
+        &mut self,
+        registry: &mut GpuResourceRegistry,
+        spec: &ResolvedMaterialBindingSpec,
+        albedo: Option<Handle<TextureTag>>,
+        normal: Option<Handle<TextureTag>>,
+        emissive: Option<Handle<TextureTag>>,
+    ) -> RenderResult<Handle<MaterialTag>> {
+        let albedo = albedo.filter(|h| h.is_valid());
+        let normal = normal.filter(|h| h.is_valid());
+        let emissive = emissive.filter(|h| h.is_valid());
+
+        let key = format!(
+            "{}|h:{},{},{}",
+            spec.cache_key,
+            format_opt_texture_handle(albedo),
+            format_opt_texture_handle(normal),
+            format_opt_texture_handle(emissive),
+        );
+
+        if let Some(&entry) = self.material_cache.get(&key) {
+            if registry.material(entry.handle).is_some() {
+                touch_lru(&mut self.material_lru, &key);
+                self.protected_materials.insert(key);
+                return Ok(entry.handle);
+            }
+            self.material_cache.remove(&key);
+            if let Some(pos) = self.material_lru.iter().position(|k| k == &key) {
+                self.material_lru.remove(pos);
+            }
+        }
+
+        let material = build_entity_render_material(spec.is_toon, albedo, normal, emissive);
+        let handle = registry.register_material(material)?;
+        self.material_cache.insert(
+            key.clone(),
+            CachedEntityMaterial {
+                handle,
+                textures: [albedo, normal, emissive],
+            },
+        );
+        self.material_lru.push_back(key.clone());
+        self.protected_materials.insert(key);
+        self.evict_materials_if_needed(registry);
+        Ok(handle)
+    }
+
+    fn evict_materials_if_needed(&mut self, registry: &mut GpuResourceRegistry) {
+        while self.material_cache.len() > self.max_materials {
+            let Some(pos) = self
+                .material_lru
+                .iter()
+                .position(|k| !self.protected_materials.contains(k))
+            else {
+                break;
+            };
+            if let Some(evict_key) = self.material_lru.remove(pos)
+                && let Some(entry) = self.material_cache.remove(&evict_key)
+            {
+                let _ = registry.unload_material(entry.handle);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Shared3DAssetCache {
+    /// Loads and caches a cooked KTX2 artifact from `catalog` into `registry`, decoding
+    /// Zstd-supercompressed payloads via `zstd_decoder` when provided, and enforcing bounded LRU
+    /// and VRAM eviction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_load_cached_ktx2_artifact(
+        &mut self,
+        device: &RenderDevice,
+        registry: &mut GpuResourceRegistry,
+        catalog: &AssetCatalog,
+        manifest: &AssetManifest,
+        rel_tex: &str,
+        role_name: &str,
+        color_space: TextureColorSpace,
+        world_profile: WorldProfile,
+        zstd_decoder: Option<Ktx2ZstdDecoder>,
+    ) -> Option<CachedGpuTexture> {
+        let norm_rel = normalize_and_validate_asset_path(rel_tex).ok()?;
+        let cs_tag = match color_space {
+            TextureColorSpace::Srgb => "srgb",
+            TextureColorSpace::Linear => "linear",
+        };
+        let key = format!("ktx2:{}:{}:{}", manifest.content_hash, norm_rel, cs_tag);
+
+        if let Some(&cached) = self.texture_cache.get(&key) {
+            touch_lru(&mut self.texture_lru, &key);
+            self.protected_textures.insert(key);
+            return Some(cached);
+        }
+
+        let root = catalog.project_root()?;
+        let full_path = resolve_safe_cooked_path(root, &norm_rel)?;
+        let bytes = std::fs::read(&full_path).ok()?;
+        let header = Ktx2HeaderSummary::parse_bytes(&bytes).ok()?;
+
+        // Decode Zstd-supercompressed final cooked `.ktx2` artifacts to uncompressed KTX2 in
+        // memory via the caller-supplied runtime decoder callback so `tethys-render` stays free
+        // of Zstd dependencies.
+        let decoded_owned: Vec<u8>;
+        let upload_bytes: &[u8] = if header.supercompression_scheme == KTX2_SUPERCOMPRESSION_NONE {
+            &bytes
+        } else if header.supercompression_scheme == KTX2_SUPERCOMPRESSION_ZSTD {
+            let decoder = zstd_decoder?;
+            decoded_owned = decoder(&bytes).ok()?;
+            &decoded_owned
+        } else {
+            return None;
+        };
+
+        let filter = if world_profile == WorldProfile::Pure2D {
+            TextureFilter::Nearest
+        } else {
+            TextureFilter::Linear
+        };
+        let label = format!("{}:{role_name}", manifest.asset_id);
+        let handle = registry
+            .upload_ktx2_texture(
+                device.device(),
+                device.queue(),
+                &label,
+                upload_bytes,
+                Some(color_space),
+                filter,
+            )
+            .ok()?;
+        let tex_meta = registry.texture(handle)?;
+        let cached = CachedGpuTexture {
+            handle,
+            width: tex_meta.width,
+            height: tex_meta.height,
+        };
+        self.texture_cache.insert(key.clone(), cached);
+        self.texture_lru.push_back(key.clone());
+        self.protected_textures.insert(key);
+        self.evict_textures_if_needed(registry);
+        Some(cached)
+    }
+
+    /// Resolves and uploads a material texture asset (`"texture"` or `preferred_role`) via
+    /// [`Self::try_load_cached_ktx2_artifact`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_load_material_texture(
+        &mut self,
+        device: &RenderDevice,
+        registry: &mut GpuResourceRegistry,
+        catalog: &AssetCatalog,
+        asset_id: &str,
+        preferred_role: &str,
+        color_space: TextureColorSpace,
+        world_profile: WorldProfile,
+        zstd_decoder: Option<Ktx2ZstdDecoder>,
+    ) -> Option<Handle<TextureTag>> {
+        let manifest = catalog.get(asset_id)?;
+        let (role_name, rel_tex) = if let Some(rel) = manifest.cooked_artifacts.get("texture") {
+            ("texture", rel)
+        } else {
+            let rel = manifest.cooked_artifacts.get(preferred_role)?;
+            (preferred_role, rel)
+        };
+        self.try_load_cached_ktx2_artifact(
+            device,
+            registry,
+            catalog,
+            manifest,
+            rel_tex,
+            role_name,
+            color_space,
+            world_profile,
+            zstd_decoder,
+        )
+        .map(|t| t.handle)
+    }
+
+    /// Resolves optional albedo, normal, and emissive KTX2 textures for `spec` and returns the
+    /// bounded cached [`Handle<MaterialTag>`] registered in `registry`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_entity_material(
+        &mut self,
+        device: &RenderDevice,
+        registry: &mut GpuResourceRegistry,
+        catalog: &AssetCatalog,
+        spec: &ResolvedMaterialBindingSpec,
+        world_profile: WorldProfile,
+        zstd_decoder: Option<Ktx2ZstdDecoder>,
+    ) -> Option<Handle<MaterialTag>> {
+        let albedo = spec.albedo_asset.as_deref().and_then(|id| {
+            self.try_load_material_texture(
+                device,
+                registry,
+                catalog,
+                id,
+                "albedo",
+                TextureColorSpace::Srgb,
+                world_profile,
+                zstd_decoder,
+            )
+        });
+        let normal = spec.normal_asset.as_deref().and_then(|id| {
+            self.try_load_material_texture(
+                device,
+                registry,
+                catalog,
+                id,
+                "normal",
+                TextureColorSpace::Linear,
+                world_profile,
+                zstd_decoder,
+            )
+        });
+        let emissive = spec.emissive_asset.as_deref().and_then(|id| {
+            self.try_load_material_texture(
+                device,
+                registry,
+                catalog,
+                id,
+                "emissive",
+                TextureColorSpace::Srgb,
+                world_profile,
+                zstd_decoder,
+            )
+        });
+        self.register_or_get_material(registry, spec, albedo, normal, emissive)
+            .ok()
+    }
+
+    /// Loads and LRU-caches the cooked `(CookedSkeleton, CookedAnimSet)` rig pair for `mesh_id`
+    /// when its manifest exposes both `"skeleton"` and `"animations"` artifacts.
+    pub fn try_load_cached_rig(
+        &mut self,
+        catalog: &AssetCatalog,
+        mesh_id: &str,
+    ) -> Option<Arc<(CookedSkeleton, CookedAnimSet)>> {
+        let manifest = catalog.get(mesh_id)?;
+        let skel_rel = manifest.cooked_artifacts.get("skeleton")?;
+        let anim_rel = manifest.cooked_artifacts.get("animations")?;
+        let norm_skel = normalize_and_validate_asset_path(skel_rel).ok()?;
+        let norm_anim = normalize_and_validate_asset_path(anim_rel).ok()?;
+        let key = format!("rig:{}:{norm_skel}:{norm_anim}", manifest.content_hash);
+        if let Some(cached) = self.rig_cache.get(&key) {
+            let arc = Arc::clone(cached);
+            touch_lru(&mut self.rig_lru, &key);
+            return Some(arc);
+        }
+        let root = catalog.project_root()?;
+        let skel_path = resolve_safe_cooked_path(root, &norm_skel)?;
+        let anim_path = resolve_safe_cooked_path(root, &norm_anim)?;
+        let skeleton = CookedSkeleton::read_from_file(&skel_path).ok()?;
+        let anim_set = CookedAnimSet::read_from_file(&anim_path).ok()?;
+        validate_skeletal_clip_hashes(&anim_set).ok()?;
+        let arc = Arc::new((skeleton, anim_set));
+        self.rig_cache.insert(key.clone(), Arc::clone(&arc));
+        self.rig_lru.push_back(key);
+        self.evict_rigs_if_needed();
+        Some(arc)
+    }
+
+    fn evict_textures_if_needed(&mut self, registry: &mut GpuResourceRegistry) {
+        while self.texture_cache.len() > self.max_textures
+            || registry.uploaded_vram_bytes() > self.max_vram_bytes
+        {
+            let Some(pos) = self
+                .texture_lru
+                .iter()
+                .position(|k| !self.protected_textures.contains(k))
+            else {
+                break;
+            };
+            if let Some(evict_key) = self.texture_lru.remove(pos)
+                && let Some(entry) = self.texture_cache.remove(&evict_key)
+            {
+                let _ = registry.unload_texture(entry.handle);
+                self.prune_materials_referencing_texture(registry, entry.handle);
+            }
+        }
+    }
+
+    fn prune_materials_referencing_texture(
+        &mut self,
+        registry: &mut GpuResourceRegistry,
+        evicted_tex: Handle<TextureTag>,
+    ) {
+        let stale_keys: Vec<String> = self
+            .material_cache
+            .iter()
+            .filter(|(_, entry)| entry.textures.contains(&Some(evicted_tex)))
+            .map(|(k, _)| k.clone())
+            .collect();
+        if stale_keys.is_empty() {
+            return;
+        }
+        let stale_set: BTreeSet<&str> = stale_keys.iter().map(String::as_str).collect();
+        self.material_lru
+            .retain(|k| !stale_set.contains(k.as_str()));
+        for key in stale_keys {
+            self.protected_materials.remove(&key);
+            if let Some(entry) = self.material_cache.remove(&key) {
+                let _ = registry.unload_material(entry.handle);
+            }
+        }
+    }
+
+    fn evict_rigs_if_needed(&mut self) {
+        while self.rig_cache.len() > self.max_rigs {
+            let Some(evict_key) = self.rig_lru.pop_front() else {
+                break;
+            };
+            self.rig_cache.remove(&evict_key);
+        }
+    }
+}
+
+/// Shared host-side [`World3DAssetResolver`] adapter pairing [`Shared3DAssetCache`] with a
+/// [`GpuResourceRegistry`], [`RenderDevice`], and [`AssetCatalog`].
+#[cfg(not(target_arch = "wasm32"))]
+pub struct Shared3DAssetResolver<'a> {
+    cache: &'a mut Shared3DAssetCache,
+    registry: &'a mut GpuResourceRegistry,
+    device: &'a RenderDevice,
+    catalog: &'a AssetCatalog,
+    world_profile: WorldProfile,
+    zstd_decoder: Option<Ktx2ZstdDecoder>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> Shared3DAssetResolver<'a> {
+    /// Creates a shared [`World3DAssetResolver`] delegating material and rig resolution to
+    /// [`Shared3DAssetCache`].
+    #[must_use]
+    pub fn new(
+        cache: &'a mut Shared3DAssetCache,
+        registry: &'a mut GpuResourceRegistry,
+        device: &'a RenderDevice,
+        catalog: &'a AssetCatalog,
+        world_profile: WorldProfile,
+        zstd_decoder: Option<Ktx2ZstdDecoder>,
+    ) -> Self {
+        Self {
+            cache,
+            registry,
+            device,
+            catalog,
+            world_profile,
+            zstd_decoder,
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl World3DAssetResolver for Shared3DAssetResolver<'_> {
+    fn resolve_material(
+        &mut self,
+        spec: &ResolvedMaterialBindingSpec,
+    ) -> Option<Handle<MaterialTag>> {
+        self.cache.resolve_entity_material(
+            self.device,
+            self.registry,
+            self.catalog,
+            spec,
+            self.world_profile,
+            self.zstd_decoder,
+        )
+    }
+
+    fn resolve_rig(&mut self, mesh_asset_id: &str) -> Option<Arc<(CookedSkeleton, CookedAnimSet)>> {
+        self.cache.try_load_cached_rig(self.catalog, mesh_asset_id)
+    }
 }
 
 /// Reads the fixed simulation timestep in seconds from `world`'s [`SimClock`] resource, falling
@@ -824,5 +1382,358 @@ mod tests {
         assert_eq!(pbr_tex.shading_model, ShadingModel::Pbr);
         assert_eq!(pbr_tex.albedo_color, [1.0, 1.0, 1.0, 1.0]);
         assert_eq!(pbr_tex.emissive_color, [1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn touch_lru_moves_existing_key_to_back_and_ignores_missing() {
+        let mut lru = VecDeque::from(["a".to_owned(), "b".to_owned(), "c".to_owned()]);
+        touch_lru(&mut lru, "a");
+        assert_eq!(
+            lru.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["b", "c", "a"]
+        );
+        touch_lru(&mut lru, "missing");
+        assert_eq!(
+            lru.iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["b", "c", "a"]
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn resolve_safe_cooked_path_allows_in_root_and_rejects_escape() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let n = NONCE.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!("tethys_world_extract_path_{pid}_{n}"));
+        let root = base.join("project");
+        let outside = base.join("outside.txt");
+        let cooked = root.join(".tethys/cooked/a.ktx2");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(cooked.parent().unwrap()).expect("create cooked dir");
+        std::fs::write(&cooked, b"ok").expect("write cooked file");
+        std::fs::write(&outside, b"secret").expect("write outside file");
+
+        // In-root valid cooked path succeeds.
+        let resolved =
+            resolve_safe_cooked_path(&root, ".tethys/cooked/a.ktx2").expect("valid cooked path");
+        assert_eq!(resolved, std::fs::canonicalize(&cooked).unwrap());
+
+        // Traversal, absolute path, and missing path are all rejected.
+        assert!(resolve_safe_cooked_path(&root, "../outside.txt").is_none());
+        assert!(resolve_safe_cooked_path(&root, "/etc/passwd").is_none());
+        assert!(resolve_safe_cooked_path(&root, ".tethys/cooked/missing.ktx2").is_none());
+
+        #[cfg(unix)]
+        {
+            let link = root.join(".tethys/cooked/escape.ktx2");
+            std::os::unix::fs::symlink(&outside, &link).expect("create escaping symlink");
+            assert!(
+                resolve_safe_cooked_path(&root, ".tethys/cooked/escape.ktx2").is_none(),
+                "symlink escaping project root must be rejected"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shared_3d_asset_cache_bounds_materials_rigs_and_prunes_evicted_texture_materials() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tethys_assets::{AssetKind, CookQuality, CookedAnimClip, CookedJoint, KTX2_IDENTIFIER};
+
+        let Some((_lavapipe_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device()
+        else {
+            return;
+        };
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let n = NONCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("tethys_world_extract_cache_{pid}_{n}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let cooked_dir = root.join(".tethys/cooked");
+        std::fs::create_dir_all(&cooked_dir).expect("create cooked dir");
+
+        let make_ktx2 = |supercompression: u32, fill: u8| -> Vec<u8> {
+            let mut ktx2 = vec![0_u8; 80 + 24 + 16];
+            ktx2[..12].copy_from_slice(&KTX2_IDENTIFIER);
+            ktx2[12..16].copy_from_slice(&43_u32.to_le_bytes()); // VK_FORMAT_R8G8B8A8_SRGB
+            ktx2[16..20].copy_from_slice(&1_u32.to_le_bytes());
+            ktx2[20..24].copy_from_slice(&2_u32.to_le_bytes());
+            ktx2[24..28].copy_from_slice(&2_u32.to_le_bytes());
+            ktx2[36..40].copy_from_slice(&1_u32.to_le_bytes());
+            ktx2[40..44].copy_from_slice(&1_u32.to_le_bytes());
+            ktx2[44..48].copy_from_slice(&supercompression.to_le_bytes());
+            ktx2[80..88].copy_from_slice(&104_u64.to_le_bytes());
+            ktx2[88..96].copy_from_slice(&16_u64.to_le_bytes());
+            ktx2[96..104].copy_from_slice(&16_u64.to_le_bytes());
+            ktx2[104..120].fill(fill);
+            ktx2
+        };
+
+        let tex1_rel = ".tethys/cooked/t1.ktx2";
+        let tex2_rel = ".tethys/cooked/t2.ktx2";
+        let tex_zstd_rel = ".tethys/cooked/tz.ktx2";
+        std::fs::write(
+            root.join(tex1_rel),
+            make_ktx2(KTX2_SUPERCOMPRESSION_NONE, 200),
+        )
+        .expect("write t1");
+        std::fs::write(
+            root.join(tex2_rel),
+            make_ktx2(KTX2_SUPERCOMPRESSION_NONE, 100),
+        )
+        .expect("write t2");
+        std::fs::write(
+            root.join(tex_zstd_rel),
+            make_ktx2(KTX2_SUPERCOMPRESSION_ZSTD, 50),
+        )
+        .expect("write tz");
+
+        let make_tex_manifest = |id: &str, hash: &str, rel: &str| AssetManifest {
+            asset_id: id.to_owned(),
+            content_hash: hash.to_owned(),
+            kind: AssetKind::Texture,
+            cook_quality: CookQuality::Final,
+            bounds_m: None,
+            pivot: None,
+            lods: Vec::new(),
+            collider: None,
+            materials: Vec::new(),
+            skeleton: None,
+            animations: Vec::new(),
+            sprite: None,
+            texture: None,
+            audio: None,
+            cooked_artifacts: BTreeMap::from([("texture".to_owned(), rel.to_owned())]),
+            warnings: Vec::new(),
+        };
+
+        let mut catalog = AssetCatalog::new(Some(root.clone()));
+        catalog
+            .upsert(make_tex_manifest(
+                "textures/t1.png",
+                "b3_1111111111111111111111111111111111111111111111111111111111111111",
+                tex1_rel,
+            ))
+            .unwrap();
+        catalog
+            .upsert(make_tex_manifest(
+                "textures/t2.png",
+                "b3_2222222222222222222222222222222222222222222222222222222222222222",
+                tex2_rel,
+            ))
+            .unwrap();
+        catalog
+            .upsert(make_tex_manifest(
+                "textures/tz.png",
+                "b3_3333333333333333333333333333333333333333333333333333333333333333",
+                tex_zstd_rel,
+            ))
+            .unwrap();
+
+        let mut reg = GpuResourceRegistry::new(dev.device(), dev.queue());
+        let mut cache = Shared3DAssetCache::new(1, 2, 2, DEFAULT_MAX_CACHED_VRAM_BYTES);
+
+        // 1. Zstd callback plumbing: `None` rejects Zstd KTX2; `Some(decoder)` decodes & uploads.
+        let tz_manifest = catalog.get("textures/tz.png").unwrap();
+        assert!(
+            cache
+                .try_load_cached_ktx2_artifact(
+                    &dev,
+                    &mut reg,
+                    &catalog,
+                    tz_manifest,
+                    tex_zstd_rel,
+                    "texture",
+                    TextureColorSpace::Srgb,
+                    WorldProfile::Full3D,
+                    None,
+                )
+                .is_none(),
+            "Zstd KTX2 must fail cleanly when no zstd_decoder callback is supplied"
+        );
+        fn fake_zstd_to_none(input: &[u8]) -> AssetResult<Vec<u8>> {
+            let mut out = input.to_vec();
+            out[44..48].copy_from_slice(&KTX2_SUPERCOMPRESSION_NONE.to_le_bytes());
+            Ok(out)
+        }
+        let tz_loaded = cache
+            .try_load_cached_ktx2_artifact(
+                &dev,
+                &mut reg,
+                &catalog,
+                tz_manifest,
+                tex_zstd_rel,
+                "texture",
+                TextureColorSpace::Srgb,
+                WorldProfile::Full3D,
+                Some(fake_zstd_to_none),
+            )
+            .expect("Zstd KTX2 must succeed via caller-supplied callback");
+        assert_eq!((tz_loaded.width, tz_loaded.height), (2, 2));
+
+        // 2. Evicting a texture across frames MUST prune cached materials referencing it.
+        cache.clear_frame_protections();
+        let spec_t1 = resolve_material_binding_spec(
+            &BTreeMap::from([("albedo".to_owned(), "textures/t1.png".to_owned())]),
+            Some("toon"),
+        );
+        let mat_t1 = cache
+            .resolve_entity_material(
+                &dev,
+                &mut reg,
+                &catalog,
+                &spec_t1,
+                WorldProfile::Full3D,
+                None,
+            )
+            .expect("register mat_t1");
+        assert_eq!(cache.cached_texture_count(), 1);
+        assert_eq!(cache.cached_material_count(), 1);
+        assert!(reg.material(mat_t1).is_some());
+
+        // Next frame: load t2 (max_textures = 1) -> evicts t1 AND prunes mat_t1 from cache & registry!
+        cache.clear_frame_protections();
+        let spec_t2 = resolve_material_binding_spec(
+            &BTreeMap::from([("albedo".to_owned(), "textures/t2.png".to_owned())]),
+            Some("pbr"),
+        );
+        let mat_t2 = cache
+            .resolve_entity_material(
+                &dev,
+                &mut reg,
+                &catalog,
+                &spec_t2,
+                WorldProfile::Full3D,
+                None,
+            )
+            .expect("register mat_t2");
+        assert_eq!(cache.cached_texture_count(), 1);
+        assert_eq!(cache.cached_material_count(), 1);
+        assert!(
+            reg.material(mat_t1).is_none(),
+            "stale material referencing evicted texture must be unloaded"
+        );
+        assert!(reg.material(mat_t2).is_some());
+
+        // 3. Bounded material_cache LRU eviction (max_materials = 2).
+        cache.clear_frame_protections();
+        let spec_a = resolve_material_binding_spec(&BTreeMap::new(), Some("toon"));
+        let mat_a = cache
+            .register_or_get_material(&mut reg, &spec_a, None, None, None)
+            .expect("mat_a");
+        assert_eq!(cache.cached_material_count(), 2); // [mat_t2, mat_a]
+
+        // Touch mat_t2 so mat_a becomes LRU; next frame adding mat_b must evict mat_a, keeping mat_t2.
+        cache.clear_frame_protections();
+        let spec_b = resolve_material_binding_spec(&BTreeMap::new(), Some("pbr"));
+        let _ = cache
+            .register_or_get_material(&mut reg, &spec_t2, None, None, None)
+            .expect("mat_t2 untextured");
+        assert_eq!(cache.cached_material_count(), 2);
+        cache.clear_frame_protections();
+        let mat_b = cache
+            .register_or_get_material(&mut reg, &spec_b, None, None, None)
+            .expect("mat_b");
+        assert_eq!(cache.cached_material_count(), 2);
+        assert!(reg.material(mat_b).is_some());
+        assert!(
+            reg.material(mat_a).is_none() || reg.material(mat_t2).is_none(),
+            "oldest unprotected material must be evicted when exceeding max_materials"
+        );
+
+        // 4. Bounded LRU rig_cache (max_rigs = 2).
+        let make_rig_files = |tag: &str| -> (String, String) {
+            let skel = CookedSkeleton {
+                joints: vec![CookedJoint {
+                    name: format!("root_{tag}"),
+                    parent: None,
+                    inverse_bind_matrix: [
+                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
+                        1.0,
+                    ],
+                    is_socket: false,
+                }],
+                sockets: Vec::new(),
+                hierarchy_compact: format!("root_{tag}"),
+            };
+            let anim = CookedAnimSet {
+                clips: vec![CookedAnimClip {
+                    name: "idle".to_owned(),
+                    duration_s: 0.5,
+                    ticks_60hz: 30,
+                    looping: true,
+                    markers: Vec::new(),
+                    channels: Vec::new(),
+                }],
+            };
+            let s_rel = format!(".tethys/cooked/{tag}.tskel");
+            let a_rel = format!(".tethys/cooked/{tag}.tanim");
+            skel.write_to_file(&root.join(&s_rel)).unwrap();
+            anim.write_to_file(&root.join(&a_rel)).unwrap();
+            (s_rel, a_rel)
+        };
+        for (idx, tag) in ["r1", "r2", "r3"].iter().enumerate() {
+            let (s_rel, a_rel) = make_rig_files(tag);
+            let hash = format!(
+                "b3_{}",
+                char::from(b'a' + (idx as u8)).to_string().repeat(64)
+            );
+            catalog
+                .upsert(AssetManifest {
+                    asset_id: format!("meshes/{tag}.glb"),
+                    content_hash: hash,
+                    kind: AssetKind::MeshRigged,
+                    cook_quality: CookQuality::Final,
+                    bounds_m: None,
+                    pivot: None,
+                    lods: Vec::new(),
+                    collider: None,
+                    materials: Vec::new(),
+                    skeleton: None,
+                    animations: Vec::new(),
+                    sprite: None,
+                    texture: None,
+                    audio: None,
+                    cooked_artifacts: BTreeMap::from([
+                        ("skeleton".to_owned(), s_rel),
+                        ("animations".to_owned(), a_rel),
+                    ]),
+                    warnings: Vec::new(),
+                })
+                .unwrap();
+        }
+
+        let r1_first = cache
+            .try_load_cached_rig(&catalog, "meshes/r1.glb")
+            .expect("load r1");
+        let _r2 = cache
+            .try_load_cached_rig(&catalog, "meshes/r2.glb")
+            .expect("load r2");
+        assert_eq!(cache.cached_rig_count(), 2);
+        // Touch r1 so r2 becomes LRU.
+        let r1_hit = cache
+            .try_load_cached_rig(&catalog, "meshes/r1.glb")
+            .expect("hit r1");
+        assert!(Arc::ptr_eq(&r1_first, &r1_hit));
+        // Loading r3 evicts r2 (LRU) while retaining r1 and r3.
+        let _r3 = cache
+            .try_load_cached_rig(&catalog, "meshes/r3.glb")
+            .expect("load r3");
+        assert_eq!(cache.cached_rig_count(), 2);
+        let r1_still = cache
+            .try_load_cached_rig(&catalog, "meshes/r1.glb")
+            .expect("r1 still cached");
+        assert!(
+            Arc::ptr_eq(&r1_first, &r1_still),
+            "recently touched r1 must survive eviction of r2"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

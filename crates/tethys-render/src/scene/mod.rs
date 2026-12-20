@@ -21,8 +21,13 @@ pub use skinning::{
     sample_skeletal_pose, validate_skeletal_clip_hashes,
 };
 pub use world_extract::{
-    Entity3DBindingInput, ResolvedCamera3D, ResolvedMaterialBindingSpec, World3DAssetResolver,
-    WorldCameraPolicy, append_entity_skeletal_pose, build_entity_render_material,
-    extract_active_point_lights, get_or_register_entity_material, populate_3d_world_aux,
-    resolve_active_camera_3d, resolve_material_binding_spec, resolve_world_fixed_dt_s,
+    CachedGpuTexture, DEFAULT_MAX_CACHED_MATERIALS, DEFAULT_MAX_CACHED_RIGS,
+    DEFAULT_MAX_CACHED_TEXTURES, DEFAULT_MAX_CACHED_VRAM_BYTES, Entity3DBindingInput,
+    Ktx2ZstdDecoder, ResolvedCamera3D, ResolvedMaterialBindingSpec, Shared3DAssetCache,
+    World3DAssetResolver, WorldCameraPolicy, append_entity_skeletal_pose,
+    build_entity_render_material, extract_active_point_lights, get_or_register_entity_material,
+    populate_3d_world_aux, resolve_active_camera_3d, resolve_material_binding_spec,
+    resolve_world_fixed_dt_s, touch_lru,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use world_extract::{Shared3DAssetResolver, resolve_safe_cooked_path};
