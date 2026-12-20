@@ -23,9 +23,10 @@ use tethys_core::StateHasher;
 use tethys_ecs::World;
 use tethys_render::shader::SlangBackendError;
 use tethys_render::{
-    CompiledShaderArtifact, ERR_SLANG_COMPILE, LibSlangCliBackend, RawSlangCompileOutput,
-    ShaderDiagnostic, ShaderDiagnosticSeverity, ShaderPipelineProfile, SlangCompilerBackend,
-    SlangShaderCache, SlangShaderCompiler, validate_reflection_against_pipeline,
+    CompiledShaderArtifact, ERR_SHADER_BINDING_INCOMPATIBLE, ERR_SLANG_COMPILE, LibSlangCliBackend,
+    RawSlangCompileOutput, ShaderDiagnostic, ShaderDiagnosticSeverity, ShaderPipelineProfile,
+    SlangCompilerBackend, SlangShaderCache, SlangShaderCompiler,
+    validate_reflection_against_pipeline,
 };
 use tethys_scene::{
     ComponentMap, EntityAssetBindings, PatchReceipt, ProjectWorkspace, ScenePatch, resolve_entity,
@@ -255,12 +256,26 @@ fn shader_diag_to_check_diag(diag: ShaderDiagnostic, entity: Option<String>) -> 
 #[derive(Clone, Debug)]
 pub struct SlangPreFlightValidator {
     compiler: Arc<Mutex<SlangShaderCompiler<DynamicSlangBackend>>>,
+    profiles: BTreeMap<String, ShaderPipelineProfile>,
 }
 
 impl SlangPreFlightValidator {
     /// Creates a [`SlangPreFlightValidator`] sharing an existing `compiler` mutex.
     pub fn new(compiler: Arc<Mutex<SlangShaderCompiler<DynamicSlangBackend>>>) -> Self {
-        Self { compiler }
+        Self {
+            compiler,
+            profiles: BTreeMap::new(),
+        }
+    }
+
+    /// Attaches per-shader [`ShaderPipelineProfile`] overrides keyed by canonical shader path so
+    /// non-`ForwardMesh` shaders (e.g. `Compute`, `PostProcess`) are validated under their
+    /// declared profile. Paths absent from `profiles` default to
+    /// [`ShaderPipelineProfile::ForwardMesh`].
+    #[must_use]
+    pub fn with_profiles(mut self, profiles: BTreeMap<String, ShaderPipelineProfile>) -> Self {
+        self.profiles = profiles;
+        self
     }
 
     /// Creates a [`SlangPreFlightValidator`] using auto-discovered `slangc` (or clean unavailable
@@ -276,9 +291,7 @@ impl SlangPreFlightValidator {
         cache: SlangShaderCache,
     ) -> Self {
         let compiler = SlangShaderCompiler::new(DynamicSlangBackend::new(backend), cache);
-        Self {
-            compiler: Arc::new(Mutex::new(compiler)),
-        }
+        Self::new(Arc::new(Mutex::new(compiler)))
     }
 
     /// Returns a shared handle to the underlying [`SlangShaderCompiler`].
@@ -304,7 +317,12 @@ impl ShaderPreFlightValidator for SlangPreFlightValidator {
             if tethys_scene::validate_shader_path(path, "/shaders").is_err() {
                 continue;
             }
-            match compiler.compile(path, source, ShaderPipelineProfile::ForwardMesh) {
+            let profile = self
+                .profiles
+                .get(path)
+                .copied()
+                .unwrap_or(ShaderPipelineProfile::ForwardMesh);
+            match compiler.compile(path, source, profile) {
                 Ok(artifact) => {
                     compiled_artifacts.insert(path.clone(), artifact);
                 }
@@ -316,6 +334,9 @@ impl ShaderPreFlightValidator for SlangPreFlightValidator {
             }
         }
 
+        // Entity usages always bind `ForwardMesh` shaders; validating against `ForwardMesh`
+        // checks material-slot compatibility and rejects entities binding Compute/PostProcess
+        // shaders.
         for usage in usages {
             if tethys_scene::validate_shader_path(&usage.shader, "/assets/shader").is_err() {
                 continue;
@@ -327,8 +348,30 @@ impl ShaderPreFlightValidator for SlangPreFlightValidator {
                     ShaderPipelineProfile::ForwardMesh,
                     Some(&usage.material_slots),
                 );
+                let has_refl_errors = refl_diags
+                    .iter()
+                    .any(|d| d.severity == ShaderDiagnosticSeverity::Error);
                 for diag in refl_diags {
                     diagnostics.push(shader_diag_to_check_diag(diag, Some(usage.entity.clone())));
+                }
+                if !has_refl_errors && artifact.profile != ShaderPipelineProfile::ForwardMesh {
+                    diagnostics.push(shader_diag_to_check_diag(
+                        ShaderDiagnostic::error(
+                            ERR_SHADER_BINDING_INCOMPATIBLE,
+                            usage.shader.clone(),
+                            None,
+                            format!(
+                                "entity shader '{}' was compiled with profile '{}' (expected 'forward_mesh')",
+                                usage.shader,
+                                artifact.profile.as_str()
+                            ),
+                            Some(
+                                "Re-upload the shader with profile 'forward_mesh' before binding it to an entity."
+                                    .to_owned(),
+                            ),
+                        ),
+                        Some(usage.entity.clone()),
+                    ));
                 }
             }
         }

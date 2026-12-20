@@ -354,6 +354,7 @@ pub struct SceneRenderBridge {
     asset_cache: Shared3DAssetCache,
     atlas_cache: BTreeMap<String, CookedAtlas>,
     flipbook_cache: BTreeMap<String, CookedFlipbook>,
+    active_shader_keys: Option<BTreeSet<String>>,
 
     // Lightweight per-frame read-only inspection snapshots.
     last_resolved_camera: Option<RenderCamera>,
@@ -425,6 +426,7 @@ impl SceneRenderBridge {
             ),
             atlas_cache: BTreeMap::new(),
             flipbook_cache: BTreeMap::new(),
+            active_shader_keys: None,
             last_resolved_camera: None,
             last_joint_palettes: Vec::new(),
             last_punctual_light_count: 0,
@@ -461,20 +463,28 @@ impl SceneRenderBridge {
             &mut self.registry,
             artifact,
         )?;
+        if let Some(ref mut active) = self.active_shader_keys {
+            active.insert(artifact.path.clone());
+        }
         Ok(res)
     }
 
     /// Synchronizes a map of precompiled [`CompiledShaderArtifact`]s into this bridge, skipping
-    /// any shader whose registered `content_hash` already matches the active GPU module.
+    /// any shader whose registered `content_hash` already matches the active GPU module and
+    /// unloading any previously registered custom shader absent from `compiled` (or no longer
+    /// using [`ShaderPipelineProfile::ForwardMesh`]) so removed shaders immediately revert
+    /// entities back to the built-in Forward+ pipeline.
     pub fn sync_compiled_shaders(
         &mut self,
         device: &RenderDevice,
         compiled: &BTreeMap<String, CompiledShaderArtifact>,
     ) -> PlayerResult<()> {
+        let mut active_keys = BTreeSet::new();
         for (path, artifact) in compiled {
             if artifact.profile != ShaderPipelineProfile::ForwardMesh {
                 continue;
             }
+            active_keys.insert(path.clone());
             if let Some(existing) = self.registry.custom_shader_handle(path)
                 && self
                     .registry
@@ -485,6 +495,19 @@ impl SceneRenderBridge {
             }
             let _ = self.hot_reload_shader_artifact(device, artifact)?;
         }
+
+        let stale_paths: Vec<String> = self
+            .registry
+            .custom_shader_paths()
+            .keys()
+            .filter(|path| !active_keys.contains(*path))
+            .cloned()
+            .collect();
+        for stale_path in stale_paths {
+            let _ = self.registry.unload_custom_shader_by_path(&stale_path);
+        }
+
+        self.active_shader_keys = Some(active_keys);
         Ok(())
     }
 
@@ -853,10 +876,13 @@ impl SceneRenderBridge {
                         self.scratch_proxy_local_offsets.insert(entity, col.offset);
                     }
                     if let Some(asset_bindings) = scene_ctx.entity_assets.get(&label)
-                        && asset_bindings
-                            .shader
-                            .as_deref()
-                            .is_some_and(|p| self.registry.custom_shader_handle(p).is_some())
+                        && asset_bindings.shader.as_deref().is_some_and(|p| {
+                            self.registry.custom_shader_handle(p).is_some()
+                                && self
+                                    .active_shader_keys
+                                    .as_ref()
+                                    .is_none_or(|active| active.contains(p))
+                        })
                     {
                         mesh_3d_bindings.push(Entity3DBindingInput {
                             entity,
@@ -936,7 +962,17 @@ impl SceneRenderBridge {
         }
 
         {
-            let shader_handles = self.registry.custom_shader_paths().clone();
+            let shader_handles: BTreeMap<String, Handle<ShaderTag>> =
+                match self.active_shader_keys.as_ref() {
+                    Some(active) => self
+                        .registry
+                        .custom_shader_paths()
+                        .iter()
+                        .filter(|(path, _)| active.contains(*path))
+                        .map(|(path, &handle)| (path.clone(), handle))
+                        .collect(),
+                    None => self.registry.custom_shader_paths().clone(),
+                };
             let mut resolver = Shared3DAssetResolver::new(
                 &mut self.asset_cache,
                 &mut self.registry,
@@ -2346,5 +2382,40 @@ fn fs_forward_opaque() -> @location(0) vec4<f32> {{
             assert_eq!(g, rev);
             assert_eq!(bridge.custom_pipeline_cache_len(), 1);
         }
+
+        // 4. Syncing an empty compiled-shader map unloads the removed custom shader and reverts
+        //    rendering bit-identically back to the built-in Forward+ pipeline!
+        bridge
+            .sync_compiled_shaders(&device, &BTreeMap::new())
+            .expect("sync empty compiled shaders");
+        assert!(bridge.custom_shader_handles().is_empty());
+        assert_eq!(
+            bridge.custom_shader_generation("shaders/custom.slang"),
+            None
+        );
+
+        let _ = bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &scene_ctx,
+                &mut extractor,
+                4,
+                0.0,
+                &toggles,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render after shader removal");
+        let digest_reverted =
+            tethys_render::blake3_rgba8_digest(&target.readback_rgba8(&device).expect("readback"));
+        assert_eq!(
+            digest_reverted, baseline_digest,
+            "syncing empty compiled_shaders must revert rendered frame bit-identically to baseline Forward+"
+        );
+        assert_eq!(bridge.custom_pipeline_cache_len(), 0);
     }
 }
