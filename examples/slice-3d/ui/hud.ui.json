@@ -105,7 +105,7 @@
             "id": "pause_hint",
             "visible": true,
             "text": {
-              "content": "Press Esc or P to Resume",
+              "content": "Press Esc to Resume",
               "font_size": 18.0,
               "wrap": false
             }
