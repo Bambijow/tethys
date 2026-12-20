@@ -105,11 +105,10 @@ pub use scene::{
     ResolvedFlipbookFrame, ResolvedMaterialBindingSpec, SKIN_UNIFORM_SCALE_TOLERANCE,
     SampledSkeletalPose, Shared3DAssetCache, World3DAssetResolver, WorldCameraPolicy,
     append_entity_skeletal_pose, build_entity_render_material, compute_skinning_matrices,
-    effective_uniform_offset_alignment, extract_active_point_lights,
-    get_or_register_entity_material, populate_3d_world_aux, resolve_active_camera_3d,
-    resolve_material_binding_spec, resolve_world_fixed_dt_s, safe_orthonormal_look_basis,
-    sample_skeletal_pose, snap_sprite_origin_to_pixel_grid, snap_world_origin_to_pixel_grid,
-    touch_lru, validate_skeletal_clip_hashes,
+    effective_uniform_offset_alignment, extract_active_point_lights, populate_3d_world_aux,
+    resolve_active_camera_3d, resolve_material_binding_spec, resolve_world_fixed_dt_s,
+    safe_orthonormal_look_basis, sample_skeletal_pose, snap_sprite_origin_to_pixel_grid,
+    snap_world_origin_to_pixel_grid, touch_lru, validate_skeletal_clip_hashes,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use scene::{Shared3DAssetResolver, resolve_safe_cooked_path};

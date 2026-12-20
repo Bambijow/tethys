@@ -362,41 +362,6 @@ fn format_opt_texture_handle(handle: Option<Handle<TextureTag>>) -> String {
     }
 }
 
-/// Resolves or registers a cached [`RenderMaterial`] in `registry` and `material_cache` for a
-/// [`ResolvedMaterialBindingSpec`] and its resolved optional KTX2 texture handles.
-///
-/// Keying the cache by both `spec.cache_key` and the active texture handles guarantees cache hits
-/// across frames while safely re-registering a fresh material if an underlying texture was evicted
-/// and re-uploaded under a new handle.
-pub fn get_or_register_entity_material(
-    registry: &mut GpuResourceRegistry,
-    material_cache: &mut BTreeMap<String, Handle<MaterialTag>>,
-    spec: &ResolvedMaterialBindingSpec,
-    albedo: Option<Handle<TextureTag>>,
-    normal: Option<Handle<TextureTag>>,
-    emissive: Option<Handle<TextureTag>>,
-) -> RenderResult<Handle<MaterialTag>> {
-    let albedo = albedo.filter(|h| h.is_valid());
-    let normal = normal.filter(|h| h.is_valid());
-    let emissive = emissive.filter(|h| h.is_valid());
-
-    let key = format!(
-        "{}|h:{},{},{}",
-        spec.cache_key,
-        format_opt_texture_handle(albedo),
-        format_opt_texture_handle(normal),
-        format_opt_texture_handle(emissive),
-    );
-    if let Some(&handle) = material_cache.get(&key) {
-        return Ok(handle);
-    }
-
-    let material = build_entity_render_material(spec.is_toon, albedo, normal, emissive);
-    let handle = registry.register_material(material)?;
-    material_cache.insert(key, handle);
-    Ok(handle)
-}
-
 /// Moves `key` to the most-recently-used back position of `lru` when present.
 pub fn touch_lru(lru: &mut VecDeque<String>, key: &str) {
     if let Some(pos) = lru.iter().position(|k| k == key)
@@ -1631,20 +1596,32 @@ mod tests {
 
         // Touch mat_t2 so mat_a becomes LRU; next frame adding mat_b must evict mat_a, keeping mat_t2.
         cache.clear_frame_protections();
-        let spec_b = resolve_material_binding_spec(&BTreeMap::new(), Some("pbr"));
-        let _ = cache
-            .register_or_get_material(&mut reg, &spec_t2, None, None, None)
-            .expect("mat_t2 untextured");
+        let mat_t2_hit = cache
+            .resolve_entity_material(
+                &dev,
+                &mut reg,
+                &catalog,
+                &spec_t2,
+                WorldProfile::Full3D,
+                None,
+            )
+            .expect("touch mat_t2");
+        assert_eq!(mat_t2_hit, mat_t2);
         assert_eq!(cache.cached_material_count(), 2);
         cache.clear_frame_protections();
+        let spec_b = resolve_material_binding_spec(&BTreeMap::new(), Some("pbr"));
         let mat_b = cache
             .register_or_get_material(&mut reg, &spec_b, None, None, None)
             .expect("mat_b");
         assert_eq!(cache.cached_material_count(), 2);
         assert!(reg.material(mat_b).is_some());
         assert!(
-            reg.material(mat_a).is_none() || reg.material(mat_t2).is_none(),
-            "oldest unprotected material must be evicted when exceeding max_materials"
+            reg.material(mat_a).is_none(),
+            "least-recently-used unprotected material mat_a must be evicted when exceeding max_materials"
+        );
+        assert!(
+            reg.material(mat_t2).is_some(),
+            "recently touched mat_t2 must remain resident in registry"
         );
 
         // 4. Bounded LRU rig_cache (max_rigs = 2).
