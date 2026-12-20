@@ -1,0 +1,15 @@
+{
+  "asset_id": "assets/audio/hit.wav",
+  "audio": {
+    "channels": 1,
+    "duration_s": 0.24,
+    "encoding": "pcm16",
+    "sample_rate": 48000
+  },
+  "content_hash": "b3_cfc98b252583551b947a050d80c419299393ee1e9d3592f2f260062fc804b972",
+  "cook_quality": "final",
+  "cooked_artifacts": {
+    "audio": ".tethys/cooked/cfc98b252583551b/final/audio.taudio"
+  },
+  "kind": "audio"
+}

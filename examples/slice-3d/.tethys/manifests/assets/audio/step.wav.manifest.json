@@ -1,0 +1,15 @@
+{
+  "asset_id": "assets/audio/step.wav",
+  "audio": {
+    "channels": 1,
+    "duration_s": 0.08,
+    "encoding": "pcm16",
+    "sample_rate": 48000
+  },
+  "content_hash": "b3_66b3eaf481f89e9a606dc86213e7a8561d127c1d4faf021831f9d4065b129e7c",
+  "cook_quality": "final",
+  "cooked_artifacts": {
+    "audio": ".tethys/cooked/66b3eaf481f89e9a/final/audio.taudio"
+  },
+  "kind": "audio"
+}

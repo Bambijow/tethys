@@ -1,0 +1,15 @@
+{
+  "asset_id": "assets/audio/attack.wav",
+  "audio": {
+    "channels": 1,
+    "duration_s": 0.18,
+    "encoding": "pcm16",
+    "sample_rate": 48000
+  },
+  "content_hash": "b3_7a72eddb4f4bd433985963a519e39e915d2241642760575723069cff7120ddf0",
+  "cook_quality": "final",
+  "cooked_artifacts": {
+    "audio": ".tethys/cooked/7a72eddb4f4bd433/final/audio.taudio"
+  },
+  "kind": "audio"
+}

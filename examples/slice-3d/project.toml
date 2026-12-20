@@ -1,0 +1,45 @@
+schema_version = 1
+name = "slice_3d"
+profile = "Full3D"
+physics_plane = "XZ"
+gravity = [0.0, -24.0, 0.0]
+entry_scene = "scenes/arena/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+
+[input]
+include_default_ui_bindings = true
+
+[input.actions.move_left]
+keys = ["key_a"]
+
+[input.actions.move_right]
+keys = ["key_d"]
+
+[input.actions.move_forward]
+keys = ["key_w"]
+
+[input.actions.move_back]
+keys = ["key_s"]
+
+[input.actions.attack]
+keys = ["space", "key_j"]
+
+[input.actions.interact]
+keys = ["key_e"]
+
+[input.actions.camera_toggle]
+keys = ["key_c"]
+
+[input.actions.pause]
+keys = ["key_p"]
+
+[scripts]
+pre_physics = [
+  "scripts/pause_ui.luau",
+  "scripts/player_3d.luau",
+  "scripts/arena_combat_and_goal.luau",
+  "scripts/camera_follow.luau",
+]

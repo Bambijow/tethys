@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "root": {
+    "id": "hud_root",
+    "visible": true,
+    "interactive": false,
+    "modal": false,
+    "style": {
+      "display": "flex",
+      "flex_direction": "column",
+      "justify_content": "space_between",
+      "width": { "px": 1280.0 },
+      "height": { "px": 720.0 },
+      "padding": {
+        "left": { "px": 24.0 },
+        "right": { "px": 24.0 },
+        "top": { "px": 16.0 },
+        "bottom": { "px": 16.0 }
+      }
+    },
+    "children": [
+      {
+        "id": "hud_banner",
+        "visible": true,
+        "interactive": false,
+        "modal": false,
+        "style": {
+          "display": "flex",
+          "flex_direction": "row",
+          "justify_content": "space_between",
+          "align_items": "center",
+          "width": { "percent": 1.0 },
+          "height": { "px": 48.0 },
+          "padding": {
+            "left": { "px": 16.0 },
+            "right": { "px": 16.0 },
+            "top": { "px": 8.0 },
+            "bottom": { "px": 8.0 }
+          }
+        },
+        "children": [
+          {
+            "id": "hud_crystals_text",
+            "visible": true,
+            "text": {
+              "content": "Crystals: 0/2",
+              "font_size": 22.0,
+              "wrap": false
+            }
+          },
+          {
+            "id": "hud_camera_text",
+            "visible": true,
+            "text": {
+              "content": "Camera: TPS",
+              "font_size": 20.0,
+              "wrap": false
+            }
+          },
+          {
+            "id": "hud_status_text",
+            "visible": true,
+            "text": {
+              "content": "Objective: Shatter Crystals & Enter Sanctum",
+              "font_size": 20.0,
+              "wrap": false
+            }
+          }
+        ]
+      },
+      {
+        "id": "PauseModal",
+        "z_index": 100,
+        "visible": false,
+        "interactive": true,
+        "modal": true,
+        "style": {
+          "display": "flex",
+          "position": "absolute",
+          "flex_direction": "column",
+          "justify_content": "center",
+          "align_items": "center",
+          "inset": {
+            "left": { "px": 0.0 },
+            "right": { "px": 0.0 },
+            "top": { "px": 0.0 },
+            "bottom": { "px": 0.0 }
+          },
+          "gap": {
+            "width": { "px": 0.0 },
+            "height": { "px": 12.0 }
+          }
+        },
+        "children": [
+          {
+            "id": "pause_title",
+            "visible": true,
+            "text": {
+              "content": "PAUSED",
+              "font_size": 36.0,
+              "wrap": false
+            }
+          },
+          {
+            "id": "pause_hint",
+            "visible": true,
+            "text": {
+              "content": "Press Esc or P to Resume",
+              "font_size": 18.0,
+              "wrap": false
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

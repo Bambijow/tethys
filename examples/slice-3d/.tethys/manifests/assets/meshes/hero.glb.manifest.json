@@ -1,0 +1,80 @@
+{
+  "animations": [
+    {
+      "duration_s": 1,
+      "loop": true,
+      "name": "idle",
+      "ticks_60hz": 60
+    },
+    {
+      "duration_s": 0.5,
+      "loop": true,
+      "name": "run",
+      "ticks_60hz": 30
+    },
+    {
+      "duration_s": 0.4,
+      "loop": false,
+      "name": "attack",
+      "ticks_60hz": 24
+    }
+  ],
+  "asset_id": "assets/meshes/hero.glb",
+  "bounds_m": {
+    "max": [
+      0.5,
+      0.66,
+      0.2
+    ],
+    "min": [
+      -0.5,
+      -0.78,
+      -0.82
+    ],
+    "size": [
+      1,
+      1.44,
+      1.02
+    ]
+  },
+  "collider": {
+    "center_m": [
+      0,
+      -0.06,
+      -0.31
+    ],
+    "half_extents_m": [
+      0.5,
+      0.72,
+      0.51
+    ],
+    "mode": "primitive_fit",
+    "shape": "box"
+  },
+  "content_hash": "b3_4cb845a04ca68cf99c531d0f476972fbb01fd7efecdc716423e7a4118d927c00",
+  "cook_quality": "final",
+  "cooked_artifacts": {
+    "animations": ".tethys/cooked/4cb845a04ca68cf9/final/animations.tanim",
+    "collider": ".tethys/cooked/4cb845a04ca68cf9/final/collider.tcol",
+    "mesh": ".tethys/cooked/4cb845a04ca68cf9/final/mesh.tmesh",
+    "skeleton": ".tethys/cooked/4cb845a04ca68cf9/final/skeleton.tskel"
+  },
+  "kind": "mesh_rigged",
+  "lods": [
+    {
+      "level": 0,
+      "triangles": 60
+    }
+  ],
+  "materials": [
+    "albedo"
+  ],
+  "pivot": "origin",
+  "skeleton": {
+    "bone_count": 4,
+    "hierarchy_compact": "root>torso>(left_arm,right_arm)",
+    "sockets": [
+      "root"
+    ]
+  }
+}

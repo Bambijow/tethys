@@ -1,0 +1,17 @@
+{
+  "asset_id": "assets/textures/beacon_albedo.png",
+  "content_hash": "b3_ebdcbfac3adc862920cdaa0d1832a085554a9356846d2bb01ac93f449bf6ae1f",
+  "cook_quality": "final",
+  "cooked_artifacts": {
+    "texture": ".tethys/cooked/ebdcbfac3adc8629/final/texture.ktx2"
+  },
+  "kind": "texture",
+  "texture": {
+    "color_space": "srgb",
+    "filter": "linear",
+    "height": 128,
+    "mip_levels": 8,
+    "supercompression": "zstd",
+    "width": 128
+  }
+}

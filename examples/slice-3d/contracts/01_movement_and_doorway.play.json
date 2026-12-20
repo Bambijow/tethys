@@ -1,0 +1,74 @@
+{
+  "scene": "scenes/arena/scene.json",
+  "scenario": {
+    "kind": "timeline",
+    "entries": [
+      { "tick_start": 0, "tick_end": 32, "action": "move_left" },
+      { "tick_start": 32, "tick_end": 90, "action": "move_forward" },
+      { "tick_start": 90, "tick_end": 102, "action": "move_back" },
+      { "tick_start": 102, "tick_end": 134, "action": "move_right" },
+      { "tick_start": 134, "tick_end": 185, "action": "move_forward" },
+      { "tick_start": 160, "tick_end": 162, "action": "camera_toggle" }
+    ]
+  },
+  "seeds": [0, 1],
+  "max_ticks": 195,
+  "invariants": [
+    {
+      "id": "reach_inner_sanctum",
+      "kind": "reach_entity_or_zone",
+      "entity": "hero",
+      "target_zone": {
+        "min": [-1.4, 0.0, -7.5],
+        "max": [1.4, 2.0, -4.5]
+      },
+      "before_tick": 190
+    },
+    {
+      "id": "camera_toggled_topdown",
+      "kind": "component_predicate",
+      "entity": "main_camera",
+      "component": "CameraRigState",
+      "field": "mode",
+      "op": "eq",
+      "value": 1,
+      "mode": "eventually"
+    },
+    {
+      "id": "camera_up_non_collinear",
+      "kind": "component_predicate",
+      "entity": "main_camera",
+      "component": "Camera3D",
+      "field": "up.z",
+      "op": "lt",
+      "value": -0.5,
+      "mode": "eventually"
+    },
+    {
+      "id": "stay_in_arena_bounds",
+      "kind": "stay_within_bounds",
+      "entity": "hero",
+      "aabb": {
+        "min": [-7.2, -0.5, -9.2],
+        "max": [7.2, 4.0, 6.2]
+      }
+    },
+    {
+      "id": "no_script_errors",
+      "kind": "no_script_errors"
+    },
+    {
+      "id": "no_fuel_exhausted",
+      "kind": "no_fuel_exhausted"
+    },
+    {
+      "id": "determinism_30t",
+      "kind": "determinism_check",
+      "rollback_every_n_ticks": 30
+    }
+  ],
+  "budgets": {
+    "max_script_fuel_per_tick": 250000,
+    "max_active_entities": 64
+  }
+}
