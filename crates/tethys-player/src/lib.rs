@@ -111,11 +111,15 @@ mod runtime_feature_tests {
             standalone_runtime_enabled(),
             tethys_render::standalone_runtime_enabled()
         );
-        assert!(
-            !tethys_render::slang_compiler_enabled(),
-            "tethys-player must never enable tethys-render/slang-compiler"
-        );
+        // Workspace-wide `cargo test --workspace` unifies `tethys-render/slang-compiler`
+        // from dev crates (`tethys-mcp`/`tethys-cli`), whereas standalone builds
+        // (`-p tethys-player --no-default-features --features standalone-runtime`)
+        // strictly exclude both `slang-compiler` and `player-overlay`.
         if standalone_runtime_enabled() {
+            assert!(
+                !tethys_render::slang_compiler_enabled(),
+                "standalone-runtime builds must never enable tethys-render/slang-compiler"
+            );
             assert!(
                 !overlay_enabled(),
                 "standalone-runtime builds must exclude player-overlay / egui*"

@@ -2119,10 +2119,12 @@ mod tests {
 
     #[test]
     fn hot_reload_shader_artifact_changes_rendered_frame_and_rolls_back_on_error() {
-        assert!(
-            !tethys_render::slang_compiler_enabled(),
-            "tethys-player hot-reload must operate solely on precompiled WGSL without slang-compiler"
-        );
+        if crate::standalone_runtime_enabled() {
+            assert!(
+                !tethys_render::slang_compiler_enabled(),
+                "tethys-player hot-reload must operate solely on precompiled WGSL without slang-compiler"
+            );
+        }
 
         let device = match RenderDevice::new_offscreen(RenderDeviceConfig::default()) {
             Ok(dev) => dev,
