@@ -819,6 +819,14 @@ return { step = step }
         assert!(defs1.contains("declare tethys:"));
         assert!(defs1.contains("rng: DeterministicRng"));
         assert!(defs1.contains("guard: GuardRecorder"));
+        assert!(defs1.contains("tick: () -> number"));
+        assert!(defs1.contains("dt: () -> number"));
+        assert!(defs1.contains("audio: AudioHelpers"));
+        assert!(defs1.contains("anim: AnimHelpers"));
+        assert!(defs1.contains("ui: UiReader"));
+        assert!(defs1.contains("set_ui_visible:"));
+        assert!(defs1.contains("set_ui_text:"));
+        assert!(defs1.contains("export type FlipbookState ="));
         assert!(defs1.contains("export type World ="));
         assert!(defs1.contains("export type CommandBuffer ="));
         assert!(defs1.contains("export type Transform3D ="));

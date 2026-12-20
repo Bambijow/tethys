@@ -2113,6 +2113,343 @@ impl Ktx2HeaderSummary {
     }
 }
 
+/// Decodes a Zstd-supercompressed Khronos KTX 2.0 container (`supercompressionScheme == 2`) into
+/// an equivalent uncompressed KTX 2.0 container (`supercompressionScheme == 0`) with bounded
+/// streaming decompression.
+///
+/// - If `ktx2_bytes` already uses `supercompressionScheme == 0`, validates the header and returns
+///   an owned copy of the bytes unchanged.
+/// - If `ktx2_bytes` uses `supercompressionScheme == 2` (Zstd), validates all header sections and
+///   level index entries against `ktx2_bytes.len()` and [`MAX_COOKED_BYTES`], decompresses each
+///   mip level via a bounded [`std::io::Read::take`] Zstd stream, preserves DFD and KVD metadata,
+///   clears SGD (`0`), and rewrites the header and aligned level index with
+///   `supercompressionScheme == 0`.
+/// - Rejects any other supercompression scheme (such as BasisLZ) or corrupt/oversize payloads
+///   with [`AssetError::corrupt_cooked`] or [`AssetError::memory_limit`].
+#[cfg(feature = "ktx2-zstd")]
+pub fn decode_ktx2_zstd_to_uncompressed(ktx2_bytes: &[u8]) -> AssetResult<Vec<u8>> {
+    use std::io::{Cursor, Read};
+
+    const ART: &str = "KTX2";
+
+    if ktx2_bytes.len() > MAX_COOKED_BYTES {
+        return Err(AssetError::memory_limit(
+            ART,
+            ktx2_bytes.len() as u64,
+            MAX_COOKED_BYTES as u64,
+        ));
+    }
+
+    let header = Ktx2HeaderSummary::parse_bytes(ktx2_bytes)?;
+    if header.supercompression_scheme == KTX2_SUPERCOMPRESSION_NONE {
+        return Ok(ktx2_bytes.to_vec());
+    }
+    if header.supercompression_scheme != KTX2_SUPERCOMPRESSION_ZSTD {
+        return Err(AssetError::corrupt_cooked(
+            ART,
+            format!(
+                "unsupported KTX2 supercompressionScheme {} ('{}'); runtime Zstd decoder only accepts 0 (none) or 2 (zstd)",
+                header.supercompression_scheme,
+                header.supercompression_label()
+            ),
+        ));
+    }
+
+    let read_u32_le = |offset: usize| -> u32 {
+        let mut arr = [0u8; 4];
+        arr.copy_from_slice(&ktx2_bytes[offset..offset + 4]);
+        u32::from_le_bytes(arr)
+    };
+    let read_u64_le = |offset: usize| -> u64 {
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(&ktx2_bytes[offset..offset + 8]);
+        u64::from_le_bytes(arr)
+    };
+    let align_up = |value: usize, align: usize| -> AssetResult<usize> {
+        let rem = value % align;
+        if rem == 0 {
+            Ok(value)
+        } else {
+            value
+                .checked_add(align - rem)
+                .ok_or_else(|| AssetError::corrupt_cooked(ART, "KTX2 layout alignment overflow"))
+        }
+    };
+
+    let dfd_offset = read_u32_le(48) as usize;
+    let dfd_len = read_u32_le(52) as usize;
+    let kvd_offset = read_u32_le(56) as usize;
+    let kvd_len = read_u32_le(60) as usize;
+    let sgd_len = read_u64_le(72);
+
+    if sgd_len != 0 {
+        return Err(AssetError::corrupt_cooked(
+            ART,
+            format!("Zstd-supercompressed KTX2 must have sgdByteLength == 0, got {sgd_len}"),
+        ));
+    }
+
+    let level_count = header.level_count as usize;
+    let level_index_bytes = level_count
+        .checked_mul(24)
+        .ok_or_else(|| AssetError::corrupt_cooked(ART, "KTX2 level index size overflow"))?;
+    let level_index_end = Ktx2HeaderSummary::HEADER_SIZE
+        .checked_add(level_index_bytes)
+        .ok_or_else(|| AssetError::corrupt_cooked(ART, "KTX2 level index end overflow"))?;
+    if ktx2_bytes.len() < level_index_end {
+        return Err(AssetError::corrupt_cooked(
+            ART,
+            format!(
+                "buffer ({} bytes) truncated before KTX2 level index end ({level_index_end})",
+                ktx2_bytes.len()
+            ),
+        ));
+    }
+
+    let slice_section = |name: &str, offset: usize, len: usize| -> AssetResult<&[u8]> {
+        if len == 0 {
+            return Ok(&[]);
+        }
+        if offset < level_index_end {
+            return Err(AssetError::corrupt_cooked(
+                ART,
+                format!("KTX2 {name} offset ({offset}) overlaps header/level index"),
+            ));
+        }
+        let end = offset.checked_add(len).ok_or_else(|| {
+            AssetError::corrupt_cooked(ART, format!("KTX2 {name} range overflow"))
+        })?;
+        if end > ktx2_bytes.len() {
+            return Err(AssetError::corrupt_cooked(
+                ART,
+                format!(
+                    "KTX2 {name} range [{offset}..{end}) exceeds buffer length ({})",
+                    ktx2_bytes.len()
+                ),
+            ));
+        }
+        Ok(&ktx2_bytes[offset..end])
+    };
+
+    let dfd_slice = slice_section("DFD", dfd_offset, dfd_len)?;
+    let kvd_slice = slice_section("KVD", kvd_offset, kvd_len)?;
+
+    let mut decompressed_levels: Vec<Vec<u8>> = Vec::with_capacity(level_count);
+    let mut cumulative_uncompressed: usize = 0;
+    let mut scratch = [0u8; 8192];
+
+    for level in 0..level_count {
+        let base = Ktx2HeaderSummary::HEADER_SIZE + level * 24;
+        let byte_offset = read_u64_le(base);
+        let byte_length = read_u64_le(base + 8);
+        let uncompressed_byte_length = read_u64_le(base + 16);
+
+        if byte_length == 0 {
+            return Err(AssetError::corrupt_cooked(
+                ART,
+                format!("KTX2 Zstd level {level} declared byteLength == 0"),
+            ));
+        }
+        if byte_offset < level_index_end as u64 {
+            return Err(AssetError::corrupt_cooked(
+                ART,
+                format!(
+                    "KTX2 level {level} byteOffset ({byte_offset}) overlaps header/level index ({level_index_end})"
+                ),
+            ));
+        }
+        if uncompressed_byte_length == 0 {
+            return Err(AssetError::corrupt_cooked(
+                ART,
+                format!("KTX2 Zstd level {level} declared uncompressedByteLength == 0"),
+            ));
+        }
+        if uncompressed_byte_length > MAX_COOKED_BYTES as u64 {
+            return Err(AssetError::memory_limit(
+                format!("KTX2 mip level {level} uncompressed payload"),
+                uncompressed_byte_length,
+                MAX_COOKED_BYTES as u64,
+            ));
+        }
+        let end = byte_offset
+            .checked_add(byte_length)
+            .ok_or_else(|| AssetError::corrupt_cooked(ART, "KTX2 level byte range overflow"))?;
+        if end > ktx2_bytes.len() as u64 {
+            return Err(AssetError::corrupt_cooked(
+                ART,
+                format!(
+                    "KTX2 level {level} range [{byte_offset}..{end}) exceeds buffer length ({})",
+                    ktx2_bytes.len()
+                ),
+            ));
+        }
+        let expected_uncompressed = usize::try_from(uncompressed_byte_length).map_err(|_| {
+            AssetError::memory_limit(
+                format!("KTX2 mip level {level} uncompressed payload"),
+                uncompressed_byte_length,
+                MAX_COOKED_BYTES as u64,
+            )
+        })?;
+        let next_cumulative = cumulative_uncompressed
+            .checked_add(expected_uncompressed)
+            .ok_or_else(|| {
+                AssetError::memory_limit(
+                    "KTX2 cumulative uncompressed levels",
+                    u64::MAX,
+                    MAX_COOKED_BYTES as u64,
+                )
+            })?;
+        if next_cumulative > MAX_COOKED_BYTES {
+            return Err(AssetError::memory_limit(
+                "KTX2 cumulative uncompressed levels",
+                next_cumulative as u64,
+                MAX_COOKED_BYTES as u64,
+            ));
+        }
+
+        let start_idx = usize::try_from(byte_offset)
+            .map_err(|_| AssetError::corrupt_cooked(ART, "KTX2 level byteOffset out of range"))?;
+        let end_idx = usize::try_from(end)
+            .map_err(|_| AssetError::corrupt_cooked(ART, "KTX2 level end offset out of range"))?;
+        let compressed = &ktx2_bytes[start_idx..end_idx];
+
+        let decoder = zstd::stream::read::Decoder::new(Cursor::new(compressed)).map_err(|err| {
+            AssetError::corrupt_cooked(
+                ART,
+                format!("KTX2 level {level} invalid Zstd stream header: {err}"),
+            )
+        })?;
+        let mut bounded = decoder.take(uncompressed_byte_length.saturating_add(1));
+        let mut level_buf = Vec::with_capacity(expected_uncompressed.min(1024 * 1024));
+        loop {
+            let n = bounded.read(&mut scratch).map_err(|err| {
+                AssetError::corrupt_cooked(
+                    ART,
+                    format!("KTX2 level {level} Zstd decompression failed: {err}"),
+                )
+            })?;
+            if n == 0 {
+                break;
+            }
+            if level_buf.len().saturating_add(n) > expected_uncompressed {
+                return Err(AssetError::corrupt_cooked(
+                    ART,
+                    format!(
+                        "KTX2 level {level} Zstd stream exceeds declared uncompressedByteLength ({expected_uncompressed})"
+                    ),
+                ));
+            }
+            level_buf.extend_from_slice(&scratch[..n]);
+        }
+
+        if level_buf.len() != expected_uncompressed {
+            return Err(AssetError::corrupt_cooked(
+                ART,
+                format!(
+                    "KTX2 level {level} Zstd decompressed length ({}) != declared uncompressedByteLength ({expected_uncompressed})",
+                    level_buf.len()
+                ),
+            ));
+        }
+
+        cumulative_uncompressed = next_cumulative;
+        decompressed_levels.push(level_buf);
+    }
+
+    // Recompute clean KTX 2.0 layout: Header (80) + Level Index (24*N) + DFD + KVD + mip levels
+    // (stored smallest mip to base mip, aligned per KTX 2.0 §3.10).
+    let mut cursor = level_index_end;
+    let new_dfd_offset = if dfd_slice.is_empty() {
+        0usize
+    } else {
+        cursor = align_up(cursor, 4)?;
+        let off = cursor;
+        cursor = cursor
+            .checked_add(dfd_slice.len())
+            .ok_or_else(|| AssetError::corrupt_cooked(ART, "KTX2 DFD layout overflow"))?;
+        off
+    };
+
+    let new_kvd_offset = if kvd_slice.is_empty() {
+        0usize
+    } else {
+        cursor = align_up(cursor, 4)?;
+        let off = cursor;
+        cursor = cursor
+            .checked_add(kvd_slice.len())
+            .ok_or_else(|| AssetError::corrupt_cooked(ART, "KTX2 KVD layout overflow"))?;
+        off
+    };
+
+    let level_align = usize::try_from(header.type_size)
+        .unwrap_or(4)
+        .clamp(4, 16)
+        .next_power_of_two();
+    let mut level_entries: Vec<(u64, u64, u64)> = vec![(0, 0, 0); level_count];
+    for level_idx in (0..level_count).rev() {
+        cursor = align_up(cursor, level_align)?;
+        let byte_len = decompressed_levels[level_idx].len() as u64;
+        level_entries[level_idx] = (cursor as u64, byte_len, byte_len);
+        cursor = cursor
+            .checked_add(decompressed_levels[level_idx].len())
+            .ok_or_else(|| AssetError::memory_limit(ART, u64::MAX, MAX_COOKED_BYTES as u64))?;
+    }
+
+    if cursor > MAX_COOKED_BYTES {
+        return Err(AssetError::memory_limit(
+            ART,
+            cursor as u64,
+            MAX_COOKED_BYTES as u64,
+        ));
+    }
+
+    let new_dfd_offset_u32 = u32::try_from(new_dfd_offset)
+        .map_err(|_| AssetError::corrupt_cooked(ART, "KTX2 DFD offset exceeds u32"))?;
+    let new_dfd_len_u32 = u32::try_from(dfd_slice.len())
+        .map_err(|_| AssetError::corrupt_cooked(ART, "KTX2 DFD length exceeds u32"))?;
+    let new_kvd_offset_u32 = u32::try_from(new_kvd_offset)
+        .map_err(|_| AssetError::corrupt_cooked(ART, "KTX2 KVD offset exceeds u32"))?;
+    let new_kvd_len_u32 = u32::try_from(kvd_slice.len())
+        .map_err(|_| AssetError::corrupt_cooked(ART, "KTX2 KVD length exceeds u32"))?;
+
+    let mut out = Vec::with_capacity(cursor);
+    out.extend_from_slice(&ktx2_bytes[..Ktx2HeaderSummary::HEADER_SIZE]);
+    out[44..48].copy_from_slice(&KTX2_SUPERCOMPRESSION_NONE.to_le_bytes());
+    out[48..52].copy_from_slice(&new_dfd_offset_u32.to_le_bytes());
+    out[52..56].copy_from_slice(&new_dfd_len_u32.to_le_bytes());
+    out[56..60].copy_from_slice(&new_kvd_offset_u32.to_le_bytes());
+    out[60..64].copy_from_slice(&new_kvd_len_u32.to_le_bytes());
+    out[64..72].copy_from_slice(&0_u64.to_le_bytes());
+    out[72..80].copy_from_slice(&0_u64.to_le_bytes());
+
+    for &(byte_offset, byte_length, uncomp_len) in &level_entries {
+        out.extend_from_slice(&byte_offset.to_le_bytes());
+        out.extend_from_slice(&byte_length.to_le_bytes());
+        out.extend_from_slice(&uncomp_len.to_le_bytes());
+    }
+
+    if !dfd_slice.is_empty() {
+        out.resize(new_dfd_offset, 0);
+        out.extend_from_slice(dfd_slice);
+    }
+    if !kvd_slice.is_empty() {
+        out.resize(new_kvd_offset, 0);
+        out.extend_from_slice(kvd_slice);
+    }
+    for level_idx in (0..level_count).rev() {
+        let target_offset = level_entries[level_idx].0 as usize;
+        out.resize(target_offset, 0);
+        out.extend_from_slice(&decompressed_levels[level_idx]);
+    }
+
+    let decoded_header = Ktx2HeaderSummary::parse_bytes(&out)?;
+    debug_assert_eq!(
+        decoded_header.supercompression_scheme,
+        KTX2_SUPERCOMPRESSION_NONE
+    );
+    Ok(out)
+}
+
 // =============================================================================
 // Internal Bounds-Checked Deterministic Little-Endian Binary Codec
 // =============================================================================
@@ -2744,5 +3081,207 @@ mod tests {
 
         let err = audio.decode_stereo_f32().unwrap_err();
         assert_eq!(err.error_code(), AssetErrorCode::ErrAssetCorruptCooked);
+    }
+
+    #[cfg(feature = "ktx2-zstd")]
+    #[test]
+    fn ktx2_zstd_decode_round_trip_and_corrupt_oversize_rejection() {
+        // Build a valid 2-mip Zstd KTX2 container (4x4 base mip + 2x2 mip 1) with DFD and KVD.
+        let mip0: Vec<u8> = (0..(4 * 4 * 4))
+            .map(|i| (i as u8).wrapping_mul(7))
+            .collect();
+        let mip1: Vec<u8> = (0..(2 * 2 * 4))
+            .map(|i| (i as u8).wrapping_mul(13).wrapping_add(5))
+            .collect();
+        let comp0 = zstd::bulk::compress(&mip0, 3).expect("compress mip0");
+        let comp1 = zstd::bulk::compress(&mip1, 3).expect("compress mip1");
+
+        let dfd = [0xAA_u8; 44];
+        let kvd = b"\x05\x00\x00\x00k\x00v\x00\x00\x00\x00\x00";
+
+        let build_zstd_ktx2 = |levels: &[(&[u8], u64)], scheme: u32| -> Vec<u8> {
+            let level_count = levels.len();
+            let index_end = Ktx2HeaderSummary::HEADER_SIZE + level_count * 24;
+            let dfd_off = index_end;
+            let kvd_off = (dfd_off + dfd.len()).div_ceil(4) * 4;
+            let mut cursor = (kvd_off + kvd.len()).div_ceil(4) * 4;
+            let mut entries = vec![(0u64, 0u64, 0u64); level_count];
+            for idx in (0..level_count).rev() {
+                cursor = cursor.div_ceil(4) * 4;
+                entries[idx] = (cursor as u64, levels[idx].0.len() as u64, levels[idx].1);
+                cursor += levels[idx].0.len();
+            }
+
+            let mut out = vec![0u8; Ktx2HeaderSummary::HEADER_SIZE];
+            out[..12].copy_from_slice(&KTX2_IDENTIFIER);
+            out[12..16].copy_from_slice(&43_u32.to_le_bytes()); // VK_FORMAT_R8G8B8A8_SRGB
+            out[16..20].copy_from_slice(&1_u32.to_le_bytes());
+            out[20..24].copy_from_slice(&4_u32.to_le_bytes());
+            out[24..28].copy_from_slice(&4_u32.to_le_bytes());
+            out[36..40].copy_from_slice(&1_u32.to_le_bytes());
+            out[40..44].copy_from_slice(&(level_count as u32).to_le_bytes());
+            out[44..48].copy_from_slice(&scheme.to_le_bytes());
+            out[48..52].copy_from_slice(&(dfd_off as u32).to_le_bytes());
+            out[52..56].copy_from_slice(&(dfd.len() as u32).to_le_bytes());
+            out[56..60].copy_from_slice(&(kvd_off as u32).to_le_bytes());
+            out[60..64].copy_from_slice(&(kvd.len() as u32).to_le_bytes());
+
+            for &(off, len, uncomp) in &entries {
+                out.extend_from_slice(&off.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&uncomp.to_le_bytes());
+            }
+            out.resize(dfd_off, 0);
+            out.extend_from_slice(&dfd);
+            out.resize(kvd_off, 0);
+            out.extend_from_slice(kvd);
+            for idx in (0..level_count).rev() {
+                out.resize(entries[idx].0 as usize, 0);
+                out.extend_from_slice(levels[idx].0);
+            }
+            out
+        };
+
+        let zstd_ktx2 = build_zstd_ktx2(
+            &[(&comp0, mip0.len() as u64), (&comp1, mip1.len() as u64)],
+            KTX2_SUPERCOMPRESSION_ZSTD,
+        );
+
+        // 1. Round-trip decompression to uncompressed KTX2 preserves header, DFD, KVD, and exact mip bytes.
+        let decoded = decode_ktx2_zstd_to_uncompressed(&zstd_ktx2).expect("decode Zstd KTX2");
+        let hdr = Ktx2HeaderSummary::parse_bytes(&decoded).expect("parse decoded header");
+        assert_eq!(hdr.supercompression_scheme, KTX2_SUPERCOMPRESSION_NONE);
+        assert_eq!(hdr.pixel_width, 4);
+        assert_eq!(hdr.pixel_height, 4);
+        assert_eq!(hdr.level_count, 2);
+
+        let read_u32 = |buf: &[u8], off: usize| -> u32 {
+            u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+        };
+        let read_u64 = |buf: &[u8], off: usize| -> u64 {
+            u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+        };
+        let dec_dfd_off = read_u32(&decoded, 48) as usize;
+        let dec_dfd_len = read_u32(&decoded, 52) as usize;
+        assert_eq!(&decoded[dec_dfd_off..dec_dfd_off + dec_dfd_len], &dfd);
+        let dec_kvd_off = read_u32(&decoded, 56) as usize;
+        let dec_kvd_len = read_u32(&decoded, 60) as usize;
+        assert_eq!(&decoded[dec_kvd_off..dec_kvd_off + dec_kvd_len], kvd);
+        assert_eq!(read_u64(&decoded, 64), 0);
+        assert_eq!(read_u64(&decoded, 72), 0);
+
+        let l0_off = read_u64(&decoded, 80) as usize;
+        let l0_len = read_u64(&decoded, 88) as usize;
+        let l0_uncomp = read_u64(&decoded, 96) as usize;
+        assert_eq!(l0_len, mip0.len());
+        assert_eq!(l0_uncomp, mip0.len());
+        assert_eq!(&decoded[l0_off..l0_off + l0_len], &mip0);
+
+        let l1_off = read_u64(&decoded, 104) as usize;
+        let l1_len = read_u64(&decoded, 112) as usize;
+        let l1_uncomp = read_u64(&decoded, 120) as usize;
+        assert_eq!(l1_len, mip1.len());
+        assert_eq!(l1_uncomp, mip1.len());
+        assert_eq!(&decoded[l1_off..l1_off + l1_len], &mip1);
+
+        // 2. Already-uncompressed KTX2 passes through identically.
+        let passthrough = decode_ktx2_zstd_to_uncompressed(&decoded).expect("uncompressed pass");
+        assert_eq!(passthrough, decoded);
+
+        // 3. Non-Zstd supercompression (BasisLZ) rejected with ERR_ASSET_CORRUPT_COOKED.
+        let basis_ktx2 = build_zstd_ktx2(
+            &[(&comp0, mip0.len() as u64)],
+            KTX2_SUPERCOMPRESSION_BASIS_LZ,
+        );
+        assert_eq!(
+            decode_ktx2_zstd_to_uncompressed(&basis_ktx2)
+                .unwrap_err()
+                .error_code(),
+            AssetErrorCode::ErrAssetCorruptCooked
+        );
+
+        // 4. Oversize stream exceeding declared uncompressedByteLength is caught by Read::take(expected + 1).
+        let oversize_stream = build_zstd_ktx2(
+            &[
+                (&comp0, (mip0.len() - 1) as u64),
+                (&comp1, mip1.len() as u64),
+            ],
+            KTX2_SUPERCOMPRESSION_ZSTD,
+        );
+        assert_eq!(
+            decode_ktx2_zstd_to_uncompressed(&oversize_stream)
+                .unwrap_err()
+                .error_code(),
+            AssetErrorCode::ErrAssetCorruptCooked
+        );
+
+        // 5. Declared uncompressedByteLength > MAX_COOKED_BYTES is rejected with ERR_ASSET_MEMORY_LIMIT.
+        let oom_bomb = build_zstd_ktx2(
+            &[(&comp0, (MAX_COOKED_BYTES as u64) + 1)],
+            KTX2_SUPERCOMPRESSION_ZSTD,
+        );
+        assert_eq!(
+            decode_ktx2_zstd_to_uncompressed(&oom_bomb)
+                .unwrap_err()
+                .error_code(),
+            AssetErrorCode::ErrAssetMemoryLimit
+        );
+
+        // 6. Corrupt Zstd payload bytes rejected with ERR_ASSET_CORRUPT_COOKED.
+        let corrupt_payload = build_zstd_ktx2(
+            &[(b"NOT_A_VALID_ZSTD_FRAME", mip0.len() as u64)],
+            KTX2_SUPERCOMPRESSION_ZSTD,
+        );
+        assert_eq!(
+            decode_ktx2_zstd_to_uncompressed(&corrupt_payload)
+                .unwrap_err()
+                .error_code(),
+            AssetErrorCode::ErrAssetCorruptCooked
+        );
+
+        // 7. Zero byteLength level entry rejected up front with ERR_ASSET_CORRUPT_COOKED.
+        let mut zero_len_ktx2 = zstd_ktx2.clone();
+        zero_len_ktx2[88..96].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            decode_ktx2_zstd_to_uncompressed(&zero_len_ktx2)
+                .unwrap_err()
+                .error_code(),
+            AssetErrorCode::ErrAssetCorruptCooked
+        );
+
+        // 8. Overlapping level byteOffset (< level_index_end) rejected up front.
+        let mut overlap_ktx2 = zstd_ktx2.clone();
+        overlap_ktx2[80..88].copy_from_slice(&16u64.to_le_bytes());
+        assert_eq!(
+            decode_ktx2_zstd_to_uncompressed(&overlap_ktx2)
+                .unwrap_err()
+                .error_code(),
+            AssetErrorCode::ErrAssetCorruptCooked
+        );
+    }
+
+    #[cfg(feature = "ingest")]
+    #[test]
+    fn ktx2_zstd_decode_matches_ingest_uncompressed_encoder() {
+        use crate::ingest::texture::encode_rgba_to_ktx2;
+        use crate::options::TextureColorSpace;
+
+        let mut rgba = Vec::with_capacity(8 * 8 * 4);
+        for y in 0..8u8 {
+            for x in 0..8u8 {
+                rgba.extend_from_slice(&[x * 32, y * 32, (x ^ y) * 32, 255]);
+            }
+        }
+        let (uncompressed, mips_u) =
+            encode_rgba_to_ktx2(8, 8, &rgba, TextureColorSpace::Srgb, true, true)
+                .expect("encode uncompressed KTX2");
+        let (zstd_ktx2, mips_z) =
+            encode_rgba_to_ktx2(8, 8, &rgba, TextureColorSpace::Srgb, true, false)
+                .expect("encode Zstd KTX2");
+        assert_eq!(mips_u, mips_z);
+
+        let decoded =
+            decode_ktx2_zstd_to_uncompressed(&zstd_ktx2).expect("decode real ingest Zstd KTX2");
+        assert_eq!(decoded, uncompressed);
     }
 }

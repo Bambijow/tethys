@@ -81,6 +81,16 @@ jobs:
       - name: Verify Clippy disallowed_types negative guard
         run: python3 scripts/check_clippy_disallowed.py
 
+      - name: Verify slice-hd2d project check
+        env:
+          TETHYS_REQUIRE_LAVAPIPE: "1"
+        run: cargo run --locked --bin tethys -- check --project examples/slice-hd2d
+
+      - name: Verify slice-hd2d headless play contracts and Lavapipe screenshot
+        env:
+          TETHYS_REQUIRE_LAVAPIPE: "1"
+        run: cargo run --locked --bin tethys -- play --project examples/slice-hd2d --headless --software --screenshot-out target/slice-hd2d-ci.png --overlays set_of_mark,colliders
+
   determinism-arm64:
     name: Determinism (ARM64)
     runs-on: ubuntu-24.04-arm

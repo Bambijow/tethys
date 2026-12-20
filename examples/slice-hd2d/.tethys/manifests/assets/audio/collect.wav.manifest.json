@@ -1,0 +1,15 @@
+{
+  "asset_id": "assets/audio/collect.wav",
+  "audio": {
+    "channels": 1,
+    "duration_s": 0.22,
+    "encoding": "pcm16",
+    "sample_rate": 48000
+  },
+  "content_hash": "b3_787373934cd2107ddd1a10c5aee22b9f1174af6b251ba243140273165c2891ff",
+  "cook_quality": "final",
+  "cooked_artifacts": {
+    "audio": ".tethys/cooked/787373934cd2107d/final/audio.taudio"
+  },
+  "kind": "audio"
+}

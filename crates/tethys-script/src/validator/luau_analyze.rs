@@ -12,8 +12,9 @@ use crate::validator::LuauAnalyzeMode;
 
 /// Generates deterministic `tethys.d.luau` Luau `--!strict` type definitions for the Tethys
 /// Simulation Plane runtime globals (`tethys.input`, `tethys.rng`, `tethys.guard`, `tethys.tick`,
-/// `tethys.dt`), core handles (`World`, `CommandBuffer`, `EntityId`, `Handle`, math vectors), and
-/// all components registered in `catalog`.
+/// `tethys.dt`, `tethys.audio`, `tethys.anim`, `tethys.ui`), core handles (`World`,
+/// `CommandBuffer`, `EntityId`, `Handle`, math vectors), and all components registered in
+/// `catalog`.
 pub fn generate_tethys_definitions(catalog: Option<&ComponentCatalog>) -> String {
     let mut out = String::from(
         "-- Generated deterministically by tethys-script validator\n\
@@ -31,39 +32,57 @@ pub fn generate_tethys_definitions(catalog: Option<&ComponentCatalog>) -> String
          \tvalue: (action: string) -> number,\n\
          }\n\
          \n\
+         export type AudioHelpers = {\n\
+         \tcue_id: (asset_id: string) -> number,\n\
+         }\n\
+         \n\
+         export type AnimHelpers = {\n\
+         \tclip_id: (tag_name: string) -> number,\n\
+         }\n\
+         \n\
+         export type UiReader = {\n\
+         \tis_visible: (node_id: string) -> boolean,\n\
+         \tis_modal_active: () -> boolean,\n\
+         \taction_just_pressed: (action: string) -> boolean,\n\
+         }\n\
+         \n\
          export type DeterministicRng = {\n\
          \tnext_u32: (self: DeterministicRng) -> number,\n\
+         \tnext_u64: (self: DeterministicRng) -> number,\n\
          \tnext_f32: (self: DeterministicRng) -> number,\n\
+         \tnext_f64: (self: DeterministicRng) -> number,\n\
+         \tnext_bool: (self: DeterministicRng) -> boolean,\n\
+         \tbool: (self: DeterministicRng) -> boolean,\n\
+         \trange_u32: (self: DeterministicRng, min: number, max: number) -> number,\n\
          \trange_i32: (self: DeterministicRng, min: number, max: number) -> number,\n\
          \trange_f32: (self: DeterministicRng, min: number, max: number) -> number,\n\
-         \tbool: (self: DeterministicRng) -> boolean,\n\
          }\n\
          \n\
-         export type GuardRecorder = {\n\
-         \tcheck: (self: GuardRecorder, name: string, passed: boolean) -> boolean,\n\
-         \tassert: (self: GuardRecorder, name: string, passed: boolean) -> (),\n\
-         }\n\
+         export type GuardRecorder = (name: string, condition: boolean, metrics: { [string]: number }?) -> boolean\n\
          \n\
          export type CommandBuffer = {\n\
-         \tspawn: (self: CommandBuffer, components: { [string]: any }?) -> number,\n\
-         \tdespawn: (self: CommandBuffer, entity: EntityId) -> (),\n\
-         \tinsert: (self: CommandBuffer, entity: EntityId, component: string, value: { [string]: any }) -> (),\n\
-         \tremove: (self: CommandBuffer, entity: EntityId, component: string) -> (),\n\
-         \temit_audio: (self: CommandBuffer, sound_id: number, gain: number?, pitch: number?) -> (),\n\
+         \tspawn: (self: CommandBuffer, prefab: string, overrides: { [string]: { [string]: any } }?) -> (),\n\
+         \tdespawn: (self: CommandBuffer, entity_index_or_table: any, generation: number?) -> (),\n\
+         \temit_audio: (self: CommandBuffer, event_id: number, pos_or_x: any, ...any) -> (),\n\
+         \tguard: (self: CommandBuffer, name: string, condition: boolean, metrics: { [string]: number }?) -> (),\n\
+         \tset_ui_visible: (self: CommandBuffer, node_id: string, visible: boolean) -> (),\n\
+         \tset_ui_text: (self: CommandBuffer, node_id: string, text: string) -> (),\n\
          }\n\
          \n\
          export type World = {\n\
          \tquery: (self: World, components: { string }, callback: (...any) -> ()) -> (),\n\
-         \tget: (self: World, entity: EntityId, component: string) -> any,\n\
-         \thas: (self: World, entity: EntityId, component: string) -> boolean,\n\
+         \tcollisions: (self: World) -> (buffer, number),\n\
          }\n\
          \n\
          declare tethys: {\n\
+         \tanim: AnimHelpers,\n\
+         \taudio: AudioHelpers,\n\
+         \tdt: () -> number,\n\
+         \tguard: GuardRecorder,\n\
          \tinput: InputReader,\n\
          \trng: DeterministicRng,\n\
-         \tguard: GuardRecorder,\n\
-         \ttick: number,\n\
-         \tdt: number,\n\
+         \ttick: () -> number,\n\
+         \tui: UiReader,\n\
          }\n",
     );
 

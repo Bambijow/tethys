@@ -78,11 +78,12 @@ pub use pipeline::{
 };
 pub use presentation::{
     AlphaMode, AnimationPoseRef, AnimationPoseTag, AtlasTag, AudioCmd, BillboardMode,
-    DirectionalLight, ExtractedEntity, FlipbookRenderState, FlipbookTag, MaterialTag, MeshTag,
-    NineSliceInsets, PresentationAuxInputs, PresentationExtractor, PresentationFrame,
-    PunctualLight, PunctualLightKind, RenderEnvironment, RenderMaterial, ShadingModel, SkeletonTag,
-    SoundTag, SpriteCardInstance, TextureTag, UiRenderPrimitive, UiVisualStyle,
-    decompose_signed_trs, interpolate_global_transform, sort_punctual_lights, sort_sprite_cards,
+    DirectionalLight, ExtractedEntity, FlipbookRenderState, FlipbookSelectError, FlipbookTag,
+    MaterialTag, MeshTag, NineSliceInsets, PresentationAuxInputs, PresentationExtractor,
+    PresentationFrame, PunctualLight, PunctualLightKind, RenderEnvironment, RenderMaterial,
+    ResolvedSpriteUv, ShadingModel, SkeletonTag, SoundTag, SpriteCardInstance, TextureTag,
+    UiRenderPrimitive, UiVisualStyle, decompose_signed_trs, interpolate_global_transform,
+    select_flipbook_frame, sort_punctual_lights, sort_sprite_cards, validate_flipbook_clip_hashes,
     validate_ui_scale_factor,
 };
 pub use resource::{

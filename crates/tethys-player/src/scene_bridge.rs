@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 
 use tethys_argus::{ColliderShapeSummary, SceneColliderSummary, SceneGeometrySummary};
 use tethys_assets::{
-    AssetCatalog, AssetManifest, CookedAtlas, CookedMesh, KTX2_SUPERCOMPRESSION_NONE,
-    Ktx2HeaderSummary, TextureColorSpace, TextureFilter, normalize_and_validate_asset_path,
+    AssetCatalog, AssetManifest, CookedAtlas, CookedFlipbook, CookedMesh,
+    KTX2_SUPERCOMPRESSION_NONE, KTX2_SUPERCOMPRESSION_ZSTD, Ktx2HeaderSummary, TextureColorSpace,
+    TextureFilter, decode_ktx2_zstd_to_uncompressed, normalize_and_validate_asset_path,
 };
 use tethys_core::Handle;
 use tethys_core::math::{Mat4, Quat, Vec3, canonicalize_zero_f32};
@@ -24,8 +25,9 @@ use tethys_render::{
 };
 use tethys_scene::{CameraProjection, CameraSpec, EntityAssetBindings, EnvironmentSpec};
 use tethys_sim::{
-    CharacterController2D, CharacterController3D, Collider, ColliderShapeKind, GlobalTransform3D,
-    PhysicsPlane, RigidBody, SimWorld, Transform3D, UiTree, WorldProfile,
+    CharacterController2D, CharacterController3D, Collider, ColliderShapeKind, FlipbookState,
+    GlobalTransform3D, PhysicsPlane, RigidBody, SimClock, SimWorld, Transform3D, UiTree,
+    WorldProfile,
 };
 
 use crate::error::{PlayerError, PlayerResult};
@@ -183,6 +185,138 @@ pub fn build_render_camera(
     Ok(render_camera)
 }
 
+pub use tethys_render::ResolvedSpriteUv;
+
+/// Validates that every tag in `flipbook.tags` hashes to a non-zero, strictly distinct 32-bit
+/// [`tethys_sim::flipbook_clip_id`] identifier.
+///
+/// Returns `Err(PlayerError::Config)` if any tag produces `0` or if two tags collide on the same
+/// 32-bit clip hash so runtime playback never silently picks the wrong tag.
+pub fn validate_flipbook_clip_hashes(flipbook: &CookedFlipbook) -> PlayerResult<()> {
+    tethys_render::validate_flipbook_clip_hashes(flipbook).map_err(|err| PlayerError::Config {
+        reason: err.to_string(),
+    })
+}
+
+/// Pure, phase-anchored flipbook frame resolver over `(flipbook, atlas, flipbook_state, anim_clip,
+/// tick)`.
+///
+/// Rejects flipbooks with duplicate 32-bit clip hashes via [`validate_flipbook_clip_hashes`].
+pub fn select_flipbook_frame(
+    flipbook: &CookedFlipbook,
+    atlas: &CookedAtlas,
+    flipbook_state: Option<FlipbookState>,
+    anim_clip: Option<&str>,
+    tick: u64,
+) -> PlayerResult<Option<ResolvedSpriteUv>> {
+    tethys_render::select_flipbook_frame(flipbook, atlas, flipbook_state, anim_clip, tick).map_err(
+        |err| PlayerError::Config {
+            reason: err.to_string(),
+        },
+    )
+}
+
+/// Deterministically resolves the active sprite/flipbook UV rectangle and frame dimensions for
+/// `entity` from a read-only [`World`] snapshot at the world's current [`SimClock`] tick.
+///
+/// Asset lookup resolves `bindings.flipbook.as_deref().or(bindings.sprite.as_deref())`, enforces
+/// safe path containment under `catalog.project_root()`, and validates distinct 32-bit flipbook
+/// clip hashes.
+pub fn resolve_flipbook_uv_for_entity(
+    world: &World,
+    entity: EntityId,
+    catalog: &AssetCatalog,
+    bindings: &EntityAssetBindings,
+) -> PlayerResult<Option<ResolvedSpriteUv>> {
+    let tick = world.resource::<SimClock>().ok().map_or(0, |c| c.tick());
+    resolve_flipbook_uv_for_entity_at_tick(world, entity, catalog, bindings, tick)
+}
+
+/// Deterministically resolves the active sprite/flipbook UV rectangle and frame dimensions for
+/// `entity` from a read-only [`World`] snapshot at an explicit simulation `tick`.
+pub fn resolve_flipbook_uv_for_entity_at_tick(
+    world: &World,
+    entity: EntityId,
+    catalog: &AssetCatalog,
+    bindings: &EntityAssetBindings,
+    tick: u64,
+) -> PlayerResult<Option<ResolvedSpriteUv>> {
+    let Some(asset_id) = bindings.flipbook.as_deref().or(bindings.sprite.as_deref()) else {
+        return Ok(None);
+    };
+    let Some(manifest) = catalog.get(asset_id) else {
+        return Ok(None);
+    };
+    let Some(root) = catalog.project_root() else {
+        return Ok(None);
+    };
+
+    if let Some(fb_rel) = manifest.cooked_artifacts.get("flipbook") {
+        let norm_fb = normalize_and_validate_asset_path(fb_rel)?;
+        let fb_path =
+            resolve_safe_cooked_path(root, &norm_fb).ok_or_else(|| PlayerError::PathEscape {
+                path: norm_fb.clone(),
+                reason:
+                    "cooked flipbook artifact path could not be safely resolved inside project root"
+                        .to_owned(),
+            })?;
+        let flipbook = CookedFlipbook::read_from_file(&fb_path)?;
+        validate_flipbook_clip_hashes(&flipbook)?;
+
+        let atlas_rel = manifest
+            .cooked_artifacts
+            .get("atlas")
+            .map(String::as_str)
+            .unwrap_or(flipbook.atlas_ref.as_str());
+        let norm_atlas = normalize_and_validate_asset_path(atlas_rel)?;
+        let atlas_path =
+            resolve_safe_cooked_path(root, &norm_atlas).ok_or_else(|| PlayerError::PathEscape {
+                path: norm_atlas.clone(),
+                reason:
+                    "cooked atlas artifact path could not be safely resolved inside project root"
+                        .to_owned(),
+            })?;
+        let atlas = CookedAtlas::read_from_file(&atlas_path)?;
+        let flipbook_state = world
+            .get::<FlipbookState>(entity)
+            .map_err(map_ecs_err)?
+            .copied();
+
+        return select_flipbook_frame(
+            &flipbook,
+            &atlas,
+            flipbook_state,
+            bindings.anim_clip.as_deref(),
+            tick,
+        );
+    }
+
+    if let Some(atlas_rel) = manifest.cooked_artifacts.get("atlas") {
+        let norm_atlas = normalize_and_validate_asset_path(atlas_rel)?;
+        let atlas_path =
+            resolve_safe_cooked_path(root, &norm_atlas).ok_or_else(|| PlayerError::PathEscape {
+                path: norm_atlas.clone(),
+                reason:
+                    "cooked atlas artifact path could not be safely resolved inside project root"
+                        .to_owned(),
+            })?;
+        let atlas = CookedAtlas::read_from_file(&atlas_path)?;
+        return Ok(atlas.sprites.first().map(|frame0| ResolvedSpriteUv {
+            uv_rect: [
+                frame0.uv_min[0],
+                frame0.uv_min[1],
+                frame0.uv_max[0],
+                frame0.uv_max[1],
+            ],
+            frame_width: frame0.w,
+            frame_height: frame0.h,
+            sprite_index: 0,
+        }));
+    }
+
+    Ok(None)
+}
+
 #[derive(Copy, Clone, Debug)]
 struct CachedGpuMesh {
     handle: Handle<MeshTag>,
@@ -224,6 +358,8 @@ pub struct SceneRenderBridge {
     mesh_lru: VecDeque<String>,
     texture_cache: BTreeMap<String, CachedGpuTexture>,
     texture_lru: VecDeque<String>,
+    atlas_cache: BTreeMap<String, CookedAtlas>,
+    flipbook_cache: BTreeMap<String, CookedFlipbook>,
 
     // Reusable per-frame transient scratch buffers (cleared on every discontinuity & frame).
     scratch_protected_meshes: BTreeSet<String>,
@@ -285,6 +421,8 @@ impl SceneRenderBridge {
             mesh_lru: VecDeque::new(),
             texture_cache: BTreeMap::new(),
             texture_lru: VecDeque::new(),
+            atlas_cache: BTreeMap::new(),
+            flipbook_cache: BTreeMap::new(),
             scratch_protected_meshes: BTreeSet::new(),
             scratch_protected_textures: BTreeSet::new(),
             scratch_collider_items: Vec::new(),
@@ -364,9 +502,11 @@ impl SceneRenderBridge {
         height: u32,
         format: wgpu::TextureFormat,
     ) -> PlayerResult<(FrameCounters, SetOfMarkTable)> {
+        let tick = sim.tick()?;
         let aux = self.prepare_aux_and_overlays(
             device,
             sim.world(),
+            tick,
             scene_ctx,
             [width, height],
             toggles,
@@ -405,8 +545,14 @@ impl SceneRenderBridge {
         height: u32,
         format: wgpu::TextureFormat,
     ) -> PlayerResult<(FrameCounters, SetOfMarkTable)> {
-        let aux =
-            self.prepare_aux_and_overlays(device, world, scene_ctx, [width, height], toggles)?;
+        let aux = self.prepare_aux_and_overlays(
+            device,
+            world,
+            tick,
+            scene_ctx,
+            [width, height],
+            toggles,
+        )?;
         let mut frame = extractor.extract_from_world(
             world,
             tick,
@@ -433,6 +579,7 @@ impl SceneRenderBridge {
         &mut self,
         device: &RenderDevice,
         world: &World,
+        tick: u64,
         scene_ctx: &RenderSceneContext<'_>,
         resolution: [u32; 2],
         toggles: &DebugToggles,
@@ -523,37 +670,49 @@ impl SceneRenderBridge {
                 }
 
                 if bound_mesh_bounds.is_none()
-                    && let Some(ref sprite_id) = asset_bindings.sprite
-                    && let Some(sprite) = self.try_load_bound_sprite(
+                    && let Some(sprite_id) = asset_bindings
+                        .flipbook
+                        .as_deref()
+                        .or(asset_bindings.sprite.as_deref())
+                {
+                    let flipbook_state = world
+                        .get::<FlipbookState>(entity)
+                        .map_err(map_ecs_err)?
+                        .copied();
+                    if let Some(sprite) = self.try_load_bound_sprite(
                         device,
                         scene_ctx.catalog,
                         sprite_id,
+                        flipbook_state,
+                        asset_bindings.anim_clip.as_deref(),
+                        tick,
                         scene_ctx.world_profile,
-                    )
-                {
-                    let aspect = (sprite.frame_width as f32) / (sprite.frame_height.max(1) as f32);
-                    let card_size = [aspect.max(0.1), 1.0];
-                    aux.sprite_cards.push(SpriteCardInstance {
-                        sort_id: sprite_sort_counter,
-                        world_transform: GlobalTransform3D::from_mat4(world_mat),
-                        size: card_size,
-                        pivot: [0.5, 0.5],
-                        uv_rect: sprite.uv_rect,
-                        albedo_texture: sprite.albedo.handle,
-                        normal_texture: sprite.normal_handle,
-                        emissive_texture: sprite.emissive_handle,
-                        alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
-                        billboard: BillboardMode::None,
-                        pixel_perfect: scene_ctx.world_profile == WorldProfile::Pure2D,
-                        cast_shadows: scene_ctx.world_profile != WorldProfile::Pure2D,
-                        receive_shadows: scene_ctx.world_profile != WorldProfile::Pure2D,
-                        lit: scene_ctx.world_profile != WorldProfile::Pure2D,
-                        ..SpriteCardInstance::default()
-                    });
-                    sprite_sort_counter = sprite_sort_counter.saturating_add(1);
-                    let hw = card_size[0] * 0.5;
-                    let hh = card_size[1] * 0.5;
-                    bound_sprite_bounds = Some(([-hw, -hh, -0.05], [hw, hh, 0.05]));
+                    ) {
+                        let aspect =
+                            (sprite.frame_width as f32) / (sprite.frame_height.max(1) as f32);
+                        let card_size = [aspect.max(0.1), 1.0];
+                        aux.sprite_cards.push(SpriteCardInstance {
+                            sort_id: sprite_sort_counter,
+                            world_transform: GlobalTransform3D::from_mat4(world_mat),
+                            size: card_size,
+                            pivot: [0.5, 0.5],
+                            uv_rect: sprite.uv_rect,
+                            albedo_texture: sprite.albedo.handle,
+                            normal_texture: sprite.normal_handle,
+                            emissive_texture: sprite.emissive_handle,
+                            alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
+                            billboard: BillboardMode::None,
+                            pixel_perfect: scene_ctx.world_profile == WorldProfile::Pure2D,
+                            cast_shadows: scene_ctx.world_profile != WorldProfile::Pure2D,
+                            receive_shadows: scene_ctx.world_profile != WorldProfile::Pure2D,
+                            lit: scene_ctx.world_profile != WorldProfile::Pure2D,
+                            ..SpriteCardInstance::default()
+                        });
+                        sprite_sort_counter = sprite_sort_counter.saturating_add(1);
+                        let hw = card_size[0] * 0.5;
+                        let hh = card_size[1] * 0.5;
+                        bound_sprite_bounds = Some(([-hw, -hh, -0.05], [hw, hh, 0.05]));
+                    }
                 }
             }
 
@@ -778,14 +937,53 @@ impl SceneRenderBridge {
         Some(cached)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_load_bound_sprite(
         &mut self,
         device: &RenderDevice,
         catalog: &AssetCatalog,
         sprite_id: &str,
+        flipbook_state: Option<FlipbookState>,
+        anim_clip: Option<&str>,
+        tick: u64,
         world_profile: WorldProfile,
     ) -> Option<BoundSpriteResources> {
         let manifest = catalog.get(sprite_id)?;
+
+        // Resolve flipbook / atlas UV frame BEFORE uploading textures so a malformed or
+        // clip-hash-colliding flipbook is rejected cleanly without silently picking a wrong tag.
+        let resolved_frame: Option<ResolvedSpriteUv> =
+            if let Some(fb_rel) = manifest.cooked_artifacts.get("flipbook") {
+                let flipbook = self.try_load_cached_flipbook(catalog, manifest, fb_rel)?;
+                let atlas_rel = manifest
+                    .cooked_artifacts
+                    .get("atlas")
+                    .map(String::as_str)
+                    .unwrap_or(flipbook.atlas_ref.as_str());
+                let atlas = self.try_load_cached_atlas(catalog, manifest, atlas_rel)?;
+                match select_flipbook_frame(&flipbook, &atlas, flipbook_state, anim_clip, tick) {
+                    Ok(Some(uv)) => Some(uv),
+                    Ok(None) | Err(_) => return None,
+                }
+            } else if let Some(atlas_rel) = manifest.cooked_artifacts.get("atlas") {
+                self.try_load_cached_atlas(catalog, manifest, atlas_rel)
+                    .and_then(|atlas| {
+                        atlas.sprites.first().map(|frame0| ResolvedSpriteUv {
+                            uv_rect: [
+                                frame0.uv_min[0],
+                                frame0.uv_min[1],
+                                frame0.uv_max[0],
+                                frame0.uv_max[1],
+                            ],
+                            frame_width: frame0.w,
+                            frame_height: frame0.h,
+                            sprite_index: 0,
+                        })
+                    })
+            } else {
+                None
+            };
+
         let (albedo_role, albedo_rel) = if let Some(rel) = manifest.cooked_artifacts.get("texture")
         {
             ("texture", rel)
@@ -836,25 +1034,10 @@ impl SceneRenderBridge {
             })
             .map_or(Handle::INVALID, |t| t.handle);
 
-        let mut uv_rect = [0.0, 0.0, 1.0, 1.0];
-        let mut frame_width = albedo.width;
-        let mut frame_height = albedo.height;
-        if let Some(atlas_rel) = manifest.cooked_artifacts.get("atlas")
-            && let Ok(norm_atlas) = normalize_and_validate_asset_path(atlas_rel)
-            && let Some(root) = catalog.project_root()
-            && let Some(atlas_path) = resolve_safe_cooked_path(root, &norm_atlas)
-            && let Ok(atlas) = CookedAtlas::read_from_file(&atlas_path)
-            && let Some(frame0) = atlas.sprites.first()
-        {
-            uv_rect = [
-                frame0.uv_min[0],
-                frame0.uv_min[1],
-                frame0.uv_max[0],
-                frame0.uv_max[1],
-            ];
-            frame_width = frame0.w;
-            frame_height = frame0.h;
-        }
+        let (uv_rect, frame_width, frame_height) = match resolved_frame {
+            Some(frame) => (frame.uv_rect, frame.frame_width, frame.frame_height),
+            None => ([0.0, 0.0, 1.0, 1.0], albedo.width, albedo.height),
+        };
 
         Some(BoundSpriteResources {
             albedo,
@@ -864,6 +1047,49 @@ impl SceneRenderBridge {
             frame_width,
             frame_height,
         })
+    }
+
+    fn try_load_cached_atlas(
+        &mut self,
+        catalog: &AssetCatalog,
+        manifest: &AssetManifest,
+        rel_atlas: &str,
+    ) -> Option<CookedAtlas> {
+        let norm_rel = normalize_and_validate_asset_path(rel_atlas).ok()?;
+        let key = format!("tatlas:{}:{norm_rel}", manifest.content_hash);
+        if let Some(cached) = self.atlas_cache.get(&key) {
+            return Some(cached.clone());
+        }
+        let root = catalog.project_root()?;
+        let full_path = resolve_safe_cooked_path(root, &norm_rel)?;
+        let atlas = CookedAtlas::read_from_file(&full_path).ok()?;
+        if self.atlas_cache.len() >= MAX_CACHED_GPU_TEXTURES {
+            self.atlas_cache.clear();
+        }
+        self.atlas_cache.insert(key, atlas.clone());
+        Some(atlas)
+    }
+
+    fn try_load_cached_flipbook(
+        &mut self,
+        catalog: &AssetCatalog,
+        manifest: &AssetManifest,
+        rel_fb: &str,
+    ) -> Option<CookedFlipbook> {
+        let norm_rel = normalize_and_validate_asset_path(rel_fb).ok()?;
+        let key = format!("tflipbook:{}:{norm_rel}", manifest.content_hash);
+        if let Some(cached) = self.flipbook_cache.get(&key) {
+            return Some(cached.clone());
+        }
+        let root = catalog.project_root()?;
+        let full_path = resolve_safe_cooked_path(root, &norm_rel)?;
+        let flipbook = CookedFlipbook::read_from_file(&full_path).ok()?;
+        validate_flipbook_clip_hashes(&flipbook).ok()?;
+        if self.flipbook_cache.len() >= MAX_CACHED_GPU_TEXTURES {
+            self.flipbook_cache.clear();
+        }
+        self.flipbook_cache.insert(key, flipbook.clone());
+        Some(flipbook)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -895,11 +1121,17 @@ impl SceneRenderBridge {
         let bytes = std::fs::read(&full_path).ok()?;
         let header = Ktx2HeaderSummary::parse_bytes(&bytes).ok()?;
 
-        // Runtime player links `tethys-assets` with `default-features = false` (zero ingest at
-        // boot), so only uncompressed cooked `.ktx2` textures are uploaded directly.
-        if header.supercompression_scheme != KTX2_SUPERCOMPRESSION_NONE {
+        // Decode Zstd-supercompressed final cooked `.ktx2` artifacts to uncompressed KTX2 in
+        // memory via the lightweight `ktx2-zstd` runtime decoder (zero ingest dependencies).
+        let decoded_owned: Vec<u8>;
+        let upload_bytes: &[u8] = if header.supercompression_scheme == KTX2_SUPERCOMPRESSION_NONE {
+            &bytes
+        } else if header.supercompression_scheme == KTX2_SUPERCOMPRESSION_ZSTD {
+            decoded_owned = decode_ktx2_zstd_to_uncompressed(&bytes).ok()?;
+            &decoded_owned
+        } else {
             return None;
-        }
+        };
 
         let filter = if world_profile == WorldProfile::Pure2D {
             TextureFilter::Nearest
@@ -913,7 +1145,7 @@ impl SceneRenderBridge {
                 device.device(),
                 device.queue(),
                 &label,
-                &bytes,
+                upload_bytes,
                 Some(color_space),
                 filter,
             )
@@ -1490,5 +1722,313 @@ mod tests {
         assert!(cached_before >= 2);
         bridge.on_timeline_discontinuity();
         assert_eq!(bridge.cached_mesh_count(), cached_before);
+    }
+
+    #[test]
+    fn flipbook_phase_anchored_selection_looping_oneshot_and_tag_resolution() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tethys_assets::{
+            AssetKind, AtlasSpriteEntry, CookQuality, FlipbookFrame, FlipbookTag, SpriteManifest,
+            SpriteTagManifest,
+        };
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let n = NONCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("tethys_player_fb_test_{pid}_{n}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let cooked_dir = root.join(".tethys/cooked/hero");
+        std::fs::create_dir_all(&cooked_dir).expect("create cooked dir");
+
+        let atlas = CookedAtlas {
+            width: 128,
+            height: 32,
+            padding: 0,
+            channels: vec!["albedo".to_owned()],
+            sprites: vec![
+                AtlasSpriteEntry {
+                    name: "f0".to_owned(),
+                    x: 0,
+                    y: 0,
+                    w: 32,
+                    h: 32,
+                    pivot_px: [16.0, 32.0],
+                    uv_min: [0.0, 0.0],
+                    uv_max: [0.25, 1.0],
+                },
+                AtlasSpriteEntry {
+                    name: "f1".to_owned(),
+                    x: 32,
+                    y: 0,
+                    w: 32,
+                    h: 32,
+                    pivot_px: [16.0, 32.0],
+                    uv_min: [0.25, 0.0],
+                    uv_max: [0.5, 1.0],
+                },
+                AtlasSpriteEntry {
+                    name: "f2".to_owned(),
+                    x: 64,
+                    y: 0,
+                    w: 32,
+                    h: 32,
+                    pivot_px: [16.0, 32.0],
+                    uv_min: [0.5, 0.0],
+                    uv_max: [0.75, 1.0],
+                },
+                AtlasSpriteEntry {
+                    name: "f3".to_owned(),
+                    x: 96,
+                    y: 0,
+                    w: 32,
+                    h: 32,
+                    pivot_px: [16.0, 32.0],
+                    uv_min: [0.75, 0.0],
+                    uv_max: [1.0, 1.0],
+                },
+            ],
+        };
+        let atlas_rel = ".tethys/cooked/hero/hero.tatlas";
+        atlas
+            .write_to_file(&root.join(atlas_rel))
+            .expect("write atlas");
+
+        let flipbook = CookedFlipbook {
+            atlas_ref: atlas_rel.to_owned(),
+            tags: vec![
+                FlipbookTag {
+                    name: "idle".to_owned(),
+                    direction: "forward".to_owned(),
+                    looping: true,
+                    frames: vec![
+                        FlipbookFrame {
+                            sprite_index: 0,
+                            duration_ms: 100,
+                            duration_ticks_60hz: 6,
+                        },
+                        FlipbookFrame {
+                            sprite_index: 1,
+                            duration_ms: 100,
+                            duration_ticks_60hz: 6,
+                        },
+                    ],
+                },
+                FlipbookTag {
+                    name: "jump".to_owned(),
+                    direction: "forward".to_owned(),
+                    looping: false,
+                    frames: vec![
+                        FlipbookFrame {
+                            sprite_index: 2,
+                            duration_ms: 83,
+                            duration_ticks_60hz: 5,
+                        },
+                        FlipbookFrame {
+                            sprite_index: 3,
+                            duration_ms: 83,
+                            duration_ticks_60hz: 5,
+                        },
+                    ],
+                },
+            ],
+        };
+        let fb_rel = ".tethys/cooked/hero/hero.tflipbook";
+        flipbook
+            .write_to_file(&root.join(fb_rel))
+            .expect("write flipbook");
+
+        let manifest = AssetManifest {
+            asset_id: "sprites/hero.aseprite".to_owned(),
+            content_hash: "b3_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_owned(),
+            kind: AssetKind::SpriteAtlas,
+            cook_quality: CookQuality::Final,
+            bounds_m: None,
+            pivot: None,
+            lods: Vec::new(),
+            collider: None,
+            materials: Vec::new(),
+            skeleton: None,
+            animations: Vec::new(),
+            sprite: Some(SpriteManifest {
+                atlas_width: 128,
+                atlas_height: 32,
+                frames: 4,
+                layers: vec!["albedo".to_owned()],
+                tags: vec![
+                    SpriteTagManifest {
+                        name: "idle".to_owned(),
+                        frames: 2,
+                        duration_ms: 200,
+                        looping: true,
+                    },
+                    SpriteTagManifest {
+                        name: "jump".to_owned(),
+                        frames: 2,
+                        duration_ms: 166,
+                        looping: false,
+                    },
+                ],
+            }),
+            texture: None,
+            audio: None,
+            cooked_artifacts: BTreeMap::from([
+                ("atlas".to_owned(), atlas_rel.to_owned()),
+                ("flipbook".to_owned(), fb_rel.to_owned()),
+            ]),
+            warnings: Vec::new(),
+        };
+        let mut catalog = AssetCatalog::new(Some(root.clone()));
+        catalog.upsert(manifest).expect("upsert sprite manifest");
+
+        let mut world = World::with_seed(1);
+        register_sim_defaults(
+            &mut world,
+            SimClock::HZ_60,
+            WorldProfileConfig::pure_2d(PhysicsPlane::XY),
+        )
+        .expect("register defaults");
+        world.seal().expect("seal world");
+        let entity = world.spawn();
+
+        // Bind via `flipbook` (not `sprite`) to verify `.flipbook.or(.sprite)` resolution!
+        let bindings = EntityAssetBindings {
+            flipbook: Some("sprites/hero.aseprite".to_owned()),
+            anim_clip: Some("idle".to_owned()),
+            ..EntityAssetBindings::default()
+        };
+
+        // Looping `idle` tag (6 + 6 = 12 ticks): tick 0 -> f0, tick 6 -> f1, tick 12 -> wraps to f0.
+        let r0 = resolve_flipbook_uv_for_entity_at_tick(&world, entity, &catalog, &bindings, 0)
+            .expect("resolve tick 0")
+            .expect("some uv");
+        assert_eq!(r0.sprite_index, 0);
+        assert_eq!(r0.uv_rect, [0.0, 0.0, 0.25, 1.0]);
+        assert_eq!((r0.frame_width, r0.frame_height), (32, 32));
+
+        let r6 = resolve_flipbook_uv_for_entity_at_tick(&world, entity, &catalog, &bindings, 6)
+            .expect("resolve tick 6")
+            .expect("some uv");
+        assert_eq!(r6.sprite_index, 1);
+        assert_eq!(r6.uv_rect, [0.25, 0.0, 0.5, 1.0]);
+
+        let r12 = resolve_flipbook_uv_for_entity_at_tick(&world, entity, &catalog, &bindings, 12)
+            .expect("resolve tick 12")
+            .expect("some uv");
+        assert_eq!(r12.sprite_index, 0);
+        assert_eq!(r12.uv_rect, [0.0, 0.0, 0.25, 1.0]);
+
+        // Phase-anchored one-shot `jump` via `FlipbookState` starting at tick 10 (5 + 5 = 10 ticks).
+        world
+            .insert(
+                entity,
+                FlipbookState {
+                    start_tick: 10,
+                    clip_hash: tethys_sim::flipbook_clip_id("jump"),
+                    flags: 0,
+                },
+            )
+            .expect("insert FlipbookState");
+
+        // Tick 10 (elapsed 0) -> f2; tick 15 (elapsed 5) -> f3; tick 99 (elapsed 89 >= 10) -> clamps to f3!
+        let j0 = resolve_flipbook_uv_for_entity_at_tick(&world, entity, &catalog, &bindings, 10)
+            .expect("jump tick 10")
+            .expect("some uv");
+        assert_eq!(j0.sprite_index, 2);
+        assert_eq!(j0.uv_rect, [0.5, 0.0, 0.75, 1.0]);
+
+        let j5 = resolve_flipbook_uv_for_entity_at_tick(&world, entity, &catalog, &bindings, 15)
+            .expect("jump tick 15")
+            .expect("some uv");
+        assert_eq!(j5.sprite_index, 3);
+        assert_eq!(j5.uv_rect, [0.75, 0.0, 1.0, 1.0]);
+
+        let j_clamped =
+            resolve_flipbook_uv_for_entity_at_tick(&world, entity, &catalog, &bindings, 99)
+                .expect("jump tick 99")
+                .expect("some uv");
+        assert_eq!(j_clamped.sprite_index, 3);
+        assert_eq!(j_clamped.uv_rect, [0.75, 0.0, 1.0, 1.0]);
+
+        // Also verify `resolve_flipbook_uv_for_entity` reads `SimClock::tick()` directly from `&World`.
+        for _ in 0..15 {
+            world
+                .resource_mut::<SimClock>()
+                .expect("clock")
+                .advance_in_place()
+                .expect("advance");
+        }
+        let from_clock = resolve_flipbook_uv_for_entity(&world, entity, &catalog, &bindings)
+            .expect("resolve from SimClock")
+            .expect("some uv");
+        assert_eq!(from_clock, j5);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn flipbook_duplicate_clip_hash_guard_rejects_colliding_tags() {
+        use tethys_assets::{AtlasSpriteEntry, FlipbookFrame, FlipbookTag};
+
+        let atlas = CookedAtlas {
+            width: 64,
+            height: 32,
+            padding: 0,
+            channels: vec!["albedo".to_owned()],
+            sprites: vec![AtlasSpriteEntry {
+                name: "f0".to_owned(),
+                x: 0,
+                y: 0,
+                w: 32,
+                h: 32,
+                pivot_px: [16.0, 32.0],
+                uv_min: [0.0, 0.0],
+                uv_max: [0.5, 1.0],
+            }],
+        };
+
+        // Duplicate tag names (and whitespace-trimmed equivalents) share the exact same 32-bit
+        // `flipbook_clip_id` hash and must be rejected cleanly instead of silently picking one.
+        let colliding = CookedFlipbook {
+            atlas_ref: ".tethys/cooked/hero/hero.tatlas".to_owned(),
+            tags: vec![
+                FlipbookTag {
+                    name: "run".to_owned(),
+                    direction: "forward".to_owned(),
+                    looping: true,
+                    frames: vec![FlipbookFrame {
+                        sprite_index: 0,
+                        duration_ms: 100,
+                        duration_ticks_60hz: 6,
+                    }],
+                },
+                FlipbookTag {
+                    name: " run ".to_owned(),
+                    direction: "forward".to_owned(),
+                    looping: true,
+                    frames: vec![FlipbookFrame {
+                        sprite_index: 0,
+                        duration_ms: 100,
+                        duration_ticks_60hz: 6,
+                    }],
+                },
+            ],
+        };
+
+        let err = validate_flipbook_clip_hashes(&colliding)
+            .expect_err("colliding clip hashes must be rejected");
+        assert!(
+            err.to_string()
+                .contains("duplicate 32-bit flipbook clip hash"),
+            "unexpected error: {err}"
+        );
+
+        let sel_err = select_flipbook_frame(&colliding, &atlas, None, Some("run"), 0)
+            .expect_err("select_flipbook_frame must reject colliding flipbooks");
+        assert!(
+            sel_err
+                .to_string()
+                .contains("duplicate 32-bit flipbook clip hash")
+        );
     }
 }

@@ -164,6 +164,15 @@ pub enum SimError {
         /// Static description of why the input configuration was rejected.
         reason: &'static str,
     },
+
+    /// An asset identifier failed pure lexical normalization or validation.
+    #[error("invalid asset id '{id}': {reason}")]
+    InvalidAssetId {
+        /// Offending asset identifier string.
+        id: String,
+        /// Static description of why the asset identifier was rejected.
+        reason: &'static str,
+    },
 }
 
 impl SimError {
@@ -190,6 +199,7 @@ impl SimError {
             Self::InvalidUiStyle { .. } => "SIM_INVALID_UI_STYLE",
             Self::UiDepthExceeded { .. } => "SIM_UI_DEPTH_EXCEEDED",
             Self::InvalidInputConfig { .. } => "SIM_INVALID_INPUT_CONFIG",
+            Self::InvalidAssetId { .. } => "SIM_INVALID_ASSET_ID",
         }
     }
 }
@@ -306,6 +316,13 @@ mod tests {
             (
                 SimError::InvalidInputConfig { reason: "bad" },
                 "SIM_INVALID_INPUT_CONFIG",
+            ),
+            (
+                SimError::InvalidAssetId {
+                    id: "../bad".to_owned(),
+                    reason: "traversal",
+                },
+                "SIM_INVALID_ASSET_ID",
             ),
         ];
 

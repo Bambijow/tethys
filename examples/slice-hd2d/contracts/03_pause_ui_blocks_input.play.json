@@ -1,0 +1,77 @@
+{
+  "scene": "scenes/diorama/scene.json",
+  "scenario": {
+    "kind": "timeline",
+    "entries": [
+      { "tick_start": 0, "tick_end": 18, "action": "move_right" },
+      { "tick_start": 10, "tick_end": 12, "action": "jump" },
+      { "tick_start": 20, "tick_end": 20, "event": { "key": { "code": "escape", "state": "pressed" } } },
+      { "tick_start": 21, "tick_end": 21, "event": { "key": { "code": "escape", "state": "released" } } },
+      { "tick_start": 23, "tick_end": 37, "action": "move_right" },
+      { "tick_start": 28, "tick_end": 30, "action": "jump" },
+      { "tick_start": 40, "tick_end": 40, "event": { "key": { "code": "escape", "state": "pressed" } } },
+      { "tick_start": 41, "tick_end": 41, "event": { "key": { "code": "escape", "state": "released" } } },
+      { "tick_start": 43, "tick_end": 53, "action": "move_right" }
+    ]
+  },
+  "seeds": [0, 1],
+  "max_ticks": 85,
+  "invariants": [
+    {
+      "id": "entered_pause_state",
+      "kind": "component_predicate",
+      "entity": "game_controller",
+      "component": "GameState",
+      "field": "paused",
+      "op": "eq",
+      "value": 1,
+      "mode": "eventually"
+    },
+    {
+      "id": "resumed_after_unpause",
+      "kind": "component_predicate",
+      "entity": "hero",
+      "component": "Transform3D",
+      "field": "pos.x",
+      "op": "gt",
+      "value": 1.6,
+      "mode": "eventually"
+    },
+    {
+      "id": "pause_freezes_horizontal_progress",
+      "kind": "component_predicate",
+      "entity": "hero",
+      "component": "Transform3D",
+      "field": "pos.x",
+      "op": "lt",
+      "value": 2.3,
+      "mode": "always"
+    },
+    {
+      "id": "stay_in_diorama_bounds",
+      "kind": "stay_within_bounds",
+      "entity": "hero",
+      "aabb": {
+        "min": [-3.0, -2.0, -2.0],
+        "max": [13.0, 6.0, 2.0]
+      }
+    },
+    {
+      "id": "no_script_errors",
+      "kind": "no_script_errors"
+    },
+    {
+      "id": "no_fuel_exhausted",
+      "kind": "no_fuel_exhausted"
+    },
+    {
+      "id": "determinism_15t",
+      "kind": "determinism_check",
+      "rollback_every_n_ticks": 15
+    }
+  ],
+  "budgets": {
+    "max_script_fuel_per_tick": 250000,
+    "max_active_entities": 64
+  }
+}

@@ -2,24 +2,35 @@
 
 #![deny(missing_docs)]
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fmt;
 use std::io::{self, Write};
 use std::panic::PanicHookInfo;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
+use tethys_argus::{
+    CheckOptions, CheckSeverity, PlayBudgets, PlayRequest, PlayScenario, RecordedRun,
+    critic_check_with_assets, critic_play_with_assets,
+};
+use tethys_assets::{AssetCatalog, atomic_write_bytes};
+use tethys_mcp::screenshot::{ScreenshotRequestData, build_and_validate_render_camera};
 use tethys_mcp::{
     DEFAULT_HTTP_BIND, DEFAULT_HTTP_MAX_CONNECTIONS, DEFAULT_HTTP_READ_TIMEOUT_MS,
     DEFAULT_HTTP_SESSION_IDLE_TIMEOUT_MS, DEFAULT_HTTP_WRITE_TIMEOUT_MS,
-    DEFAULT_MAX_RUNS_PER_SESSION, DEFAULT_MAX_SESSIONS, HttpServerConfig, McpResult, SessionPool,
-    SharedProjectBase, serve_http, serve_stdio,
+    DEFAULT_MAX_RUNS_PER_SESSION, DEFAULT_MAX_SESSIONS, HttpServerConfig, McpResult,
+    OffscreenScreenshotEngine, SessionPool, SharedProjectBase, serve_http, serve_stdio,
 };
 use tethys_player::{
-    DEFAULT_PLAYER_HEIGHT, DEFAULT_PLAYER_WIDTH, PlayerLaunchConfig, run_headless, run_windowed,
+    DEFAULT_PLAYER_HEIGHT, DEFAULT_PLAYER_WIDTH, MonotonicTimer, PlayerLaunchConfig,
+    load_project_scripts, run_headless, run_windowed,
 };
+use tethys_render::{AdapterPreference, ArgusOverlayKind, DebugView, ScreenshotFormat};
+use tethys_scene::ProjectWorkspace;
 
 /// Environment variable read as a fallback when `--auth-token` is omitted.
 const AUTH_TOKEN_ENV_VAR: &str = "TETHYS_MCP_AUTH_TOKEN";
@@ -43,12 +54,22 @@ const TOP_LEVEL_USAGE: &str = "\
 Usage: tethys <COMMAND> [OPTIONS]
 
 Commands:
+  check      Validate project scenes, scripts, assets, and Frame-0 geometry
   mcp        Run the Tethys Model Context Protocol (MCP) server
-  play       Launch the interactive Tethys player (or headless smoke runner)
+  play       Launch the interactive Tethys player (or headless verification runner)
 
 Options:
   -h, --help       Print help information
   -V, --version    Print version information
+";
+
+const CHECK_USAGE: &str = "\
+Usage: tethys check [OPTIONS]
+
+Options:
+  --project <dir>    Project directory to validate (default: .)
+  --json             Emit structured JSON CheckReport
+  -h, --help         Print help information
 ";
 
 const PLAY_USAGE: &str = "\
@@ -63,6 +84,11 @@ Options:
   --width <px>              Window or offscreen width in pixels (default: 1280, >= 1)
   --height <px>             Window or offscreen height in pixels (default: 720, >= 1)
   --software                Force software fallback adapter (Lavapipe)
+  --headless                Run headless verification without opening a window
+  --contracts <path>        Path to a *.play.json file or directory of *.play.json contracts
+  --screenshot-out <path>   Capture a headless PNG screenshot to <path>
+  --screenshot-tick <u64>   Target simulation tick for --screenshot-out (optional)
+  --overlays <csv>          Comma-separated overlays (set_of_mark,colliders,velocities,none)
   --headless-frames <n>     Run headlessly for <n> frames (>= 1) and print summary
   -h, --help                Print help information
 ";
@@ -137,6 +163,13 @@ impl fmt::Debug for McpCliArgs {
     }
 }
 
+/// Parsed CLI configuration for `tethys check`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CheckCliArgs {
+    project: PathBuf,
+    json: bool,
+}
+
 /// Parsed CLI configuration for `tethys play`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PlayCliArgs {
@@ -148,6 +181,11 @@ struct PlayCliArgs {
     width: u32,
     height: u32,
     software: bool,
+    headless: bool,
+    contracts: Option<PathBuf>,
+    screenshot_out: Option<PathBuf>,
+    screenshot_tick: Option<u64>,
+    overlays: BTreeSet<ArgusOverlayKind>,
     headless_frames: Option<u32>,
 }
 
@@ -161,7 +199,7 @@ impl PlayCliArgs {
         cfg.width = self.width;
         cfg.height = self.height;
         cfg.prefer_software = self.software;
-        cfg.prefer_silent_audio = self.headless_frames.is_some();
+        cfg.prefer_silent_audio = self.headless || self.headless_frames.is_some();
         cfg
     }
 }
@@ -170,9 +208,11 @@ impl PlayCliArgs {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CliCommand {
     HelpTopLevel,
+    HelpCheck,
     HelpMcp,
     HelpPlay,
     Version,
+    Check(CheckCliArgs),
     Mcp(McpCliArgs),
     Play(PlayCliArgs),
 }
@@ -278,6 +318,49 @@ fn parse_u64(flag: &str, raw: &str) -> Result<u64, CliParseError> {
     })
 }
 
+fn parse_overlays_csv(flag: &str, raw: &str) -> Result<BTreeSet<ArgusOverlayKind>, CliParseError> {
+    if raw.trim().is_empty() {
+        return Err(CliParseError(format!(
+            "'{flag}' must not be empty (expected set_of_mark, colliders, velocities, or none)"
+        )));
+    }
+    let mut overlays = BTreeSet::new();
+    let mut saw_none = false;
+    for part in raw.split(',') {
+        let token = part.trim();
+        match token {
+            "set_of_mark" => {
+                overlays.insert(ArgusOverlayKind::SetOfMark);
+            }
+            "colliders" => {
+                overlays.insert(ArgusOverlayKind::Colliders);
+            }
+            "velocities" => {
+                overlays.insert(ArgusOverlayKind::Velocities);
+            }
+            "none" => {
+                saw_none = true;
+            }
+            "" => {
+                return Err(CliParseError(format!(
+                    "empty overlay entry in '{flag}': '{raw}'"
+                )));
+            }
+            other => {
+                return Err(CliParseError(format!(
+                    "unknown overlay '{other}' for '{flag}' (expected set_of_mark, colliders, velocities, or none)"
+                )));
+            }
+        }
+    }
+    if saw_none && !overlays.is_empty() {
+        return Err(CliParseError(format!(
+            "'none' cannot be combined with other overlays in '{flag}': '{raw}'"
+        )));
+    }
+    Ok(overlays)
+}
+
 fn parse_cli_args<I, S>(
     args: I,
     env_auth_token: Option<String>,
@@ -289,7 +372,7 @@ where
     let mut iter = args.into_iter().map(Into::into);
     let Some(first) = iter.next() else {
         return Err(CliParseError(
-            "missing subcommand (expected 'mcp' or 'play'; run 'tethys --help' for usage)"
+            "missing subcommand (expected 'check', 'mcp', or 'play'; run 'tethys --help' for usage)"
                 .to_owned(),
         ));
     };
@@ -297,12 +380,52 @@ where
     match first.as_str() {
         "-h" | "--help" => Ok(CliCommand::HelpTopLevel),
         "-V" | "--version" => Ok(CliCommand::Version),
+        "check" => parse_check_args(iter),
         "mcp" => parse_mcp_args(iter, env_auth_token),
         "play" => parse_play_args(iter),
         other => Err(CliParseError(format!(
             "unknown subcommand or option '{other}' (run 'tethys --help' for usage)"
         ))),
     }
+}
+
+fn parse_check_args<I>(mut iter: I) -> Result<CliCommand, CliParseError>
+where
+    I: Iterator<Item = String>,
+{
+    let mut project = PathBuf::from(".");
+    let mut json = false;
+
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = split_flag_arg(&arg);
+        match flag {
+            "-h" | "--help" => return Ok(CliCommand::HelpCheck),
+            "--project" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                if val.is_empty() {
+                    return Err(CliParseError(
+                        "'--project' path must not be empty".to_owned(),
+                    ));
+                }
+                project = PathBuf::from(val);
+            }
+            "--json" => {
+                if let Some(val) = inline {
+                    return Err(CliParseError(format!(
+                        "'--json' is a boolean flag and does not take a value ('{val}')"
+                    )));
+                }
+                json = true;
+            }
+            other => {
+                return Err(CliParseError(format!(
+                    "unknown option or unexpected argument '{other}' (run 'tethys check --help' for usage)"
+                )));
+            }
+        }
+    }
+
+    Ok(CliCommand::Check(CheckCliArgs { project, json }))
 }
 
 fn parse_play_args<I>(mut iter: I) -> Result<CliCommand, CliParseError>
@@ -317,6 +440,11 @@ where
     let mut width: u32 = DEFAULT_PLAYER_WIDTH;
     let mut height: u32 = DEFAULT_PLAYER_HEIGHT;
     let mut software = false;
+    let mut headless = false;
+    let mut contracts: Option<PathBuf> = None;
+    let mut screenshot_out: Option<PathBuf> = None;
+    let mut screenshot_tick: Option<u64> = None;
+    let mut overlays: BTreeSet<ArgusOverlayKind> = BTreeSet::new();
     let mut headless_frames: Option<u32> = None;
 
     while let Some(arg) = iter.next() {
@@ -377,6 +505,40 @@ where
                 }
                 software = true;
             }
+            "--headless" => {
+                if let Some(val) = inline {
+                    return Err(CliParseError(format!(
+                        "'--headless' is a boolean flag and does not take a value ('{val}')"
+                    )));
+                }
+                headless = true;
+            }
+            "--contracts" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                if val.is_empty() {
+                    return Err(CliParseError(
+                        "'--contracts' path must not be empty".to_owned(),
+                    ));
+                }
+                contracts = Some(PathBuf::from(val));
+            }
+            "--screenshot-out" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                if val.is_empty() {
+                    return Err(CliParseError(
+                        "'--screenshot-out' path must not be empty".to_owned(),
+                    ));
+                }
+                screenshot_out = Some(PathBuf::from(val));
+            }
+            "--screenshot-tick" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                screenshot_tick = Some(parse_u64(flag, &val)?);
+            }
+            "--overlays" => {
+                let val = next_flag_value(flag, inline, &mut iter)?;
+                overlays = parse_overlays_csv(flag, &val)?;
+            }
             "--headless-frames" => {
                 let val = next_flag_value(flag, inline, &mut iter)?;
                 headless_frames = Some(parse_positive_u32(flag, &val)?);
@@ -398,6 +560,11 @@ where
         width,
         height,
         software,
+        headless,
+        contracts,
+        screenshot_out,
+        screenshot_tick,
+        overlays,
         headless_frames,
     }))
 }
@@ -562,6 +729,11 @@ fn dispatch_non_server_command<WOut: Write>(cmd: &CliCommand, out: &mut WOut) ->
             let _ = out.flush();
             Some(EXIT_OK)
         }
+        CliCommand::HelpCheck => {
+            let _ = out.write_all(CHECK_USAGE.as_bytes());
+            let _ = out.flush();
+            Some(EXIT_OK)
+        }
         CliCommand::HelpMcp => {
             let _ = out.write_all(MCP_USAGE.as_bytes());
             let _ = out.flush();
@@ -577,30 +749,385 @@ fn dispatch_non_server_command<WOut: Write>(cmd: &CliCommand, out: &mut WOut) ->
             let _ = out.flush();
             Some(EXIT_OK)
         }
-        CliCommand::Mcp(_) | CliCommand::Play(_) => None,
+        CliCommand::Check(_) | CliCommand::Mcp(_) | CliCommand::Play(_) => None,
     }
 }
 
-fn run_play<WOut: Write>(args: &PlayCliArgs, out: &mut WOut) -> Result<(), String> {
-    let config = args.to_launch_config();
-    if let Some(frames) = args.headless_frames {
-        let report = run_headless(config, frames).map_err(|e| e.to_string())?;
+fn run_check<WOut: Write>(args: &CheckCliArgs, out: &mut WOut) -> Result<bool, String> {
+    let workspace = ProjectWorkspace::load_from_dir(&args.project).map_err(|e| e.to_string())?;
+    let scripts = load_project_scripts(&args.project).map_err(|e| e.to_string())?;
+    let catalog = AssetCatalog::load_from_project_root(&args.project).map_err(|e| e.to_string())?;
+
+    let report = critic_check_with_assets(
+        &workspace,
+        &scripts,
+        &CheckOptions::default(),
+        Some(&catalog),
+    );
+    let error_count = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == CheckSeverity::Error)
+        .count();
+    let warning_count = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == CheckSeverity::Warning)
+        .count();
+    let passed = report.ok && error_count == 0;
+
+    if args.json {
+        let json_text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        let _ = writeln!(out, "{json_text}");
+    } else {
+        let status = if passed { "PASS" } else { "FAIL" };
         let _ = writeln!(
             out,
-            "tethys play headless: frames={} tick={} size={}x{} draws={} cold_boot_ms={:.1} overlay={} adapter=\"{}\" software={}",
-            report.frames_rendered,
-            report.final_tick,
-            report.width,
-            report.height,
-            report.final_counters.draw_calls,
-            report.boot_metrics.total_cold_boot_ms,
-            report.overlay_rendered,
-            report.adapter_name,
-            report.adapter_is_software,
+            "tethys check: {status} (scenes={}, scripts={}, entities={}, errors={error_count}, warnings={warning_count})",
+            report.checked_scenes.len(),
+            report.checked_scripts,
+            report.checked_entities,
         );
-        let _ = out.flush();
+        for diag in &report.diagnostics {
+            let sev = match diag.severity {
+                CheckSeverity::Error => "error",
+                CheckSeverity::Warning => "warning",
+            };
+            let loc = match (diag.line, diag.entity.as_deref()) {
+                (Some(line), Some(ent)) => format!("{}:{line} [entity={ent}]", diag.file),
+                (Some(line), None) => format!("{}:{line}", diag.file),
+                (None, Some(ent)) => format!("{} [entity={ent}]", diag.file),
+                (None, None) => diag.file.clone(),
+            };
+            let _ = writeln!(out, "  [{sev}] {} ({loc}): {}", diag.code, diag.message);
+        }
+    }
+    let _ = out.flush();
+    Ok(passed)
+}
+
+fn collect_play_contracts_in_dir(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut paths = Vec::new();
+    let entries = std::fs::read_dir(dir).map_err(|e| {
+        format!(
+            "failed to read contracts directory '{}': {e}",
+            dir.display()
+        )
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            format!(
+                "failed to read entry in contracts directory '{}': {e}",
+                dir.display()
+            )
+        })?;
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.ends_with(".play.json"))
+        {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+fn discover_contract_paths(
+    project: &Path,
+    explicit: Option<&Path>,
+) -> Result<Vec<PathBuf>, String> {
+    if let Some(path) = explicit {
+        if path.is_file() {
+            return Ok(vec![path.to_path_buf()]);
+        }
+        if path.is_dir() {
+            let found = collect_play_contracts_in_dir(path)?;
+            if found.is_empty() {
+                return Err(format!(
+                    "no *.play.json contract files found in directory '{}'",
+                    path.display()
+                ));
+            }
+            return Ok(found);
+        }
+        return Err(format!(
+            "contracts path '{}' does not exist",
+            path.display()
+        ));
+    }
+
+    let default_dir = project.join("contracts");
+    if default_dir.is_dir() {
+        return collect_play_contracts_in_dir(&default_dir);
+    }
+    Ok(Vec::new())
+}
+
+fn capture_and_write_headless_screenshot<WOut: Write>(
+    args: &PlayCliArgs,
+    recorded_run: &RecordedRun,
+    catalog: &Arc<AssetCatalog>,
+    screenshot_out: &Path,
+    out: &mut WOut,
+) -> Result<(), String> {
+    let (oldest, latest) = recorded_run.recorder.tick_range().unwrap_or((0, 0));
+    let target_tick = match args.screenshot_tick {
+        Some(t) if t >= oldest && t <= latest => t,
+        Some(t) => {
+            return Err(format!(
+                "--screenshot-tick {t} is outside recorded run tick range {oldest}..={latest}"
+            ));
+        }
+        None => latest,
+    };
+
+    let mut world = recorded_run
+        .build_scratch_world()
+        .map_err(|e| e.to_string())?;
+    recorded_run
+        .recorder
+        .reconstruct_ecs_at(target_tick, &mut world)
+        .map_err(|e| e.to_string())?;
+
+    let world_profile = recorded_run
+        .scene_snapshot
+        .world_profile
+        .world_profile()
+        .map_err(|e| e.to_string())?;
+    let camera = build_and_validate_render_camera(
+        &recorded_run.scene_snapshot.camera,
+        None,
+        [args.width, args.height],
+        world_profile,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let request_data = ScreenshotRequestData {
+        tick: target_tick,
+        scene: recorded_run.report.scene.clone(),
+        world,
+        scene_snapshot: recorded_run.scene_snapshot.clone(),
+        geometry: recorded_run.geometry.clone(),
+        catalog: Arc::clone(catalog),
+        camera,
+        width: args.width,
+        height: args.height,
+        overlays: args.overlays.clone(),
+        debug_view: DebugView::Final,
+        format: ScreenshotFormat::Png,
+    };
+
+    let pref = if args.software {
+        AdapterPreference::SoftwareFallback
     } else {
-        let _ = run_windowed(config).map_err(|e| e.to_string())?;
+        AdapterPreference::Auto
+    };
+    let mut engine = OffscreenScreenshotEngine::new_with_preference(args.width, args.height, pref)
+        .map_err(|e| e.to_string())?;
+    let capture = engine
+        .capture_screenshot(&request_data)
+        .map_err(|e| e.to_string())?;
+
+    atomic_write_bytes(screenshot_out, &capture.encoded_bytes).map_err(|e| e.to_string())?;
+
+    let mut overlay_names: Vec<&'static str> = args.overlays.iter().map(|k| k.as_str()).collect();
+    overlay_names.sort_unstable();
+    let overlays_display = if overlay_names.is_empty() {
+        "none".to_owned()
+    } else {
+        overlay_names.join(",")
+    };
+    let _ = writeln!(
+        out,
+        "tethys play screenshot: out=\"{}\" tick={target_tick} size={}x{} bytes={} overlays={overlays_display} som_badges={} adapter=\"{}\" software={}",
+        screenshot_out.display(),
+        capture.width,
+        capture.height,
+        capture.encoded_bytes.len(),
+        capture.set_of_mark.entries.len(),
+        capture.adapter_name,
+        capture.adapter_is_software,
+    );
+    let _ = out.flush();
+    Ok(())
+}
+
+fn run_play_headless_frames<WOut: Write>(
+    args: &PlayCliArgs,
+    frames: u32,
+    out: &mut WOut,
+) -> Result<(), String> {
+    let report = run_headless(args.to_launch_config(), frames).map_err(|e| e.to_string())?;
+    let _ = writeln!(
+        out,
+        "tethys play headless: frames={} tick={} size={}x{} draws={} cold_boot_ms={:.1} overlay={} adapter=\"{}\" software={}",
+        report.frames_rendered,
+        report.final_tick,
+        report.width,
+        report.height,
+        report.final_counters.draw_calls,
+        report.boot_metrics.total_cold_boot_ms,
+        report.overlay_rendered,
+        report.adapter_name,
+        report.adapter_is_software,
+    );
+    let _ = out.flush();
+    Ok(())
+}
+
+fn run_play<WOut: Write>(args: &PlayCliArgs, out: &mut WOut) -> Result<(), String> {
+    if args.headless {
+        let contract_paths = discover_contract_paths(&args.project, args.contracts.as_deref())?;
+        let mut any_contract_failed = false;
+        let mut first_recorded_run: Option<RecordedRun> = None;
+
+        if !contract_paths.is_empty() || args.screenshot_out.is_some() {
+            let workspace =
+                ProjectWorkspace::load_from_dir(&args.project).map_err(|e| e.to_string())?;
+            let scripts = load_project_scripts(&args.project).map_err(|e| e.to_string())?;
+            let catalog = Arc::new(
+                AssetCatalog::load_from_project_root(&args.project).map_err(|e| e.to_string())?,
+            );
+
+            for contract_path in &contract_paths {
+                let raw = std::fs::read_to_string(contract_path).map_err(|e| {
+                    format!(
+                        "failed to read play contract '{}': {e}",
+                        contract_path.display()
+                    )
+                })?;
+                let request: PlayRequest = serde_json::from_str(&raw).map_err(|e| {
+                    format!(
+                        "failed to parse play contract '{}': {e}",
+                        contract_path.display()
+                    )
+                })?;
+
+                let timer = MonotonicTimer::start();
+                let outcome = critic_play_with_assets(
+                    &workspace,
+                    &scripts,
+                    &request,
+                    None,
+                    Some(catalog.as_ref()),
+                    None,
+                )
+                .map_err(|e| {
+                    format!(
+                        "play contract '{}' execution error: {e}",
+                        contract_path.display()
+                    )
+                })?;
+                let elapsed_secs = timer.elapsed_secs_f64().max(1e-9);
+                let ticks_per_sec = (outcome.report.total_ticks as f64) / elapsed_secs;
+
+                let mut assertions_passed: usize = 0;
+                let mut assertions_failed: usize = 0;
+                for sr in &outcome.report.seed_results {
+                    for a in &sr.assertions {
+                        if a.passed {
+                            assertions_passed += 1;
+                        } else {
+                            assertions_failed += 1;
+                        }
+                    }
+                }
+
+                let name = contract_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("contract");
+                let status = if outcome.report.passed {
+                    "PASS"
+                } else {
+                    "FAIL"
+                };
+                let _ = writeln!(
+                    out,
+                    "tethys play contract: name=\"{name}\" status={status} seeds={} ticks={} assertions_passed={assertions_passed} assertions_failed={assertions_failed} ticks_per_sec={ticks_per_sec:.0}",
+                    outcome.report.seeds_run, outcome.report.total_ticks,
+                );
+                if !outcome.report.passed {
+                    any_contract_failed = true;
+                    for fail in &outcome.report.failed_assertions {
+                        let _ = writeln!(
+                            out,
+                            "  [fail] {} ({}) tick={:?}: {}",
+                            fail.id, fail.kind, fail.fail_tick, fail.detail
+                        );
+                    }
+                    for sr in &outcome.report.seed_results {
+                        for bv in &sr.budget_violations {
+                            let _ = writeln!(out, "  [budget] seed={}: {bv}", sr.seed);
+                        }
+                    }
+                }
+
+                if first_recorded_run.is_none() {
+                    first_recorded_run = Some(outcome.recorded_run);
+                }
+            }
+            let _ = out.flush();
+
+            if let Some(ref screenshot_out) = args.screenshot_out {
+                let recorded_run = match first_recorded_run {
+                    Some(run) => run,
+                    None => {
+                        let fallback_req = PlayRequest {
+                            scene: args.scene.clone(),
+                            scenario: PlayScenario::Timeline {
+                                entries: Vec::new(),
+                            },
+                            seeds: vec![args.seed],
+                            max_ticks: args.screenshot_tick.unwrap_or(0),
+                            invariants: Vec::new(),
+                            budgets: PlayBudgets::default(),
+                            recorder_config: None,
+                            limits: None,
+                        };
+                        critic_play_with_assets(
+                            &workspace,
+                            &scripts,
+                            &fallback_req,
+                            None,
+                            Some(catalog.as_ref()),
+                            None,
+                        )
+                        .map_err(|e| e.to_string())?
+                        .recorded_run
+                    }
+                };
+                capture_and_write_headless_screenshot(
+                    args,
+                    &recorded_run,
+                    &catalog,
+                    screenshot_out,
+                    out,
+                )?;
+            }
+        }
+
+        if let Some(frames) = args.headless_frames {
+            run_play_headless_frames(args, frames, out)?;
+        } else if contract_paths.is_empty() && args.screenshot_out.is_none() {
+            run_play_headless_frames(args, 1, out)?;
+        }
+
+        if any_contract_failed {
+            return Err("one or more play contracts failed".to_owned());
+        }
+        return Ok(());
+    }
+
+    if let Some(frames) = args.headless_frames {
+        run_play_headless_frames(args, frames, out)?;
+    } else if args.contracts.is_some() || args.screenshot_out.is_some() {
+        return Err("'--contracts' and '--screenshot-out' require '--headless'".to_owned());
+    } else {
+        let _ = run_windowed(args.to_launch_config()).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -635,6 +1162,14 @@ where
     }
 
     match command {
+        CliCommand::Check(check_args) => match run_check(&check_args, out) {
+            Ok(true) => {}
+            Ok(false) => return EXIT_RUNTIME_ERROR,
+            Err(check_err) => {
+                write_error_line(err, &check_err, env_secret_for_errors.as_deref());
+                return EXIT_RUNTIME_ERROR;
+            }
+        },
         CliCommand::Mcp(mcp_args) => {
             if let Err(mcp_err) = run_mcp(&mcp_args) {
                 write_error_line(err, &mcp_err.to_string(), mcp_args.auth_token.as_deref());
@@ -643,7 +1178,7 @@ where
         }
         CliCommand::Play(play_args) => {
             if let Err(play_err) = run_play(&play_args, out) {
-                write_error_line(err, &play_err.to_string(), env_secret_for_errors.as_deref());
+                write_error_line(err, &play_err, env_secret_for_errors.as_deref());
                 return EXIT_RUNTIME_ERROR;
             }
         }
@@ -919,6 +1454,11 @@ mod tests {
                 width: DEFAULT_PLAYER_WIDTH,
                 height: DEFAULT_PLAYER_HEIGHT,
                 software: false,
+                headless: false,
+                contracts: None,
+                screenshot_out: None,
+                screenshot_tick: None,
+                overlays: BTreeSet::new(),
                 headless_frames: None,
             })
         );
@@ -929,11 +1469,12 @@ mod tests {
             let mut err = Vec::new();
             let code = execute_cli(help_args.iter().copied(), None, &mut out, &mut err);
             assert_eq!(code, EXIT_OK);
-            assert!(
-                String::from_utf8(out)
-                    .unwrap()
-                    .contains("--headless-frames")
-            );
+            let help_text = String::from_utf8(out).unwrap();
+            assert!(help_text.contains("--headless-frames"));
+            assert!(help_text.contains("--headless"));
+            assert!(help_text.contains("--contracts"));
+            assert!(help_text.contains("--screenshot-out"));
+            assert!(help_text.contains("--overlays"));
             assert!(err.is_empty());
         }
 
@@ -956,6 +1497,15 @@ mod tests {
                 "--height",
                 "1080",
                 "--software",
+                "--headless",
+                "--contracts",
+                "/tmp/game/contracts",
+                "--screenshot-out",
+                "/tmp/game/out.png",
+                "--screenshot-tick",
+                "15",
+                "--overlays",
+                "set_of_mark,colliders",
                 "--headless-frames",
                 "3",
             ],
@@ -981,9 +1531,23 @@ mod tests {
         assert_eq!(args.width, 1920);
         assert_eq!(args.height, 1080);
         assert!(args.software);
+        assert!(args.headless);
+        assert_eq!(
+            args.contracts.as_deref(),
+            Some(std::path::Path::new("/tmp/game/contracts"))
+        );
+        assert_eq!(
+            args.screenshot_out.as_deref(),
+            Some(std::path::Path::new("/tmp/game/out.png"))
+        );
+        assert_eq!(args.screenshot_tick, Some(15));
+        assert_eq!(
+            args.overlays,
+            BTreeSet::from([ArgusOverlayKind::SetOfMark, ArgusOverlayKind::Colliders])
+        );
         assert_eq!(args.headless_frames, Some(3));
 
-        // `--flag=value` syntax
+        // `--flag=value` syntax + `none` overlay
         let equals = parse(
             &[
                 "play",
@@ -992,6 +1556,11 @@ mod tests {
                 "--seed=99",
                 "--width=640",
                 "--height=360",
+                "--headless",
+                "--contracts=/tmp/eq/smoke.play.json",
+                "--screenshot-out=/tmp/eq/shot.png",
+                "--screenshot-tick=0",
+                "--overlays=none",
                 "--headless-frames=2",
             ],
             None,
@@ -1005,6 +1574,8 @@ mod tests {
         assert_eq!(eq_args.seed, 99);
         assert_eq!(eq_args.width, 640);
         assert_eq!(eq_args.height, 360);
+        assert!(eq_args.headless);
+        assert!(eq_args.overlays.is_empty());
         assert_eq!(eq_args.headless_frames, Some(2));
 
         // Invalid values rejected
@@ -1014,8 +1585,356 @@ mod tests {
         assert!(parse(&["play", "--headless-frames", "0"], None).is_err());
         assert!(parse(&["play", "--headless-frames", "abc"], None).is_err());
         assert!(parse(&["play", "--software=true"], None).is_err());
+        assert!(parse(&["play", "--headless=true"], None).is_err());
+        assert!(parse(&["play", "--contracts", ""], None).is_err());
+        assert!(parse(&["play", "--screenshot-out", ""], None).is_err());
+        assert!(parse(&["play", "--screenshot-tick", "nope"], None).is_err());
+        assert!(parse(&["play", "--overlays", ""], None).is_err());
+        assert!(parse(&["play", "--overlays", "bogus_overlay"], None).is_err());
+        assert!(parse(&["play", "--overlays", "none,colliders"], None).is_err());
+        assert!(parse(&["play", "--overlays", "colliders,"], None).is_err());
         assert!(parse(&["play", "--unknown-play-flag"], None).is_err());
         assert!(parse(&["play", "--project", ""], None).is_err());
         assert!(parse(&["play", "--scene", ""], None).is_err());
+
+        // Unknown overlay returns exit code 2 via execute_cli
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_cli(
+            ["play", "--headless", "--overlays", "unknown_layer"],
+            None,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, EXIT_USAGE_ERROR);
+        assert!(out.is_empty());
+        assert!(String::from_utf8(err).unwrap().contains("unknown_layer"));
+    }
+
+    #[test]
+    fn check_cli_parses_flags_and_rejects_invalid_args() {
+        let default_cmd = parse(&["check"], None).expect("default `tethys check`");
+        assert_eq!(
+            default_cmd,
+            CliCommand::Check(CheckCliArgs {
+                project: PathBuf::from("."),
+                json: false,
+            })
+        );
+
+        let explicit = parse(&["check", "--project", "/tmp/proj", "--json"], None)
+            .expect("explicit check args");
+        assert_eq!(
+            explicit,
+            CliCommand::Check(CheckCliArgs {
+                project: PathBuf::from("/tmp/proj"),
+                json: true,
+            })
+        );
+
+        let eq = parse(&["check", "--project=/tmp/eq"], None).expect("equals check args");
+        assert_eq!(
+            eq,
+            CliCommand::Check(CheckCliArgs {
+                project: PathBuf::from("/tmp/eq"),
+                json: false,
+            })
+        );
+
+        for help_args in [&["check", "--help"][..], &["check", "-h"][..]] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = execute_cli(help_args.iter().copied(), None, &mut out, &mut err);
+            assert_eq!(code, EXIT_OK);
+            assert!(String::from_utf8(out).unwrap().contains("--json"));
+            assert!(err.is_empty());
+        }
+
+        assert!(parse(&["check", "--project", ""], None).is_err());
+        assert!(parse(&["check", "--json=true"], None).is_err());
+        assert!(parse(&["check", "--unknown"], None).is_err());
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_cli(["check", "--bad-flag"], None, &mut out, &mut err);
+        assert_eq!(code, EXIT_USAGE_ERROR);
+    }
+
+    struct TempCliProject(PathBuf);
+
+    impl TempCliProject {
+        fn new(prefix: &str) -> Self {
+            use std::sync::atomic::AtomicU64;
+            static NONCE: AtomicU64 = AtomicU64::new(0);
+            let pid = std::process::id();
+            let n = NONCE.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("tethys_cli_test_{prefix}_{pid}_{n}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp cli project");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempCliProject {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_cli_test_project(root: &Path, script_body: &str) {
+        let project_toml = r#"
+schema_version = 1
+name = "cli_verify_test"
+profile = "Pure2D"
+physics_plane = "XY"
+gravity = [0.0, -9.81, 0.0]
+entry_scene = "scenes/arena/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+
+[input]
+include_default_ui_bindings = true
+
+[input.actions.jump]
+keys = ["space"]
+
+[scripts]
+pre_physics = ["scripts/controller.luau"]
+"#;
+
+        let scene_json = r#"{
+            "schema_version": 1,
+            "id": "arena",
+            "camera": {
+                "projection": "orthographic",
+                "pos": [0.0, 2.0, 10.0],
+                "target": [0.0, 2.0, 0.0],
+                "ortho_height": 10.0
+            },
+            "layers": ["terrain", "actors"],
+            "ui": []
+        }"#;
+
+        let terrain_layer = r#"{
+            "schema_version": 1,
+            "name": "terrain",
+            "entities": [
+                {
+                    "id": "floor",
+                    "components": {
+                        "Transform3D": { "pos": [0.0, -1.0, 0.0] },
+                        "Collider": {
+                            "shape_kind": 0,
+                            "flags": 1,
+                            "half_extents": [20.0, 0.5, 1.0]
+                        }
+                    }
+                }
+            ]
+        }"#;
+
+        let actors_layer = r#"{
+            "schema_version": 1,
+            "name": "actors",
+            "entities": [
+                {
+                    "id": "hero",
+                    "components": {
+                        "Transform3D": { "pos": [0.0, 2.0, 0.0] },
+                        "RigidBody": { "body_type": 0 },
+                        "Collider": {
+                            "shape_kind": 1,
+                            "half_extents": [0.5, 0.5, 0.5]
+                        }
+                    }
+                }
+            ]
+        }"#;
+
+        std::fs::create_dir_all(root.join("scenes/arena/layers")).expect("layers dir");
+        std::fs::create_dir_all(root.join("scripts")).expect("scripts dir");
+        std::fs::write(root.join("project.toml"), project_toml).expect("write project.toml");
+        std::fs::write(root.join("scenes/arena/scene.json"), scene_json).expect("write scene");
+        std::fs::write(
+            root.join("scenes/arena/layers/terrain.layer.json"),
+            terrain_layer,
+        )
+        .expect("write terrain");
+        std::fs::write(
+            root.join("scenes/arena/layers/actors.layer.json"),
+            actors_layer,
+        )
+        .expect("write actors");
+        std::fs::write(root.join("scripts/controller.luau"), script_body).expect("write script");
+    }
+
+    #[test]
+    fn check_command_passes_on_valid_project_and_fails_on_invalid_script() {
+        let dir = TempCliProject::new("check_exec");
+        let valid_script = r#"
+--!strict
+local M = {}
+
+function M.on_pre_physics(_world: World, _cmd: CommandBuffer): ()
+end
+
+return M
+"#;
+        write_cli_test_project(dir.path(), valid_script);
+
+        // 1. Human-readable PASS (exit 0)
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_cli(
+            ["check", "--project", dir.path().to_str().unwrap()],
+            None,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, EXIT_OK, "stderr: {}", String::from_utf8_lossy(&err));
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("tethys check: PASS"), "output: {text}");
+
+        // 2. JSON PASS (exit 0)
+        let mut out_json = Vec::new();
+        let mut err_json = Vec::new();
+        let code_json = execute_cli(
+            ["check", "--project", dir.path().to_str().unwrap(), "--json"],
+            None,
+            &mut out_json,
+            &mut err_json,
+        );
+        assert_eq!(code_json, EXIT_OK);
+        let report: tethys_argus::CheckReport =
+            serde_json::from_slice(&out_json).expect("valid CheckReport JSON");
+        assert!(report.ok);
+
+        // 3. Invalid script (missing `--!strict`) -> exit 1 with diagnostic in text and JSON
+        std::fs::write(
+            dir.path().join("scripts/controller.luau"),
+            "local M = {}\nreturn M\n",
+        )
+        .expect("write invalid script");
+        let mut fail_out = Vec::new();
+        let mut fail_err = Vec::new();
+        let fail_code = execute_cli(
+            ["check", "--project", dir.path().to_str().unwrap()],
+            None,
+            &mut fail_out,
+            &mut fail_err,
+        );
+        assert_eq!(fail_code, EXIT_RUNTIME_ERROR);
+        let fail_text = String::from_utf8(fail_out).unwrap();
+        assert!(fail_text.contains("tethys check: FAIL"));
+        assert!(fail_text.contains("[error]"));
+    }
+
+    #[test]
+    fn play_headless_executes_contracts_and_writes_lavapipe_png_screenshot() {
+        let dir = TempCliProject::new("play_headless_contracts");
+        let valid_script = r#"
+--!strict
+local M = {}
+
+function M.on_pre_physics(_world: World, _cmd: CommandBuffer): ()
+end
+
+return M
+"#;
+        write_cli_test_project(dir.path(), valid_script);
+
+        // Auto-discovered contract under `<project>/contracts/*.play.json`.
+        let contracts_dir = dir.path().join("contracts");
+        std::fs::create_dir_all(&contracts_dir).expect("contracts dir");
+        let pass_contract = r#"{
+            "scene": "scenes/arena",
+            "scenario": { "kind": "timeline", "entries": [] },
+            "seeds": [1],
+            "max_ticks": 20,
+            "invariants": [
+                { "kind": "no_script_errors", "id": "no_err" },
+                { "kind": "stay_within_bounds", "id": "hero_bounds", "entity": "hero", "aabb": { "min": [-5.0, -2.0, -5.0], "max": [5.0, 10.0, 5.0] } }
+            ]
+        }"#;
+        std::fs::write(contracts_dir.join("01_smoke.play.json"), pass_contract)
+            .expect("write pass contract");
+
+        let shot_path = dir.path().join("artifacts/frame.png");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_cli(
+            [
+                "play",
+                "--headless",
+                "--software",
+                "--project",
+                dir.path().to_str().unwrap(),
+                "--width",
+                "320",
+                "--height",
+                "180",
+                "--overlays",
+                "set_of_mark,colliders",
+                "--screenshot-tick",
+                "10",
+                "--screenshot-out",
+                shot_path.to_str().unwrap(),
+            ],
+            None,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, EXIT_OK, "stderr: {}", String::from_utf8_lossy(&err));
+        let out_text = String::from_utf8(out).unwrap();
+        assert!(
+            out_text.contains("01_smoke.play.json") && out_text.contains("status=PASS"),
+            "unexpected stdout: {out_text}"
+        );
+        assert!(
+            out_text.contains("tethys play screenshot:") && out_text.contains("size=320x180"),
+            "unexpected stdout: {out_text}"
+        );
+
+        let png_bytes = std::fs::read(&shot_path).expect("screenshot PNG exists");
+        assert!(png_bytes.len() > 64);
+        assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n", "valid PNG header");
+
+        // Failing contract explicitly passed via `--contracts` must exit 1!
+        let fail_contract_path = dir.path().join("fail.play.json");
+        let fail_contract = r#"{
+            "scene": "scenes/arena",
+            "scenario": { "kind": "timeline", "entries": [] },
+            "seeds": [1],
+            "max_ticks": 10,
+            "invariants": [
+                { "kind": "stay_within_bounds", "id": "impossible_bounds", "entity": "hero", "aabb": { "min": [50.0, 50.0, -5.0], "max": [60.0, 60.0, 5.0] } }
+            ]
+        }"#;
+        std::fs::write(&fail_contract_path, fail_contract).expect("write fail contract");
+
+        let mut fail_out = Vec::new();
+        let mut fail_err = Vec::new();
+        let fail_code = execute_cli(
+            [
+                "play",
+                "--headless",
+                "--project",
+                dir.path().to_str().unwrap(),
+                "--contracts",
+                fail_contract_path.to_str().unwrap(),
+            ],
+            None,
+            &mut fail_out,
+            &mut fail_err,
+        );
+        assert_eq!(fail_code, EXIT_RUNTIME_ERROR);
+        let fail_text = String::from_utf8(fail_out).unwrap();
+        assert!(fail_text.contains("status=FAIL"), "output: {fail_text}");
     }
 }

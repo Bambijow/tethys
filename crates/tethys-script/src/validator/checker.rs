@@ -2011,7 +2011,10 @@ impl<'a> Checker<'a> {
                 );
                 return InferredType::Unknown;
             }
-            if global_name == "tethys" && self.function_depth == 0 {
+            if global_name == "tethys"
+                && self.function_depth == 0
+                && !matches!(field, "audio" | "anim")
+            {
                 self.push_diag(
                     "FORBIDDEN_API",
                     line,
@@ -2036,23 +2039,63 @@ impl<'a> Checker<'a> {
         // Check `base` expression normally if it wasn't a direct stdlib global alias.
         let base_ty = self.check_expr(base);
 
-        if let InferredType::Named(ref named) = base_ty
-            && named == "InputReader"
-        {
-            if let Some(sig) = input_reader_func_sig(field) {
-                return InferredType::Function(Some(Box::new(sig)));
+        if let InferredType::Named(ref named) = base_ty {
+            if named == "InputReader" {
+                if let Some(sig) = input_reader_func_sig(field) {
+                    return InferredType::Function(Some(Box::new(sig)));
+                }
+                self.push_diag(
+                    "FORBIDDEN_API",
+                    line,
+                    format!(
+                        "unknown member 'tethys.input.{field}'; expected is_pressed, just_pressed, just_released, or value"
+                    ),
+                    Some(
+                        "use tethys.input.is_pressed, tethys.input.just_pressed, tethys.input.just_released, or tethys.input.value",
+                    ),
+                );
+                return InferredType::Unknown;
             }
-            self.push_diag(
-                "FORBIDDEN_API",
-                line,
-                format!(
-                    "unknown member 'tethys.input.{field}'; expected is_pressed, just_pressed, just_released, or value"
-                ),
-                Some(
-                    "use tethys.input.is_pressed, tethys.input.just_pressed, tethys.input.just_released, or tethys.input.value",
-                ),
-            );
-            return InferredType::Unknown;
+            if named == "AudioHelpers" {
+                if let Some(sig) = audio_helpers_func_sig(field) {
+                    return InferredType::Function(Some(Box::new(sig)));
+                }
+                self.push_diag(
+                    "FORBIDDEN_API",
+                    line,
+                    format!("unknown member 'tethys.audio.{field}'; expected cue_id"),
+                    Some("use tethys.audio.cue_id(asset_id)"),
+                );
+                return InferredType::Unknown;
+            }
+            if named == "AnimHelpers" {
+                if let Some(sig) = anim_helpers_func_sig(field) {
+                    return InferredType::Function(Some(Box::new(sig)));
+                }
+                self.push_diag(
+                    "FORBIDDEN_API",
+                    line,
+                    format!("unknown member 'tethys.anim.{field}'; expected clip_id"),
+                    Some("use tethys.anim.clip_id(tag_name)"),
+                );
+                return InferredType::Unknown;
+            }
+            if named == "UiReader" {
+                if let Some(sig) = ui_reader_func_sig(field) {
+                    return InferredType::Function(Some(Box::new(sig)));
+                }
+                self.push_diag(
+                    "FORBIDDEN_API",
+                    line,
+                    format!(
+                        "unknown member 'tethys.ui.{field}'; expected is_visible, is_modal_active, or action_just_pressed"
+                    ),
+                    Some(
+                        "use tethys.ui.is_visible, tethys.ui.is_modal_active, or tethys.ui.action_just_pressed",
+                    ),
+                );
+                return InferredType::Unknown;
+            }
         }
 
         if matches!(field, "random" | "randomseed") && matches!(base_ty, InferredType::Unknown) {
@@ -2234,6 +2277,8 @@ impl<'a> Checker<'a> {
                         allowed_at_module_scope = true;
                     }
                 }
+            } else if is_pure_tethys_helper_call(callee) {
+                allowed_at_module_scope = true;
             } else if self.resolve_root_global_name(callee).as_deref() == Some("tethys") {
                 already_reported_forbidden = true;
             }
@@ -2549,27 +2594,79 @@ impl<'a> Checker<'a> {
 
         self.in_table_freeze_arg = was_in_freeze_arg;
 
-        if let InferredType::Named(ref named) = resolved_base_ty
-            && named == "InputReader"
-        {
-            if let Some(sig) = input_reader_func_sig(method) {
-                self.check_call_against_sig(line, &sig, args, &arg_types);
-                return match sig.ret {
-                    Some(InferredReturn::Single(ty)) => ty,
-                    _ => InferredType::Unknown,
-                };
+        if let InferredType::Named(ref named) = resolved_base_ty {
+            if named == "InputReader" {
+                if let Some(sig) = input_reader_func_sig(method) {
+                    self.check_call_against_sig(line, &sig, args, &arg_types);
+                    return match sig.ret {
+                        Some(InferredReturn::Single(ty)) => ty,
+                        _ => InferredType::Unknown,
+                    };
+                }
+                self.push_diag(
+                    "FORBIDDEN_API",
+                    line,
+                    format!(
+                        "unknown method 'tethys.input:{method}'; expected is_pressed, just_pressed, just_released, or value"
+                    ),
+                    Some(
+                        "use tethys.input.is_pressed, tethys.input.just_pressed, tethys.input.just_released, or tethys.input.value",
+                    ),
+                );
+                return InferredType::Unknown;
             }
-            self.push_diag(
-                "FORBIDDEN_API",
-                line,
-                format!(
-                    "unknown method 'tethys.input:{method}'; expected is_pressed, just_pressed, just_released, or value"
-                ),
-                Some(
-                    "use tethys.input.is_pressed, tethys.input.just_pressed, tethys.input.just_released, or tethys.input.value",
-                ),
-            );
-            return InferredType::Unknown;
+            if named == "AudioHelpers" {
+                if let Some(sig) = audio_helpers_func_sig(method) {
+                    self.check_call_against_sig(line, &sig, args, &arg_types);
+                    return match sig.ret {
+                        Some(InferredReturn::Single(ty)) => ty,
+                        _ => InferredType::Unknown,
+                    };
+                }
+                self.push_diag(
+                    "FORBIDDEN_API",
+                    line,
+                    format!("unknown method 'tethys.audio:{method}'; expected cue_id"),
+                    Some("use tethys.audio.cue_id(asset_id)"),
+                );
+                return InferredType::Unknown;
+            }
+            if named == "AnimHelpers" {
+                if let Some(sig) = anim_helpers_func_sig(method) {
+                    self.check_call_against_sig(line, &sig, args, &arg_types);
+                    return match sig.ret {
+                        Some(InferredReturn::Single(ty)) => ty,
+                        _ => InferredType::Unknown,
+                    };
+                }
+                self.push_diag(
+                    "FORBIDDEN_API",
+                    line,
+                    format!("unknown method 'tethys.anim:{method}'; expected clip_id"),
+                    Some("use tethys.anim.clip_id(tag_name)"),
+                );
+                return InferredType::Unknown;
+            }
+            if named == "UiReader" {
+                if let Some(sig) = ui_reader_func_sig(method) {
+                    self.check_call_against_sig(line, &sig, args, &arg_types);
+                    return match sig.ret {
+                        Some(InferredReturn::Single(ty)) => ty,
+                        _ => InferredType::Unknown,
+                    };
+                }
+                self.push_diag(
+                    "FORBIDDEN_API",
+                    line,
+                    format!(
+                        "unknown method 'tethys.ui:{method}'; expected is_visible, is_modal_active, or action_just_pressed"
+                    ),
+                    Some(
+                        "use tethys.ui.is_visible, tethys.ui.is_modal_active, or tethys.ui.action_just_pressed",
+                    ),
+                );
+                return InferredType::Unknown;
+            }
         }
 
         // Detect `world:query({ "CompA", "CompB" }, ...)` and validate against ComponentCatalog.
@@ -3031,6 +3128,62 @@ fn is_assignable(actual: &InferredType, expected: &InferredType) -> bool {
     }
 }
 
+fn is_pure_tethys_helper_call(callee: &Expr) -> bool {
+    let ExprKind::Field { base, field } = &callee.kind else {
+        return false;
+    };
+    let ExprKind::Field {
+        base: root,
+        field: ns,
+    } = &base.kind
+    else {
+        return false;
+    };
+    matches!(&root.kind, ExprKind::Ident(name) if name == "tethys")
+        && matches!(
+            (ns.as_str(), field.as_str()),
+            ("audio", "cue_id") | ("anim", "clip_id")
+        )
+}
+
+fn audio_helpers_func_sig(field: &str) -> Option<FuncSig> {
+    match field {
+        "cue_id" => Some(FuncSig {
+            params: vec![InferredType::String],
+            has_varargs: false,
+            ret: Some(InferredReturn::Single(InferredType::Number)),
+        }),
+        _ => None,
+    }
+}
+
+fn anim_helpers_func_sig(field: &str) -> Option<FuncSig> {
+    match field {
+        "clip_id" => Some(FuncSig {
+            params: vec![InferredType::String],
+            has_varargs: false,
+            ret: Some(InferredReturn::Single(InferredType::Number)),
+        }),
+        _ => None,
+    }
+}
+
+fn ui_reader_func_sig(field: &str) -> Option<FuncSig> {
+    match field {
+        "is_visible" | "action_just_pressed" => Some(FuncSig {
+            params: vec![InferredType::String],
+            has_varargs: false,
+            ret: Some(InferredReturn::Single(InferredType::Boolean)),
+        }),
+        "is_modal_active" => Some(FuncSig {
+            params: vec![],
+            has_varargs: false,
+            ret: Some(InferredReturn::Single(InferredType::Boolean)),
+        }),
+        _ => None,
+    }
+}
+
 fn input_reader_func_sig(field: &str) -> Option<FuncSig> {
     match field {
         "is_pressed" | "just_pressed" | "just_released" => Some(FuncSig {
@@ -3052,6 +3205,9 @@ fn infer_stdlib_field_type(lib: &str, field: &str) -> InferredType {
         ("math", "pi" | "huge") => InferredType::Number,
         ("tethys", "tick" | "dt") => InferredType::Number,
         ("tethys", "input") => InferredType::Named("InputReader".to_owned()),
+        ("tethys", "audio") => InferredType::Named("AudioHelpers".to_owned()),
+        ("tethys", "anim") => InferredType::Named("AnimHelpers".to_owned()),
+        ("tethys", "ui") => InferredType::Named("UiReader".to_owned()),
         _ => InferredType::Unknown,
     }
 }

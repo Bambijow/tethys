@@ -1,0 +1,209 @@
+{
+  "schema_version": 1,
+  "name": "actors",
+  "entities": [
+    {
+      "id": "game_controller",
+      "components": {
+        "GameState": {
+          "paused": 0,
+          "shards_collected": 0,
+          "shards_total": 3,
+          "objective_complete": 0,
+          "hud_initialized": 0,
+          "last_hud_shards": 0,
+          "last_hud_complete": 0
+        }
+      }
+    },
+    {
+      "id": "hero",
+      "components": {
+        "Transform3D": {
+          "pos": [-0.8, 0.52, 0.0],
+          "rot": [0.0, 0.0, 0.0, 1.0],
+          "scale": [1.0, 1.0, 1.0]
+        },
+        "Collider": {
+          "shape_kind": 0,
+          "flags": 0,
+          "half_extents": [0.35, 0.5, 0.35],
+          "offset": [0.0, 0.0, 0.0],
+          "friction": 0.0,
+          "restitution": 0.0,
+          "density": 1.0,
+          "collision_groups": 4294967295,
+          "collision_mask": 4294967295
+        },
+        "CharacterController2D": {
+          "desired_translation": [0.0, 0.0],
+          "velocity": [0.0, 0.0],
+          "max_slope_climb_cos": 0.70710677,
+          "min_slope_slide_cos": 0.64278764,
+          "snap_to_ground_dist": 0.15,
+          "autostep_max_height": 0.2,
+          "autostep_min_width": 0.2,
+          "contact_skin": 0.01,
+          "ground_normal": [0.0, 1.0],
+          "coyote_max_ticks": 8,
+          "coyote_remaining_ticks": 0,
+          "jump_buffer_max_ticks": 6,
+          "jump_buffer_remaining_ticks": 0,
+          "flags": 128
+        },
+        "FlipbookState": {
+          "start_tick": 0,
+          "clip_hash": 0,
+          "flags": 0
+        },
+        "PlayerState": {
+          "vel_x": 0.0,
+          "vel_y": 0.0,
+          "facing_right": 1,
+          "coyote_saved_ticks": 0,
+          "was_paused": 0,
+          "jump_count": 0
+        }
+      },
+      "assets": {
+        "flipbook": "assets/sprites/hero.aseprite",
+        "anim_clip": "idle"
+      }
+    },
+    {
+      "id": "shard_1",
+      "components": {
+        "Transform3D": {
+          "pos": [0.8, 0.65, 0.0],
+          "rot": [0.0, 0.0, 0.0, 1.0],
+          "scale": [0.55, 0.55, 0.55]
+        },
+        "Collider": {
+          "shape_kind": 0,
+          "flags": 3,
+          "half_extents": [0.35, 0.35, 0.35],
+          "offset": [0.0, 0.0, 0.0],
+          "friction": 0.0,
+          "restitution": 0.0,
+          "density": 1.0,
+          "collision_groups": 4294967295,
+          "collision_mask": 4294967295
+        },
+        "FlipbookState": {
+          "start_tick": 0,
+          "clip_hash": 0,
+          "flags": 0
+        },
+        "Collectible": {
+          "collected": 0,
+          "value": 1
+        }
+      },
+      "assets": {
+        "flipbook": "assets/sprites/shard.aseprite",
+        "anim_clip": "spin"
+      }
+    },
+    {
+      "id": "shard_2",
+      "components": {
+        "Transform3D": {
+          "pos": [5.9, 0.85, 0.0],
+          "rot": [0.0, 0.0, 0.0, 1.0],
+          "scale": [0.55, 0.55, 0.55]
+        },
+        "Collider": {
+          "shape_kind": 0,
+          "flags": 3,
+          "half_extents": [0.35, 0.35, 0.35],
+          "offset": [0.0, 0.0, 0.0],
+          "friction": 0.0,
+          "restitution": 0.0,
+          "density": 1.0,
+          "collision_groups": 4294967295,
+          "collision_mask": 4294967295
+        },
+        "FlipbookState": {
+          "start_tick": 0,
+          "clip_hash": 0,
+          "flags": 0
+        },
+        "Collectible": {
+          "collected": 0,
+          "value": 1
+        }
+      },
+      "assets": {
+        "flipbook": "assets/sprites/shard.aseprite",
+        "anim_clip": "spin"
+      }
+    },
+    {
+      "id": "shard_3",
+      "components": {
+        "Transform3D": {
+          "pos": [9.1, 1.15, 0.0],
+          "rot": [0.0, 0.0, 0.0, 1.0],
+          "scale": [0.55, 0.55, 0.55]
+        },
+        "Collider": {
+          "shape_kind": 0,
+          "flags": 3,
+          "half_extents": [0.35, 0.35, 0.35],
+          "offset": [0.0, 0.0, 0.0],
+          "friction": 0.0,
+          "restitution": 0.0,
+          "density": 1.0,
+          "collision_groups": 4294967295,
+          "collision_mask": 4294967295
+        },
+        "FlipbookState": {
+          "start_tick": 0,
+          "clip_hash": 0,
+          "flags": 0
+        },
+        "Collectible": {
+          "collected": 0,
+          "value": 1
+        }
+      },
+      "assets": {
+        "flipbook": "assets/sprites/shard.aseprite",
+        "anim_clip": "spin"
+      }
+    },
+    {
+      "id": "goal_beacon",
+      "components": {
+        "Transform3D": {
+          "pos": [10.5, 1.25, 0.0],
+          "rot": [0.0, 0.0, 0.0, 1.0],
+          "scale": [1.0, 1.5, 1.0]
+        },
+        "Collider": {
+          "shape_kind": 0,
+          "flags": 3,
+          "half_extents": [0.45, 0.75, 0.45],
+          "offset": [0.0, 0.0, 0.0],
+          "friction": 0.0,
+          "restitution": 0.0,
+          "density": 1.0,
+          "collision_groups": 4294967295,
+          "collision_mask": 4294967295
+        },
+        "FlipbookState": {
+          "start_tick": 0,
+          "clip_hash": 0,
+          "flags": 0
+        },
+        "GoalState": {
+          "reached": 0
+        }
+      },
+      "assets": {
+        "flipbook": "assets/sprites/beacon.aseprite",
+        "anim_clip": "pulse"
+      }
+    }
+  ]
+}

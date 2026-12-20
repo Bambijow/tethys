@@ -18,7 +18,7 @@ use crate::command_buffer::{
 };
 use crate::error::{ScriptError, ScriptFuelExhausted, ScriptResult};
 use crate::events::GuardEval;
-use crate::runtime::ScriptInputState;
+use crate::runtime::{ScriptInputState, ScriptUiSnapshot};
 use crate::validator::ValidatorConfig;
 
 /// Default per-system Luau VM instruction-fuel budget (`500_000` instructions).
@@ -395,6 +395,7 @@ pub(crate) struct HostContext {
     pub(crate) guards_enabled: AtomicBool,
     pub(crate) host_dirty: AtomicBool,
     pub(crate) input_state: Mutex<ScriptInputState>,
+    pub(crate) ui_state: Mutex<ScriptUiSnapshot>,
     pub(crate) staged: Mutex<StagedHostData>,
 }
 
@@ -409,6 +410,7 @@ impl HostContext {
             guards_enabled: AtomicBool::new(guards_enabled),
             host_dirty: AtomicBool::new(false),
             input_state: Mutex::new(ScriptInputState::new()),
+            ui_state: Mutex::new(ScriptUiSnapshot::new()),
             staged: Mutex::new(StagedHostData {
                 active: false,
                 active_script: String::new(),
@@ -1048,9 +1050,14 @@ impl ScriptVm {
         }
         rng_tbl.set_readonly(true);
 
+        let anim_tbl = Self::build_tethys_anim_table(lua)?;
+        let audio_tbl = Self::build_tethys_audio_table(lua)?;
         let input_tbl = Self::build_tethys_input_table(lua, host_ctx)?;
+        let ui_tbl = Self::build_tethys_ui_table(lua, host_ctx)?;
 
-        let tethys_tbl = lua.create_table_with_capacity(0, 5)?;
+        let tethys_tbl = lua.create_table_with_capacity(0, 8)?;
+        tethys_tbl.set("anim", anim_tbl)?;
+        tethys_tbl.set("audio", audio_tbl)?;
         {
             let ctx = Arc::clone(host_ctx);
             tethys_tbl.set(
@@ -1109,8 +1116,122 @@ impl ScriptVm {
                 lua.create_function(move |_lua, ()| Ok(ctx.current_tick.load(Ordering::Relaxed)))?,
             )?;
         }
+        tethys_tbl.set("ui", ui_tbl)?;
         tethys_tbl.set_readonly(true);
         Ok(tethys_tbl)
+    }
+
+    fn build_tethys_anim_table(lua: &mlua::Lua) -> mlua::Result<mlua::Table> {
+        let anim_tbl = lua.create_table_with_capacity(0, 1)?;
+        anim_tbl.set(
+            "clip_id",
+            lua.create_function(move |_lua, args: mlua::MultiValue| {
+                let tag = parse_single_string_arg(&args, "tethys.anim.clip_id", "tag_name")?;
+                let tag_str = tag.to_str()?;
+                Ok(tethys_sim::flipbook_clip_id(&tag_str))
+            })?,
+        )?;
+        anim_tbl.set_readonly(true);
+        Ok(anim_tbl)
+    }
+
+    fn build_tethys_audio_table(lua: &mlua::Lua) -> mlua::Result<mlua::Table> {
+        let audio_tbl = lua.create_table_with_capacity(0, 1)?;
+        audio_tbl.set(
+            "cue_id",
+            lua.create_function(move |_lua, args: mlua::MultiValue| {
+                let asset = parse_single_string_arg(&args, "tethys.audio.cue_id", "asset_id")?;
+                let asset_str = asset.to_str()?;
+                tethys_sim::sound_cue_id(&asset_str)
+                    .map_err(|err| mlua::Error::RuntimeError(err.to_string()))
+            })?,
+        )?;
+        audio_tbl.set_readonly(true);
+        Ok(audio_tbl)
+    }
+
+    fn build_tethys_ui_table(
+        lua: &mlua::Lua,
+        host_ctx: &Arc<HostContext>,
+    ) -> mlua::Result<mlua::Table> {
+        let ui_tbl = lua.create_table_with_capacity(0, 3)?;
+        {
+            let ctx = Arc::clone(host_ctx);
+            ui_tbl.set(
+                "action_just_pressed",
+                lua.create_function(move |_lua, args: mlua::MultiValue| {
+                    if !ctx.phase_active.load(Ordering::Relaxed) {
+                        return Err(mlua::Error::RuntimeError(
+                            "tethys.ui.action_just_pressed cannot be called outside system execution"
+                                .to_owned(),
+                        ));
+                    }
+                    let action = parse_single_string_arg(
+                        &args,
+                        "tethys.ui.action_just_pressed",
+                        "action",
+                    )?;
+                    let action_str = action.to_str()?;
+                    let state = ctx
+                        .ui_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    Ok(state.action_just_pressed(&action_str))
+                })?,
+            )?;
+        }
+        {
+            let ctx = Arc::clone(host_ctx);
+            ui_tbl.set(
+                "is_modal_active",
+                lua.create_function(move |_lua, args: mlua::MultiValue| {
+                    if !ctx.phase_active.load(Ordering::Relaxed) {
+                        return Err(mlua::Error::RuntimeError(
+                            "tethys.ui.is_modal_active cannot be called outside system execution"
+                                .to_owned(),
+                        ));
+                    }
+                    match args.len() {
+                        0 => {}
+                        1 if matches!(args.front(), Some(mlua::Value::Table(_))) => {}
+                        _ => {
+                            return Err(mlua::Error::RuntimeError(
+                                "tethys.ui.is_modal_active expects no arguments".to_owned(),
+                            ));
+                        }
+                    }
+                    let state = ctx
+                        .ui_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    Ok(state.is_modal_active())
+                })?,
+            )?;
+        }
+        {
+            let ctx = Arc::clone(host_ctx);
+            ui_tbl.set(
+                "is_visible",
+                lua.create_function(move |_lua, args: mlua::MultiValue| {
+                    if !ctx.phase_active.load(Ordering::Relaxed) {
+                        return Err(mlua::Error::RuntimeError(
+                            "tethys.ui.is_visible cannot be called outside system execution"
+                                .to_owned(),
+                        ));
+                    }
+                    let node_id =
+                        parse_single_string_arg(&args, "tethys.ui.is_visible", "node_id")?;
+                    let node_str = node_id.to_str()?;
+                    let state = ctx
+                        .ui_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    Ok(state.is_visible(&node_str))
+                })?,
+            )?;
+        }
+        ui_tbl.set_readonly(true);
+        Ok(ui_tbl)
     }
 
     fn build_tethys_input_table(
@@ -1247,45 +1368,8 @@ impl ScriptVm {
         lua: &mlua::Lua,
         host_ctx: &Arc<HostContext>,
     ) -> mlua::Result<mlua::RegistryKey> {
-        let cmd_tbl = lua.create_table_with_capacity(0, 4)?;
+        let cmd_tbl = lua.create_table_with_capacity(0, 6)?;
 
-        {
-            let ctx = Arc::clone(host_ctx);
-            cmd_tbl.set(
-                "spawn",
-                lua.create_function(
-                    move |_lua,
-                          (_self, prefab, overrides_opt): (
-                        mlua::Value,
-                        mlua::String,
-                        Option<mlua::Table>,
-                    )| {
-                        let prefab_name = prefab.to_str()?.to_owned();
-                        if prefab_name.is_empty() {
-                            return Err(mlua::Error::RuntimeError(
-                                "cmd:spawn prefab name must not be empty".to_owned(),
-                            ));
-                        }
-                        let overrides = match overrides_opt {
-                            Some(ref tbl) => lua_table_to_component_overrides(tbl)?,
-                            None => BTreeMap::new(),
-                        };
-                        let mut staged = ctx
-                            .staged
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if !staged.active {
-                            return Err(mlua::Error::RuntimeError(
-                                "cmd:spawn cannot be called outside system execution".to_owned(),
-                            ));
-                        }
-                        staged.staged_cmd_buf.push_spawn(prefab_name, overrides);
-                        ctx.host_dirty.store(true, Ordering::Relaxed);
-                        Ok(())
-                    },
-                )?,
-            )?;
-        }
         {
             let ctx = Arc::clone(host_ctx);
             cmd_tbl.set(
@@ -1363,6 +1447,94 @@ impl ScriptVm {
                         staged.staged_cmd_buf.push_guard(GuardEval::new(
                             tick, script, line, guard_name, condition, metrics,
                         ));
+                        ctx.host_dirty.store(true, Ordering::Relaxed);
+                        Ok(())
+                    },
+                )?,
+            )?;
+        }
+        {
+            let ctx = Arc::clone(host_ctx);
+            cmd_tbl.set(
+                "set_ui_text",
+                lua.create_function(
+                    move |_lua, (_self, node_id, text): (mlua::Value, mlua::String, mlua::String)| {
+                        let node_id_str = node_id.to_str()?.to_owned();
+                        let text_str = text.to_str()?.to_owned();
+                        let mut staged = ctx
+                            .staged
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if !staged.active {
+                            return Err(mlua::Error::RuntimeError(
+                                "cmd:set_ui_text cannot be called outside system execution"
+                                    .to_owned(),
+                            ));
+                        }
+                        staged.staged_cmd_buf.push_set_ui_text(node_id_str, text_str);
+                        ctx.host_dirty.store(true, Ordering::Relaxed);
+                        Ok(())
+                    },
+                )?,
+            )?;
+        }
+        {
+            let ctx = Arc::clone(host_ctx);
+            cmd_tbl.set(
+                "set_ui_visible",
+                lua.create_function(
+                    move |_lua, (_self, node_id, visible): (mlua::Value, mlua::String, bool)| {
+                        let node_id_str = node_id.to_str()?.to_owned();
+                        let mut staged = ctx
+                            .staged
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if !staged.active {
+                            return Err(mlua::Error::RuntimeError(
+                                "cmd:set_ui_visible cannot be called outside system execution"
+                                    .to_owned(),
+                            ));
+                        }
+                        staged
+                            .staged_cmd_buf
+                            .push_set_ui_visible(node_id_str, visible);
+                        ctx.host_dirty.store(true, Ordering::Relaxed);
+                        Ok(())
+                    },
+                )?,
+            )?;
+        }
+        {
+            let ctx = Arc::clone(host_ctx);
+            cmd_tbl.set(
+                "spawn",
+                lua.create_function(
+                    move |_lua,
+                          (_self, prefab, overrides_opt): (
+                        mlua::Value,
+                        mlua::String,
+                        Option<mlua::Table>,
+                    )| {
+                        let prefab_name = prefab.to_str()?.to_owned();
+                        if prefab_name.is_empty() {
+                            return Err(mlua::Error::RuntimeError(
+                                "cmd:spawn prefab name must not be empty".to_owned(),
+                            ));
+                        }
+                        let overrides = match overrides_opt {
+                            Some(ref tbl) => lua_table_to_component_overrides(tbl)?,
+                            None => BTreeMap::new(),
+                        };
+                        let mut staged = ctx
+                            .staged
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if !staged.active {
+                            return Err(mlua::Error::RuntimeError(
+                                "cmd:spawn cannot be called outside system execution".to_owned(),
+                            ));
+                        }
+                        staged.staged_cmd_buf.push_spawn(prefab_name, overrides);
                         ctx.host_dirty.store(true, Ordering::Relaxed);
                         Ok(())
                     },
@@ -1609,24 +1781,32 @@ impl Drop for XpcallHandlerStackGuard<'_> {
 }
 
 #[inline]
-fn parse_input_action_arg(args: &mlua::MultiValue, fn_name: &str) -> mlua::Result<mlua::String> {
+fn parse_single_string_arg(
+    args: &mlua::MultiValue,
+    fn_name: &str,
+    param_name: &str,
+) -> mlua::Result<mlua::String> {
     match args.len() {
         1 => match args.front() {
             Some(mlua::Value::String(s)) => Ok(s.clone()),
             _ => Err(mlua::Error::RuntimeError(format!(
-                "{fn_name} expects (action: string)"
+                "{fn_name} expects ({param_name}: string)"
             ))),
         },
         2 if matches!(args.front(), Some(mlua::Value::Table(_))) => match args.get(1) {
             Some(mlua::Value::String(s)) => Ok(s.clone()),
             _ => Err(mlua::Error::RuntimeError(format!(
-                "{fn_name} expects (action: string)"
+                "{fn_name} expects ({param_name}: string)"
             ))),
         },
         _ => Err(mlua::Error::RuntimeError(format!(
-            "{fn_name} expects (action: string)"
+            "{fn_name} expects ({param_name}: string)"
         ))),
     }
+}
+
+fn parse_input_action_arg(args: &mlua::MultiValue, fn_name: &str) -> mlua::Result<mlua::String> {
+    parse_single_string_arg(args, fn_name, "action")
 }
 
 #[inline]

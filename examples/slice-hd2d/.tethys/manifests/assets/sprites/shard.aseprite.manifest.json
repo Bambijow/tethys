@@ -1,0 +1,31 @@
+{
+  "asset_id": "assets/sprites/shard.aseprite",
+  "content_hash": "b3_05d32246458d06b095804f33b86bd5bae2ba5976fb7ded0077941edcd2c64fa5",
+  "cook_quality": "final",
+  "cooked_artifacts": {
+    "albedo": ".tethys/cooked/05d32246458d06b0/final/albedo.ktx2",
+    "atlas": ".tethys/cooked/05d32246458d06b0/final/atlas.tatlas",
+    "emissive": ".tethys/cooked/05d32246458d06b0/final/emissive.ktx2",
+    "flipbook": ".tethys/cooked/05d32246458d06b0/final/flipbook.tflipbook",
+    "normal": ".tethys/cooked/05d32246458d06b0/final/normal.ktx2"
+  },
+  "kind": "sprite_atlas",
+  "sprite": {
+    "atlas_height": 32,
+    "atlas_width": 64,
+    "frames": 2,
+    "layers": [
+      "albedo",
+      "normal",
+      "emissive"
+    ],
+    "tags": [
+      {
+        "duration_ms": 300,
+        "frames": 2,
+        "loop": true,
+        "name": "spin"
+      }
+    ]
+  }
+}

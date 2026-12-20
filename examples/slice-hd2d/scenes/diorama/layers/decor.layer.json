@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "name": "decor",
+  "entities": [
+    {
+      "id": "backdrop_sky",
+      "components": {
+        "Transform3D": {
+          "pos": [4.8, 0.5, -4.5],
+          "rot": [0.0, 0.0, 0.0, 1.0],
+          "scale": [32.0, 22.0, 1.0]
+        }
+      },
+      "assets": {
+        "sprite": "assets/textures/diorama_backdrop.png"
+      }
+    },
+    {
+      "id": "tile_start_ledge",
+      "components": {
+        "Transform3D": {
+          "pos": [0.0, -0.5, 1.02],
+          "rot": [0.0, 0.0, 0.0, 1.0],
+          "scale": [4.0, 1.0, 1.0]
+        }
+      },
+      "assets": {
+        "sprite": "assets/textures/diorama_tile.png"
+      }
+    },
+    {
+      "id": "tile_mid_ledge",
+      "components": {
+        "Transform3D": {
+          "pos": [5.9, -0.3, 1.02],
+          "rot": [0.0, 0.0, 0.0, 1.0],
+          "scale": [3.0, 1.0, 1.0]
+        }
+      },
+      "assets": {
+        "sprite": "assets/textures/diorama_tile.png"
+      }
+    },
+    {
+      "id": "tile_one_way_bridge",
+      "components": {
+        "Transform3D": {
+          "pos": [5.9, 1.85, 0.82],
+          "rot": [0.0, 0.0, 0.0, 1.0],
+          "scale": [1.8, 0.24, 1.0]
+        }
+      },
+      "assets": {
+        "sprite": "assets/textures/diorama_tile.png"
+      }
+    },
+    {
+      "id": "tile_goal_terrace",
+      "components": {
+        "Transform3D": {
+          "pos": [10.0, 0.0, 1.02],
+          "rot": [0.0, 0.0, 0.0, 1.0],
+          "scale": [3.2, 1.0, 1.0]
+        }
+      },
+      "assets": {
+        "sprite": "assets/textures/diorama_tile.png"
+      }
+    }
+  ]
+}

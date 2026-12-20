@@ -12,27 +12,28 @@ use tethys_argus::{
     ColliderShapeSummary, RecordedSceneSnapshot, SceneColliderSummary, SceneGeometrySummary,
 };
 use tethys_assets::{
-    AssetCatalog, AssetKind, AssetManifest, CookedAtlas, CookedMesh, IngestContext, IngestOptions,
+    AssetCatalog, AssetManifest, CookedAtlas, CookedFlipbook, CookedMesh,
     KTX2_SUPERCOMPRESSION_NONE, KTX2_SUPERCOMPRESSION_ZSTD, Ktx2HeaderSummary, TextureColorSpace,
-    TextureFilter, normalize_and_validate_asset_path,
+    TextureFilter, decode_ktx2_zstd_to_uncompressed, normalize_and_validate_asset_path,
 };
 use tethys_core::Handle;
 use tethys_core::math::{Mat4, Quat, Vec3, canonicalize_zero_f32};
 use tethys_ecs::{EntityId, World};
 use tethys_render::{
-    AlphaMode, ArgusOverlayInput, ArgusOverlayKind, BillboardMode, CameraProjectionMode,
-    ColliderOverlayCategory, ColliderOverlayItem, ColliderOverlayShape, DebugView,
-    DirectionalLight, ForwardPlusPipeline, FrameCounters, GpuResourceRegistry, MaterialTag,
-    MeshTag, OffscreenTarget, PresentationAuxInputs, PresentationExtractor, RenderCamera,
-    RenderDevice, RenderDeviceConfig, RenderEnvironment, RenderMaterial, ScreenshotFormat,
-    SetOfMarkTable, SetOfMarkTarget, SpriteCardInstance, TextureTag, VelocityOverlayItem,
-    blake3_rgba8_digest, build_collider_proxy_cooked_mesh, decompose_signed_trs, encode_rgba8,
+    AdapterPreference, AlphaMode, ArgusOverlayInput, ArgusOverlayKind, BillboardMode,
+    CameraProjectionMode, ColliderOverlayCategory, ColliderOverlayItem, ColliderOverlayShape,
+    DebugView, DirectionalLight, ForwardPlusPipeline, FrameCounters, GpuResourceRegistry,
+    MaterialTag, MeshTag, OffscreenTarget, PresentationAuxInputs, PresentationExtractor,
+    RenderCamera, RenderDevice, RenderDeviceConfig, RenderEnvironment, RenderMaterial,
+    ScreenshotFormat, SetOfMarkTable, SetOfMarkTarget, SpriteCardInstance, TextureTag,
+    VelocityOverlayItem, blake3_rgba8_digest, build_collider_proxy_cooked_mesh,
+    decompose_signed_trs, encode_rgba8,
 };
-use tethys_scene::{CameraProjection, CameraSpec};
+use tethys_scene::{CameraProjection, CameraSpec, EntityAssetBindings};
 use tethys_sim::{
     CharacterController2D, CharacterController3D, Collider, ColliderShapeKind,
-    DeterministicMonospaceMetrics, GlobalTransform3D, PhysicsPlane, RigidBody, Transform3D, UiTree,
-    WorldProfile,
+    DeterministicMonospaceMetrics, FlipbookState, GlobalTransform3D, PhysicsPlane, RigidBody,
+    SimClock, Transform3D, UiTree, WorldProfile,
 };
 
 use crate::error::{McpError, McpResult};
@@ -319,6 +320,126 @@ pub struct ScreenshotCapture {
     pub frame_counters: FrameCounters,
 }
 
+pub use tethys_render::ResolvedSpriteUv;
+
+/// Validates that every tag in `flipbook.tags` hashes to a non-zero, strictly distinct 32-bit
+/// [`tethys_sim::flipbook_clip_id`] identifier.
+pub fn validate_flipbook_clip_hashes(flipbook: &CookedFlipbook) -> McpResult<()> {
+    tethys_render::validate_flipbook_clip_hashes(flipbook).map_err(|err| McpError::InvalidParams {
+        reason: err.to_string(),
+    })
+}
+
+/// Pure, phase-anchored flipbook frame resolver matching `tethys-player`'s deterministic selection
+/// logic bit-for-bit.
+pub fn select_flipbook_frame(
+    flipbook: &CookedFlipbook,
+    atlas: &CookedAtlas,
+    flipbook_state: Option<FlipbookState>,
+    anim_clip: Option<&str>,
+    tick: u64,
+) -> McpResult<Option<ResolvedSpriteUv>> {
+    tethys_render::select_flipbook_frame(flipbook, atlas, flipbook_state, anim_clip, tick).map_err(
+        |err| McpError::InvalidParams {
+            reason: err.to_string(),
+        },
+    )
+}
+
+/// Deterministically resolves the active sprite/flipbook UV rectangle and frame dimensions for
+/// `entity` from a read-only [`World`] snapshot at the world's current [`SimClock`] tick.
+pub fn resolve_flipbook_uv_for_entity(
+    world: &World,
+    entity: EntityId,
+    catalog: &AssetCatalog,
+    bindings: &EntityAssetBindings,
+) -> McpResult<Option<ResolvedSpriteUv>> {
+    let tick = world.resource::<SimClock>().ok().map_or(0, |c| c.tick());
+    resolve_flipbook_uv_for_entity_at_tick(world, entity, catalog, bindings, tick)
+}
+
+/// Deterministically resolves the active sprite/flipbook UV rectangle and frame dimensions for
+/// `entity` from a read-only [`World`] snapshot at an explicit simulation `tick`.
+pub fn resolve_flipbook_uv_for_entity_at_tick(
+    world: &World,
+    entity: EntityId,
+    catalog: &AssetCatalog,
+    bindings: &EntityAssetBindings,
+    tick: u64,
+) -> McpResult<Option<ResolvedSpriteUv>> {
+    let Some(asset_id) = bindings.flipbook.as_deref().or(bindings.sprite.as_deref()) else {
+        return Ok(None);
+    };
+    let Some(manifest) = catalog.get(asset_id) else {
+        return Ok(None);
+    };
+    let Some(root) = catalog.project_root() else {
+        return Ok(None);
+    };
+
+    if let Some(fb_rel) = manifest.cooked_artifacts.get("flipbook") {
+        let norm_fb = normalize_and_validate_asset_path(fb_rel)?;
+        let fb_path =
+            resolve_safe_cooked_path(root, &norm_fb).ok_or_else(|| McpError::InvalidParams {
+                reason: format!(
+                    "cooked flipbook artifact path '{norm_fb}' could not be safely resolved inside project root"
+                ),
+            })?;
+        let flipbook = CookedFlipbook::read_from_file(&fb_path)?;
+        validate_flipbook_clip_hashes(&flipbook)?;
+
+        let atlas_rel = manifest
+            .cooked_artifacts
+            .get("atlas")
+            .map(String::as_str)
+            .unwrap_or(flipbook.atlas_ref.as_str());
+        let norm_atlas = normalize_and_validate_asset_path(atlas_rel)?;
+        let atlas_path =
+            resolve_safe_cooked_path(root, &norm_atlas).ok_or_else(|| McpError::InvalidParams {
+                reason: format!(
+                    "cooked atlas artifact path '{norm_atlas}' could not be safely resolved inside project root"
+                ),
+            })?;
+        let atlas = CookedAtlas::read_from_file(&atlas_path)?;
+        let flipbook_state = world
+            .get::<FlipbookState>(entity)
+            .map_err(map_ecs_err)?
+            .copied();
+
+        return select_flipbook_frame(
+            &flipbook,
+            &atlas,
+            flipbook_state,
+            bindings.anim_clip.as_deref(),
+            tick,
+        );
+    }
+
+    if let Some(atlas_rel) = manifest.cooked_artifacts.get("atlas") {
+        let norm_atlas = normalize_and_validate_asset_path(atlas_rel)?;
+        let atlas_path =
+            resolve_safe_cooked_path(root, &norm_atlas).ok_or_else(|| McpError::InvalidParams {
+                reason: format!(
+                    "cooked atlas artifact path '{norm_atlas}' could not be safely resolved inside project root"
+                ),
+            })?;
+        let atlas = CookedAtlas::read_from_file(&atlas_path)?;
+        return Ok(atlas.sprites.first().map(|frame0| ResolvedSpriteUv {
+            uv_rect: [
+                frame0.uv_min[0],
+                frame0.uv_min[1],
+                frame0.uv_max[0],
+                frame0.uv_max[1],
+            ],
+            frame_width: frame0.w,
+            frame_height: frame0.h,
+            sprite_index: 0,
+        }));
+    }
+
+    Ok(None)
+}
+
 #[derive(Copy, Clone, Debug)]
 struct CachedGpuMesh {
     handle: Handle<MeshTag>,
@@ -363,6 +484,8 @@ pub struct OffscreenScreenshotEngine {
     mesh_lru: VecDeque<String>,
     texture_cache: BTreeMap<String, CachedGpuTexture>,
     texture_lru: VecDeque<String>,
+    atlas_cache: BTreeMap<String, CookedAtlas>,
+    flipbook_cache: BTreeMap<String, CookedFlipbook>,
 }
 
 impl OffscreenScreenshotEngine {
@@ -370,7 +493,18 @@ impl OffscreenScreenshotEngine {
     /// fallback), unified Clustered Forward+ pipeline, built-in proxy materials, and initial
     /// `width x height` [`OffscreenTarget`].
     pub fn new(width: u32, height: u32) -> McpResult<Self> {
-        let device = RenderDevice::new_offscreen(RenderDeviceConfig::default())?;
+        Self::new_with_preference(width, height, AdapterPreference::Auto)
+    }
+
+    /// Initializes an offscreen `wgpu` device honoring an explicit [`AdapterPreference`] (e.g.
+    /// [`AdapterPreference::SoftwareFallback`] for Lavapipe-only headless CLI verification).
+    pub fn new_with_preference(
+        width: u32,
+        height: u32,
+        preference: AdapterPreference,
+    ) -> McpResult<Self> {
+        let device =
+            RenderDevice::new_offscreen(RenderDeviceConfig::default().with_preference(preference))?;
         let pipeline = ForwardPlusPipeline::new(&device, SCREENSHOT_TARGET_FORMAT)?;
         let mut registry = GpuResourceRegistry::new(device.device(), device.queue());
 
@@ -418,6 +552,8 @@ impl OffscreenScreenshotEngine {
             mesh_lru: VecDeque::new(),
             texture_cache: BTreeMap::new(),
             texture_lru: VecDeque::new(),
+            atlas_cache: BTreeMap::new(),
+            flipbook_cache: BTreeMap::new(),
         })
     }
 
@@ -546,37 +682,50 @@ impl OffscreenScreenshotEngine {
                 }
 
                 if bound_mesh_bounds.is_none()
-                    && let Some(ref sprite_id) = asset_bindings.sprite
-                    && let Some(sprite) = self.try_load_bound_sprite(
+                    && let Some(sprite_id) = asset_bindings
+                        .flipbook
+                        .as_deref()
+                        .or(asset_bindings.sprite.as_deref())
+                {
+                    let flipbook_state = req
+                        .world
+                        .get::<FlipbookState>(entity)
+                        .map_err(map_ecs_err)?
+                        .copied();
+                    if let Some(sprite) = self.try_load_bound_sprite(
                         &req.catalog,
                         sprite_id,
+                        flipbook_state,
+                        asset_bindings.anim_clip.as_deref(),
+                        req.tick,
                         world_profile,
                         &mut protected_textures,
-                    )
-                {
-                    let aspect = (sprite.frame_width as f32) / (sprite.frame_height.max(1) as f32);
-                    let card_size = [aspect.max(0.1), 1.0];
-                    aux.sprite_cards.push(SpriteCardInstance {
-                        sort_id: sprite_sort_counter,
-                        world_transform: GlobalTransform3D::from_mat4(world_mat),
-                        size: card_size,
-                        pivot: [0.5, 0.5],
-                        uv_rect: sprite.uv_rect,
-                        albedo_texture: sprite.albedo.handle,
-                        normal_texture: sprite.normal_handle,
-                        emissive_texture: sprite.emissive_handle,
-                        alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
-                        billboard: BillboardMode::None,
-                        pixel_perfect: world_profile == WorldProfile::Pure2D,
-                        cast_shadows: world_profile != WorldProfile::Pure2D,
-                        receive_shadows: world_profile != WorldProfile::Pure2D,
-                        lit: world_profile != WorldProfile::Pure2D,
-                        ..SpriteCardInstance::default()
-                    });
-                    sprite_sort_counter = sprite_sort_counter.saturating_add(1);
-                    let hw = card_size[0] * 0.5;
-                    let hh = card_size[1] * 0.5;
-                    bound_sprite_bounds = Some(([-hw, -hh, -0.05], [hw, hh, 0.05]));
+                    ) {
+                        let aspect =
+                            (sprite.frame_width as f32) / (sprite.frame_height.max(1) as f32);
+                        let card_size = [aspect.max(0.1), 1.0];
+                        aux.sprite_cards.push(SpriteCardInstance {
+                            sort_id: sprite_sort_counter,
+                            world_transform: GlobalTransform3D::from_mat4(world_mat),
+                            size: card_size,
+                            pivot: [0.5, 0.5],
+                            uv_rect: sprite.uv_rect,
+                            albedo_texture: sprite.albedo.handle,
+                            normal_texture: sprite.normal_handle,
+                            emissive_texture: sprite.emissive_handle,
+                            alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
+                            billboard: BillboardMode::None,
+                            pixel_perfect: world_profile == WorldProfile::Pure2D,
+                            cast_shadows: world_profile != WorldProfile::Pure2D,
+                            receive_shadows: world_profile != WorldProfile::Pure2D,
+                            lit: world_profile != WorldProfile::Pure2D,
+                            ..SpriteCardInstance::default()
+                        });
+                        sprite_sort_counter = sprite_sort_counter.saturating_add(1);
+                        let hw = card_size[0] * 0.5;
+                        let hh = card_size[1] * 0.5;
+                        bound_sprite_bounds = Some(([-hw, -hh, -0.05], [hw, hh, 0.05]));
+                    }
                 }
             }
 
@@ -800,14 +949,53 @@ impl OffscreenScreenshotEngine {
         Some(cached)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_load_bound_sprite(
         &mut self,
         catalog: &AssetCatalog,
         sprite_id: &str,
+        flipbook_state: Option<FlipbookState>,
+        anim_clip: Option<&str>,
+        tick: u64,
         world_profile: WorldProfile,
         protected_textures: &mut BTreeSet<String>,
     ) -> Option<BoundSpriteResources> {
         let manifest = catalog.get(sprite_id)?;
+
+        // Resolve flipbook / atlas UV frame BEFORE uploading textures so a malformed or
+        // clip-hash-colliding flipbook is rejected cleanly without silently picking a wrong tag.
+        let resolved_frame: Option<ResolvedSpriteUv> =
+            if let Some(fb_rel) = manifest.cooked_artifacts.get("flipbook") {
+                let flipbook = self.try_load_cached_flipbook(catalog, manifest, fb_rel)?;
+                let atlas_rel = manifest
+                    .cooked_artifacts
+                    .get("atlas")
+                    .map(String::as_str)
+                    .unwrap_or(flipbook.atlas_ref.as_str());
+                let atlas = self.try_load_cached_atlas(catalog, manifest, atlas_rel)?;
+                match select_flipbook_frame(&flipbook, &atlas, flipbook_state, anim_clip, tick) {
+                    Ok(Some(uv)) => Some(uv),
+                    Ok(None) | Err(_) => return None,
+                }
+            } else if let Some(atlas_rel) = manifest.cooked_artifacts.get("atlas") {
+                self.try_load_cached_atlas(catalog, manifest, atlas_rel)
+                    .and_then(|atlas| {
+                        atlas.sprites.first().map(|frame0| ResolvedSpriteUv {
+                            uv_rect: [
+                                frame0.uv_min[0],
+                                frame0.uv_min[1],
+                                frame0.uv_max[0],
+                                frame0.uv_max[1],
+                            ],
+                            frame_width: frame0.w,
+                            frame_height: frame0.h,
+                            sprite_index: 0,
+                        })
+                    })
+            } else {
+                None
+            };
+
         let (albedo_role, albedo_rel) = if let Some(rel) = manifest.cooked_artifacts.get("texture")
         {
             ("texture", rel)
@@ -815,8 +1003,6 @@ impl OffscreenScreenshotEngine {
             let rel = manifest.cooked_artifacts.get("albedo")?;
             ("albedo", rel)
         };
-
-        let mut uncompressed_fallback: Option<BTreeMap<String, Vec<u8>>> = None;
 
         let albedo = self.try_load_cached_ktx2_artifact(
             catalog,
@@ -826,7 +1012,6 @@ impl OffscreenScreenshotEngine {
             TextureColorSpace::Srgb,
             world_profile,
             protected_textures,
-            &mut uncompressed_fallback,
         )?;
 
         let normal_handle = manifest
@@ -841,7 +1026,6 @@ impl OffscreenScreenshotEngine {
                     TextureColorSpace::Linear,
                     world_profile,
                     protected_textures,
-                    &mut uncompressed_fallback,
                 )
             })
             .map_or(Handle::INVALID, |t| t.handle);
@@ -858,30 +1042,14 @@ impl OffscreenScreenshotEngine {
                     TextureColorSpace::Srgb,
                     world_profile,
                     protected_textures,
-                    &mut uncompressed_fallback,
                 )
             })
             .map_or(Handle::INVALID, |t| t.handle);
 
-        let mut uv_rect = [0.0, 0.0, 1.0, 1.0];
-        let mut frame_width = albedo.width;
-        let mut frame_height = albedo.height;
-        if let Some(atlas_rel) = manifest.cooked_artifacts.get("atlas")
-            && let Ok(norm_atlas) = normalize_and_validate_asset_path(atlas_rel)
-            && let Some(root) = catalog.project_root()
-            && let Some(atlas_path) = resolve_safe_cooked_path(root, &norm_atlas)
-            && let Ok(atlas) = CookedAtlas::read_from_file(&atlas_path)
-            && let Some(frame0) = atlas.sprites.first()
-        {
-            uv_rect = [
-                frame0.uv_min[0],
-                frame0.uv_min[1],
-                frame0.uv_max[0],
-                frame0.uv_max[1],
-            ];
-            frame_width = frame0.w;
-            frame_height = frame0.h;
-        }
+        let (uv_rect, frame_width, frame_height) = match resolved_frame {
+            Some(frame) => (frame.uv_rect, frame.frame_width, frame.frame_height),
+            None => ([0.0, 0.0, 1.0, 1.0], albedo.width, albedo.height),
+        };
 
         Some(BoundSpriteResources {
             albedo,
@@ -891,6 +1059,49 @@ impl OffscreenScreenshotEngine {
             frame_width,
             frame_height,
         })
+    }
+
+    fn try_load_cached_atlas(
+        &mut self,
+        catalog: &AssetCatalog,
+        manifest: &AssetManifest,
+        rel_atlas: &str,
+    ) -> Option<CookedAtlas> {
+        let norm_rel = normalize_and_validate_asset_path(rel_atlas).ok()?;
+        let key = format!("tatlas:{}:{norm_rel}", manifest.content_hash);
+        if let Some(cached) = self.atlas_cache.get(&key) {
+            return Some(cached.clone());
+        }
+        let root = catalog.project_root()?;
+        let full_path = resolve_safe_cooked_path(root, &norm_rel)?;
+        let atlas = CookedAtlas::read_from_file(&full_path).ok()?;
+        if self.atlas_cache.len() >= MAX_CACHED_GPU_TEXTURES {
+            self.atlas_cache.clear();
+        }
+        self.atlas_cache.insert(key, atlas.clone());
+        Some(atlas)
+    }
+
+    fn try_load_cached_flipbook(
+        &mut self,
+        catalog: &AssetCatalog,
+        manifest: &AssetManifest,
+        rel_fb: &str,
+    ) -> Option<CookedFlipbook> {
+        let norm_rel = normalize_and_validate_asset_path(rel_fb).ok()?;
+        let key = format!("tflipbook:{}:{norm_rel}", manifest.content_hash);
+        if let Some(cached) = self.flipbook_cache.get(&key) {
+            return Some(cached.clone());
+        }
+        let root = catalog.project_root()?;
+        let full_path = resolve_safe_cooked_path(root, &norm_rel)?;
+        let flipbook = CookedFlipbook::read_from_file(&full_path).ok()?;
+        validate_flipbook_clip_hashes(&flipbook).ok()?;
+        if self.flipbook_cache.len() >= MAX_CACHED_GPU_TEXTURES {
+            self.flipbook_cache.clear();
+        }
+        self.flipbook_cache.insert(key, flipbook.clone());
+        Some(flipbook)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -903,7 +1114,6 @@ impl OffscreenScreenshotEngine {
         color_space: TextureColorSpace,
         world_profile: WorldProfile,
         protected_textures: &mut BTreeSet<String>,
-        uncompressed_fallback: &mut Option<BTreeMap<String, Vec<u8>>>,
     ) -> Option<CachedGpuTexture> {
         let norm_rel = normalize_and_validate_asset_path(rel_tex).ok()?;
         let cs_tag = match color_space {
@@ -923,17 +1133,14 @@ impl OffscreenScreenshotEngine {
         let bytes = std::fs::read(&full_path).ok()?;
         let header = Ktx2HeaderSummary::parse_bytes(&bytes).ok()?;
 
-        // `GpuResourceRegistry::upload_ktx2_texture` expects uncompressed KTX2
-        // (`supercompressionScheme == 0`). Final-cooked `.ktx2` files use Zstd supercompression
-        // (`supercompressionScheme == 2`), so decode the source asset in-memory with
-        // `fast_preview: true` (zero disk writes) when needed.
+        // Decode Zstd-supercompressed final cooked `.ktx2` artifacts to uncompressed KTX2 in
+        // memory via `tethys_assets::decode_ktx2_zstd_to_uncompressed`.
+        let decoded_owned: Vec<u8>;
         let ktx2_bytes: &[u8] = if header.supercompression_scheme == KTX2_SUPERCOMPRESSION_NONE {
             &bytes
         } else if header.supercompression_scheme == KTX2_SUPERCOMPRESSION_ZSTD {
-            let layers = uncompressed_fallback.get_or_insert_with(|| {
-                decode_uncompressed_ktx2_layers_in_memory(root, manifest).unwrap_or_default()
-            });
-            layers.get(role_name)?.as_slice()
+            decoded_owned = decode_ktx2_zstd_to_uncompressed(&bytes).ok()?;
+            &decoded_owned
         } else {
             return None;
         };
@@ -1043,36 +1250,6 @@ fn resolve_safe_cooked_path(root: &Path, norm_rel: &str) -> Option<std::path::Pa
         return None;
     }
     Some(canonical_file)
-}
-
-fn decode_uncompressed_ktx2_layers_in_memory(
-    root: &Path,
-    manifest: &AssetManifest,
-) -> Option<BTreeMap<String, Vec<u8>>> {
-    let norm_src = normalize_and_validate_asset_path(&manifest.asset_id).ok()?;
-    let src_path = resolve_safe_cooked_path(root, &norm_src)?;
-    let raw_bytes = std::fs::read(&src_path).ok()?;
-    let ctx = IngestContext::new(
-        root,
-        &manifest.asset_id,
-        &manifest.content_hash,
-        IngestOptions {
-            fast_preview: true,
-            ..IngestOptions::default()
-        },
-    );
-    match manifest.kind {
-        AssetKind::SpriteAtlas => {
-            let res = tethys_assets::ingest::aseprite::ingest_aseprite(&ctx, &raw_bytes).ok()?;
-            Some(res.artifacts.layer_textures_ktx2)
-        }
-        AssetKind::Texture => {
-            let res = tethys_assets::ingest::texture::ingest_texture(&ctx, &raw_bytes).ok()?;
-            let bytes = res.artifacts.texture_ktx2?;
-            Some(BTreeMap::from([("texture".to_owned(), bytes)]))
-        }
-        _ => None,
-    }
 }
 
 fn quantize_extent_i32(v: f32) -> i32 {
@@ -1380,4 +1557,161 @@ fn encode_hex_lower_32(bytes: &[u8; 32]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use tethys_assets::{AtlasSpriteEntry, FlipbookFrame, FlipbookTag};
+
+    use super::*;
+
+    fn sample_atlas_and_flipbook() -> (CookedAtlas, CookedFlipbook) {
+        let atlas = CookedAtlas {
+            width: 128,
+            height: 32,
+            padding: 0,
+            channels: vec!["albedo".to_owned()],
+            sprites: vec![
+                AtlasSpriteEntry {
+                    name: "f0".to_owned(),
+                    x: 0,
+                    y: 0,
+                    w: 32,
+                    h: 32,
+                    pivot_px: [16.0, 32.0],
+                    uv_min: [0.0, 0.0],
+                    uv_max: [0.25, 1.0],
+                },
+                AtlasSpriteEntry {
+                    name: "f1".to_owned(),
+                    x: 32,
+                    y: 0,
+                    w: 32,
+                    h: 32,
+                    pivot_px: [16.0, 32.0],
+                    uv_min: [0.25, 0.0],
+                    uv_max: [0.5, 1.0],
+                },
+                AtlasSpriteEntry {
+                    name: "f2".to_owned(),
+                    x: 64,
+                    y: 0,
+                    w: 32,
+                    h: 32,
+                    pivot_px: [16.0, 32.0],
+                    uv_min: [0.5, 0.0],
+                    uv_max: [0.75, 1.0],
+                },
+                AtlasSpriteEntry {
+                    name: "f3".to_owned(),
+                    x: 96,
+                    y: 0,
+                    w: 32,
+                    h: 32,
+                    pivot_px: [16.0, 32.0],
+                    uv_min: [0.75, 0.0],
+                    uv_max: [1.0, 1.0],
+                },
+            ],
+        };
+        let flipbook = CookedFlipbook {
+            atlas_ref: ".tethys/cooked/hero/hero.tatlas".to_owned(),
+            tags: vec![
+                FlipbookTag {
+                    name: "idle".to_owned(),
+                    direction: "forward".to_owned(),
+                    looping: true,
+                    frames: vec![
+                        FlipbookFrame {
+                            sprite_index: 0,
+                            duration_ms: 100,
+                            duration_ticks_60hz: 6,
+                        },
+                        FlipbookFrame {
+                            sprite_index: 1,
+                            duration_ms: 100,
+                            duration_ticks_60hz: 6,
+                        },
+                    ],
+                },
+                FlipbookTag {
+                    name: "jump".to_owned(),
+                    direction: "forward".to_owned(),
+                    looping: false,
+                    frames: vec![
+                        FlipbookFrame {
+                            sprite_index: 2,
+                            duration_ms: 83,
+                            duration_ticks_60hz: 5,
+                        },
+                        FlipbookFrame {
+                            sprite_index: 3,
+                            duration_ms: 83,
+                            duration_ticks_60hz: 5,
+                        },
+                    ],
+                },
+            ],
+        };
+        (atlas, flipbook)
+    }
+
+    #[test]
+    fn screenshot_flipbook_selection_matches_phase_anchored_looping_and_oneshot_rules() {
+        let (atlas, flipbook) = sample_atlas_and_flipbook();
+
+        let f0 = select_flipbook_frame(&flipbook, &atlas, None, Some("idle"), 0)
+            .expect("idle tick 0")
+            .expect("some uv");
+        assert_eq!(f0.sprite_index, 0);
+        assert_eq!(f0.uv_rect, [0.0, 0.0, 0.25, 1.0]);
+
+        let f1 = select_flipbook_frame(&flipbook, &atlas, None, Some("idle"), 6)
+            .expect("idle tick 6")
+            .expect("some uv");
+        assert_eq!(f1.sprite_index, 1);
+
+        let wrapped = select_flipbook_frame(&flipbook, &atlas, None, Some("idle"), 12)
+            .expect("idle tick 12")
+            .expect("some uv");
+        assert_eq!(wrapped.sprite_index, 0);
+
+        let jump_state = FlipbookState {
+            start_tick: 20,
+            clip_hash: tethys_sim::flipbook_clip_id("jump"),
+            flags: 0,
+        };
+        let j0 = select_flipbook_frame(&flipbook, &atlas, Some(jump_state), Some("idle"), 20)
+            .expect("jump tick 20")
+            .expect("some uv");
+        assert_eq!(j0.sprite_index, 2);
+
+        let j_clamped =
+            select_flipbook_frame(&flipbook, &atlas, Some(jump_state), Some("idle"), 200)
+                .expect("jump tick 200")
+                .expect("some uv");
+        assert_eq!(j_clamped.sprite_index, 3);
+    }
+
+    #[test]
+    fn screenshot_flipbook_rejects_duplicate_clip_hashes() {
+        let (atlas, mut flipbook) = sample_atlas_and_flipbook();
+        flipbook.tags.push(FlipbookTag {
+            name: " idle ".to_owned(),
+            direction: "forward".to_owned(),
+            looping: true,
+            frames: vec![FlipbookFrame {
+                sprite_index: 0,
+                duration_ms: 100,
+                duration_ticks_60hz: 6,
+            }],
+        });
+
+        let err = select_flipbook_frame(&flipbook, &atlas, None, Some("idle"), 0)
+            .expect_err("colliding clip hashes must be rejected");
+        assert!(
+            err.to_string()
+                .contains("duplicate 32-bit flipbook clip hash")
+        );
+    }
 }

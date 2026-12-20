@@ -11,7 +11,7 @@ use tethys_core::{StateHash, StateHasher};
 use tethys_ecs::World;
 use tethys_sim::{
     GameplayInputFrame, InputButtonState, InputEvent, SimClock, SimError, SimPhase, SimResult,
-    SimSystem, SimWorld, UiInputRouter,
+    SimSystem, SimWorld, UiInputRouter, UiTree,
 };
 
 use crate::batch::{ActivePhaseState, BatchBufferCache, SharedPhaseBridge, StagedCommitQueue};
@@ -316,6 +316,83 @@ impl ScriptInputState {
     }
 }
 
+/// Immutable per-tick UI snapshot synchronized from [`UiTree`] and [`UiInputRouter`] to back
+/// read-only `tethys.ui.*` queries inside [`ScriptVm`] without exposing mutable borrows.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ScriptUiSnapshot {
+    visible_nodes: BTreeMap<String, bool>,
+    modal_active: bool,
+    just_pressed_ui_actions: BTreeSet<String>,
+}
+
+impl ScriptUiSnapshot {
+    /// Creates an empty [`ScriptUiSnapshot`] with no visible nodes, no active modal, and no
+    /// pressed UI actions.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears all captured node visibility, modal, and UI action press state.
+    pub fn reset(&mut self) {
+        self.visible_nodes.clear();
+        self.modal_active = false;
+        self.just_pressed_ui_actions.clear();
+    }
+
+    /// Copies all state from `src` in-place while reusing container capacities.
+    pub fn copy_from(&mut self, src: &Self) {
+        self.visible_nodes.clone_from(&src.visible_nodes);
+        self.modal_active = src.modal_active;
+        self.just_pressed_ui_actions
+            .clone_from(&src.just_pressed_ui_actions);
+    }
+
+    /// Synchronizes read-only visibility, modal, and current-tick canonical UI action presses
+    /// from `(tree, router)`.
+    pub fn sync_from(&mut self, tree: &UiTree, router: &UiInputRouter) {
+        let same_structure = self.visible_nodes.len() == tree.nodes().len()
+            && tree
+                .nodes()
+                .iter()
+                .all(|node| self.visible_nodes.contains_key(&node.id));
+        if same_structure {
+            for node in tree.nodes() {
+                if let Some(vis) = self.visible_nodes.get_mut(&node.id) {
+                    *vis = node.effective_visible;
+                }
+            }
+        } else {
+            self.visible_nodes.clear();
+            for node in tree.nodes() {
+                self.visible_nodes
+                    .insert(node.id.clone(), node.effective_visible);
+            }
+        }
+        self.modal_active = tree.active_modal().is_some();
+        self.just_pressed_ui_actions
+            .clone_from(router.last_just_pressed_ui_actions());
+    }
+
+    /// Returns the captured `effective_visible` state for `node_id`, or `false` if unknown/hidden.
+    #[inline]
+    pub fn is_visible(&self, node_id: &str) -> bool {
+        self.visible_nodes.get(node_id).copied().unwrap_or(false)
+    }
+
+    /// Returns `true` if any modal node is currently active (`UiTree::active_modal().is_some()`).
+    #[inline]
+    pub const fn is_modal_active(&self) -> bool {
+        self.modal_active
+    }
+
+    /// Returns `true` if canonical UI `action` received a `Pressed` event on the current tick
+    /// (even when an active modal trapped gameplay inputs).
+    #[inline]
+    pub fn action_just_pressed(&self, action: &str) -> bool {
+        self.just_pressed_ui_actions.contains(action)
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 struct ScriptSlotRef {
     phase: ScriptPhase,
@@ -516,6 +593,50 @@ impl ScriptRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.sync_from_router(router);
+    }
+
+    /// Synchronizes the read-only `tethys.ui` snapshot from `(ui_tree, router)` right after
+    /// Phase 1 (`SimPhase::InputIngest`).
+    pub fn sync_ui_state(&mut self, ui_tree: &UiTree, router: &UiInputRouter) {
+        let mut state = self
+            .vm
+            .host_ctx()
+            .ui_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.sync_from(ui_tree, router);
+    }
+
+    /// Clears the read-only `tethys.ui` snapshot.
+    pub fn reset_ui_state(&mut self) {
+        let mut state = self
+            .vm
+            .host_ctx()
+            .ui_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.reset();
+    }
+
+    /// Captures a clone of the current [`ScriptUiSnapshot`] for rollback checkpointing.
+    pub fn snapshot_ui_state(&self) -> ScriptUiSnapshot {
+        self.vm
+            .host_ctx()
+            .ui_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Restores [`ScriptUiSnapshot`] from `snapshot`.
+    pub fn restore_ui_state(&mut self, snapshot: &ScriptUiSnapshot) {
+        let mut state = self
+            .vm
+            .host_ctx()
+            .ui_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.copy_from(snapshot);
     }
 
     /// Clears all pressed, previous-tick, analog-value, and disarmed action state in `tethys.input`.
@@ -790,16 +911,48 @@ impl ScriptRuntime {
 
     /// Executes all registered [`ScriptPhase::PrePhysics`] scripts in registration order.
     pub fn run_pre_physics(&mut self, world: &mut World) -> ScriptResult<()> {
-        self.run_phase(ScriptPhase::PrePhysics, world)
+        self.run_phase_with_ui(ScriptPhase::PrePhysics, world, None)
+    }
+
+    /// Executes all registered [`ScriptPhase::PrePhysics`] scripts in registration order with
+    /// two-phase transactional UI command validation and application against `ui_tree`.
+    pub fn run_pre_physics_with_ui(
+        &mut self,
+        world: &mut World,
+        ui_tree: &mut UiTree,
+    ) -> ScriptResult<()> {
+        self.run_phase_with_ui(ScriptPhase::PrePhysics, world, Some(ui_tree))
     }
 
     /// Executes all registered [`ScriptPhase::PostPhysics`] scripts in registration order.
     pub fn run_post_physics(&mut self, world: &mut World) -> ScriptResult<()> {
-        self.run_phase(ScriptPhase::PostPhysics, world)
+        self.run_phase_with_ui(ScriptPhase::PostPhysics, world, None)
+    }
+
+    /// Executes all registered [`ScriptPhase::PostPhysics`] scripts in registration order with
+    /// two-phase transactional UI command validation and application against `ui_tree`.
+    pub fn run_post_physics_with_ui(
+        &mut self,
+        world: &mut World,
+        ui_tree: &mut UiTree,
+    ) -> ScriptResult<()> {
+        self.run_phase_with_ui(ScriptPhase::PostPhysics, world, Some(ui_tree))
     }
 
     /// Executes all registered scripts for `phase` transactionally in registration order.
     pub fn run_phase(&mut self, phase: ScriptPhase, world: &mut World) -> ScriptResult<()> {
+        self.run_phase_with_ui(phase, world, None)
+    }
+
+    /// Executes all registered scripts for `phase` transactionally in registration order,
+    /// pre-validating all deferred UI commands against `ui_tree` BEFORE committing any staged ECS
+    /// component writes, spawns/despawns, RNG advances, audio commands, or `UiTree` mutations.
+    pub fn run_phase_with_ui(
+        &mut self,
+        phase: ScriptPhase,
+        world: &mut World,
+        mut ui_tree: Option<&mut UiTree>,
+    ) -> ScriptResult<()> {
         let scripts_len = match phase {
             ScriptPhase::PrePhysics => self.pre_physics_scripts.len(),
             ScriptPhase::PostPhysics => self.post_physics_scripts.len(),
@@ -1018,10 +1171,11 @@ impl ScriptRuntime {
                             );
                             Err(err)
                         } else if has_cmds
-                            && let Err(err) = commit_cmd_scratch.prepare_into(
+                            && let Err(err) = commit_cmd_scratch.prepare_with_ui_into(
                                 world_mut,
                                 catalog_ref,
                                 spawner,
+                                ui_tree.as_deref(),
                                 commit_prepared_spawns,
                             )
                         {
@@ -1057,13 +1211,14 @@ impl ScriptRuntime {
                                     guards_out.record(eval);
                                 }
                                 if has_cmds {
-                                    let apply_res = commit_cmd_scratch.apply_prepared(
+                                    let apply_res = commit_cmd_scratch.apply_prepared_with_ui(
                                         world_mut,
                                         catalog_ref,
                                         spawner,
                                         commit_prepared_spawns,
                                         audio_cmds_out,
                                         guards_out,
+                                        ui_tree.as_deref_mut(),
                                     );
                                     commit_prepared_spawns.clear();
                                     commit_cmd_scratch.clear();
@@ -1122,19 +1277,21 @@ impl ScriptRuntime {
     }
 
     /// Executes one full 9-phase fixed-timestep simulation tick on `sim`, synchronizing
-    /// post-UI `tethys.input` edge state right after [`SimPhase::InputIngest`], then running
-    /// registered [`ScriptPhase::PrePhysics`] scripts during [`SimPhase::ScriptPrePhysics`] and
-    /// [`ScriptPhase::PostPhysics`] scripts during [`SimPhase::ScriptPostPhysics`].
+    /// post-UI `tethys.input` edge state and read-only `tethys.ui` snapshot right after
+    /// [`SimPhase::InputIngest`], then running registered [`ScriptPhase::PrePhysics`] scripts
+    /// during [`SimPhase::ScriptPrePhysics`] and [`ScriptPhase::PostPhysics`] scripts during
+    /// [`SimPhase::ScriptPostPhysics`] with two-phase transactional UI command flushing.
     pub fn step_sim_world(&mut self, sim: &mut SimWorld) -> ScriptResult<u64> {
         let mut captured_script_err: Option<ScriptError> = None;
-        let step_result = sim.step_with_phase_hook(|phase, world, _ui_tree, ui_router| {
+        let step_result = sim.step_with_phase_hook(|phase, world, ui_tree, ui_router| {
             let phase_res = match phase {
                 SimPhase::InputIngest => {
                     self.sync_inputs_from_router(ui_router);
+                    self.sync_ui_state(ui_tree, ui_router);
                     Ok(())
                 }
-                SimPhase::ScriptPrePhysics => self.run_pre_physics(world),
-                SimPhase::ScriptPostPhysics => self.run_post_physics(world),
+                SimPhase::ScriptPrePhysics => self.run_pre_physics_with_ui(world, ui_tree),
+                SimPhase::ScriptPostPhysics => self.run_post_physics_with_ui(world, ui_tree),
                 _ => Ok(()),
             };
             if let Err(err) = phase_res {
@@ -2337,5 +2494,624 @@ return M
                 "parallel rayon worker {idx} diverged from worker 0"
             );
         }
+    }
+
+    #[test]
+    fn luau_emit_audio_validates_cue_ids_and_bridges_both_script_and_sim_audio_cmds() {
+        let mut sim = SimWorldBuilder::new()
+            .seed(11)
+            .clock(SimClock::HZ_60)
+            .profile(WorldProfileConfig::full_3d())
+            .build_unsealed()
+            .unwrap();
+        register_script_events(sim.world_mut()).unwrap();
+        sim.seal().unwrap();
+
+        // 1. Strict f64 -> u32 cue ID validation rejects 0, -1, NaN, inf, 1.5, and > u32::MAX.
+        for bad_expr in ["0", "-1", "0/0", "1/0", "1.5", "4294967296"] {
+            let mut rt =
+                ScriptRuntime::from_sealed_world(sim.world(), None, ScriptVmConfig::default())
+                    .unwrap();
+            let src = format!(
+                r#"
+--!strict
+local M = {{}}
+function M.on_pre_physics(_world: World, cmd: CommandBuffer): ()
+    cmd:emit_audio({bad_expr}, 1.0, 2.0, 3.0)
+end
+return M
+"#
+            );
+            rt.load_script("bad_cue.luau", ScriptPhase::PrePhysics, &src)
+                .unwrap();
+            let err = rt.run_pre_physics(sim.world_mut()).expect_err(&format!(
+                "expected ScriptError rejecting invalid cue ID '{bad_expr}'"
+            ));
+            assert!(
+                matches!(err, ScriptError::RuntimeError { .. }),
+                "expected RuntimeError for '{bad_expr}', got {err:?}"
+            );
+            assert!(rt.audio_cmds().is_empty());
+            assert!(
+                sim.world()
+                    .events::<tethys_sim::AudioCmd>()
+                    .unwrap()
+                    .iter_current()
+                    .next()
+                    .is_none()
+            );
+        }
+
+        // 2. Traversal asset ID passed to tethys.audio.cue_id fails with a structured Lua error.
+        {
+            let mut rt =
+                ScriptRuntime::from_sealed_world(sim.world(), None, ScriptVmConfig::default())
+                    .unwrap();
+            let bad_asset_src = r#"
+--!strict
+local M = {}
+function M.on_pre_physics(_world: World, cmd: CommandBuffer): ()
+    local id: number = tethys.audio.cue_id("../escape.wav")
+    cmd:emit_audio(id, 0.0, 0.0, 0.0)
+end
+return M
+"#;
+            rt.load_script("bad_asset.luau", ScriptPhase::PrePhysics, bad_asset_src)
+                .unwrap();
+            assert!(matches!(
+                rt.run_pre_physics(sim.world_mut()),
+                Err(ScriptError::RuntimeError { .. })
+            ));
+        }
+
+        // 3. Valid tethys.audio.cue_id emits BOTH tethys_script::AudioCmd (EventId(16)) AND
+        //    tethys_sim::AudioCmd (EventId(3)) with matching cue ID and Handle<SoundTag>.
+        let mut rt =
+            ScriptRuntime::from_sealed_world(sim.world(), None, ScriptVmConfig::default()).unwrap();
+        let valid_src = r#"
+--!strict
+local JUMP_CUE: number = tethys.audio.cue_id("./assets\\audio/jump.wav")
+
+local M = {}
+function M.on_pre_physics(_world: World, cmd: CommandBuffer): ()
+    local inline_cue: number = tethys.audio.cue_id("assets/audio/jump.wav")
+    assert(inline_cue == JUMP_CUE)
+    cmd:emit_audio(JUMP_CUE, 3.0, 4.0, 5.0)
+end
+return M
+"#;
+        rt.load_script("valid_audio.luau", ScriptPhase::PrePhysics, valid_src)
+            .unwrap();
+        rt.run_pre_physics(sim.world_mut()).unwrap();
+
+        let expected_cue = tethys_sim::sound_cue_id("assets/audio/jump.wav").unwrap();
+        let expected_handle =
+            tethys_sim::sound_handle_for_asset_id("assets/audio/jump.wav").unwrap();
+
+        assert_eq!(rt.audio_cmds().len(), 1);
+        assert_eq!(rt.audio_cmds()[0].event_id, expected_cue);
+        assert_eq!(rt.audio_cmds()[0].pos, [3.0, 4.0, 5.0]);
+
+        let script_events: Vec<AudioCmd> = sim
+            .world()
+            .events::<AudioCmd>()
+            .unwrap()
+            .iter_current()
+            .copied()
+            .collect();
+        assert_eq!(script_events.len(), 1);
+        assert_eq!(script_events[0].event_id, expected_cue);
+        assert_eq!(script_events[0].pos, [3.0, 4.0, 5.0]);
+
+        let sim_events: Vec<tethys_sim::AudioCmd> = sim
+            .world()
+            .events::<tethys_sim::AudioCmd>()
+            .unwrap()
+            .iter_current()
+            .copied()
+            .collect();
+        assert_eq!(sim_events.len(), 1);
+        assert_eq!(sim_events[0].event_id, expected_cue);
+        assert_eq!(sim_events[0].sound_handle, expected_handle);
+        assert_eq!(sim_events[0].pos, [3.0, 4.0, 5.0]);
+        assert_eq!(sim_events[0].volume, 1.0);
+        assert_eq!(sim_events[0].pitch, 1.0);
+        assert!(sim_events[0].is_spatial());
+    }
+
+    #[test]
+    fn luau_flipbook_state_query_read_write_and_clip_id_helper() {
+        let mut sim = SimWorldBuilder::new()
+            .seed(12)
+            .clock(SimClock::HZ_60)
+            .profile(WorldProfileConfig::full_3d())
+            .build_unsealed()
+            .unwrap();
+        register_script_events(sim.world_mut()).unwrap();
+        sim.seal().unwrap();
+
+        let ent = sim.world_mut().spawn();
+        sim.world_mut()
+            .insert(
+                ent,
+                tethys_sim::FlipbookState {
+                    start_tick: 5,
+                    clip_hash: tethys_sim::flipbook_clip_id("idle"),
+                    flags: 1,
+                },
+            )
+            .unwrap();
+
+        let mut rt =
+            ScriptRuntime::from_sealed_world(sim.world(), None, ScriptVmConfig::default()).unwrap();
+        let src = r#"
+--!strict
+local RUN_CLIP: number = tethys.anim.clip_id("run")
+local EMPTY_CLIP: number = tethys.anim.clip_id("")
+
+local M = {}
+function M.on_pre_physics(world: World, _cmd: CommandBuffer): ()
+    assert(EMPTY_CLIP == 0)
+    assert(RUN_CLIP == tethys.anim.clip_id("  run "))
+    world:query({ "FlipbookState" }, function(batch)
+        local buf = batch.FlipbookState.buffer
+        local offs = batch.FlipbookState.offsets
+        local prev_flags: number = buffer.readu32(buf, offs.flags)
+        assert(prev_flags == 1)
+        -- Write start_tick = 42 (u64 little-endian: low=42, high=0), clip_hash = RUN_CLIP, flags = 7
+        buffer.writeu32(buf, offs.start_tick, 42)
+        buffer.writeu32(buf, offs.start_tick + 4, 0)
+        buffer.writeu32(buf, offs.clip_hash, RUN_CLIP)
+        buffer.writeu32(buf, offs.flags, 7)
+    end)
+end
+return M
+"#;
+        rt.load_script("flipbook_rw.luau", ScriptPhase::PrePhysics, src)
+            .unwrap();
+        rt.run_pre_physics(sim.world_mut()).unwrap();
+
+        let updated = *sim
+            .world()
+            .get::<tethys_sim::FlipbookState>(ent)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            updated,
+            tethys_sim::FlipbookState {
+                start_tick: 42,
+                clip_hash: tethys_sim::flipbook_clip_id("run"),
+                flags: 7,
+            }
+        );
+    }
+
+    #[test]
+    fn two_phase_transactional_ui_flush_aborts_ecs_and_ui_atomically_on_unknown_node() {
+        let ui_json = r#"{
+            "schema_version": 1,
+            "root": {
+                "id": "Root",
+                "style": { "width": { "px": 1280.0 }, "height": { "px": 720.0 } },
+                "children": [
+                    {
+                        "id": "ScoreLabel",
+                        "visible": true,
+                        "text": { "content": "Score: 0", "font_size": 24.0 },
+                        "style": { "width": { "px": 200.0 }, "height": { "px": 40.0 } }
+                    }
+                ]
+            }
+        }"#;
+
+        let mut sim = SimWorldBuilder::new()
+            .seed(77)
+            .clock(SimClock::HZ_60)
+            .profile(WorldProfileConfig::full_3d())
+            .ui_json(ui_json)
+            .build_unsealed()
+            .unwrap();
+        register_script_events(sim.world_mut()).unwrap();
+        sim.seal().unwrap();
+
+        let ent = sim.world_mut().spawn();
+        let initial_tf =
+            Transform3D::from_translation(tethys_core::math::Vec3::new(1.25, 2.5, -3.75));
+        sim.world_mut().insert(ent, initial_tf).unwrap();
+
+        let mut rt =
+            ScriptRuntime::from_sealed_world(sim.world(), None, ScriptVmConfig::default()).unwrap();
+        let src = r#"
+--!strict
+local M = {}
+function M.on_pre_physics(world: World, cmd: CommandBuffer): ()
+    world:query({ "Transform3D" }, function(batch)
+        local buf = batch.Transform3D.buffer
+        local offs = batch.Transform3D.offsets
+        buffer.writef32(buf, offs.pos_x, 999.0)
+        buffer.writef32(buf, offs.pos_y, 888.0)
+        buffer.writef32(buf, offs.pos_z, 777.0)
+    end)
+    cmd:set_ui_text("ScoreLabel", "Score: 999")
+    cmd:set_ui_text("nonexistent_node", "boom")
+end
+return M
+"#;
+        rt.load_script("tx_ui_fail.luau", ScriptPhase::PrePhysics, src)
+            .unwrap();
+
+        let pre_bytes =
+            bytemuck::bytes_of(sim.world().get::<Transform3D>(ent).unwrap().unwrap()).to_vec();
+
+        let err = rt
+            .step_sim_world(&mut sim)
+            .expect_err("unknown UI node must abort the entire script transaction");
+        assert_eq!(
+            err,
+            ScriptError::Sim(SimError::UnknownUiNodeId {
+                id: "nonexistent_node".to_owned(),
+            })
+        );
+
+        let post_bytes = bytemuck::bytes_of(sim.world().get::<Transform3D>(ent).unwrap().unwrap());
+        assert_eq!(
+            post_bytes,
+            pre_bytes.as_slice(),
+            "Transform3D bytes must remain bit-identical after transactional UI failure"
+        );
+        assert_eq!(
+            sim.ui_tree()
+                .node_by_id("ScoreLabel")
+                .unwrap()
+                .text
+                .as_ref()
+                .unwrap()
+                .content,
+            "Score: 0",
+            "earlier valid UI command in same script must not commit when a later node_id is unknown"
+        );
+        assert!(!sim.ui_tree().is_dirty());
+    }
+
+    #[test]
+    fn ui_commands_short_circuit_dirty_flag_and_preserve_text_metrics() {
+        let ui_json = r#"{
+            "schema_version": 1,
+            "root": {
+                "id": "Root",
+                "style": { "width": { "px": 1280.0 }, "height": { "px": 720.0 } },
+                "children": [
+                    {
+                        "id": "HudLabel",
+                        "visible": true,
+                        "text": {
+                            "content": "HP: 100",
+                            "font_size": 28.0,
+                            "line_height_ratio": 1.4,
+                            "advance_ratio": 0.65,
+                            "wrap": false
+                        },
+                        "style": { "width": { "px": 240.0 }, "height": { "px": 48.0 } }
+                    }
+                ]
+            }
+        }"#;
+
+        let mut sim = SimWorldBuilder::new()
+            .seed(13)
+            .clock(SimClock::HZ_60)
+            .profile(WorldProfileConfig::full_3d())
+            .ui_json(ui_json)
+            .build_unsealed()
+            .unwrap();
+        register_script_events(sim.world_mut()).unwrap();
+        sim.seal().unwrap();
+
+        assert!(!sim.ui_tree().is_dirty());
+        let initial_resolves = sim.ui_tree().layout_resolve_count();
+
+        let mut rt =
+            ScriptRuntime::from_sealed_world(sim.world(), None, ScriptVmConfig::default()).unwrap();
+        let noop_src = r#"
+--!strict
+local M = {}
+function M.on_pre_physics(_world: World, cmd: CommandBuffer): ()
+    cmd:set_ui_visible("HudLabel", true)
+    cmd:set_ui_text("HudLabel", "HP: 100")
+end
+return M
+"#;
+        rt.load_script("ui_noop.luau", ScriptPhase::PrePhysics, noop_src)
+            .unwrap();
+
+        // Direct phase execution: setting identical visibility and text leaves `is_dirty() == false`.
+        let world_and_ui_check = |sim_ref: &mut SimWorld, runtime: &mut ScriptRuntime| {
+            // Run via step_with_phase_hook to inspect `ui_tree.is_dirty()` right after ScriptPrePhysics.
+            let mut dirty_after_script = true;
+            sim_ref
+                .step_with_phase_hook(|phase, world, ui_tree, ui_router| {
+                    match phase {
+                        SimPhase::InputIngest => {
+                            runtime.sync_inputs_from_router(ui_router);
+                            runtime.sync_ui_state(ui_tree, ui_router);
+                        }
+                        SimPhase::ScriptPrePhysics => {
+                            runtime
+                                .run_pre_physics_with_ui(world, ui_tree)
+                                .expect("noop ui script");
+                            dirty_after_script = ui_tree.is_dirty();
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            dirty_after_script
+        };
+        assert!(
+            !world_and_ui_check(&mut sim, &mut rt),
+            "no-op set_ui_visible/set_ui_text must keep UiTree::is_dirty() == false"
+        );
+        assert_eq!(
+            sim.ui_tree().layout_resolve_count(),
+            initial_resolves,
+            "clean UiTree must not trigger extra Taffy layout resolves"
+        );
+
+        // Now hot-reload to mutate the text and verify existing text metrics are preserved.
+        let update_src = r#"
+--!strict
+local M = {}
+function M.on_pre_physics(_world: World, cmd: CommandBuffer): ()
+    cmd:set_ui_text("HudLabel", "HP: 80")
+end
+return M
+"#;
+        rt.hot_reload("ui_noop.luau", update_src).unwrap();
+        rt.step_sim_world(&mut sim).unwrap();
+
+        let text_spec = sim
+            .ui_tree()
+            .node_by_id("HudLabel")
+            .unwrap()
+            .text
+            .as_ref()
+            .unwrap();
+        assert_eq!(text_spec.content, "HP: 80");
+        assert_eq!(text_spec.font_size, 28.0);
+        assert_eq!(text_spec.line_height_ratio, Some(1.4));
+        assert_eq!(text_spec.advance_ratio, Some(0.65));
+        assert!(!text_spec.wrap);
+        assert_eq!(sim.ui_tree().layout_resolve_count(), initial_resolves + 1);
+    }
+
+    #[test]
+    fn luau_modal_toggle_traps_gameplay_input_and_is_bit_exact_across_50_rollbacks() {
+        use tethys_sim::{
+            InputActionMap, InputTraceOutcome, KeyCode, PhysicsPlane, TickInputFrame,
+        };
+
+        let ui_json = r#"{
+            "schema_version": 1,
+            "root": {
+                "id": "Root",
+                "style": { "width": { "px": 1280.0 }, "height": { "px": 720.0 } },
+                "children": [
+                    {
+                        "id": "StatusHud",
+                        "visible": true,
+                        "text": { "content": "Playing", "font_size": 20.0 },
+                        "style": { "width": { "px": 200.0 }, "height": { "px": 32.0 } }
+                    },
+                    {
+                        "id": "PauseModal",
+                        "visible": false,
+                        "modal": true,
+                        "interactive": true,
+                        "z_index": 100,
+                        "style": {
+                            "position": "absolute",
+                            "width": { "px": 400.0 },
+                            "height": { "px": 300.0 }
+                        }
+                    }
+                ]
+            }
+        }"#;
+
+        let script_src = r#"
+--!strict
+local M = {}
+
+function M.on_pre_physics(world: World, cmd: CommandBuffer): ()
+    if tethys.ui.action_just_pressed("ui_cancel") then
+        local open: boolean = tethys.ui.is_visible("PauseModal")
+        local next_open: boolean = not open
+        cmd:set_ui_visible("PauseModal", next_open)
+        cmd:set_ui_text("StatusHud", if next_open then "Paused" else "Playing")
+    end
+
+    if not tethys.ui.is_modal_active() and tethys.input.is_pressed("move_right") then
+        world:query({ "Transform3D" }, function(batch)
+            local buf = batch.Transform3D.buffer
+            local offs = batch.Transform3D.offsets
+            local x: number = buffer.readf32(buf, offs.pos_x)
+            buffer.writef32(buf, offs.pos_x, x + 1.0)
+        end)
+    end
+end
+
+return M
+"#;
+
+        let build_world_and_runtime = || {
+            let mut action_map = InputActionMap::default();
+            action_map.bind_key(KeyCode::KeyD, "move_right");
+
+            let mut sim = SimWorldBuilder::new()
+                .seed(0xC0DE_5050)
+                .clock(SimClock::HZ_60)
+                .profile(WorldProfileConfig::pure_2d(PhysicsPlane::XY))
+                .input_action_map(action_map)
+                .ui_json(ui_json)
+                .checkpoint_slots(2)
+                .build_unsealed()
+                .unwrap();
+            register_script_events(sim.world_mut()).unwrap();
+            sim.seal().unwrap();
+
+            let mover = sim.world_mut().spawn();
+            sim.world_mut()
+                .insert(mover, Transform3D::IDENTITY)
+                .unwrap();
+
+            let mut rt =
+                ScriptRuntime::from_sealed_world(sim.world(), None, ScriptVmConfig::default())
+                    .unwrap();
+            rt.load_script("pause_modal.luau", ScriptPhase::PrePhysics, script_src)
+                .unwrap();
+            (sim, rt, mover)
+        };
+
+        let make_frame_for_tick = |tick: u64| -> Option<TickInputFrame> {
+            match tick % 12 {
+                // Hold move_right while unpaused
+                0 => Some(TickInputFrame::new(tick).key_down(KeyCode::KeyD)),
+                // Press Escape -> opens PauseModal
+                2 => Some(TickInputFrame::new(tick).key_down(KeyCode::Escape)),
+                // Release Escape -> PauseModal stays open
+                3 => Some(TickInputFrame::new(tick).key_up(KeyCode::Escape)),
+                // Release & re-press move_right while PauseModal is open -> trapped by PauseModal!
+                4 => Some(TickInputFrame::new(tick).key_up(KeyCode::KeyD)),
+                5 => Some(TickInputFrame::new(tick).key_down(KeyCode::KeyD)),
+                // Press Escape again -> closes PauseModal
+                7 => Some(TickInputFrame::new(tick).key_down(KeyCode::Escape)),
+                8 => Some(TickInputFrame::new(tick).key_up(KeyCode::Escape)),
+                // Release & re-press move_right after modal closes -> resumes moving
+                9 => Some(TickInputFrame::new(tick).key_up(KeyCode::KeyD)),
+                10 => Some(TickInputFrame::new(tick).key_down(KeyCode::KeyD)),
+                11 => Some(TickInputFrame::new(tick).key_up(KeyCode::KeyD)),
+                _ => None,
+            }
+        };
+
+        // 1. Continuous reference run over 150 ticks, verifying modal open/close & trapping semantics.
+        let (mut sim_ref, mut rt_ref, mover_ref) = build_world_and_runtime();
+        let mut ref_hashes = Vec::with_capacity(151);
+        ref_hashes.push(sim_ref.state_hash());
+        let mut pos_at_open = 0.0_f32;
+
+        for tick in 0..150u64 {
+            if let Some(frame) = make_frame_for_tick(tick) {
+                sim_ref.stage_input_frame(frame);
+            }
+            rt_ref.step_sim_world(&mut sim_ref).unwrap();
+            ref_hashes.push(sim_ref.state_hash());
+
+            if tick == 2 {
+                assert!(
+                    sim_ref
+                        .ui_tree()
+                        .node_by_id("PauseModal")
+                        .unwrap()
+                        .effective_visible
+                );
+                assert!(sim_ref.ui_tree().active_modal().is_some());
+                assert_eq!(
+                    sim_ref
+                        .ui_tree()
+                        .node_by_id("StatusHud")
+                        .unwrap()
+                        .text
+                        .as_ref()
+                        .unwrap()
+                        .content,
+                    "Paused"
+                );
+                pos_at_open = sim_ref
+                    .world()
+                    .get::<Transform3D>(mover_ref)
+                    .unwrap()
+                    .unwrap()
+                    .pos[0];
+            } else if tick == 3 {
+                // Escape release must NOT close the modal.
+                assert!(
+                    sim_ref
+                        .ui_tree()
+                        .node_by_id("PauseModal")
+                        .unwrap()
+                        .effective_visible
+                );
+            } else if tick == 5 {
+                // Gameplay input pressed while PauseModal is open must be trapped by PauseModal.
+                assert!(sim_ref.ui_traces().iter().any(|t| {
+                    t.action == "move_right"
+                        && matches!(
+                            &t.outcome,
+                            InputTraceOutcome::ConsumedBy { node_id, .. } if node_id == "PauseModal"
+                        )
+                }));
+                let cur_x = sim_ref
+                    .world()
+                    .get::<Transform3D>(mover_ref)
+                    .unwrap()
+                    .unwrap()
+                    .pos[0];
+                assert_eq!(
+                    cur_x, pos_at_open,
+                    "mover must not advance while PauseModal traps input"
+                );
+            } else if tick == 7 {
+                // Second Escape press closes PauseModal deterministically.
+                assert!(
+                    !sim_ref
+                        .ui_tree()
+                        .node_by_id("PauseModal")
+                        .unwrap()
+                        .effective_visible
+                );
+                assert!(sim_ref.ui_tree().active_modal().is_none());
+            }
+        }
+
+        // 2. 50-rollback determinism run on a single hot ScriptRuntime + SimWorld.
+        let (mut sim_rb, mut rt_rb, _) = build_world_and_runtime();
+        let mut rollbacks = 0usize;
+
+        for tick in 0..150u64 {
+            if tick % 3 == 0 && rollbacks < 50 {
+                sim_rb.capture_checkpoint(0).unwrap();
+                let saved_input = rt_rb.snapshot_input_state();
+
+                // Speculatively step 2 ticks forward with divergent noise, then roll back.
+                for la in 0..2u64 {
+                    if let Some(frame) = make_frame_for_tick(tick + la) {
+                        sim_rb.stage_input_frame(frame);
+                    }
+                    rt_rb.step_sim_world(&mut sim_rb).unwrap();
+                }
+
+                assert_eq!(sim_rb.restore_checkpoint(0).unwrap(), tick);
+                rt_rb.restore_input_state(&saved_input);
+                assert_eq!(sim_rb.state_hash(), ref_hashes[tick as usize]);
+                rollbacks += 1;
+            }
+
+            if let Some(frame) = make_frame_for_tick(tick) {
+                sim_rb.stage_input_frame(frame);
+            }
+            rt_rb.step_sim_world(&mut sim_rb).unwrap();
+            assert_eq!(
+                sim_rb.state_hash(),
+                ref_hashes[(tick + 1) as usize],
+                "state_hash diverged after rollback at post-tick {}",
+                tick + 1
+            );
+        }
+
+        assert_eq!(rollbacks, 50);
+        assert_eq!(sim_rb.state_hash(), sim_ref.state_hash());
+        assert_eq!(sim_rb.world().state_hash(), sim_ref.world().state_hash());
     }
 }

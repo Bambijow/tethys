@@ -41,13 +41,15 @@ pub use batch::{
 };
 pub use command_buffer::{
     CommandBuffer, ComponentOverrideMap, DefaultPrefabSpawner, PrefabSpawner, PreparedSpawn,
-    ScriptCommand,
+    ScriptCommand, UiScriptCommand, apply_ui_command,
 };
 pub use error::{
     DiagnosticSeverity, ScriptDiagnostic, ScriptError, ScriptFuelExhausted, ScriptResult,
 };
 pub use events::{AUDIO_CMD_EVENT_ID, AudioCmd, GuardBuffer, GuardEval, register_script_events};
-pub use runtime::{ScriptPhase, ScriptPhaseSystem, ScriptRuntime};
+pub use runtime::{
+    ScriptInputState, ScriptPhase, ScriptPhaseSystem, ScriptRuntime, ScriptUiSnapshot,
+};
 pub use schema::{
     CANONICAL_F32_NAN_BITS, CANONICAL_F64_NAN_BITS, COMPONENT_SCHEMA_VERSION, ComponentCatalog,
     ComponentLayout, ComponentSchemaDef, ComponentSchemaFile, FieldLayout, FieldSchemaDef,

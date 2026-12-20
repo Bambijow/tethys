@@ -1,0 +1,43 @@
+{
+  "asset_id": "assets/sprites/hero.aseprite",
+  "content_hash": "b3_88dbaa2a87f6c15e12489c85f3b72ac8d5dc513840689a2be12e3f616a9cc8a6",
+  "cook_quality": "final",
+  "cooked_artifacts": {
+    "albedo": ".tethys/cooked/88dbaa2a87f6c15e/final/albedo.ktx2",
+    "atlas": ".tethys/cooked/88dbaa2a87f6c15e/final/atlas.tatlas",
+    "emissive": ".tethys/cooked/88dbaa2a87f6c15e/final/emissive.ktx2",
+    "flipbook": ".tethys/cooked/88dbaa2a87f6c15e/final/flipbook.tflipbook",
+    "normal": ".tethys/cooked/88dbaa2a87f6c15e/final/normal.ktx2"
+  },
+  "kind": "sprite_atlas",
+  "sprite": {
+    "atlas_height": 128,
+    "atlas_width": 128,
+    "frames": 8,
+    "layers": [
+      "albedo",
+      "normal",
+      "emissive"
+    ],
+    "tags": [
+      {
+        "duration_ms": 300,
+        "frames": 2,
+        "loop": true,
+        "name": "idle"
+      },
+      {
+        "duration_ms": 400,
+        "frames": 4,
+        "loop": true,
+        "name": "run"
+      },
+      {
+        "duration_ms": 200,
+        "frames": 2,
+        "loop": false,
+        "name": "jump"
+      }
+    ]
+  }
+}
