@@ -1,0 +1,17 @@
+{
+  "asset_id": "assets/textures/crystal_albedo.png",
+  "content_hash": "b3_124b6d5cf4fbc78fc59c2b2f0a9cc95d4a6009268f16cb3b834c5a55105610ec",
+  "cook_quality": "final",
+  "cooked_artifacts": {
+    "texture": ".tethys/cooked/124b6d5cf4fbc78f/final/texture.ktx2"
+  },
+  "kind": "texture",
+  "texture": {
+    "color_space": "srgb",
+    "filter": "linear",
+    "height": 128,
+    "mip_levels": 8,
+    "supercompression": "zstd",
+    "width": 128
+  }
+}

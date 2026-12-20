@@ -1,0 +1,17 @@
+{
+  "asset_id": "assets/textures/arena_albedo.png",
+  "content_hash": "b3_e7282e5a79d457e68b90627af944eb21ebb4f7605fb562c4448bca86dfb71e1e",
+  "cook_quality": "final",
+  "cooked_artifacts": {
+    "texture": ".tethys/cooked/e7282e5a79d457e6/final/texture.ktx2"
+  },
+  "kind": "texture",
+  "texture": {
+    "color_space": "srgb",
+    "filter": "linear",
+    "height": 128,
+    "mip_levels": 8,
+    "supercompression": "zstd",
+    "width": 128
+  }
+}

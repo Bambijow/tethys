@@ -1,0 +1,42 @@
+{
+  "asset_id": "assets/meshes/arena.glb",
+  "bounds_m": {
+    "max": [
+      7.6,
+      3.6,
+      6.62
+    ],
+    "min": [
+      -7.6,
+      -0.52,
+      -9.62
+    ],
+    "size": [
+      15.2,
+      4.12,
+      16.24
+    ]
+  },
+  "collider": {
+    "mode": "trimesh_static",
+    "shape": "trimesh",
+    "triangles": 120
+  },
+  "content_hash": "b3_9b96be91e5b19b63caa31497b357524bb7dadbc98ef00a6455420a9ed1f2c506",
+  "cook_quality": "final",
+  "cooked_artifacts": {
+    "collider": ".tethys/cooked/9b96be91e5b19b63/final/collider.tcol",
+    "mesh": ".tethys/cooked/9b96be91e5b19b63/final/mesh.tmesh"
+  },
+  "kind": "mesh_static",
+  "lods": [
+    {
+      "level": 0,
+      "triangles": 120
+    }
+  ],
+  "materials": [
+    "albedo"
+  ],
+  "pivot": "bottom_center"
+}

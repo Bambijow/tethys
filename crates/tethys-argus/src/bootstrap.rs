@@ -24,11 +24,11 @@ use tethys_script::{
     register_script_events,
 };
 use tethys_sim::{
-    Collider, ColliderFlags, ColliderShapeKind, GlobalTransform3D, Parent, PhysicsPlane, RigidBody,
-    RigidBodyType, Rotation2D, SimClock, SimError, SimResult, SimWorld, SimWorldBuilder,
-    StaticColliderSet2D, StaticColliderSet3D, StaticColliderSpec2D, StaticColliderSpec3D,
-    StaticColliders, Transform3D, WorldProfile, WorldProfileConfig, decompose_quat_2d,
-    register_sim_defaults,
+    Camera3D, Collider, ColliderFlags, ColliderShapeKind, GlobalTransform3D, Parent, PhysicsPlane,
+    PointLight, RigidBody, RigidBodyType, Rotation2D, SimClock, SimError, SimResult, SimWorld,
+    SimWorldBuilder, StaticColliderSet2D, StaticColliderSet3D, StaticColliderSpec2D,
+    StaticColliderSpec3D, StaticColliders, Transform3D, WorldProfile, WorldProfileConfig,
+    decompose_quat_2d, register_sim_defaults,
 };
 
 use crate::error::{ArgusError, ArgusResult};
@@ -780,6 +780,48 @@ pub(crate) fn validate_and_extract_entity_fast<'a>(
         } else {
             None
         };
+
+    if let Some(src) = resolve_component_sources(Camera3D::NAME, entity, parent_prefab) {
+        let mut cam = Camera3D::default();
+        if let Some(v) = lookup_source_field(src, "target") {
+            cam.target = decode_vec3_json(v).ok_or(())?;
+        }
+        if let Some(v) = lookup_source_field(src, "up") {
+            cam.up = decode_vec3_json(v).ok_or(())?;
+        }
+        if let Some(v) = lookup_source_field(src, "fov_deg") {
+            cam.fov_deg = decode_f32_json(v).ok_or(())?;
+        }
+        if let Some(v) = lookup_source_field(src, "near") {
+            cam.near = decode_f32_json(v).ok_or(())?;
+        }
+        if let Some(v) = lookup_source_field(src, "far") {
+            cam.far = decode_f32_json(v).ok_or(())?;
+        }
+        if let Some(v) = lookup_source_field(src, "flags") {
+            cam.flags = decode_u32_json(v).ok_or(())?;
+        }
+        cam.canonicalize();
+        cam.validate().map_err(|_| ())?;
+    }
+
+    if let Some(src) = resolve_component_sources(PointLight::NAME, entity, parent_prefab) {
+        let mut light = PointLight::default();
+        if let Some(v) = lookup_source_field(src, "color") {
+            light.color = decode_vec3_json(v).ok_or(())?;
+        }
+        if let Some(v) = lookup_source_field(src, "intensity") {
+            light.intensity = decode_f32_json(v).ok_or(())?;
+        }
+        if let Some(v) = lookup_source_field(src, "range") {
+            light.range = decode_f32_json(v).ok_or(())?;
+        }
+        if let Some(v) = lookup_source_field(src, "flags") {
+            light.flags = decode_u32_json(v).ok_or(())?;
+        }
+        light.canonicalize();
+        light.validate().map_err(|_| ())?;
+    }
 
     Ok((
         ExtractedEntityGeometry {
@@ -1542,6 +1584,7 @@ fn build_static_colliders_and_geometry_slow(
     let catalog =
         ComponentCatalog::from_sealed_world(&probe_world, workspace.component_schema.as_ref())?;
     let hydrated = workspace.hydrate_scene_into_world(&scene_dir, &mut probe_world, &catalog)?;
+    validate_and_canonicalize_hydrated_components(&mut probe_world, &hydrated)?;
 
     let mut static_summaries = Vec::new();
     let mut dynamic_summaries = Vec::new();
@@ -1877,6 +1920,7 @@ pub fn build_scene_sim_with_assets(
     let catalog =
         ComponentCatalog::from_sealed_world(sim.world(), workspace.component_schema.as_ref())?;
     let hydrated = workspace.hydrate_scene_into_world(&scene_dir, sim.world_mut(), &catalog)?;
+    validate_and_canonicalize_hydrated_components(sim.world_mut(), &hydrated)?;
 
     for semantic_id in &hydrated.spawn_order {
         let entity_id = hydrated.entity_ids[semantic_id];
@@ -1914,6 +1958,24 @@ pub fn build_scene_sim_with_assets(
         static_colliders,
         base_rev: workspace.revision_hash()?,
     })
+}
+
+fn validate_and_canonicalize_hydrated_components(
+    world: &mut World,
+    hydrated: &HydratedScene,
+) -> ArgusResult<()> {
+    for semantic_id in &hydrated.spawn_order {
+        let entity_id = hydrated.entity_ids[semantic_id];
+        if let Some(cam) = world.get_mut::<Camera3D>(entity_id)? {
+            cam.canonicalize();
+            cam.validate()?;
+        }
+        if let Some(light) = world.get_mut::<PointLight>(entity_id)? {
+            light.canonicalize();
+            light.validate()?;
+        }
+    }
+    Ok(())
 }
 
 fn build_static_spec_2d(
@@ -2739,5 +2801,191 @@ den = 60
             "hero fell through cooked trimesh_static floor: {:?}",
             outcome.report
         );
+    }
+
+    #[test]
+    fn bootstrap_hydrates_camera3d_skeletal_anim_point_light_and_rejects_invalid_camera3d() {
+        use tethys_sim::{
+            CAMERA3D_FLAG_ACTIVE, POINT_LIGHT_FLAG_ACTIVE, SKELETAL_ANIM_FLAG_LOOP,
+            SkeletalAnimState, anim_clip_id,
+        };
+
+        let project_toml = r#"
+schema_version = 1
+name = "bootstrap_3d_pods"
+profile = "Full3D"
+physics_plane = "XY"
+gravity = [0.0, -9.81, 0.0]
+entry_scene = "scenes/main/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+"#;
+        let scene_json = r#"{
+            "schema_version": 1,
+            "id": "main",
+            "camera": {
+                "projection": "perspective",
+                "pos": [0.0, 5.0, 10.0],
+                "target": [0.0, 0.0, 0.0],
+                "fov_deg": 50.0
+            },
+            "layers": ["actors"],
+            "ui": []
+        }"#;
+        let run_hash = anim_clip_id("run");
+        let valid_layer = format!(
+            r#"{{
+            "schema_version": 1,
+            "name": "actors",
+            "entities": [
+                {{
+                    "id": "main_cam",
+                    "components": {{
+                        "Transform3D": {{ "pos": [0.0, 4.0, 8.0] }},
+                        "Camera3D": {{
+                            "target": [-0.0, 1.0, -0.0],
+                            "up": [-0.0, 1.0, -0.0],
+                            "fov_deg": 55.0,
+                            "near": 0.25,
+                            "far": 250.0,
+                            "flags": {CAMERA3D_FLAG_ACTIVE}
+                        }}
+                    }}
+                }},
+                {{
+                    "id": "hero",
+                    "components": {{
+                        "Transform3D": {{ "pos": [0.0, 0.0, 0.0] }},
+                        "SkeletalAnimState": {{
+                            "start_tick": 12,
+                            "clip_hash": {run_hash},
+                            "flags": {SKELETAL_ANIM_FLAG_LOOP}
+                        }}
+                    }},
+                    "assets": {{
+                        "mesh": "characters/hero.glb",
+                        "shading": "toon"
+                    }}
+                }},
+                {{
+                    "id": "torch",
+                    "components": {{
+                        "Transform3D": {{ "pos": [2.0, 3.0, -1.0] }},
+                        "PointLight": {{
+                            "color": [-0.0, 0.75, 0.25],
+                            "intensity": -0.0,
+                            "range": 14.0,
+                            "flags": {POINT_LIGHT_FLAG_ACTIVE}
+                        }}
+                    }}
+                }}
+            ]
+        }}"#
+        );
+
+        let files = BTreeMap::from([
+            ("project.toml".to_owned(), project_toml.to_owned()),
+            ("scenes/main/scene.json".to_owned(), scene_json.to_owned()),
+            (
+                "scenes/main/layers/actors.layer.json".to_owned(),
+                valid_layer,
+            ),
+        ]);
+        let ws = ProjectWorkspace::load_from_files(&files).unwrap();
+        let boot = build_scene_sim(&ws, &BTreeMap::new(), "scenes/main", 1, None, 4, None).unwrap();
+
+        let cam_id = boot.hydrated.entity_ids["main_cam"];
+        let cam = *boot.sim.world().get::<Camera3D>(cam_id).unwrap().unwrap();
+        assert_eq!(cam.target[0].to_bits(), 0);
+        assert_eq!(cam.target[1], 1.0);
+        assert_eq!(cam.target[2].to_bits(), 0);
+        assert_eq!(cam.up[0].to_bits(), 0);
+        assert_eq!(cam.up[1], 1.0);
+        assert_eq!(cam.up[2].to_bits(), 0);
+        assert_eq!(cam.fov_deg, 55.0);
+        assert_eq!(cam.near, 0.25);
+        assert_eq!(cam.far, 250.0);
+        assert!(cam.is_active());
+
+        let hero_id = boot.hydrated.entity_ids["hero"];
+        let anim = *boot
+            .sim
+            .world()
+            .get::<SkeletalAnimState>(hero_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(anim.start_tick, 12);
+        assert_eq!(anim.clip_hash, run_hash);
+        assert!(anim.is_looping());
+
+        let torch_id = boot.hydrated.entity_ids["torch"];
+        let light = *boot
+            .sim
+            .world()
+            .get::<PointLight>(torch_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(light.color[0].to_bits(), 0);
+        assert_eq!(light.color[1], 0.75);
+        assert_eq!(light.color[2], 0.25);
+        assert_eq!(light.intensity.to_bits(), 0);
+        assert_eq!(light.range, 14.0);
+        assert!(light.is_active());
+
+        // Cross-prefab invalid Camera3D (`prefab.far = 50.0`, `override.near = 60.0`) must be
+        // rejected cleanly during bootstrap with a structured error!
+        let cam_prefab = r#"{
+            "schema_version": 1,
+            "id": "CamPrefab",
+            "components": {
+                "Camera3D": {
+                    "near": 0.1,
+                    "far": 50.0
+                }
+            }
+        }"#;
+        let bad_override_layer = r#"{
+            "schema_version": 1,
+            "name": "actors",
+            "entities": [
+                {
+                    "id": "bad_cam",
+                    "prefab": "CamPrefab",
+                    "overrides": {
+                        "Camera3D": {
+                            "near": 60.0
+                        }
+                    }
+                }
+            ]
+        }"#;
+        let bad_files = BTreeMap::from([
+            ("project.toml".to_owned(), project_toml.to_owned()),
+            ("prefabs/cam.prefab.json".to_owned(), cam_prefab.to_owned()),
+            ("scenes/main/scene.json".to_owned(), scene_json.to_owned()),
+            (
+                "scenes/main/layers/actors.layer.json".to_owned(),
+                bad_override_layer.to_owned(),
+            ),
+        ]);
+        let bad_ws = ProjectWorkspace::load_from_files(&bad_files).unwrap();
+        let err = build_scene_sim(&bad_ws, &BTreeMap::new(), "scenes/main", 1, None, 4, None)
+            .unwrap_err();
+        assert_eq!(err.code(), "ARGUS_SIM_ERROR");
+
+        // Also reject when `shared_static` is passed (bypassing static collider rebuild).
+        let err_shared = build_scene_sim(
+            &bad_ws,
+            &BTreeMap::new(),
+            "scenes/main",
+            1,
+            Some(Arc::new(StaticColliders::None)),
+            4,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err_shared.code(), "ARGUS_SIM_ERROR");
     }
 }

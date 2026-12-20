@@ -1,0 +1,98 @@
+{
+  "schema_version": 1,
+  "name": "actors",
+  "entities": [
+    {
+      "id": "game_controller",
+      "components": {
+        "GameState": {
+          "paused": 0,
+          "crystals_cleared": 0,
+          "crystals_total": 2,
+          "goal_reached": 0,
+          "hud_initialized": 0,
+          "last_hud_crystals": 0,
+          "last_hud_goal": 0
+        }
+      }
+    },
+    {
+      "id": "main_camera",
+      "components": {
+        "Transform3D": {
+          "pos": [0.0, 5.3, 9.0],
+          "rot": [0.0, 0.0, 0.0, 1.0],
+          "scale": [1.0, 1.0, 1.0]
+        },
+        "Camera3D": {
+          "target": [0.0, 1.8, 2.5],
+          "up": [0.0, 1.0, 0.0],
+          "fov_deg": 48.0,
+          "near": 0.1,
+          "far": 120.0,
+          "flags": 1
+        },
+        "CameraRigState": {
+          "mode": 0,
+          "hud_synced": 0,
+          "last_mode": 0
+        }
+      }
+    },
+    {
+      "id": "hero",
+      "components": {
+        "Transform3D": {
+          "pos": [0.0, 0.82, 2.5],
+          "rot": [0.0, 0.0, 0.0, 1.0],
+          "scale": [1.0, 1.0, 1.0]
+        },
+        "Collider": {
+          "shape_kind": 2,
+          "flags": 0,
+          "half_extents": [0.35, 0.45, 0.35],
+          "offset": [0.0, 0.0, 0.0],
+          "friction": 0.0,
+          "restitution": 0.0,
+          "density": 1.0,
+          "collision_groups": 4294967295,
+          "collision_mask": 4294967295
+        },
+        "CharacterController3D": {
+          "desired_translation": [0.0, 0.0, 0.0],
+          "velocity": [0.0, 0.0, 0.0],
+          "max_slope_climb_cos": 0.70710677,
+          "min_slope_slide_cos": 0.64278764,
+          "step_height": 0.35,
+          "step_min_width": 0.25,
+          "snap_to_ground_dist": 0.25,
+          "contact_skin": 0.01,
+          "ground_normal": [0.0, 1.0, 0.0],
+          "flags": 48
+        },
+        "SkeletalAnimState": {
+          "start_tick": 0,
+          "clip_hash": 1225233303,
+          "flags": 1
+        },
+        "PlayerState": {
+          "vel_x": 0.0,
+          "vel_y": 0.0,
+          "vel_z": 0.0,
+          "facing_yaw": 0.0,
+          "attack_ticks_remaining": 0,
+          "step_cooldown_ticks": 0,
+          "attack_count": 0
+        }
+      },
+      "assets": {
+        "mesh": "assets/meshes/hero.glb",
+        "anim_clip": "idle",
+        "shading": "toon",
+        "materials": {
+          "albedo": "assets/textures/hero_albedo.png"
+        }
+      }
+    }
+  ]
+}

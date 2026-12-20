@@ -1,0 +1,17 @@
+{
+  "asset_id": "assets/textures/hero_albedo.png",
+  "content_hash": "b3_1d0c75a66660abb7ecefaf2fd077bee7542f6325c113443198a299906ba7ba2a",
+  "cook_quality": "final",
+  "cooked_artifacts": {
+    "texture": ".tethys/cooked/1d0c75a66660abb7/final/texture.ktx2"
+  },
+  "kind": "texture",
+  "texture": {
+    "color_space": "srgb",
+    "filter": "linear",
+    "height": 128,
+    "mip_levels": 8,
+    "supercompression": "zstd",
+    "width": 128
+  }
+}

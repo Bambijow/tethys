@@ -1122,13 +1122,14 @@ impl ScriptVm {
     }
 
     fn build_tethys_anim_table(lua: &mlua::Lua) -> mlua::Result<mlua::Table> {
-        let anim_tbl = lua.create_table_with_capacity(0, 1)?;
+        let anim_tbl = lua.create_table_with_capacity(0, 2)?;
+        anim_tbl.set("FLAG_LOOP", tethys_sim::SKELETAL_ANIM_FLAG_LOOP)?;
         anim_tbl.set(
             "clip_id",
             lua.create_function(move |_lua, args: mlua::MultiValue| {
                 let tag = parse_single_string_arg(&args, "tethys.anim.clip_id", "tag_name")?;
                 let tag_str = tag.to_str()?;
-                Ok(tethys_sim::flipbook_clip_id(&tag_str))
+                Ok(tethys_sim::anim_clip_id(&tag_str))
             })?,
         )?;
         anim_tbl.set_readonly(true);

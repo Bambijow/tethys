@@ -4,11 +4,11 @@
 //! [`tethys_core::math::canonicalize_zero_f32`] so raw ECS page bytes and state digests remain
 //! bit-for-bit identical across architectures and mutation histories.
 
-use tethys_core::FixedTick;
 use tethys_core::math::{
-    Mat4, Quat, Vec2, Vec3, canonical_f32_bits, canonicalize_zero_f32, ensure_finite_vec3,
-    ensure_unit_quat,
+    Mat4, Quat, Vec2, Vec3, canonical_f32_bits, canonicalize_zero_f32, ensure_finite_f32,
+    ensure_finite_vec3, ensure_unit_quat,
 };
+use tethys_core::{CoreError, FixedTick};
 use tethys_ecs::{
     ByteSink, ComponentId, EcsError, EcsResult, EntityId, EventId, PodResource, ResourceId,
     SimComponent, SimEvent, SimResource, Snapshotable, World,
@@ -1064,6 +1064,237 @@ impl SimComponent for FlipbookState {
     const NAME: &'static str = "FlipbookState";
 }
 
+/// Bitflag marking a [`Camera3D`] component as the active gameplay camera.
+pub const CAMERA3D_FLAG_ACTIVE: u32 = 1 << 0;
+
+/// Deterministic 40-byte POD 3D perspective camera component.
+///
+/// Paired with an entity's [`Transform3D`] / [`GlobalTransform3D`] world position to define a
+/// deterministic Simulation-Plane look-at perspective camera.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct Camera3D {
+    /// World-space look-at target `[x, y, z]` in meters (default `[0.0, 0.0, 0.0]`).
+    pub target: [f32; 3],
+    /// World-space up vector `[x, y, z]` (default `[0.0, 1.0, 0.0]`).
+    pub up: [f32; 3],
+    /// Vertical field of view in degrees (default `50.0`, strictly inside `(0.0, 180.0)`).
+    pub fov_deg: f32,
+    /// Near clip plane distance in meters (default `0.1`, strictly `> 0.0`).
+    pub near: f32,
+    /// Far clip plane distance in meters (default `200.0`, strictly `> near`).
+    pub far: f32,
+    /// Activation bitflags (`CAMERA3D_FLAG_ACTIVE = 1 << 0`, default active).
+    pub flags: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Camera3D>() == 40);
+    assert!(core::mem::align_of::<Camera3D>() == 4);
+};
+
+impl SimComponent for Camera3D {
+    const COMPONENT_ID: ComponentId = ComponentId(8);
+    const NAME: &'static str = "Camera3D";
+}
+
+impl Default for Camera3D {
+    fn default() -> Self {
+        Self {
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_deg: 50.0,
+            near: 0.1,
+            far: 200.0,
+            flags: CAMERA3D_FLAG_ACTIVE,
+        }
+    }
+}
+
+impl Camera3D {
+    /// Normalizes all `-0.0` floating-point fields of `self` to `+0.0` in place.
+    pub fn canonicalize(&mut self) {
+        self.target = canonical_f32_array(self.target);
+        self.up = canonical_f32_array(self.up);
+        self.fov_deg = canonicalize_zero_f32(self.fov_deg);
+        self.near = canonicalize_zero_f32(self.near);
+        self.far = canonicalize_zero_f32(self.far);
+    }
+
+    /// Returns `true` if [`CAMERA3D_FLAG_ACTIVE`] is set on [`Self::flags`].
+    pub const fn is_active(&self) -> bool {
+        (self.flags & CAMERA3D_FLAG_ACTIVE) != 0
+    }
+
+    /// Validates that all floating-point parameters are finite, `up` is non-zero,
+    /// `0.0 < fov_deg < 180.0`, `near > 0.0`, and `far > near`.
+    pub fn validate(&self) -> SimResult<()> {
+        let _ = ensure_finite_vec3(Vec3::from_array(self.target), "Camera3D::target")?;
+        let up = ensure_finite_vec3(Vec3::from_array(self.up), "Camera3D::up")?;
+        let up_len_sq = up.length_squared();
+        if !up_len_sq.is_finite() || up_len_sq == 0.0 {
+            return Err(CoreError::InvalidRange {
+                label: "Camera3D::up",
+            }
+            .into());
+        }
+        let fov_deg = ensure_finite_f32(self.fov_deg, "Camera3D::fov_deg")?;
+        if fov_deg <= 0.0 || fov_deg >= 180.0 {
+            return Err(CoreError::InvalidRange {
+                label: "Camera3D::fov_deg",
+            }
+            .into());
+        }
+        let near = ensure_finite_f32(self.near, "Camera3D::near")?;
+        if near <= 0.0 {
+            return Err(CoreError::InvalidRange {
+                label: "Camera3D::near",
+            }
+            .into());
+        }
+        let far = ensure_finite_f32(self.far, "Camera3D::far")?;
+        if far <= near {
+            return Err(CoreError::InvalidRange {
+                label: "Camera3D::far",
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
+/// Bitflag enabling looping playback on [`SkeletalAnimState::flags`].
+///
+/// When set, playback wraps elapsed clip time modulo clip duration; when cleared, one-shot clips
+/// clamp at clip duration.
+pub const SKELETAL_ANIM_FLAG_LOOP: u32 = 1 << 0;
+
+/// Deterministically hashes a 3D skeletal animation clip name into a 32-bit BLAKE3-LE identifier.
+///
+/// Delegates directly to [`flipbook_clip_id`]: trims surrounding whitespace, maps empty strings
+/// to `0` (fallback to scene `assets.anim_clip` / first clip), and maps any non-empty string to a
+/// deterministic non-zero `u32` in `1..=u32::MAX`.
+pub fn anim_clip_id(clip_name: &str) -> u32 {
+    flipbook_clip_id(clip_name)
+}
+
+/// Deterministic 16-byte POD 3D skeletal animation playback state component.
+///
+/// # Pause Freeze Determinism Contract
+///
+/// Because [`SkeletalAnimState`] stores `start_tick: u64` while world `tick` continues advancing
+/// during a modal UI pause, keeping a skeletal animation bit-frozen across paused ticks requires
+/// advancing `start_tick` by `+1` on every paused tick so `current_tick.saturating_sub(start_tick)`
+/// remains constant.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct SkeletalAnimState {
+    /// Simulation tick when the active clip started (default `0`; offset `0`).
+    pub start_tick: u64,
+    /// Deterministic [`anim_clip_id`] hash (`0` means fallback to scene `assets.anim_clip` /
+    /// first clip; default `0`; offset `8`).
+    pub clip_hash: u32,
+    /// Playback bitflags (`SKELETAL_ANIM_FLAG_LOOP` = wrap time modulo clip duration; cleared =
+    /// clamp at clip duration for one-shot clips; default `0`; offset `12`).
+    pub flags: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<SkeletalAnimState>() == 16);
+    assert!(core::mem::align_of::<SkeletalAnimState>() == 8);
+};
+
+impl SimComponent for SkeletalAnimState {
+    const COMPONENT_ID: ComponentId = ComponentId(9);
+    const NAME: &'static str = "SkeletalAnimState";
+}
+
+impl SkeletalAnimState {
+    /// Returns `true` if [`SKELETAL_ANIM_FLAG_LOOP`] is set on [`Self::flags`].
+    pub const fn is_looping(&self) -> bool {
+        (self.flags & SKELETAL_ANIM_FLAG_LOOP) != 0
+    }
+}
+
+/// Bitflag marking a [`PointLight`] component as active and emitting illumination.
+pub const POINT_LIGHT_FLAG_ACTIVE: u32 = 1 << 0;
+
+/// Deterministic 24-byte POD 3D omnidirectional point-light component.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PointLight {
+    /// Linear RGB light color `[r, g, b]` (default `[1.0, 1.0, 1.0]`, each channel `>= 0.0`).
+    pub color: [f32; 3],
+    /// Luminous intensity (default `10.0`, must be `>= 0.0`).
+    pub intensity: f32,
+    /// Attenuation radius in meters (default `12.0`, must be `> 0.0`).
+    pub range: f32,
+    /// Activation bitflags (`POINT_LIGHT_FLAG_ACTIVE = 1 << 0`, default active).
+    pub flags: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<PointLight>() == 24);
+    assert!(core::mem::align_of::<PointLight>() == 4);
+};
+
+impl SimComponent for PointLight {
+    const COMPONENT_ID: ComponentId = ComponentId(10);
+    const NAME: &'static str = "PointLight";
+}
+
+impl Default for PointLight {
+    fn default() -> Self {
+        Self {
+            color: [1.0, 1.0, 1.0],
+            intensity: 10.0,
+            range: 12.0,
+            flags: POINT_LIGHT_FLAG_ACTIVE,
+        }
+    }
+}
+
+impl PointLight {
+    /// Normalizes all `-0.0` floating-point fields of `self` to `+0.0` in place.
+    pub fn canonicalize(&mut self) {
+        self.color = canonical_f32_array(self.color);
+        self.intensity = canonicalize_zero_f32(self.intensity);
+        self.range = canonicalize_zero_f32(self.range);
+    }
+
+    /// Returns `true` if [`POINT_LIGHT_FLAG_ACTIVE`] is set on [`Self::flags`].
+    pub const fn is_active(&self) -> bool {
+        (self.flags & POINT_LIGHT_FLAG_ACTIVE) != 0
+    }
+
+    /// Validates that all floating-point parameters are finite, `color` channels are `>= 0.0`,
+    /// `intensity >= 0.0`, and `range > 0.0`.
+    pub fn validate(&self) -> SimResult<()> {
+        let _ = ensure_finite_vec3(Vec3::from_array(self.color), "PointLight::color")?;
+        if self.color[0] < 0.0 || self.color[1] < 0.0 || self.color[2] < 0.0 {
+            return Err(CoreError::InvalidRange {
+                label: "PointLight::color",
+            }
+            .into());
+        }
+        let intensity = ensure_finite_f32(self.intensity, "PointLight::intensity")?;
+        if intensity < 0.0 {
+            return Err(CoreError::InvalidRange {
+                label: "PointLight::intensity",
+            }
+            .into());
+        }
+        let range = ensure_finite_f32(self.range, "PointLight::range")?;
+        if range <= 0.0 {
+            return Err(CoreError::InvalidRange {
+                label: "PointLight::range",
+            }
+            .into());
+        }
+        Ok(())
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Native SimResources (0..=1023)
 // -----------------------------------------------------------------------------
@@ -1661,7 +1892,7 @@ impl UiInputTraceEvent {
     }
 }
 
-/// Registers all 8 native `tethys-sim` components, 2 native resources, and 4 native events on an
+/// Registers all 11 native `tethys-sim` components, 2 native resources, and 4 native events on an
 /// unsealed [`World`] in deterministic order.
 pub fn register_sim_defaults(
     world: &mut World,
@@ -1680,6 +1911,9 @@ pub fn register_sim_defaults(
     world.register_component::<CharacterController2D>()?;
     world.register_component::<CharacterController3D>()?;
     world.register_component::<FlipbookState>()?;
+    world.register_component::<Camera3D>()?;
+    world.register_component::<SkeletalAnimState>()?;
+    world.register_component::<PointLight>()?;
 
     world.register_resource(clock)?;
     world.register_resource(profile)?;
@@ -1732,6 +1966,15 @@ mod tests {
             (size_of::<FlipbookState>(), align_of::<FlipbookState>()),
             (16, 8)
         );
+        assert_eq!((size_of::<Camera3D>(), align_of::<Camera3D>()), (40, 4));
+        assert_eq!(
+            (
+                size_of::<SkeletalAnimState>(),
+                align_of::<SkeletalAnimState>()
+            ),
+            (16, 8)
+        );
+        assert_eq!((size_of::<PointLight>(), align_of::<PointLight>()), (24, 4));
         assert_eq!((size_of::<SimClock>(), align_of::<SimClock>()), (16, 8));
         assert_eq!(
             (
@@ -1976,7 +2219,7 @@ mod tests {
         register_sim_defaults(&mut world, SimClock::HZ_60, WorldProfileConfig::side_25d()).unwrap();
         world.seal().unwrap();
 
-        assert_eq!(world.component_registry().len(), 8);
+        assert_eq!(world.component_registry().len(), 11);
         assert_eq!(world.resources().len(), 2);
         assert_eq!(world.event_store().len(), 4);
 
@@ -2035,5 +2278,234 @@ mod tests {
         let b = digest.as_bytes();
         let raw = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         assert_eq!(run_id, if raw == 0 { 1 } else { raw });
+    }
+
+    #[test]
+    fn camera3d_skeletal_anim_and_point_light_pod_layouts_round_trip_and_canonicalize() {
+        // Camera3D: 40 B, align 4, zero padding.
+        assert_eq!(size_of::<Camera3D>(), 40);
+        assert_eq!(align_of::<Camera3D>(), 4);
+        assert_eq!(core::mem::offset_of!(Camera3D, target), 0);
+        assert_eq!(core::mem::offset_of!(Camera3D, up), 12);
+        assert_eq!(core::mem::offset_of!(Camera3D, fov_deg), 24);
+        assert_eq!(core::mem::offset_of!(Camera3D, near), 28);
+        assert_eq!(core::mem::offset_of!(Camera3D, far), 32);
+        assert_eq!(core::mem::offset_of!(Camera3D, flags), 36);
+        assert_eq!(Camera3D::COMPONENT_ID, ComponentId(8));
+        assert_eq!(Camera3D::NAME, "Camera3D");
+        assert_eq!(CAMERA3D_FLAG_ACTIVE, 1);
+
+        let mut cam = Camera3D::default();
+        assert!(cam.is_active());
+        assert!(cam.validate().is_ok());
+        let cam_bytes = bytemuck::bytes_of(&cam);
+        assert_eq!(cam_bytes.len(), 40);
+        let cam_rt: Camera3D = *bytemuck::from_bytes(cam_bytes);
+        assert_eq!(cam_rt, cam);
+
+        cam.target = [-0.0, 1.0, -0.0];
+        cam.up = [-0.0, 1.0, -0.0];
+        cam.fov_deg = -0.0;
+        cam.near = -0.0;
+        cam.far = -0.0;
+        cam.canonicalize();
+        assert_eq!(cam.target[0].to_bits(), 0);
+        assert_eq!(cam.target[2].to_bits(), 0);
+        assert_eq!(cam.up[0].to_bits(), 0);
+        assert_eq!(cam.up[2].to_bits(), 0);
+        assert_eq!(cam.fov_deg.to_bits(), 0);
+        assert_eq!(cam.near.to_bits(), 0);
+        assert_eq!(cam.far.to_bits(), 0);
+
+        cam.flags = 0;
+        assert!(!cam.is_active());
+
+        // SkeletalAnimState: 16 B, align 8, zero padding.
+        assert_eq!(size_of::<SkeletalAnimState>(), 16);
+        assert_eq!(align_of::<SkeletalAnimState>(), 8);
+        assert_eq!(core::mem::offset_of!(SkeletalAnimState, start_tick), 0);
+        assert_eq!(core::mem::offset_of!(SkeletalAnimState, clip_hash), 8);
+        assert_eq!(core::mem::offset_of!(SkeletalAnimState, flags), 12);
+        assert_eq!(SkeletalAnimState::COMPONENT_ID, ComponentId(9));
+        assert_eq!(SkeletalAnimState::NAME, "SkeletalAnimState");
+        assert_eq!(SKELETAL_ANIM_FLAG_LOOP, 1);
+
+        let default_anim = SkeletalAnimState::default();
+        assert!(!default_anim.is_looping());
+        assert_eq!(
+            default_anim,
+            SkeletalAnimState {
+                start_tick: 0,
+                clip_hash: 0,
+                flags: 0,
+            }
+        );
+        assert_eq!(anim_clip_id(""), 0);
+        assert_eq!(anim_clip_id("walk"), flipbook_clip_id("walk"));
+        assert_ne!(anim_clip_id("walk"), 0);
+
+        let looping = SkeletalAnimState {
+            start_tick: 123,
+            clip_hash: anim_clip_id("walk"),
+            flags: SKELETAL_ANIM_FLAG_LOOP,
+        };
+        assert!(looping.is_looping());
+        let anim_bytes = bytemuck::bytes_of(&looping);
+        assert_eq!(anim_bytes.len(), 16);
+        assert_eq!(
+            *bytemuck::from_bytes::<SkeletalAnimState>(anim_bytes),
+            looping
+        );
+
+        // PointLight: 24 B, align 4, zero padding.
+        assert_eq!(size_of::<PointLight>(), 24);
+        assert_eq!(align_of::<PointLight>(), 4);
+        assert_eq!(core::mem::offset_of!(PointLight, color), 0);
+        assert_eq!(core::mem::offset_of!(PointLight, intensity), 12);
+        assert_eq!(core::mem::offset_of!(PointLight, range), 16);
+        assert_eq!(core::mem::offset_of!(PointLight, flags), 20);
+        assert_eq!(PointLight::COMPONENT_ID, ComponentId(10));
+        assert_eq!(PointLight::NAME, "PointLight");
+        assert_eq!(POINT_LIGHT_FLAG_ACTIVE, 1);
+
+        let mut light = PointLight::default();
+        assert!(light.is_active());
+        assert!(light.validate().is_ok());
+        let light_bytes = bytemuck::bytes_of(&light);
+        assert_eq!(light_bytes.len(), 24);
+        assert_eq!(*bytemuck::from_bytes::<PointLight>(light_bytes), light);
+
+        light.color = [-0.0, 0.5, -0.0];
+        light.intensity = -0.0;
+        light.range = -0.0;
+        light.canonicalize();
+        assert_eq!(light.color[0].to_bits(), 0);
+        assert_eq!(light.color[2].to_bits(), 0);
+        assert_eq!(light.intensity.to_bits(), 0);
+        assert_eq!(light.range.to_bits(), 0);
+
+        light.flags = 0;
+        assert!(!light.is_active());
+    }
+
+    #[test]
+    fn camera3d_and_point_light_validate_rejects_invalid_and_non_finite_parameters() {
+        let base_cam = Camera3D::default();
+        assert!(base_cam.validate().is_ok());
+
+        for bad in [
+            Camera3D {
+                near: 0.0,
+                ..base_cam
+            },
+            Camera3D {
+                near: -0.5,
+                ..base_cam
+            },
+            Camera3D {
+                near: 10.0,
+                far: 10.0,
+                ..base_cam
+            },
+            Camera3D {
+                near: 10.0,
+                far: 5.0,
+                ..base_cam
+            },
+            Camera3D {
+                fov_deg: 0.0,
+                ..base_cam
+            },
+            Camera3D {
+                fov_deg: -15.0,
+                ..base_cam
+            },
+            Camera3D {
+                fov_deg: 180.0,
+                ..base_cam
+            },
+            Camera3D {
+                fov_deg: 210.0,
+                ..base_cam
+            },
+            Camera3D {
+                up: [0.0, 0.0, 0.0],
+                ..base_cam
+            },
+            Camera3D {
+                target: [f32::NAN, 0.0, 0.0],
+                ..base_cam
+            },
+            Camera3D {
+                up: [0.0, f32::INFINITY, 0.0],
+                ..base_cam
+            },
+            Camera3D {
+                fov_deg: f32::NAN,
+                ..base_cam
+            },
+            Camera3D {
+                near: f32::INFINITY,
+                ..base_cam
+            },
+            Camera3D {
+                far: f32::NEG_INFINITY,
+                ..base_cam
+            },
+        ] {
+            assert!(
+                bad.validate().is_err(),
+                "expected invalid Camera3D: {bad:?}"
+            );
+        }
+
+        let base_light = PointLight::default();
+        assert!(base_light.validate().is_ok());
+        assert!(
+            PointLight {
+                color: [0.0, 0.0, 0.0],
+                intensity: 0.0,
+                range: 0.01,
+                flags: 0,
+            }
+            .validate()
+            .is_ok()
+        );
+
+        for bad in [
+            PointLight {
+                color: [-0.1, 1.0, 1.0],
+                ..base_light
+            },
+            PointLight {
+                color: [1.0, f32::NAN, 1.0],
+                ..base_light
+            },
+            PointLight {
+                intensity: -1.0,
+                ..base_light
+            },
+            PointLight {
+                intensity: f32::INFINITY,
+                ..base_light
+            },
+            PointLight {
+                range: 0.0,
+                ..base_light
+            },
+            PointLight {
+                range: -5.0,
+                ..base_light
+            },
+            PointLight {
+                range: f32::NAN,
+                ..base_light
+            },
+        ] {
+            assert!(
+                bad.validate().is_err(),
+                "expected invalid PointLight: {bad:?}"
+            );
+        }
     }
 }

@@ -1,0 +1,42 @@
+{
+  "asset_id": "assets/meshes/beacon.glb",
+  "bounds_m": {
+    "max": [
+      0.55,
+      0.95,
+      0.55
+    ],
+    "min": [
+      -0.55,
+      -0.95,
+      -0.55
+    ],
+    "size": [
+      1.1,
+      1.9,
+      1.1
+    ]
+  },
+  "collider": {
+    "mode": "convex_hull",
+    "shape": "convex_hull",
+    "vertices": 12
+  },
+  "content_hash": "b3_978a84cd9092d82e435fdfd7cdf505c20cbbdc37bd580a5a9f991028d450bbdb",
+  "cook_quality": "final",
+  "cooked_artifacts": {
+    "collider": ".tethys/cooked/978a84cd9092d82e/final/collider.tcol",
+    "mesh": ".tethys/cooked/978a84cd9092d82e/final/mesh.tmesh"
+  },
+  "kind": "mesh_static",
+  "lods": [
+    {
+      "level": 0,
+      "triangles": 24
+    }
+  ],
+  "materials": [
+    "albedo"
+  ],
+  "pivot": "center"
+}

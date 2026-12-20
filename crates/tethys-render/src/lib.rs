@@ -96,13 +96,22 @@ pub use rhi::{
     blake3_rgba8_digest, padded_bytes_per_row, strip_row_padding,
 };
 pub use scene::{
-    AlignedUniformPacker, CameraMatrices, CameraProjectionMode, DEFAULT_UI_FONT_BYTES,
-    DynamicSlicePacker, GpuMesh, GpuMeshLod, GpuResourceRegistry, GpuSubmesh, GpuTexture,
-    GpuVertex, GrowableGpuBuffer, MAX_SKIN_JOINTS, MIN_GROWABLE_BUFFER_CAPACITY,
-    MIN_WEBGPU_UNIFORM_OFFSET_ALIGNMENT, RegisteredFlipbook, RenderCamera, ResolvedFlipbookFrame,
-    SKIN_UNIFORM_SCALE_TOLERANCE, compute_skinning_matrices, effective_uniform_offset_alignment,
-    snap_sprite_origin_to_pixel_grid, snap_world_origin_to_pixel_grid,
+    AlignedUniformPacker, CachedGpuTexture, CameraMatrices, CameraProjectionMode,
+    DEFAULT_MAX_CACHED_MATERIALS, DEFAULT_MAX_CACHED_RIGS, DEFAULT_MAX_CACHED_TEXTURES,
+    DEFAULT_MAX_CACHED_VRAM_BYTES, DEFAULT_UI_FONT_BYTES, DynamicSlicePacker, Entity3DBindingInput,
+    GpuMesh, GpuMeshLod, GpuResourceRegistry, GpuSubmesh, GpuTexture, GpuVertex, GrowableGpuBuffer,
+    Ktx2ZstdDecoder, MAX_SKIN_JOINTS, MIN_GROWABLE_BUFFER_CAPACITY,
+    MIN_WEBGPU_UNIFORM_OFFSET_ALIGNMENT, RegisteredFlipbook, RenderCamera, ResolvedCamera3D,
+    ResolvedFlipbookFrame, ResolvedMaterialBindingSpec, SKIN_UNIFORM_SCALE_TOLERANCE,
+    SampledSkeletalPose, Shared3DAssetCache, World3DAssetResolver, WorldCameraPolicy,
+    append_entity_skeletal_pose, build_entity_render_material, compute_skinning_matrices,
+    effective_uniform_offset_alignment, extract_active_point_lights, populate_3d_world_aux,
+    resolve_active_camera_3d, resolve_material_binding_spec, resolve_world_fixed_dt_s,
+    safe_orthonormal_look_basis, sample_skeletal_pose, snap_sprite_origin_to_pixel_grid,
+    snap_world_origin_to_pixel_grid, touch_lru, validate_skeletal_clip_hashes,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use scene::{Shared3DAssetResolver, resolve_safe_cooked_path};
 pub use screenshot::{
     DebugView, MAX_WEBP_DIMENSION, ScreenshotFormat, encode_png_rgba8, encode_rgba8,
     encode_webp_lossless_rgba8,

@@ -4,24 +4,25 @@
 //! collider-proxy fallback synthesis.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::{Path, PathBuf};
 
 use tethys_argus::{ColliderShapeSummary, SceneColliderSummary, SceneGeometrySummary};
 use tethys_assets::{
-    AssetCatalog, AssetManifest, CookedAtlas, CookedFlipbook, CookedMesh,
-    KTX2_SUPERCOMPRESSION_NONE, KTX2_SUPERCOMPRESSION_ZSTD, Ktx2HeaderSummary, TextureColorSpace,
-    TextureFilter, decode_ktx2_zstd_to_uncompressed, normalize_and_validate_asset_path,
+    AssetCatalog, AssetManifest, CookedAtlas, CookedFlipbook, CookedMesh, TextureColorSpace,
+    decode_ktx2_zstd_to_uncompressed, normalize_and_validate_asset_path,
 };
 use tethys_core::Handle;
 use tethys_core::math::{Mat4, Quat, Vec3, canonicalize_zero_f32};
 use tethys_ecs::{EntityId, World};
 use tethys_render::{
-    AlphaMode, ArgusOverlayInput, ArgusOverlayKind, BillboardMode, CameraProjectionMode,
-    ColliderOverlayCategory, ColliderOverlayItem, ColliderOverlayShape, DebugView,
-    DirectionalLight, ForwardPlusPipeline, FrameCounters, GpuResourceRegistry, MaterialTag,
-    MeshTag, PresentationAuxInputs, PresentationExtractor, RenderCamera, RenderDevice,
-    RenderEnvironment, RenderMaterial, SetOfMarkTable, SetOfMarkTarget, SpriteCardInstance,
-    TextureTag, VelocityOverlayItem, build_collider_proxy_cooked_mesh, decompose_signed_trs,
+    AlphaMode, ArgusOverlayInput, ArgusOverlayKind, BillboardMode, CachedGpuTexture,
+    CameraProjectionMode, ColliderOverlayCategory, ColliderOverlayItem, ColliderOverlayShape,
+    DEFAULT_MAX_CACHED_MATERIALS, DebugView, DirectionalLight, Entity3DBindingInput,
+    ForwardPlusPipeline, FrameCounters, GpuResourceRegistry, MaterialTag, MeshTag,
+    PresentationAuxInputs, PresentationExtractor, RenderCamera, RenderDevice, RenderEnvironment,
+    RenderMaterial, SetOfMarkTable, SetOfMarkTarget, Shared3DAssetCache, Shared3DAssetResolver,
+    SpriteCardInstance, TextureTag, VelocityOverlayItem, WorldCameraPolicy,
+    build_collider_proxy_cooked_mesh, decompose_signed_trs, populate_3d_world_aux,
+    resolve_active_camera_3d, resolve_safe_cooked_path, touch_lru,
 };
 use tethys_scene::{CameraProjection, CameraSpec, EntityAssetBindings, EnvironmentSpec};
 use tethys_sim::{
@@ -325,13 +326,6 @@ struct CachedGpuMesh {
 }
 
 #[derive(Copy, Clone, Debug)]
-struct CachedGpuTexture {
-    handle: Handle<TextureTag>,
-    width: u32,
-    height: u32,
-}
-
-#[derive(Copy, Clone, Debug)]
 struct BoundSpriteResources {
     albedo: CachedGpuTexture,
     normal_handle: Handle<TextureTag>,
@@ -356,14 +350,17 @@ pub struct SceneRenderBridge {
 
     mesh_cache: BTreeMap<String, CachedGpuMesh>,
     mesh_lru: VecDeque<String>,
-    texture_cache: BTreeMap<String, CachedGpuTexture>,
-    texture_lru: VecDeque<String>,
+    asset_cache: Shared3DAssetCache,
     atlas_cache: BTreeMap<String, CookedAtlas>,
     flipbook_cache: BTreeMap<String, CookedFlipbook>,
 
+    // Lightweight per-frame read-only inspection snapshots.
+    last_resolved_camera: Option<RenderCamera>,
+    last_joint_palettes: Vec<Mat4>,
+    last_punctual_light_count: usize,
+
     // Reusable per-frame transient scratch buffers (cleared on every discontinuity & frame).
     scratch_protected_meshes: BTreeSet<String>,
-    scratch_protected_textures: BTreeSet<String>,
     scratch_collider_items: Vec<ColliderOverlayItem>,
     scratch_velocity_items: Vec<VelocityOverlayItem>,
     scratch_som_targets: Vec<SetOfMarkTarget>,
@@ -419,12 +416,18 @@ impl SceneRenderBridge {
             mat_proxy_trigger,
             mesh_cache: BTreeMap::new(),
             mesh_lru: VecDeque::new(),
-            texture_cache: BTreeMap::new(),
-            texture_lru: VecDeque::new(),
+            asset_cache: Shared3DAssetCache::new(
+                MAX_CACHED_GPU_TEXTURES,
+                DEFAULT_MAX_CACHED_MATERIALS,
+                MAX_CACHED_GPU_MESHES,
+                MAX_CACHED_VRAM_BYTES,
+            ),
             atlas_cache: BTreeMap::new(),
             flipbook_cache: BTreeMap::new(),
+            last_resolved_camera: None,
+            last_joint_palettes: Vec::new(),
+            last_punctual_light_count: 0,
             scratch_protected_meshes: BTreeSet::new(),
-            scratch_protected_textures: BTreeSet::new(),
             scratch_collider_items: Vec::new(),
             scratch_velocity_items: Vec::new(),
             scratch_som_targets: Vec::new(),
@@ -446,7 +449,7 @@ impl SceneRenderBridge {
     /// dropping reusable content-addressed cooked GPU assets.
     pub fn on_timeline_discontinuity(&mut self) {
         self.scratch_protected_meshes.clear();
-        self.scratch_protected_textures.clear();
+        self.asset_cache.clear_frame_protections();
         self.scratch_collider_items.clear();
         self.scratch_velocity_items.clear();
         self.scratch_som_targets.clear();
@@ -481,7 +484,27 @@ impl SceneRenderBridge {
     /// Returns the number of cached content-addressed GPU textures.
     #[must_use]
     pub fn cached_texture_count(&self) -> usize {
-        self.texture_cache.len()
+        self.asset_cache.cached_texture_count()
+    }
+
+    /// Returns the most recently resolved active [`RenderCamera`] (from ECS [`tethys_sim::Camera3D`]
+    /// or scene fallback).
+    #[must_use]
+    pub const fn last_resolved_camera(&self) -> Option<RenderCamera> {
+        self.last_resolved_camera
+    }
+
+    /// Returns the flat skeletal skinning matrix palette produced for the most recent rendered frame.
+    #[must_use]
+    pub fn last_joint_palettes(&self) -> &[Mat4] {
+        &self.last_joint_palettes
+    }
+
+    /// Returns the number of active [`tethys_sim::PointLight`] instances extracted on the most
+    /// recent rendered frame.
+    #[must_use]
+    pub const fn last_punctual_light_count(&self) -> usize {
+        self.last_punctual_light_count
     }
 
     /// Renders a live [`SimWorld`] (with interpolated `alpha`) into the externally managed target
@@ -584,8 +607,11 @@ impl SceneRenderBridge {
         resolution: [u32; 2],
         toggles: &DebugToggles,
     ) -> PlayerResult<PresentationAuxInputs> {
-        let camera =
-            build_render_camera(scene_ctx.camera_spec, resolution, scene_ctx.world_profile)?;
+        let fallback_camera = if resolve_active_camera_3d(world).is_some() {
+            RenderCamera::default()
+        } else {
+            build_render_camera(scene_ctx.camera_spec, resolution, scene_ctx.world_profile)?
+        };
 
         let directional_light = if scene_ctx.world_profile == WorldProfile::Pure2D {
             None
@@ -605,7 +631,7 @@ impl SceneRenderBridge {
         };
 
         let mut aux = PresentationAuxInputs {
-            camera,
+            camera: fallback_camera,
             environment: RenderEnvironment {
                 ambient_color: scene_ctx.environment.ambient_color,
                 ambient_intensity: scene_ctx.environment.ambient_intensity,
@@ -619,7 +645,7 @@ impl SceneRenderBridge {
         };
 
         self.scratch_protected_meshes.clear();
-        self.scratch_protected_textures.clear();
+        self.asset_cache.clear_frame_protections();
         self.scratch_collider_items.clear();
         self.scratch_velocity_items.clear();
         self.scratch_som_targets.clear();
@@ -635,6 +661,7 @@ impl SceneRenderBridge {
             .collect();
 
         let mut sprite_sort_counter: u64 = 1;
+        let mut mesh_3d_bindings: Vec<Entity3DBindingInput<'_>> = Vec::new();
 
         for entity in world.iter_entities() {
             let Some(world_mat) = resolve_entity_world_mat(world, entity)? else {
@@ -667,6 +694,13 @@ impl SceneRenderBridge {
                     aux.mesh_handles.insert(entity, cached.handle);
                     aux.material_handles.insert(entity, self.mat_default);
                     bound_mesh_bounds = Some((cached.bounds_min, cached.bounds_max));
+                    mesh_3d_bindings.push(Entity3DBindingInput {
+                        entity,
+                        mesh_asset_id: mesh_id.as_str(),
+                        materials: &asset_bindings.materials,
+                        shading: asset_bindings.shading.as_deref(),
+                        fallback_clip_name: asset_bindings.anim_clip.as_deref(),
+                    });
                 }
 
                 if bound_mesh_bounds.is_none()
@@ -818,6 +852,38 @@ impl SceneRenderBridge {
                 category,
             });
         }
+
+        {
+            let mut resolver = Shared3DAssetResolver::new(
+                &mut self.asset_cache,
+                &mut self.registry,
+                device,
+                scene_ctx.catalog,
+                scene_ctx.world_profile,
+                Some(decode_ktx2_zstd_to_uncompressed),
+            );
+            let _ = populate_3d_world_aux(
+                world,
+                tick,
+                WorldCameraPolicy::PreferWorldCamera {
+                    fallback: fallback_camera,
+                },
+                &mesh_3d_bindings,
+                &mut resolver,
+                &mut aux,
+            );
+        }
+
+        // Validate non-zero viewport and matrix constructibility for the winning active camera.
+        let _ = aux
+            .camera
+            .compute_camera_matrices(resolution, scene_ctx.world_profile)?;
+
+        self.last_resolved_camera = Some(aux.camera);
+        self.last_joint_palettes.clear();
+        self.last_joint_palettes
+            .extend_from_slice(&aux.joint_palettes);
+        self.last_punctual_light_count = aux.punctual_lights.len();
 
         Ok(aux)
     }
@@ -992,28 +1058,32 @@ impl SceneRenderBridge {
             ("albedo", rel)
         };
 
-        let albedo = self.try_load_cached_ktx2_artifact(
+        let albedo = self.asset_cache.try_load_cached_ktx2_artifact(
             device,
+            &mut self.registry,
             catalog,
             manifest,
             albedo_rel,
             albedo_role,
             TextureColorSpace::Srgb,
             world_profile,
+            Some(decode_ktx2_zstd_to_uncompressed),
         )?;
 
         let normal_handle = manifest
             .cooked_artifacts
             .get("normal")
             .and_then(|rel| {
-                self.try_load_cached_ktx2_artifact(
+                self.asset_cache.try_load_cached_ktx2_artifact(
                     device,
+                    &mut self.registry,
                     catalog,
                     manifest,
                     rel,
                     "normal",
                     TextureColorSpace::Linear,
                     world_profile,
+                    Some(decode_ktx2_zstd_to_uncompressed),
                 )
             })
             .map_or(Handle::INVALID, |t| t.handle);
@@ -1022,14 +1092,16 @@ impl SceneRenderBridge {
             .cooked_artifacts
             .get("emissive")
             .and_then(|rel| {
-                self.try_load_cached_ktx2_artifact(
+                self.asset_cache.try_load_cached_ktx2_artifact(
                     device,
+                    &mut self.registry,
                     catalog,
                     manifest,
                     rel,
                     "emissive",
                     TextureColorSpace::Srgb,
                     world_profile,
+                    Some(decode_ktx2_zstd_to_uncompressed),
                 )
             })
             .map_or(Handle::INVALID, |t| t.handle);
@@ -1092,77 +1164,6 @@ impl SceneRenderBridge {
         Some(flipbook)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn try_load_cached_ktx2_artifact(
-        &mut self,
-        device: &RenderDevice,
-        catalog: &AssetCatalog,
-        manifest: &AssetManifest,
-        rel_tex: &str,
-        role_name: &str,
-        color_space: TextureColorSpace,
-        world_profile: WorldProfile,
-    ) -> Option<CachedGpuTexture> {
-        let norm_rel = normalize_and_validate_asset_path(rel_tex).ok()?;
-        let cs_tag = match color_space {
-            TextureColorSpace::Srgb => "srgb",
-            TextureColorSpace::Linear => "linear",
-        };
-        let key = format!("ktx2:{}:{}:{}", manifest.content_hash, norm_rel, cs_tag);
-
-        if let Some(&cached) = self.texture_cache.get(&key) {
-            touch_lru(&mut self.texture_lru, &key);
-            self.scratch_protected_textures.insert(key);
-            return Some(cached);
-        }
-
-        let root = catalog.project_root()?;
-        let full_path = resolve_safe_cooked_path(root, &norm_rel)?;
-        let bytes = std::fs::read(&full_path).ok()?;
-        let header = Ktx2HeaderSummary::parse_bytes(&bytes).ok()?;
-
-        // Decode Zstd-supercompressed final cooked `.ktx2` artifacts to uncompressed KTX2 in
-        // memory via the lightweight `ktx2-zstd` runtime decoder (zero ingest dependencies).
-        let decoded_owned: Vec<u8>;
-        let upload_bytes: &[u8] = if header.supercompression_scheme == KTX2_SUPERCOMPRESSION_NONE {
-            &bytes
-        } else if header.supercompression_scheme == KTX2_SUPERCOMPRESSION_ZSTD {
-            decoded_owned = decode_ktx2_zstd_to_uncompressed(&bytes).ok()?;
-            &decoded_owned
-        } else {
-            return None;
-        };
-
-        let filter = if world_profile == WorldProfile::Pure2D {
-            TextureFilter::Nearest
-        } else {
-            TextureFilter::Linear
-        };
-        let label = format!("{}:{role_name}", manifest.asset_id);
-        let handle = self
-            .registry
-            .upload_ktx2_texture(
-                device.device(),
-                device.queue(),
-                &label,
-                upload_bytes,
-                Some(color_space),
-                filter,
-            )
-            .ok()?;
-        let tex_meta = self.registry.texture(handle)?;
-        let cached = CachedGpuTexture {
-            handle,
-            width: tex_meta.width,
-            height: tex_meta.height,
-        };
-        self.texture_cache.insert(key.clone(), cached);
-        self.texture_lru.push_back(key.clone());
-        self.scratch_protected_textures.insert(key);
-        self.evict_textures_if_needed();
-        Some(cached)
-    }
-
     fn get_or_upload_proxy_mesh(
         &mut self,
         device: &RenderDevice,
@@ -1209,43 +1210,6 @@ impl SceneRenderBridge {
             }
         }
     }
-
-    fn evict_textures_if_needed(&mut self) {
-        while self.texture_cache.len() > MAX_CACHED_GPU_TEXTURES
-            || self.registry.uploaded_vram_bytes() > MAX_CACHED_VRAM_BYTES
-        {
-            let Some(pos) = self
-                .texture_lru
-                .iter()
-                .position(|k| !self.scratch_protected_textures.contains(k))
-            else {
-                break;
-            };
-            if let Some(evict_key) = self.texture_lru.remove(pos)
-                && let Some(entry) = self.texture_cache.remove(&evict_key)
-            {
-                let _ = self.registry.unload_texture(entry.handle);
-            }
-        }
-    }
-}
-
-fn touch_lru(lru: &mut VecDeque<String>, key: &str) {
-    if let Some(pos) = lru.iter().position(|k| k == key)
-        && let Some(moved) = lru.remove(pos)
-    {
-        lru.push_back(moved);
-    }
-}
-
-fn resolve_safe_cooked_path(root: &Path, norm_rel: &str) -> Option<PathBuf> {
-    let candidate = root.join(norm_rel);
-    let canonical_root = std::fs::canonicalize(root).ok()?;
-    let canonical_file = std::fs::canonicalize(&candidate).ok()?;
-    if !canonical_file.starts_with(&canonical_root) {
-        return None;
-    }
-    Some(canonical_file)
 }
 
 fn quantize_extent_i32(v: f32) -> i32 {

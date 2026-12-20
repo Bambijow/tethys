@@ -1,0 +1,72 @@
+{
+  "scene": "scenes/arena/scene.json",
+  "scenario": {
+    "kind": "timeline",
+    "entries": [
+      { "tick_start": 0, "tick_end": 32, "action": "move_left" },
+      { "tick_start": 32, "tick_end": 54, "action": "move_forward" },
+      { "tick_start": 56, "tick_end": 58, "action": "attack" },
+      { "tick_start": 62, "tick_end": 124, "action": "move_right" },
+      { "tick_start": 126, "tick_end": 128, "action": "attack" },
+      { "tick_start": 132, "tick_end": 162, "action": "move_left" },
+      { "tick_start": 162, "tick_end": 240, "action": "move_forward" }
+    ]
+  },
+  "seeds": [0, 1],
+  "max_ticks": 255,
+  "invariants": [
+    {
+      "id": "reach_goal_beacon",
+      "kind": "reach_entity_or_zone",
+      "entity": "hero",
+      "target_entity": "goal_beacon",
+      "before_tick": 248
+    },
+    {
+      "id": "shatter_all_crystals",
+      "kind": "component_predicate",
+      "entity": "game_controller",
+      "component": "GameState",
+      "field": "crystals_cleared",
+      "op": "eq",
+      "value": 2,
+      "mode": "eventually"
+    },
+    {
+      "id": "reach_sanctum_goal",
+      "kind": "component_predicate",
+      "entity": "game_controller",
+      "component": "GameState",
+      "field": "goal_reached",
+      "op": "eq",
+      "value": 1,
+      "mode": "eventually"
+    },
+    {
+      "id": "stay_in_arena_bounds",
+      "kind": "stay_within_bounds",
+      "entity": "hero",
+      "aabb": {
+        "min": [-7.2, -0.5, -9.2],
+        "max": [7.2, 4.0, 6.2]
+      }
+    },
+    {
+      "id": "no_script_errors",
+      "kind": "no_script_errors"
+    },
+    {
+      "id": "no_fuel_exhausted",
+      "kind": "no_fuel_exhausted"
+    },
+    {
+      "id": "determinism_30t",
+      "kind": "determinism_check",
+      "rollback_every_n_ticks": 30
+    }
+  ],
+  "budgets": {
+    "max_script_fuel_per_tick": 250000,
+    "max_active_entities": 64
+  }
+}

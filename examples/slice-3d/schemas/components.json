@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "components": {
+    "CameraRigState": {
+      "fields": [
+        { "name": "mode", "type": "u8", "default": 0 },
+        { "name": "hud_synced", "type": "u8", "default": 0 },
+        { "name": "last_mode", "type": "u8", "default": 0 }
+      ]
+    },
+    "CrystalTarget": {
+      "fields": [
+        { "name": "active", "type": "u8", "default": 1 },
+        { "name": "shattered_tick", "type": "u32", "default": 0 }
+      ]
+    },
+    "GameState": {
+      "fields": [
+        { "name": "paused", "type": "u8", "default": 0 },
+        { "name": "crystals_cleared", "type": "u32", "default": 0 },
+        { "name": "crystals_total", "type": "u32", "default": 2 },
+        { "name": "goal_reached", "type": "u8", "default": 0 },
+        { "name": "hud_initialized", "type": "u8", "default": 0 },
+        { "name": "last_hud_crystals", "type": "u32", "default": 0 },
+        { "name": "last_hud_goal", "type": "u8", "default": 0 }
+      ]
+    },
+    "GoalBeacon": {
+      "fields": [
+        { "name": "activated", "type": "u8", "default": 0 }
+      ]
+    },
+    "PlayerState": {
+      "fields": [
+        { "name": "vel_x", "type": "f32", "default": 0.0 },
+        { "name": "vel_y", "type": "f32", "default": 0.0 },
+        { "name": "vel_z", "type": "f32", "default": 0.0 },
+        { "name": "facing_yaw", "type": "f32", "default": 0.0 },
+        { "name": "attack_ticks_remaining", "type": "u16", "default": 0 },
+        { "name": "step_cooldown_ticks", "type": "u16", "default": 0 },
+        { "name": "attack_count", "type": "u32", "default": 0 }
+      ]
+    }
+  }
+}

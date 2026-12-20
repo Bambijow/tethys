@@ -1941,4 +1941,212 @@ return M
         world.send_event(ev).unwrap();
         runtime.run_post_physics(&mut world).unwrap();
     }
+
+    #[test]
+    fn luau_strict_mutates_camera3d_skeletal_anim_point_light_canonicalizes_neg_zero_and_passes_50_rollbacks()
+     {
+        use tethys_sim::{
+            CAMERA3D_FLAG_ACTIVE, Camera3D, POINT_LIGHT_FLAG_ACTIVE, PointLight,
+            SKELETAL_ANIM_FLAG_LOOP, SkeletalAnimState, anim_clip_id,
+        };
+
+        let make_world = || {
+            let mut world = World::with_seed(98765);
+            register_sim_defaults(&mut world, SimClock::HZ_60, WorldProfileConfig::full_3d())
+                .unwrap();
+            world.seal().unwrap();
+            let ent = world.spawn();
+            world
+                .insert(
+                    ent,
+                    Camera3D {
+                        target: [1.0, 2.0, 3.0],
+                        up: [0.0, 1.0, 0.0],
+                        fov_deg: 50.0,
+                        near: 0.1,
+                        far: 200.0,
+                        flags: CAMERA3D_FLAG_ACTIVE,
+                    },
+                )
+                .unwrap();
+            world
+                .insert(
+                    ent,
+                    SkeletalAnimState {
+                        start_tick: 0,
+                        clip_hash: anim_clip_id("idle"),
+                        flags: 0,
+                    },
+                )
+                .unwrap();
+            world
+                .insert(
+                    ent,
+                    PointLight {
+                        color: [1.0, 0.5, 0.25],
+                        intensity: 10.0,
+                        range: 12.0,
+                        flags: POINT_LIGHT_FLAG_ACTIVE,
+                    },
+                )
+                .unwrap();
+            let catalog = ComponentCatalog::from_sealed_world(&world, None).unwrap();
+            (world, catalog, ent)
+        };
+
+        let (mut world, catalog, ent) = make_world();
+        let (mut world_pos_zero, catalog_pos_zero, _) = make_world();
+
+        let neg_zero_src = r#"
+--!strict
+local MODULE_LOOP_FLAG: number = tethys.anim.FLAG_LOOP
+local RUN_CLIP: number = tethys.anim.clip_id("run")
+local CFG = table.freeze({
+    loop_flag = tethys.anim.FLAG_LOOP,
+    run_clip = tethys.anim.clip_id("run"),
+})
+
+local M = {}
+
+function M.on_pre_physics(world: World, _cmd: CommandBuffer): ()
+    assert(MODULE_LOOP_FLAG == 1)
+    assert(tethys.anim.FLAG_LOOP == 1)
+    assert(CFG.loop_flag == 1)
+    assert(CFG.run_clip == RUN_CLIP)
+    assert(table.isfrozen(tethys.anim))
+
+    world:query({ "Camera3D", "SkeletalAnimState", "PointLight" }, function(batch)
+        assert(batch.count == 1)
+
+        local cbuf = batch.Camera3D.buffer
+        local coff = batch.Camera3D.offsets
+        assert(batch.Camera3D.stride == 40)
+        local prev_fov: number = buffer.readf32(cbuf, coff.fov_deg)
+        -- Write -0.0 to target_x (float) and target_z (raw sign bit) to prove canonicalization!
+        buffer.writef32(cbuf, coff.target_x, -0.0)
+        buffer.writef32(cbuf, coff.target_y, 2.5)
+        buffer.writeu32(cbuf, coff.target_z, 0x80000000)
+        buffer.writef32(cbuf, coff.up_x, -0.0)
+        buffer.writef32(cbuf, coff.fov_deg, prev_fov + 0.5)
+
+        local sbuf = batch.SkeletalAnimState.buffer
+        local soff = batch.SkeletalAnimState.offsets
+        assert(batch.SkeletalAnimState.stride == 16)
+        local prev_start: number = buffer.readu32(sbuf, soff.start_tick)
+        buffer.writeu32(sbuf, soff.start_tick, prev_start + 1)
+        buffer.writeu32(sbuf, soff.start_tick + 4, 0)
+        buffer.writeu32(sbuf, soff.clip_hash, RUN_CLIP)
+        buffer.writeu32(sbuf, soff.flags, tethys.anim.FLAG_LOOP)
+
+        local lbuf = batch.PointLight.buffer
+        local loff = batch.PointLight.offsets
+        assert(batch.PointLight.stride == 24)
+        buffer.writef32(lbuf, loff.color_x, -0.0)
+        buffer.writeu32(lbuf, loff.intensity, 0x80000000)
+        buffer.writef32(lbuf, loff.range, 16.0)
+    end)
+end
+
+return M
+"#;
+
+        let pos_zero_src = r#"
+--!strict
+local RUN_CLIP: number = tethys.anim.clip_id("run")
+
+local M = {}
+
+function M.on_pre_physics(world: World, _cmd: CommandBuffer): ()
+    world:query({ "Camera3D", "SkeletalAnimState", "PointLight" }, function(batch)
+        local cbuf = batch.Camera3D.buffer
+        local coff = batch.Camera3D.offsets
+        local prev_fov: number = buffer.readf32(cbuf, coff.fov_deg)
+        buffer.writef32(cbuf, coff.target_x, 0.0)
+        buffer.writef32(cbuf, coff.target_y, 2.5)
+        buffer.writef32(cbuf, coff.target_z, 0.0)
+        buffer.writef32(cbuf, coff.up_x, 0.0)
+        buffer.writef32(cbuf, coff.fov_deg, prev_fov + 0.5)
+
+        local sbuf = batch.SkeletalAnimState.buffer
+        local soff = batch.SkeletalAnimState.offsets
+        local prev_start: number = buffer.readu32(sbuf, soff.start_tick)
+        buffer.writeu32(sbuf, soff.start_tick, prev_start + 1)
+        buffer.writeu32(sbuf, soff.start_tick + 4, 0)
+        buffer.writeu32(sbuf, soff.clip_hash, RUN_CLIP)
+        buffer.writeu32(sbuf, soff.flags, tethys.anim.FLAG_LOOP)
+
+        local lbuf = batch.PointLight.buffer
+        local loff = batch.PointLight.offsets
+        buffer.writef32(lbuf, loff.color_x, 0.0)
+        buffer.writef32(lbuf, loff.intensity, 0.0)
+        buffer.writef32(lbuf, loff.range, 16.0)
+    end)
+end
+
+return M
+"#;
+
+        let mut rt = ScriptRuntime::new(catalog, ScriptVmConfig::default()).unwrap();
+        rt.load_script("scene3d_mut.luau", ScriptPhase::PrePhysics, neg_zero_src)
+            .unwrap();
+
+        let mut rt_pos = ScriptRuntime::new(catalog_pos_zero, ScriptVmConfig::default()).unwrap();
+        rt_pos
+            .load_script("scene3d_pos.luau", ScriptPhase::PrePhysics, pos_zero_src)
+            .unwrap();
+
+        // Step once and verify `-0.0 -> +0.0` canonicalization matches `+0.0` world state hash bit-for-bit!
+        rt.run_pre_physics(&mut world).unwrap();
+        rt_pos.run_pre_physics(&mut world_pos_zero).unwrap();
+        assert_eq!(
+            world.state_hash(),
+            world_pos_zero.state_hash(),
+            "-0.0 Luau writes on Camera3D/PointLight must produce identical World::state_hash to +0.0 writes"
+        );
+
+        let cam = *world.get::<Camera3D>(ent).unwrap().unwrap();
+        assert_eq!(cam.target[0].to_bits(), 0);
+        assert_eq!(cam.target[1], 2.5);
+        assert_eq!(cam.target[2].to_bits(), 0);
+        assert_eq!(cam.up[0].to_bits(), 0);
+        assert_eq!(cam.fov_deg, 50.5);
+
+        let skel = *world.get::<SkeletalAnimState>(ent).unwrap().unwrap();
+        assert_eq!(skel.start_tick, 1);
+        assert_eq!(skel.clip_hash, anim_clip_id("run"));
+        assert_eq!(skel.flags, SKELETAL_ANIM_FLAG_LOOP);
+
+        let light = *world.get::<PointLight>(ent).unwrap().unwrap();
+        assert_eq!(light.color[0].to_bits(), 0);
+        assert_eq!(light.intensity.to_bits(), 0);
+        assert_eq!(light.range, 16.0);
+
+        // 50-rollback bit-exact `World::state_hash()` parity!
+        for rollback_iter in 0..50u64 {
+            let snap_before = world.capture_keyframe(rollback_iter).unwrap();
+            let hash_before = world.state_hash();
+
+            // Advance 2 ticks forward with Luau mutations.
+            rt.run_pre_physics(&mut world).unwrap();
+            rt.run_pre_physics(&mut world).unwrap();
+            let hash_after_first = world.state_hash();
+            assert_ne!(hash_after_first, hash_before);
+
+            // Roll back to snapshot and verify exact pre-step hash, then re-step 2 ticks.
+            world.restore_keyframe(&snap_before).unwrap();
+            assert_eq!(
+                world.state_hash(),
+                hash_before,
+                "rollback #{rollback_iter} restore hash mismatch"
+            );
+
+            rt.run_pre_physics(&mut world).unwrap();
+            rt.run_pre_physics(&mut world).unwrap();
+            let hash_after_replay = world.state_hash();
+            assert_eq!(
+                hash_after_replay, hash_after_first,
+                "rollback #{rollback_iter} replay hash divergence"
+            );
+        }
+    }
 }

@@ -1,0 +1,42 @@
+{
+  "asset_id": "assets/meshes/crystal.glb",
+  "bounds_m": {
+    "max": [
+      0.48,
+      0.72,
+      0.48
+    ],
+    "min": [
+      -0.48,
+      -0.72,
+      -0.48
+    ],
+    "size": [
+      0.96,
+      1.44,
+      0.96
+    ]
+  },
+  "collider": {
+    "mode": "convex_hull",
+    "shape": "convex_hull",
+    "vertices": 6
+  },
+  "content_hash": "b3_3146117cbfc5dc68de52b89fbdd12ebc8e16e15dfad3f2b02420bec3bb73253f",
+  "cook_quality": "final",
+  "cooked_artifacts": {
+    "collider": ".tethys/cooked/3146117cbfc5dc68/final/collider.tcol",
+    "mesh": ".tethys/cooked/3146117cbfc5dc68/final/mesh.tmesh"
+  },
+  "kind": "mesh_static",
+  "lods": [
+    {
+      "level": 0,
+      "triangles": 8
+    }
+  ],
+  "materials": [
+    "albedo"
+  ],
+  "pivot": "center"
+}

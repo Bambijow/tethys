@@ -29,7 +29,7 @@ use crate::error::{McpError, McpResult};
 use crate::measure_wall_time_ms;
 use crate::screenshot::{
     DEFAULT_SCREENSHOT_HEIGHT, DEFAULT_SCREENSHOT_WIDTH, MAX_SCREENSHOT_DIMENSION,
-    ScreenshotCameraOverride, ScreenshotRequestData, build_and_validate_render_camera,
+    ScreenshotCameraOverride, ScreenshotRequestData, build_and_validate_render_camera_for_world,
 };
 use crate::session::{SessionPool, SimSession, SimSessionId, TransportSessionId};
 
@@ -1635,7 +1635,8 @@ fn handle_argus_screenshot(
         .map_err(|err| McpError::InvalidParams {
             reason: format!("invalid recorded world_profile: {err}"),
         })?;
-    let camera = build_and_validate_render_camera(
+    let camera = build_and_validate_render_camera_for_world(
+        &scratch_world,
         &scene_snapshot.camera,
         args.camera.as_ref(),
         [width, height],

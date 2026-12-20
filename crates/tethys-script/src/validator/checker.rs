@@ -902,6 +902,9 @@ impl<'a> Checker<'a> {
                 }
             }
             ExprKind::Field { base, field } => {
+                if is_pure_tethys_constant(expr) {
+                    return true;
+                }
                 if let Some(global_name) = self.resolve_global_alias(base) {
                     if global_name == "tethys" {
                         return false;
@@ -955,6 +958,11 @@ impl<'a> Checker<'a> {
                             .iter()
                             .all(|a| self.is_deeply_immutable_module_value(a));
                     }
+                }
+                if is_pure_tethys_helper_call(callee) {
+                    return args
+                        .iter()
+                        .all(|a| self.is_deeply_immutable_module_value(a));
                 }
                 if let ExprKind::Ident(fn_name) = &callee.kind {
                     if self.resolve_local(fn_name).is_none()
@@ -2069,14 +2077,17 @@ impl<'a> Checker<'a> {
                 return InferredType::Unknown;
             }
             if named == "AnimHelpers" {
+                if field == "FLAG_LOOP" {
+                    return InferredType::Number;
+                }
                 if let Some(sig) = anim_helpers_func_sig(field) {
                     return InferredType::Function(Some(Box::new(sig)));
                 }
                 self.push_diag(
                     "FORBIDDEN_API",
                     line,
-                    format!("unknown member 'tethys.anim.{field}'; expected clip_id"),
-                    Some("use tethys.anim.clip_id(tag_name)"),
+                    format!("unknown member 'tethys.anim.{field}'; expected clip_id or FLAG_LOOP"),
+                    Some("use tethys.anim.clip_id(tag_name) or tethys.anim.FLAG_LOOP"),
                 );
                 return InferredType::Unknown;
             }
@@ -3126,6 +3137,21 @@ fn is_assignable(actual: &InferredType, expected: &InferredType) -> bool {
         (InferredType::Named(_), InferredType::Named(_)) => true,
         _ => false,
     }
+}
+
+fn is_pure_tethys_constant(expr: &Expr) -> bool {
+    let ExprKind::Field { base, field } = &expr.kind else {
+        return false;
+    };
+    let ExprKind::Field {
+        base: root,
+        field: ns,
+    } = &base.kind
+    else {
+        return false;
+    };
+    matches!(&root.kind, ExprKind::Ident(name) if name == "tethys")
+        && matches!((ns.as_str(), field.as_str()), ("anim", "FLAG_LOOP"))
 }
 
 fn is_pure_tethys_helper_call(callee: &Expr) -> bool {

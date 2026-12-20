@@ -41,13 +41,15 @@ pub use character::{
     solve_character_move_2d, solve_character_move_3d, sort_character_collision_events,
 };
 pub use components::{
-    CharacterCollisionEvent, CharacterController2D, CharacterController2DFlags,
-    CharacterController3D, CharacterController3DFlags, Collider, ColliderFlags, ColliderShapeKind,
-    CollisionEvent, CollisionEventFlags, CollisionEventKind, DEFAULT_MAX_SLOPE_CLIMB_COS,
-    DEFAULT_MIN_SLOPE_SLIDE_COS, FlipbookState, GlobalTransform3D, Parent, PhysicsPlane, RigidBody,
-    RigidBodyFlags, RigidBodyType, SimClock, Transform3D, UI_TRACE_NODE_NONE,
-    UI_TRACE_OUTCOME_CONSUMED, UI_TRACE_OUTCOME_PASS_THROUGH, UiInputTraceEvent, WorldProfile,
-    WorldProfileConfig, flipbook_clip_id, register_sim_defaults,
+    CAMERA3D_FLAG_ACTIVE, Camera3D, CharacterCollisionEvent, CharacterController2D,
+    CharacterController2DFlags, CharacterController3D, CharacterController3DFlags, Collider,
+    ColliderFlags, ColliderShapeKind, CollisionEvent, CollisionEventFlags, CollisionEventKind,
+    DEFAULT_MAX_SLOPE_CLIMB_COS, DEFAULT_MIN_SLOPE_SLIDE_COS, FlipbookState, GlobalTransform3D,
+    POINT_LIGHT_FLAG_ACTIVE, Parent, PhysicsPlane, PointLight, RigidBody, RigidBodyFlags,
+    RigidBodyType, SKELETAL_ANIM_FLAG_LOOP, SimClock, SkeletalAnimState, Transform3D,
+    UI_TRACE_NODE_NONE, UI_TRACE_OUTCOME_CONSUMED, UI_TRACE_OUTCOME_PASS_THROUGH,
+    UiInputTraceEvent, WorldProfile, WorldProfileConfig, anim_clip_id, flipbook_clip_id,
+    register_sim_defaults,
 };
 pub use error::{SimError, SimResult};
 pub use hierarchy::{HierarchyCache, HierarchyNode};

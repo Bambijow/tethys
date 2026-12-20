@@ -1,0 +1,15 @@
+{
+  "asset_id": "assets/audio/pause.wav",
+  "audio": {
+    "channels": 1,
+    "duration_s": 0.12,
+    "encoding": "pcm16",
+    "sample_rate": 48000
+  },
+  "content_hash": "b3_496739d4a67310482a71e6ec51c747b404cf7436d3a69da2b74bc916963c4de7",
+  "cook_quality": "final",
+  "cooked_artifacts": {
+    "audio": ".tethys/cooked/496739d4a6731048/final/audio.taudio"
+  },
+  "kind": "audio"
+}
