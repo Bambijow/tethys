@@ -20,6 +20,7 @@ use crate::model::{
     PREFAB_SCHEMA_VERSION, SCENE_SCHEMA_VERSION, validate_and_normalize_material_value,
     validate_asset_cleared_entry, validate_asset_path, validate_asset_shading,
     validate_asset_symbol_id, validate_prefab_ref, validate_relative_path, validate_semantic_id,
+    validate_shader_path,
 };
 use crate::registry::ComponentTypeRegistry;
 
@@ -1621,6 +1622,10 @@ fn validate_asset_bindings_object_semantics(
         validate_asset_shading(shading, &join_json_pointer(json_path, "shading"))?;
     }
 
+    if let Some(Value::String(shader)) = obj.get("shader") {
+        let _ = validate_shader_path(shader, &join_json_pointer(json_path, "shader"))?;
+    }
+
     if let Some(mat_val) = obj.get("material") {
         let mat_ptr = join_json_pointer(json_path, "material");
         if let Some(s) = mat_val.as_str() {
@@ -1730,6 +1735,7 @@ fn entity_asset_bindings_def() -> Value {
                 "type": "string",
                 "enum": ["pbr", "toon"]
             },
+            "shader": nullable_asset_path,
             "anim_clip": nullable_symbol,
             "bone_socket": nullable_symbol,
             "sound": nullable_asset_path,
@@ -1814,6 +1820,7 @@ fn asset_bindings_patch_def() -> Value {
                     { "type": "string", "enum": ["pbr", "toon"] }
                 ]
             },
+            "shader": nullable_asset_path,
             "anim_clip": nullable_symbol,
             "bone_socket": nullable_symbol,
             "sound": nullable_asset_path,

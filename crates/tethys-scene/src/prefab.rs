@@ -674,10 +674,7 @@ pub fn minimize_prefab(
         let clean_assets = if prefab.assets.is_empty() {
             EntityAssetBindings::default()
         } else {
-            prefab
-                .assets
-                .validate_and_canonicalize("/assets")?
-                .minimize_against_parent(None)
+            prefab.assets.validate_and_canonicalize("/assets")?
         };
         let merged_assets =
             EntityAssetBindings::inherit_from(&parent_resolved.assets, &clean_assets);

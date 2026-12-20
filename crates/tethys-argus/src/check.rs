@@ -24,7 +24,7 @@ use tethys_scene::{
     ComponentTypeRegistry, EntityAssetBindings, LAYER_SCHEMA_VERSION, LayerDocument, LoadedScene,
     MAX_HIERARCHY_DEPTH, PREFAB_SCHEMA_VERSION, ProjectWorkspace, ResolvedPrefab, SceneError,
     is_valid_semantic_id, join_json_pointer_index, looks_like_material_path, resolve_all_prefabs,
-    resolve_entity_at_path, validate_relative_path,
+    resolve_entity_at_path, validate_relative_path, validate_shader_path,
 };
 use tethys_script::{
     ComponentCatalog, DiagnosticSeverity, ScriptDiagnostic, ScriptError, ValidatorConfig,
@@ -132,6 +132,37 @@ impl Default for CheckOptions {
     }
 }
 
+/// Deterministic record of an entity's resolved shader and material-slot bindings passed to a
+/// [`ShaderPreFlightValidator`] during [`critic_check_with_assets_and_shaders`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ShaderMaterialBindingUsage {
+    /// Semantic entity identifier declaring or inheriting the shader binding.
+    pub entity: String,
+    /// Workspace-relative layer file path containing `entity`.
+    pub file: String,
+    /// Workspace-relative Slang shader path (e.g. `"shaders/toon_water.slang"`).
+    pub shader: String,
+    /// Optional surface shading model override (`"pbr"` or `"toon"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shading: Option<String>,
+    /// Resolved material slot overrides (`slot_name` or `"*"` -> material name or asset path).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub material_slots: BTreeMap<String, String>,
+}
+
+/// Pure Simulation-Plane extension hook allowing higher-level presentation/tooling crates to
+/// inject shader compilation or binding validation into [`critic_check_with_assets_and_shaders`]
+/// without introducing GPU or shader-compiler dependencies into `tethys-argus`.
+pub trait ShaderPreFlightValidator: Sync {
+    /// Validates workspace Slang `shaders` (path -> UTF-8 source) against deterministically sorted
+    /// entity `usages`, returning any blocking or advisory [`CheckDiagnostic`] findings.
+    fn validate_shaders(
+        &self,
+        shaders: &BTreeMap<String, String>,
+        usages: &[ShaderMaterialBindingUsage],
+    ) -> Vec<CheckDiagnostic>;
+}
+
 /// Deterministic summary report returned by [`critic_check`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CheckReport {
@@ -141,6 +172,9 @@ pub struct CheckReport {
     pub checked_scenes: Vec<String>,
     /// Total number of Luau scripts validated.
     pub checked_scripts: usize,
+    /// Total number of workspace Slang shader modules checked.
+    #[serde(default)]
+    pub checked_shaders: usize,
     /// Total number of scene entities validated across `checked_scenes`.
     pub checked_entities: usize,
     /// Deterministically sorted list of errors and warnings.
@@ -166,6 +200,21 @@ pub fn critic_check_with_assets(
     scripts: &BTreeMap<String, String>,
     options: &CheckOptions,
     assets: Option<&AssetCatalog>,
+) -> CheckReport {
+    let empty_shaders = BTreeMap::new();
+    critic_check_with_assets_and_shaders(workspace, scripts, &empty_shaders, options, assets, None)
+}
+
+/// Executes all pre-flight static, Luau `--!strict`/purity, `< 1 ms` cross-field [`AssetCatalog`]
+/// validation, declarative shader path/presence validation, optional [`ShaderPreFlightValidator`]
+/// hook execution, `T = 0` narrowphase non-penetration, and 3D thin-wall checks purely in memory.
+pub fn critic_check_with_assets_and_shaders(
+    workspace: &ProjectWorkspace,
+    scripts: &BTreeMap<String, String>,
+    shaders: &BTreeMap<String, String>,
+    options: &CheckOptions,
+    assets: Option<&AssetCatalog>,
+    shader_validator: Option<&dyn ShaderPreFlightValidator>,
 ) -> CheckReport {
     let mut diagnostics = Vec::new();
 
@@ -360,6 +409,26 @@ pub fn critic_check_with_assets(
         }
     }
 
+    // Validate all workspace shader path keys.
+    for shader_path in shaders.keys() {
+        if let Err(err) = validate_shader_path(shader_path, "") {
+            diagnostics.push(CheckDiagnostic {
+                code: "ERR_INVALID_SHADER_PATH".to_owned(),
+                severity: CheckSeverity::Error,
+                file: shader_path.clone(),
+                entity: None,
+                line: None,
+                message: err.message,
+                hint: err.hint.or_else(|| {
+                    Some(
+                        "use a safe workspace-relative path under 'shaders/<name>.slang'"
+                            .to_owned(),
+                    )
+                }),
+            });
+        }
+    }
+
     // 2. Prepare script list and target scenes, then execute Luau static validation and
     //    single-pass scene structural + narrowphase geometric validation concurrently.
     let script_entries: Vec<(&str, &str)> = scripts
@@ -429,32 +498,36 @@ pub fn critic_check_with_assets(
         }
     };
 
-    let run_scenes = || -> (Vec<String>, usize, Vec<CheckDiagnostic>) {
-        let mut scene_names = Vec::with_capacity(target_scenes.len());
-        let mut ent_total = 0usize;
-        let mut scene_diags = Vec::new();
+    let run_scenes =
+        || -> (Vec<String>, usize, Vec<CheckDiagnostic>, Vec<ShaderMaterialBindingUsage>) {
+            let mut scene_names = Vec::with_capacity(target_scenes.len());
+            let mut ent_total = 0usize;
+            let mut scene_diags = Vec::new();
+            let mut shader_usages = Vec::new();
 
-        for &(scene_dir, loaded_scene) in &target_scenes {
-            scene_names.push(scene_dir.to_owned());
-            let entity_count = validate_and_check_loaded_scene(
-                workspace,
-                scene_dir,
-                loaded_scene,
-                active_registry.as_deref(),
-                resolved_prefabs.as_deref(),
-                fast_prefab_index.as_ref(),
-                geometry_prereqs_ok.then_some(profile_opt).flatten(),
-                options,
-                assets,
-                &mut scene_diags,
-            );
-            ent_total = ent_total.saturating_add(entity_count);
-        }
+            for &(scene_dir, loaded_scene) in &target_scenes {
+                scene_names.push(scene_dir.to_owned());
+                let entity_count = validate_and_check_loaded_scene(
+                    workspace,
+                    scene_dir,
+                    loaded_scene,
+                    active_registry.as_deref(),
+                    resolved_prefabs.as_deref(),
+                    fast_prefab_index.as_ref(),
+                    geometry_prereqs_ok.then_some(profile_opt).flatten(),
+                    options,
+                    assets,
+                    shaders,
+                    &mut shader_usages,
+                    &mut scene_diags,
+                );
+                ent_total = ent_total.saturating_add(entity_count);
+            }
 
-        (scene_names, ent_total, scene_diags)
-    };
+            (scene_names, ent_total, scene_diags, shader_usages)
+        };
 
-    let (script_diags, (checked_scenes, checked_entities, scene_diags)) =
+    let (script_diags, (checked_scenes, checked_entities, scene_diags, mut shader_usages)) =
         if use_parallel_scripts && !target_scenes.is_empty() {
             rayon::join(run_scripts, run_scenes)
         } else {
@@ -463,6 +536,22 @@ pub fn critic_check_with_assets(
 
     diagnostics.extend(script_diags);
     diagnostics.extend(scene_diags);
+
+    if !shader_usages.is_empty() {
+        shader_usages.sort_by(|a, b| {
+            (a.shader.as_str(), a.file.as_str(), a.entity.as_str()).cmp(&(
+                b.shader.as_str(),
+                b.file.as_str(),
+                b.entity.as_str(),
+            ))
+        });
+    }
+
+    if let Some(validator) = shader_validator
+        && (!shaders.is_empty() || !shader_usages.is_empty())
+    {
+        diagnostics.extend(validator.validate_shaders(shaders, &shader_usages));
+    }
 
     // Deterministic output ordering: `(severity, file, entity, line, code, message)`.
     diagnostics.sort_by(|a, b| {
@@ -493,6 +582,7 @@ pub fn critic_check_with_assets(
         ok,
         checked_scenes,
         checked_scripts,
+        checked_shaders: shaders.len(),
         checked_entities,
         diagnostics,
     }
@@ -723,6 +813,8 @@ fn validate_and_check_loaded_scene(
     geometry_profile: Option<WorldProfileConfig>,
     options: &CheckOptions,
     assets: Option<&AssetCatalog>,
+    shaders: &BTreeMap<String, String>,
+    shader_usages: &mut Vec<ShaderMaterialBindingUsage>,
     diagnostics: &mut Vec<CheckDiagnostic>,
 ) -> usize {
     let scene_file = format!("{scene_dir}/scene.json");
@@ -1104,6 +1196,56 @@ fn validate_and_check_loaded_scene(
     } else {
         Vec::new()
     };
+
+    for slot in &slots {
+        let Some(bindings) = slot.assets.as_deref() else {
+            continue;
+        };
+        let Some(ref shader_path) = bindings.shader else {
+            continue;
+        };
+        let layer_file = ordered_layers[slot.layer_idx].1.as_str();
+        if let Err(err) = validate_shader_path(shader_path, "") {
+            diagnostics.push(CheckDiagnostic {
+                code: "ERR_INVALID_SHADER_PATH".to_owned(),
+                severity: CheckSeverity::Error,
+                file: layer_file.to_owned(),
+                entity: Some(slot.id.to_owned()),
+                line: None,
+                message: err.message,
+                hint: err.hint.or_else(|| {
+                    Some(
+                        "use a safe workspace-relative path under 'shaders/<name>.slang'"
+                            .to_owned(),
+                    )
+                }),
+            });
+            continue;
+        }
+        if !shaders.contains_key(shader_path) {
+            diagnostics.push(CheckDiagnostic {
+                code: "ERR_SHADER_NOT_FOUND".to_owned(),
+                severity: CheckSeverity::Error,
+                file: layer_file.to_owned(),
+                entity: Some(slot.id.to_owned()),
+                line: None,
+                message: format!(
+                    "shader '{shader_path}' bound on entity '{}' was not found in workspace shaders",
+                    slot.id
+                ),
+                hint: Some(format!(
+                    "add '{shader_path}' via shader.put or place the Slang module under 'shaders/'"
+                )),
+            });
+        }
+        shader_usages.push(ShaderMaterialBindingUsage {
+            entity: slot.id.to_owned(),
+            file: layer_file.to_owned(),
+            shader: shader_path.clone(),
+            shading: bindings.shading.clone(),
+            material_slots: bindings.materials.clone(),
+        });
+    }
 
     if valid && let Some(profile) = geometry_profile {
         if let Err(err) = check_slots_geometry_zero_alloc(
@@ -3827,5 +3969,214 @@ den = 60
             "bad_nonuniform_capsule",
             "ERR_INVALID_COLLIDER_SCALE"
         ));
+    }
+
+    #[test]
+    fn critic_check_shader_presence_preflight_validator_hook_and_backcompat() {
+        use std::sync::Mutex;
+
+        struct MockShaderValidator {
+            observed_shaders: Mutex<BTreeMap<String, String>>,
+            observed_usages: Mutex<Vec<ShaderMaterialBindingUsage>>,
+            injected_diagnostics: Vec<CheckDiagnostic>,
+        }
+
+        impl ShaderPreFlightValidator for MockShaderValidator {
+            fn validate_shaders(
+                &self,
+                shaders: &BTreeMap<String, String>,
+                usages: &[ShaderMaterialBindingUsage],
+            ) -> Vec<CheckDiagnostic> {
+                *self.observed_shaders.lock().unwrap() = shaders.clone();
+                *self.observed_usages.lock().unwrap() = usages.to_vec();
+                self.injected_diagnostics.clone()
+            }
+        }
+
+        let make_workspace = |entities_json: &str| -> ProjectWorkspace {
+            let files = BTreeMap::from([
+                (
+                    "project.toml".to_owned(),
+                    r#"
+schema_version = 1
+name = "shader_check_test"
+profile = "Full3D"
+physics_plane = "XZ"
+gravity = [0.0, -9.81, 0.0]
+entry_scene = "scenes/main/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+"#
+                    .to_owned(),
+                ),
+                (
+                    "scenes/main/scene.json".to_owned(),
+                    r#"{
+                        "schema_version": 1,
+                        "id": "main",
+                        "camera": {
+                            "projection": "perspective",
+                            "pos": [0.0, 5.0, 10.0],
+                            "target": [0.0, 0.0, 0.0],
+                            "fov_deg": 60.0
+                        },
+                        "layers": ["world"]
+                    }"#
+                    .to_owned(),
+                ),
+                (
+                    "scenes/main/layers/world.layer.json".to_owned(),
+                    format!(
+                        r#"{{
+                            "schema_version": 1,
+                            "name": "world",
+                            "entities": [ {entities_json} ]
+                        }}"#
+                    ),
+                ),
+            ]);
+            ProjectWorkspace::load_from_files(&files).unwrap()
+        };
+
+        let scripts = BTreeMap::new();
+        let options = CheckOptions::default();
+
+        // 1. Backward compatibility: `critic_check` and `critic_check_with_assets` with no shaders
+        //    produce `checked_shaders == 0` and identical clean results.
+        let clean_ws = make_workspace(
+            r#"{
+                "id": "plain_box",
+                "components": { "Transform3D": {} }
+            }"#,
+        );
+        let rep_plain = critic_check(&clean_ws, &scripts, &options);
+        assert!(rep_plain.ok);
+        assert_eq!(rep_plain.checked_shaders, 0);
+        let rep_assets = critic_check_with_assets(&clean_ws, &scripts, &options, None);
+        assert_eq!(rep_assets, rep_plain);
+
+        // 2. Entity referencing missing `"shaders/missing.slang"` emits `ERR_SHADER_NOT_FOUND`
+        //    with entity, file, and actionable hint (`report.ok == false`).
+        let missing_ws = make_workspace(
+            r#"{
+                "id": "water_surface",
+                "components": { "Transform3D": {} },
+                "assets": {
+                    "shader": "shaders/missing.slang"
+                }
+            }"#,
+        );
+        let rep_missing = critic_check_with_assets_and_shaders(
+            &missing_ws,
+            &scripts,
+            &BTreeMap::new(),
+            &options,
+            None,
+            None,
+        );
+        assert!(!rep_missing.ok);
+        assert_eq!(rep_missing.checked_shaders, 0);
+        let not_found = rep_missing
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "ERR_SHADER_NOT_FOUND")
+            .expect("expected ERR_SHADER_NOT_FOUND diagnostic");
+        assert_eq!(not_found.severity, CheckSeverity::Error);
+        assert_eq!(not_found.entity.as_deref(), Some("water_surface"));
+        assert_eq!(not_found.file, "scenes/main/layers/world.layer.json");
+        assert_eq!(not_found.line, None);
+        assert!(
+            not_found
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("shader.put") || h.contains("shaders/"))
+        );
+
+        // 3. Mock `ShaderPreFlightValidator` receives exact `shaders` map and deterministically
+        //    sorted `ShaderMaterialBindingUsage` entries; returned error diagnostic with `file`
+        //    and `line: Some(12)` merges into `CheckReport::diagnostics`, sets `report.ok == false`,
+        //    and sets `report.checked_shaders`.
+        let multi_ws = make_workspace(
+            r#"{
+                "id": "zeta_wave",
+                "components": { "Transform3D": {} },
+                "assets": {
+                    "shader": "shaders/toon_water.slang",
+                    "shading": "toon",
+                    "materials": { "surface": "water_mat" }
+                }
+            },
+            {
+                "id": "alpha_glow",
+                "components": { "Transform3D": {} },
+                "assets": {
+                    "shader": "shaders/fx/glow.slang",
+                    "materials": { "*": "glow_mat" }
+                }
+            }"#,
+        );
+        let shaders = BTreeMap::from([
+            (
+                "shaders/toon_water.slang".to_owned(),
+                "// toon water".to_owned(),
+            ),
+            ("shaders/fx/glow.slang".to_owned(), "// glow".to_owned()),
+        ]);
+        let mock = MockShaderValidator {
+            observed_shaders: Mutex::new(BTreeMap::new()),
+            observed_usages: Mutex::new(Vec::new()),
+            injected_diagnostics: vec![CheckDiagnostic {
+                code: "ERR_SHADER_COMPILE".to_owned(),
+                severity: CheckSeverity::Error,
+                file: "shaders/toon_water.slang".to_owned(),
+                entity: None,
+                line: Some(12),
+                message: "undefined symbol 'foo'".to_owned(),
+                hint: Some("declare 'foo' before use".to_owned()),
+            }],
+        };
+
+        let rep_hook = critic_check_with_assets_and_shaders(
+            &multi_ws,
+            &scripts,
+            &shaders,
+            &options,
+            None,
+            Some(&mock),
+        );
+        assert!(!rep_hook.ok);
+        assert_eq!(rep_hook.checked_shaders, 2);
+        assert_eq!(*mock.observed_shaders.lock().unwrap(), shaders);
+        assert_eq!(
+            *mock.observed_usages.lock().unwrap(),
+            vec![
+                ShaderMaterialBindingUsage {
+                    entity: "alpha_glow".to_owned(),
+                    file: "scenes/main/layers/world.layer.json".to_owned(),
+                    shader: "shaders/fx/glow.slang".to_owned(),
+                    shading: None,
+                    material_slots: BTreeMap::from([("*".to_owned(), "glow_mat".to_owned())]),
+                },
+                ShaderMaterialBindingUsage {
+                    entity: "zeta_wave".to_owned(),
+                    file: "scenes/main/layers/world.layer.json".to_owned(),
+                    shader: "shaders/toon_water.slang".to_owned(),
+                    shading: Some("toon".to_owned()),
+                    material_slots: BTreeMap::from([(
+                        "surface".to_owned(),
+                        "water_mat".to_owned(),
+                    )]),
+                },
+            ]
+        );
+        let compile_diag = rep_hook
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "ERR_SHADER_COMPILE")
+            .expect("expected injected ERR_SHADER_COMPILE diagnostic");
+        assert_eq!(compile_diag.file, "shaders/toon_water.slang");
+        assert_eq!(compile_diag.line, Some(12));
     }
 }
