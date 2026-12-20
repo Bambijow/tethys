@@ -97,11 +97,16 @@ pub use rhi::{
 };
 pub use scene::{
     AlignedUniformPacker, CameraMatrices, CameraProjectionMode, DEFAULT_UI_FONT_BYTES,
-    DynamicSlicePacker, GpuMesh, GpuMeshLod, GpuResourceRegistry, GpuSubmesh, GpuTexture,
-    GpuVertex, GrowableGpuBuffer, MAX_SKIN_JOINTS, MIN_GROWABLE_BUFFER_CAPACITY,
-    MIN_WEBGPU_UNIFORM_OFFSET_ALIGNMENT, RegisteredFlipbook, RenderCamera, ResolvedFlipbookFrame,
-    SKIN_UNIFORM_SCALE_TOLERANCE, compute_skinning_matrices, effective_uniform_offset_alignment,
-    snap_sprite_origin_to_pixel_grid, snap_world_origin_to_pixel_grid,
+    DynamicSlicePacker, Entity3DBindingInput, GpuMesh, GpuMeshLod, GpuResourceRegistry, GpuSubmesh,
+    GpuTexture, GpuVertex, GrowableGpuBuffer, MAX_SKIN_JOINTS, MIN_GROWABLE_BUFFER_CAPACITY,
+    MIN_WEBGPU_UNIFORM_OFFSET_ALIGNMENT, RegisteredFlipbook, RenderCamera, ResolvedCamera3D,
+    ResolvedFlipbookFrame, ResolvedMaterialBindingSpec, SKIN_UNIFORM_SCALE_TOLERANCE,
+    SampledSkeletalPose, World3DAssetResolver, WorldCameraPolicy, append_entity_skeletal_pose,
+    build_entity_render_material, compute_skinning_matrices, effective_uniform_offset_alignment,
+    extract_active_point_lights, get_or_register_entity_material, populate_3d_world_aux,
+    resolve_active_camera_3d, resolve_material_binding_spec, resolve_world_fixed_dt_s,
+    safe_orthonormal_look_basis, sample_skeletal_pose, snap_sprite_origin_to_pixel_grid,
+    snap_world_origin_to_pixel_grid, validate_skeletal_clip_hashes,
 };
 pub use screenshot::{
     DebugView, MAX_WEBP_DIMENSION, ScreenshotFormat, encode_png_rgba8, encode_rgba8,

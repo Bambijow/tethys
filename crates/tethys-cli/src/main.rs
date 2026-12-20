@@ -18,7 +18,7 @@ use tethys_argus::{
     critic_check_with_assets, critic_play_with_assets,
 };
 use tethys_assets::{AssetCatalog, atomic_write_bytes};
-use tethys_mcp::screenshot::{ScreenshotRequestData, build_and_validate_render_camera};
+use tethys_mcp::screenshot::{ScreenshotRequestData, build_and_validate_render_camera_for_world};
 use tethys_mcp::{
     DEFAULT_HTTP_BIND, DEFAULT_HTTP_MAX_CONNECTIONS, DEFAULT_HTTP_READ_TIMEOUT_MS,
     DEFAULT_HTTP_SESSION_IDLE_TIMEOUT_MS, DEFAULT_HTTP_WRITE_TIMEOUT_MS,
@@ -897,7 +897,8 @@ fn capture_and_write_headless_screenshot<WOut: Write>(
         .world_profile
         .world_profile()
         .map_err(|e| e.to_string())?;
-    let camera = build_and_validate_render_camera(
+    let camera = build_and_validate_render_camera_for_world(
+        &world,
         &recorded_run.scene_snapshot.camera,
         None,
         [args.width, args.height],
@@ -1936,5 +1937,581 @@ return M
         assert_eq!(fail_code, EXIT_RUNTIME_ERROR);
         let fail_text = String::from_utf8(fail_out).unwrap();
         assert!(fail_text.contains("status=FAIL"), "output: {fail_text}");
+    }
+
+    #[test]
+    fn scene_render_bridge_and_offscreen_screenshot_engine_produce_identical_rgba8_digest_on_3d_world()
+     {
+        use std::collections::BTreeMap;
+
+        use serde_json::json;
+        use tethys_argus::{RecordedSceneSnapshot, SceneGeometrySummary};
+        use tethys_assets::{AssetPipeline, AssetProjectProfile, ColliderMode, IngestOptions};
+        use tethys_core::math::{Mat4, Quat, Vec3};
+        use tethys_ecs::World;
+        use tethys_player::{DebugToggles, RenderSceneContext, SceneRenderBridge};
+        use tethys_render::{
+            OffscreenTarget, PresentationExtractor, RenderDevice, RenderDeviceConfig,
+            blake3_rgba8_digest,
+        };
+        use tethys_scene::{CameraSpec, EntityAssetBindings, EnvironmentSpec};
+        use tethys_sim::{
+            CAMERA3D_FLAG_ACTIVE, Camera3D, GlobalTransform3D, POINT_LIGHT_FLAG_ACTIVE,
+            PhysicsPlane, PointLight, SKELETAL_ANIM_FLAG_LOOP, SimClock, SkeletalAnimState,
+            Transform3D, WorldProfile, WorldProfileConfig, anim_clip_id, register_sim_defaults,
+        };
+
+        // 1. Create a temporary workspace with a real rigged skinned `.glb` + colorful `.png` albedo.
+        let dir = TempCliProject::new("bridge_mcp_3d_parity");
+        let assets_dir = dir.path().join("assets");
+        std::fs::create_dir_all(&assets_dir).expect("create assets dir");
+
+        // Encode an 8x8 warm-gold RGBA PNG via the `png` crate.
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 8, 8);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("png header");
+            let mut pixels = Vec::with_capacity(8 * 8 * 4);
+            for y in 0..8u8 {
+                for x in 0..8u8 {
+                    let stripe = if (x + y) % 2 == 0 { 235 } else { 150 };
+                    pixels.extend_from_slice(&[stripe, 170, 75, 255]);
+                }
+            }
+            writer.write_image_data(&pixels).expect("png pixels");
+        }
+        std::fs::write(assets_dir.join("hero_albedo.png"), &png_bytes).expect("write png");
+
+        // Build a minimal valid rigged `.glb` with 2 joints (`root`, `arm`), UVs, normals, skinning
+        // weights, and a 90-degree rotation animation `Armature|Wave`.
+        let mut bin = Vec::<u8>::new();
+        let mut views = Vec::<serde_json::Value>::new();
+        let mut accessors = Vec::<serde_json::Value>::new();
+
+        let push_view = |bin: &mut Vec<u8>,
+                         views: &mut Vec<serde_json::Value>,
+                         data: &[u8],
+                         target: Option<u32>|
+         -> usize {
+            while !bin.len().is_multiple_of(4) {
+                bin.push(0);
+            }
+            let offset = bin.len();
+            bin.extend_from_slice(data);
+            let idx = views.len();
+            let mut obj = json!({
+                "buffer": 0,
+                "byteOffset": offset,
+                "byteLength": data.len(),
+            });
+            if let Some(t) = target {
+                obj["target"] = json!(t);
+            }
+            views.push(obj);
+            idx
+        };
+
+        // Top-facing diamond + wing prism visible clearly from Top-Down camera at y=6!
+        let positions: [[f32; 3]; 6] = [
+            [-1.0, 0.0, -1.0],
+            [1.0, 0.0, -1.0],
+            [1.0, 0.0, 1.0],
+            [-1.0, 0.0, 1.0],
+            [0.0, 0.8, 0.0],
+            [2.0, 0.4, 0.0],
+        ];
+        let uvs: [[f32; 2]; 6] = [
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+            [0.5, 0.5],
+            [1.0, 0.5],
+        ];
+        let indices: [u32; 24] = [
+            0, 4, 1, 1, 4, 2, 2, 4, 3, 3, 4, 0, // center pyramid
+            1, 5, 2, 1, 4, 5, 5, 4, 2, 0, 3, 2, // animated wing + base
+        ];
+        let joints: [[u16; 4]; 6] = [
+            [0, 0, 0, 0],
+            [0, 1, 0, 0],
+            [0, 1, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [1, 0, 0, 0],
+        ];
+        let weights: [[f32; 4]; 6] = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.5, 0.5, 0.0, 0.0],
+            [0.5, 0.5, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+        ];
+
+        // Positions accessor
+        let mut pos_bytes = Vec::new();
+        let mut pos_min = [f32::INFINITY; 3];
+        let mut pos_max = [f32::NEG_INFINITY; 3];
+        for p in &positions {
+            for a in 0..3 {
+                pos_min[a] = pos_min[a].min(p[a]);
+                pos_max[a] = pos_max[a].max(p[a]);
+                pos_bytes.extend_from_slice(&p[a].to_le_bytes());
+            }
+        }
+        let pos_v = push_view(&mut bin, &mut views, &pos_bytes, Some(34962));
+        let pos_acc = accessors.len();
+        accessors.push(json!({
+            "bufferView": pos_v,
+            "componentType": 5126,
+            "count": positions.len(),
+            "type": "VEC3",
+            "min": pos_min,
+            "max": pos_max,
+        }));
+
+        // UV accessor
+        let mut uv_bytes = Vec::new();
+        for uv in &uvs {
+            uv_bytes.extend_from_slice(&uv[0].to_le_bytes());
+            uv_bytes.extend_from_slice(&uv[1].to_le_bytes());
+        }
+        let uv_v = push_view(&mut bin, &mut views, &uv_bytes, Some(34962));
+        let uv_acc = accessors.len();
+        accessors.push(json!({
+            "bufferView": uv_v,
+            "componentType": 5126,
+            "count": uvs.len(),
+            "type": "VEC2",
+        }));
+
+        // Indices accessor
+        let mut idx_bytes = Vec::new();
+        for &i in &indices {
+            idx_bytes.extend_from_slice(&i.to_le_bytes());
+        }
+        let idx_v = push_view(&mut bin, &mut views, &idx_bytes, Some(34963));
+        let idx_acc = accessors.len();
+        accessors.push(json!({
+            "bufferView": idx_v,
+            "componentType": 5125,
+            "count": indices.len(),
+            "type": "SCALAR",
+        }));
+
+        // JOINTS_0 accessor
+        let mut j_bytes = Vec::new();
+        for j in &joints {
+            for &c in j {
+                j_bytes.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let j_v = push_view(&mut bin, &mut views, &j_bytes, Some(34962));
+        let j_acc = accessors.len();
+        accessors.push(json!({
+            "bufferView": j_v,
+            "componentType": 5123,
+            "count": joints.len(),
+            "type": "VEC4",
+        }));
+
+        // WEIGHTS_0 accessor
+        let mut w_bytes = Vec::new();
+        for w in &weights {
+            for &c in w {
+                w_bytes.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let w_v = push_view(&mut bin, &mut views, &w_bytes, Some(34962));
+        let w_acc = accessors.len();
+        accessors.push(json!({
+            "bufferView": w_v,
+            "componentType": 5126,
+            "count": weights.len(),
+            "type": "VEC4",
+        }));
+
+        // Inverse bind matrices (2 joints: root at origin, arm offset at +1 X)
+        let root_bind = Mat4::IDENTITY;
+        let arm_bind = Mat4::from_translation(Vec3::new(1.0, 0.0, 0.0));
+        let mut ibm_bytes = Vec::new();
+        for m in [root_bind.inverse(), arm_bind.inverse()] {
+            for c in m.to_cols_array() {
+                ibm_bytes.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let ibm_v = push_view(&mut bin, &mut views, &ibm_bytes, None);
+        let ibm_acc = accessors.len();
+        accessors.push(json!({
+            "bufferView": ibm_v,
+            "componentType": 5126,
+            "count": 2,
+            "type": "MAT4",
+        }));
+
+        // Animation timestamps [0.0, 1.0]
+        let times = [0.0_f32, 1.0_f32];
+        let mut t_bytes = Vec::new();
+        for t in times {
+            t_bytes.extend_from_slice(&t.to_le_bytes());
+        }
+        let t_v = push_view(&mut bin, &mut views, &t_bytes, None);
+        let t_acc = accessors.len();
+        accessors.push(json!({
+            "bufferView": t_v,
+            "componentType": 5126,
+            "count": 2,
+            "type": "SCALAR",
+            "min": [0.0],
+            "max": [1.0],
+        }));
+
+        // Animation rotation keyframes: identity -> +90 deg around Y
+        let q0 = Quat::IDENTITY;
+        let q1 = Quat::from_rotation_y(core::f32::consts::FRAC_PI_2);
+        let mut r_bytes = Vec::new();
+        for q in [q0, q1] {
+            for c in [q.x, q.y, q.z, q.w] {
+                r_bytes.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let r_v = push_view(&mut bin, &mut views, &r_bytes, None);
+        let r_acc = accessors.len();
+        accessors.push(json!({
+            "bufferView": r_v,
+            "componentType": 5126,
+            "count": 2,
+            "type": "VEC4",
+        }));
+
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let doc = json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": views,
+            "accessors": accessors,
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 2] }],
+            "nodes": [
+                { "name": "root", "children": [1] },
+                { "name": "arm", "translation": [1.0, 0.0, 0.0] },
+                { "name": "HeroMeshNode", "mesh": 0, "skin": 0 }
+            ],
+            "skins": [{
+                "inverseBindMatrices": ibm_acc,
+                "joints": [0, 1],
+                "skeleton": 0
+            }],
+            "materials": [{ "name": "hero_mat" }],
+            "meshes": [{
+                "name": "HeroMesh",
+                "primitives": [{
+                    "attributes": {
+                        "POSITION": pos_acc,
+                        "TEXCOORD_0": uv_acc,
+                        "JOINTS_0": j_acc,
+                        "WEIGHTS_0": w_acc
+                    },
+                    "indices": idx_acc,
+                    "material": 0
+                }]
+            }],
+            "animations": [{
+                "name": "Armature|Wave",
+                "samplers": [{
+                    "input": t_acc,
+                    "output": r_acc,
+                    "interpolation": "LINEAR"
+                }],
+                "channels": [{
+                    "sampler": 0,
+                    "target": { "node": 1, "path": "rotation" }
+                }]
+            }]
+        });
+        let mut json_bytes = serde_json::to_vec(&doc).expect("serialize glb json");
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2_u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"BIN\0");
+        glb.extend_from_slice(&bin);
+        std::fs::write(assets_dir.join("hero.glb"), &glb).expect("write glb");
+
+        // Ingest both assets into `.tethys/cooked/` and load the published `AssetCatalog`.
+        let pipeline = AssetPipeline::open(dir.path()).expect("open AssetPipeline");
+        let opts = IngestOptions {
+            collider_mode: Some(ColliderMode::None),
+            project_profile: AssetProjectProfile::Full3D,
+            ..IngestOptions::default()
+        };
+        let _ = pipeline
+            .ingest_batch(
+                &[
+                    "assets/hero.glb".to_owned(),
+                    "assets/hero_albedo.png".to_owned(),
+                ],
+                &opts,
+            )
+            .expect("ingest skinned glb + albedo png");
+        let catalog = Arc::new(
+            AssetCatalog::load_from_project_root(dir.path()).expect("load published catalog"),
+        );
+
+        // 2. Build a deterministic 3D World with:
+        //    - Active vertical Top-Down Camera3D (`up = [0, 1, 0]` collinearity guard!)
+        //    - Active PointLight
+        //    - Skinned entity with `SkeletalAnimState` + Toon/KTX2 material binding.
+        let build_test_world = || -> World {
+            let mut world = World::with_seed(99);
+            register_sim_defaults(&mut world, SimClock::HZ_60, WorldProfileConfig::full_3d())
+                .expect("register sim defaults");
+            world.seal().expect("seal world");
+
+            let cam_ent = world.spawn();
+            world.set_stable_name(cam_ent, "top_down_cam").unwrap();
+            world
+                .insert(
+                    cam_ent,
+                    Transform3D::from_pos_rot_scale(
+                        Vec3::new(0.0, 6.0, 0.0),
+                        Quat::IDENTITY,
+                        Vec3::ONE,
+                    ),
+                )
+                .unwrap();
+            world
+                .insert(
+                    cam_ent,
+                    Camera3D {
+                        target: [0.0, 0.0, 0.0],
+                        up: [0.0, 1.0, 0.0],
+                        fov_deg: 50.0,
+                        near: 0.1,
+                        far: 100.0,
+                        flags: CAMERA3D_FLAG_ACTIVE,
+                    },
+                )
+                .unwrap();
+
+            let light_ent = world.spawn();
+            world.set_stable_name(light_ent, "key_point").unwrap();
+            world
+                .insert(
+                    light_ent,
+                    Transform3D::from_pos_rot_scale(
+                        Vec3::new(1.5, 2.5, 1.5),
+                        Quat::IDENTITY,
+                        Vec3::ONE,
+                    ),
+                )
+                .unwrap();
+            world
+                .insert(
+                    light_ent,
+                    PointLight {
+                        color: [1.0, 0.85, 0.6],
+                        intensity: 18.0,
+                        range: 15.0,
+                        flags: POINT_LIGHT_FLAG_ACTIVE,
+                    },
+                )
+                .unwrap();
+
+            let hero_ent = world.spawn();
+            world.set_stable_name(hero_ent, "hero").unwrap();
+            world
+                .insert(
+                    hero_ent,
+                    Transform3D::from_pos_rot_scale(Vec3::ZERO, Quat::IDENTITY, Vec3::ONE),
+                )
+                .unwrap();
+            world
+                .insert(hero_ent, GlobalTransform3D::from_mat4(Mat4::IDENTITY))
+                .unwrap();
+            world
+                .insert(
+                    hero_ent,
+                    SkeletalAnimState {
+                        start_tick: 0,
+                        clip_hash: anim_clip_id("Armature|Wave"),
+                        flags: SKELETAL_ANIM_FLAG_LOOP,
+                    },
+                )
+                .unwrap();
+
+            world
+        };
+
+        let mut entity_assets = BTreeMap::new();
+        let mut materials = BTreeMap::new();
+        materials.insert("albedo".to_owned(), "assets/hero_albedo.png".to_owned());
+        entity_assets.insert(
+            "hero".to_owned(),
+            EntityAssetBindings {
+                mesh: Some("assets/hero.glb".to_owned()),
+                materials,
+                shading: Some("toon".to_owned()),
+                anim_clip: Some("Armature|Wave".to_owned()),
+                ..EntityAssetBindings::default()
+            },
+        );
+
+        let fallback_cam = CameraSpec {
+            pos: [0.0, 2.0, 10.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            ..CameraSpec::default()
+        };
+        let env = EnvironmentSpec::default();
+        let geometry = SceneGeometrySummary {
+            scene_dir: "scenes/test".to_owned(),
+            scene_id: "test".to_owned(),
+            static_colliders: Vec::new(),
+            dynamic_colliders: Vec::new(),
+        };
+        let width = 160u32;
+        let height = 120u32;
+        let tick = 15u64; // 0.25s -> 22.5 deg bone rotation (non-identity!)
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+        // 3. Render via `tethys-player::SceneRenderBridge` on Lavapipe.
+        let bridge_world = build_test_world();
+        let device = RenderDevice::new_offscreen(
+            RenderDeviceConfig::default().with_preference(AdapterPreference::SoftwareFallback),
+        )
+        .expect("Lavapipe offscreen device");
+        let target =
+            OffscreenTarget::new(&device, width, height, format).expect("offscreen target");
+        let mut bridge = SceneRenderBridge::new(&device, format).expect("SceneRenderBridge");
+        let mut extractor = PresentationExtractor::new();
+        let scene_ctx = RenderSceneContext {
+            camera_spec: &fallback_cam,
+            environment: &env,
+            world_profile: WorldProfile::Full3D,
+            physics_plane: PhysicsPlane::XZ,
+            entity_assets: &entity_assets,
+            geometry: &geometry,
+            catalog: catalog.as_ref(),
+            ui_tree: None,
+            scale_factor: 1.0,
+        };
+        let toggles = DebugToggles::default();
+        let (_counters, _som) = bridge
+            .render_world_to_target(
+                &device,
+                &bridge_world,
+                &scene_ctx,
+                &mut extractor,
+                tick,
+                1.0,
+                &toggles,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("SceneRenderBridge render");
+        let bridge_rgba = target
+            .readback_rgba8(&device)
+            .expect("bridge RGBA8 readback");
+        let bridge_digest = blake3_rgba8_digest(&bridge_rgba);
+
+        // Verify SceneRenderBridge inspection getters reflect active Top-Down Camera3D, PointLight,
+        // and non-identity skeletal pose!
+        let resolved_cam = bridge
+            .last_resolved_camera()
+            .expect("SceneRenderBridge must record last_resolved_camera");
+        assert_eq!(resolved_cam.position, [0.0, 6.0, 0.0]);
+        assert_eq!(resolved_cam.up, [0.0, 0.0, -1.0]);
+        assert_eq!(bridge.last_punctual_light_count(), 1);
+        assert_eq!(bridge.last_joint_palettes().len(), 2);
+        assert!(
+            !bridge.last_joint_palettes()[1].abs_diff_eq(Mat4::IDENTITY, 1e-3),
+            "expected non-identity animated joint 1 skin matrix at tick {tick}"
+        );
+        assert!(bridge.cached_mesh_count() >= 1);
+        assert!(bridge.cached_texture_count() >= 1);
+
+        // 4. Render via `tethys-mcp::OffscreenScreenshotEngine` on Lavapipe.
+        let mcp_world = build_test_world();
+        let mcp_camera = build_and_validate_render_camera_for_world(
+            &mcp_world,
+            &fallback_cam,
+            None,
+            [width, height],
+            WorldProfile::Full3D,
+        )
+        .expect("build_and_validate_render_camera_for_world");
+        assert_eq!(mcp_camera, resolved_cam);
+
+        let snapshot = RecordedSceneSnapshot {
+            camera: fallback_cam,
+            environment: env,
+            world_profile: WorldProfileConfig::full_3d(),
+            entity_assets,
+            ui_document: None,
+        };
+        let req = ScreenshotRequestData {
+            tick,
+            scene: "scenes/test".to_owned(),
+            world: mcp_world,
+            scene_snapshot: snapshot,
+            geometry,
+            catalog,
+            camera: mcp_camera,
+            width,
+            height,
+            overlays: BTreeSet::new(),
+            debug_view: DebugView::Final,
+            format: ScreenshotFormat::Png,
+        };
+        let mut engine = OffscreenScreenshotEngine::new_with_preference(
+            width,
+            height,
+            AdapterPreference::SoftwareFallback,
+        )
+        .expect("OffscreenScreenshotEngine");
+        let capture = engine
+            .capture_screenshot(&req)
+            .expect("OffscreenScreenshotEngine capture");
+
+        // Decode lossless PNG back to raw RGBA8 and assert bit-for-bit BLAKE3 parity!
+        let decoder = png::Decoder::new(capture.encoded_bytes.as_slice());
+        let mut reader = decoder.read_info().expect("png info");
+        let mut mcp_rgba = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut mcp_rgba).expect("png frame");
+        mcp_rgba.truncate(info.buffer_size());
+        let mcp_digest = blake3_rgba8_digest(&mcp_rgba);
+
+        assert_eq!(
+            bridge_digest, mcp_digest,
+            "SceneRenderBridge and OffscreenScreenshotEngine MUST produce bit-identical RGBA8 BLAKE3 digests!"
+        );
+
+        // Ensure the frame is genuinely non-blank (skinned Toon/KTX2 mesh + PointLight rendered).
+        let distinct_colors: BTreeSet<[u8; 4]> = bridge_rgba
+            .chunks_exact(4)
+            .map(|px| [px[0], px[1], px[2], px[3]])
+            .collect();
+        assert!(
+            distinct_colors.len() >= 4,
+            "expected non-blank shaded 3D render, got only {} distinct colors",
+            distinct_colors.len()
+        );
     }
 }

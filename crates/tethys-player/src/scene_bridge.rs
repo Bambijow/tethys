@@ -5,12 +5,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tethys_argus::{ColliderShapeSummary, SceneColliderSummary, SceneGeometrySummary};
 use tethys_assets::{
-    AssetCatalog, AssetManifest, CookedAtlas, CookedFlipbook, CookedMesh,
-    KTX2_SUPERCOMPRESSION_NONE, KTX2_SUPERCOMPRESSION_ZSTD, Ktx2HeaderSummary, TextureColorSpace,
-    TextureFilter, decode_ktx2_zstd_to_uncompressed, normalize_and_validate_asset_path,
+    AssetCatalog, AssetManifest, CookedAnimSet, CookedAtlas, CookedFlipbook, CookedMesh,
+    CookedSkeleton, KTX2_SUPERCOMPRESSION_NONE, KTX2_SUPERCOMPRESSION_ZSTD, Ktx2HeaderSummary,
+    TextureColorSpace, TextureFilter, decode_ktx2_zstd_to_uncompressed,
+    normalize_and_validate_asset_path,
 };
 use tethys_core::Handle;
 use tethys_core::math::{Mat4, Quat, Vec3, canonicalize_zero_f32};
@@ -18,10 +20,13 @@ use tethys_ecs::{EntityId, World};
 use tethys_render::{
     AlphaMode, ArgusOverlayInput, ArgusOverlayKind, BillboardMode, CameraProjectionMode,
     ColliderOverlayCategory, ColliderOverlayItem, ColliderOverlayShape, DebugView,
-    DirectionalLight, ForwardPlusPipeline, FrameCounters, GpuResourceRegistry, MaterialTag,
-    MeshTag, PresentationAuxInputs, PresentationExtractor, RenderCamera, RenderDevice,
-    RenderEnvironment, RenderMaterial, SetOfMarkTable, SetOfMarkTarget, SpriteCardInstance,
-    TextureTag, VelocityOverlayItem, build_collider_proxy_cooked_mesh, decompose_signed_trs,
+    DirectionalLight, Entity3DBindingInput, ForwardPlusPipeline, FrameCounters,
+    GpuResourceRegistry, MaterialTag, MeshTag, PresentationAuxInputs, PresentationExtractor,
+    RenderCamera, RenderDevice, RenderEnvironment, RenderMaterial, ResolvedMaterialBindingSpec,
+    SetOfMarkTable, SetOfMarkTarget, SpriteCardInstance, TextureTag, VelocityOverlayItem,
+    World3DAssetResolver, WorldCameraPolicy, build_collider_proxy_cooked_mesh,
+    decompose_signed_trs, get_or_register_entity_material, populate_3d_world_aux,
+    resolve_active_camera_3d, validate_skeletal_clip_hashes,
 };
 use tethys_scene::{CameraProjection, CameraSpec, EntityAssetBindings, EnvironmentSpec};
 use tethys_sim::{
@@ -358,8 +363,15 @@ pub struct SceneRenderBridge {
     mesh_lru: VecDeque<String>,
     texture_cache: BTreeMap<String, CachedGpuTexture>,
     texture_lru: VecDeque<String>,
+    material_cache: BTreeMap<String, Handle<MaterialTag>>,
+    rig_cache: BTreeMap<String, Arc<(CookedSkeleton, CookedAnimSet)>>,
     atlas_cache: BTreeMap<String, CookedAtlas>,
     flipbook_cache: BTreeMap<String, CookedFlipbook>,
+
+    // Lightweight per-frame read-only inspection snapshots.
+    last_resolved_camera: Option<RenderCamera>,
+    last_joint_palettes: Vec<Mat4>,
+    last_punctual_light_count: usize,
 
     // Reusable per-frame transient scratch buffers (cleared on every discontinuity & frame).
     scratch_protected_meshes: BTreeSet<String>,
@@ -421,8 +433,13 @@ impl SceneRenderBridge {
             mesh_lru: VecDeque::new(),
             texture_cache: BTreeMap::new(),
             texture_lru: VecDeque::new(),
+            material_cache: BTreeMap::new(),
+            rig_cache: BTreeMap::new(),
             atlas_cache: BTreeMap::new(),
             flipbook_cache: BTreeMap::new(),
+            last_resolved_camera: None,
+            last_joint_palettes: Vec::new(),
+            last_punctual_light_count: 0,
             scratch_protected_meshes: BTreeSet::new(),
             scratch_protected_textures: BTreeSet::new(),
             scratch_collider_items: Vec::new(),
@@ -482,6 +499,26 @@ impl SceneRenderBridge {
     #[must_use]
     pub fn cached_texture_count(&self) -> usize {
         self.texture_cache.len()
+    }
+
+    /// Returns the most recently resolved active [`RenderCamera`] (from ECS [`tethys_sim::Camera3D`]
+    /// or scene fallback).
+    #[must_use]
+    pub const fn last_resolved_camera(&self) -> Option<RenderCamera> {
+        self.last_resolved_camera
+    }
+
+    /// Returns the flat skeletal skinning matrix palette produced for the most recent rendered frame.
+    #[must_use]
+    pub fn last_joint_palettes(&self) -> &[Mat4] {
+        &self.last_joint_palettes
+    }
+
+    /// Returns the number of active [`tethys_sim::PointLight`] instances extracted on the most
+    /// recent rendered frame.
+    #[must_use]
+    pub const fn last_punctual_light_count(&self) -> usize {
+        self.last_punctual_light_count
     }
 
     /// Renders a live [`SimWorld`] (with interpolated `alpha`) into the externally managed target
@@ -584,8 +621,11 @@ impl SceneRenderBridge {
         resolution: [u32; 2],
         toggles: &DebugToggles,
     ) -> PlayerResult<PresentationAuxInputs> {
-        let camera =
-            build_render_camera(scene_ctx.camera_spec, resolution, scene_ctx.world_profile)?;
+        let fallback_camera = if resolve_active_camera_3d(world).is_some() {
+            RenderCamera::default()
+        } else {
+            build_render_camera(scene_ctx.camera_spec, resolution, scene_ctx.world_profile)?
+        };
 
         let directional_light = if scene_ctx.world_profile == WorldProfile::Pure2D {
             None
@@ -605,7 +645,7 @@ impl SceneRenderBridge {
         };
 
         let mut aux = PresentationAuxInputs {
-            camera,
+            camera: fallback_camera,
             environment: RenderEnvironment {
                 ambient_color: scene_ctx.environment.ambient_color,
                 ambient_intensity: scene_ctx.environment.ambient_intensity,
@@ -635,6 +675,7 @@ impl SceneRenderBridge {
             .collect();
 
         let mut sprite_sort_counter: u64 = 1;
+        let mut mesh_3d_bindings: Vec<Entity3DBindingInput<'_>> = Vec::new();
 
         for entity in world.iter_entities() {
             let Some(world_mat) = resolve_entity_world_mat(world, entity)? else {
@@ -667,6 +708,13 @@ impl SceneRenderBridge {
                     aux.mesh_handles.insert(entity, cached.handle);
                     aux.material_handles.insert(entity, self.mat_default);
                     bound_mesh_bounds = Some((cached.bounds_min, cached.bounds_max));
+                    mesh_3d_bindings.push(Entity3DBindingInput {
+                        entity,
+                        mesh_asset_id: mesh_id.as_str(),
+                        materials: &asset_bindings.materials,
+                        shading: asset_bindings.shading.as_deref(),
+                        fallback_clip_name: asset_bindings.anim_clip.as_deref(),
+                    });
                 }
 
                 if bound_mesh_bounds.is_none()
@@ -818,6 +866,36 @@ impl SceneRenderBridge {
                 category,
             });
         }
+
+        {
+            let mut resolver = SceneBridge3DResolver {
+                bridge: self,
+                device,
+                catalog: scene_ctx.catalog,
+                world_profile: scene_ctx.world_profile,
+            };
+            let _ = populate_3d_world_aux(
+                world,
+                tick,
+                WorldCameraPolicy::PreferWorldCamera {
+                    fallback: fallback_camera,
+                },
+                &mesh_3d_bindings,
+                &mut resolver,
+                &mut aux,
+            );
+        }
+
+        // Validate non-zero viewport and matrix constructibility for the winning active camera.
+        let _ = aux
+            .camera
+            .compute_camera_matrices(resolution, scene_ctx.world_profile)?;
+
+        self.last_resolved_camera = Some(aux.camera);
+        self.last_joint_palettes.clear();
+        self.last_joint_palettes
+            .extend_from_slice(&aux.joint_palettes);
+        self.last_punctual_light_count = aux.punctual_lights.len();
 
         Ok(aux)
     }
@@ -1163,6 +1241,116 @@ impl SceneRenderBridge {
         Some(cached)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn try_load_material_texture(
+        &mut self,
+        device: &RenderDevice,
+        catalog: &AssetCatalog,
+        asset_id: &str,
+        preferred_role: &str,
+        color_space: TextureColorSpace,
+        world_profile: WorldProfile,
+    ) -> Option<Handle<TextureTag>> {
+        let manifest = catalog.get(asset_id)?;
+        let (role_name, rel_tex) = if let Some(rel) = manifest.cooked_artifacts.get("texture") {
+            ("texture", rel)
+        } else if let Some(rel) = manifest.cooked_artifacts.get(preferred_role) {
+            (preferred_role, rel)
+        } else if preferred_role == "albedo"
+            && let Some(rel) = manifest.cooked_artifacts.get("albedo")
+        {
+            ("albedo", rel)
+        } else {
+            return None;
+        };
+        self.try_load_cached_ktx2_artifact(
+            device,
+            catalog,
+            manifest,
+            rel_tex,
+            role_name,
+            color_space,
+            world_profile,
+        )
+        .map(|t| t.handle)
+    }
+
+    fn resolve_entity_material(
+        &mut self,
+        device: &RenderDevice,
+        catalog: &AssetCatalog,
+        spec: &ResolvedMaterialBindingSpec,
+        world_profile: WorldProfile,
+    ) -> Option<Handle<MaterialTag>> {
+        let albedo = spec.albedo_asset.as_deref().and_then(|id| {
+            self.try_load_material_texture(
+                device,
+                catalog,
+                id,
+                "albedo",
+                TextureColorSpace::Srgb,
+                world_profile,
+            )
+        });
+        let normal = spec.normal_asset.as_deref().and_then(|id| {
+            self.try_load_material_texture(
+                device,
+                catalog,
+                id,
+                "normal",
+                TextureColorSpace::Linear,
+                world_profile,
+            )
+        });
+        let emissive = spec.emissive_asset.as_deref().and_then(|id| {
+            self.try_load_material_texture(
+                device,
+                catalog,
+                id,
+                "emissive",
+                TextureColorSpace::Srgb,
+                world_profile,
+            )
+        });
+        get_or_register_entity_material(
+            &mut self.registry,
+            &mut self.material_cache,
+            spec,
+            albedo,
+            normal,
+            emissive,
+        )
+        .ok()
+    }
+
+    fn try_load_cached_rig(
+        &mut self,
+        catalog: &AssetCatalog,
+        mesh_id: &str,
+    ) -> Option<Arc<(CookedSkeleton, CookedAnimSet)>> {
+        let manifest = catalog.get(mesh_id)?;
+        let skel_rel = manifest.cooked_artifacts.get("skeleton")?;
+        let anim_rel = manifest.cooked_artifacts.get("animations")?;
+        let norm_skel = normalize_and_validate_asset_path(skel_rel).ok()?;
+        let norm_anim = normalize_and_validate_asset_path(anim_rel).ok()?;
+        let key = format!("rig:{}:{norm_skel}:{norm_anim}", manifest.content_hash);
+        if let Some(cached) = self.rig_cache.get(&key) {
+            return Some(Arc::clone(cached));
+        }
+        let root = catalog.project_root()?;
+        let skel_path = resolve_safe_cooked_path(root, &norm_skel)?;
+        let anim_path = resolve_safe_cooked_path(root, &norm_anim)?;
+        let skeleton = CookedSkeleton::read_from_file(&skel_path).ok()?;
+        let anim_set = CookedAnimSet::read_from_file(&anim_path).ok()?;
+        validate_skeletal_clip_hashes(&anim_set).ok()?;
+        if self.rig_cache.len() >= MAX_CACHED_GPU_MESHES {
+            self.rig_cache.clear();
+        }
+        let arc = Arc::new((skeleton, anim_set));
+        self.rig_cache.insert(key, Arc::clone(&arc));
+        Some(arc)
+    }
+
     fn get_or_upload_proxy_mesh(
         &mut self,
         device: &RenderDevice,
@@ -1227,6 +1415,27 @@ impl SceneRenderBridge {
                 let _ = self.registry.unload_texture(entry.handle);
             }
         }
+    }
+}
+
+struct SceneBridge3DResolver<'a> {
+    bridge: &'a mut SceneRenderBridge,
+    device: &'a RenderDevice,
+    catalog: &'a AssetCatalog,
+    world_profile: WorldProfile,
+}
+
+impl World3DAssetResolver for SceneBridge3DResolver<'_> {
+    fn resolve_material(
+        &mut self,
+        spec: &ResolvedMaterialBindingSpec,
+    ) -> Option<Handle<MaterialTag>> {
+        self.bridge
+            .resolve_entity_material(self.device, self.catalog, spec, self.world_profile)
+    }
+
+    fn resolve_rig(&mut self, mesh_asset_id: &str) -> Option<Arc<(CookedSkeleton, CookedAnimSet)>> {
+        self.bridge.try_load_cached_rig(self.catalog, mesh_asset_id)
     }
 }
 

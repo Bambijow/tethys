@@ -15,6 +15,61 @@ use crate::error::{RenderError, RenderResult};
 /// Minimum squared vector length accepted when constructing a camera orthonormal basis.
 const CAMERA_BASIS_LEN_SQ_EPSILON: f32 = 1e-12;
 
+/// Absolute dot-product threshold above which `forward` and `up` are treated as collinear
+/// (triggering the deterministic orthogonal fallback axis).
+const CAMERA_COLLINEAR_DOT_THRESHOLD: f32 = 0.999;
+
+/// Computes a guaranteed-finite, right-handed orthonormal look basis `(forward, right, true_up)`
+/// from `(eye, target, up)` with canonicalized `-0.0 -> +0.0` components and a deterministic
+/// vertical Top-Down collinearity guard.
+///
+/// - If `target - eye` is non-finite or near-zero (`length_squared() <= 1e-12`), falls back
+///   deterministically to `forward = Vec3::NEG_Z`.
+/// - If `up` is non-finite or near-zero, falls back to `Vec3::Y`.
+/// - If `|forward.dot(up_norm)| > 0.999` (e.g. a vertical Top-Down camera looking straight down
+///   `-Y` with `up = [0, 1, 0]`), deterministically substitutes `Vec3::NEG_Z` (or `Vec3::X` if
+///   `forward` is collinear with `Vec3::NEG_Z`).
+/// - Returns unit `(forward, right, true_up)` where `right = forward.cross(ref_up).normalize()`
+///   and `true_up = right.cross(forward).normalize()`.
+pub fn safe_orthonormal_look_basis(eye: Vec3, target: Vec3, up: Vec3) -> (Vec3, Vec3, Vec3) {
+    let delta = target - eye;
+    let delta_len_sq = delta.length_squared();
+    let forward = if delta.is_finite()
+        && delta_len_sq.is_finite()
+        && delta_len_sq > CAMERA_BASIS_LEN_SQ_EPSILON
+    {
+        delta.normalize()
+    } else {
+        Vec3::NEG_Z
+    };
+
+    let up_len_sq = up.length_squared();
+    let up_norm =
+        if up.is_finite() && up_len_sq.is_finite() && up_len_sq > CAMERA_BASIS_LEN_SQ_EPSILON {
+            up.normalize()
+        } else {
+            Vec3::Y
+        };
+
+    let ref_up = if forward.dot(up_norm).abs() > CAMERA_COLLINEAR_DOT_THRESHOLD {
+        if forward.dot(Vec3::NEG_Z).abs() > CAMERA_COLLINEAR_DOT_THRESHOLD {
+            Vec3::X
+        } else {
+            Vec3::NEG_Z
+        }
+    } else {
+        up_norm
+    };
+
+    let right = forward.cross(ref_up).normalize();
+    let true_up = right.cross(forward).normalize();
+    (
+        canonicalize_vec3(forward),
+        canonicalize_vec3(right),
+        canonicalize_vec3(true_up),
+    )
+}
+
 #[inline]
 fn canonicalize_vec3(v: Vec3) -> Vec3 {
     Vec3::new(
@@ -194,6 +249,21 @@ impl RenderCamera {
         self.far = canonicalize_zero_f32(self.far);
         self.projection = self.projection.canonicalized();
         self
+    }
+
+    /// Returns a copy of `self` whose [`Self::up`] vector is replaced by the canonical
+    /// collinearity-guarded `true_up` from [`safe_orthonormal_look_basis`], preventing `NaN`
+    /// view matrices on vertical Top-Down cameras while leaving explicit [`Self::validate`]
+    /// semantics intact for unguarded inputs.
+    #[inline]
+    pub fn with_safe_up(mut self) -> Self {
+        let (_, _, true_up) = safe_orthonormal_look_basis(
+            Vec3::from_array(self.position),
+            Vec3::from_array(self.target),
+            Vec3::from_array(self.up),
+        );
+        self.up = [true_up.x, true_up.y, true_up.z];
+        self.canonicalized()
     }
 
     /// Validates finiteness, orthonormal view basis constructibility, near/far ordering,
@@ -640,5 +710,95 @@ mod tests {
             assert!((odd_center_px[0] - odd_center_px[0].floor() - 0.5).abs() < 1e-4);
             assert!((odd_center_px[1] - odd_center_px[1].floor() - 0.5).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn safe_orthonormal_look_basis_guards_top_down_collinearity_and_degenerate_inputs() {
+        let assert_orthonormal = |f: Vec3, r: Vec3, u: Vec3, label: &str| {
+            assert!(
+                f.is_finite() && r.is_finite() && u.is_finite(),
+                "{label}: non-finite basis ({f:?}, {r:?}, {u:?})"
+            );
+            assert!(
+                (f.length() - 1.0).abs() < 1e-5,
+                "{label}: forward not unit: {}",
+                f.length()
+            );
+            assert!(
+                (r.length() - 1.0).abs() < 1e-5,
+                "{label}: right not unit: {}",
+                r.length()
+            );
+            assert!(
+                (u.length() - 1.0).abs() < 1e-5,
+                "{label}: up not unit: {}",
+                u.length()
+            );
+            assert!(f.dot(r).abs() < 1e-5, "{label}: f.r != 0");
+            assert!(f.dot(u).abs() < 1e-5, "{label}: f.u != 0");
+            assert!(r.dot(u).abs() < 1e-5, "{label}: r.u != 0");
+            assert!(
+                (f.cross(u) - r).length() < 1e-5,
+                "{label}: basis must be right-handed (forward x up == right)"
+            );
+            for c in [f.x, f.y, f.z, r.x, r.y, r.z, u.x, u.y, u.z] {
+                assert!(
+                    c != 0.0 || !c.is_sign_negative(),
+                    "{label}: negative zero not canonicalized"
+                );
+            }
+        };
+
+        // Vertical Top-Down camera: target - eye = (0, -10, 0), up = (0, 1, 0).
+        let (f, r, u) = safe_orthonormal_look_basis(
+            Vec3::new(0.0, 10.0, 0.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::Y,
+        );
+        assert_orthonormal(f, r, u, "top_down_vertical");
+        assert!((f - Vec3::NEG_Y).length() < 1e-6);
+        assert!((r - Vec3::X).length() < 1e-6);
+        assert!((u - Vec3::NEG_Z).length() < 1e-6);
+
+        // Looking straight up (+Y) with up = +Y.
+        let (f_up, r_up, u_up) =
+            safe_orthonormal_look_basis(Vec3::ZERO, Vec3::new(0.0, 10.0, 0.0), Vec3::Y);
+        assert_orthonormal(f_up, r_up, u_up, "straight_up");
+
+        // Forward collinear with fallback Vec3::NEG_Z and up = Vec3::NEG_Z -> falls back to Vec3::X.
+        let (f_nz, r_nz, u_nz) =
+            safe_orthonormal_look_basis(Vec3::ZERO, Vec3::new(0.0, 0.0, -5.0), Vec3::NEG_Z);
+        assert_orthonormal(f_nz, r_nz, u_nz, "collinear_neg_z");
+        assert!((u_nz - Vec3::X).length() < 1e-6);
+
+        // Zero-length look delta and non-finite / zero-length up fall back cleanly.
+        let (f_zero, r_zero, u_zero) =
+            safe_orthonormal_look_basis(Vec3::splat(3.0), Vec3::splat(3.0), Vec3::ZERO);
+        assert_orthonormal(f_zero, r_zero, u_zero, "coincident_and_zero_up");
+        assert!((f_zero - Vec3::NEG_Z).length() < 1e-6);
+        assert!((u_zero - Vec3::Y).length() < 1e-6);
+
+        let (f_nan, r_nan, u_nan) = safe_orthonormal_look_basis(
+            Vec3::new(f32::NAN, 0.0, 0.0),
+            Vec3::ZERO,
+            Vec3::new(0.0, f32::INFINITY, 0.0),
+        );
+        assert_orthonormal(f_nan, r_nan, u_nan, "non_finite_inputs");
+
+        // RenderCamera::with_safe_up produces valid finite matrices for Top-Down vertical cameras.
+        let top_down_cam = RenderCamera {
+            position: [0.0, 10.0, 0.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            ..RenderCamera::default()
+        }
+        .with_safe_up();
+        let mats = top_down_cam
+            .compute_camera_matrices([640, 360], WorldProfile::Full3D)
+            .expect("guarded Top-Down RenderCamera must produce valid matrices");
+        assert!(mats.view.is_finite());
+        assert!(mats.proj.is_finite());
+        assert!(mats.view_proj.is_finite());
+        assert!((mats.up - Vec3::NEG_Z).length() < 1e-6);
     }
 }

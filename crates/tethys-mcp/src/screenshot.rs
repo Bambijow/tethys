@@ -12,9 +12,10 @@ use tethys_argus::{
     ColliderShapeSummary, RecordedSceneSnapshot, SceneColliderSummary, SceneGeometrySummary,
 };
 use tethys_assets::{
-    AssetCatalog, AssetManifest, CookedAtlas, CookedFlipbook, CookedMesh,
-    KTX2_SUPERCOMPRESSION_NONE, KTX2_SUPERCOMPRESSION_ZSTD, Ktx2HeaderSummary, TextureColorSpace,
-    TextureFilter, decode_ktx2_zstd_to_uncompressed, normalize_and_validate_asset_path,
+    AssetCatalog, AssetManifest, CookedAnimSet, CookedAtlas, CookedFlipbook, CookedMesh,
+    CookedSkeleton, KTX2_SUPERCOMPRESSION_NONE, KTX2_SUPERCOMPRESSION_ZSTD, Ktx2HeaderSummary,
+    TextureColorSpace, TextureFilter, decode_ktx2_zstd_to_uncompressed,
+    normalize_and_validate_asset_path,
 };
 use tethys_core::Handle;
 use tethys_core::math::{Mat4, Quat, Vec3, canonicalize_zero_f32};
@@ -22,12 +23,14 @@ use tethys_ecs::{EntityId, World};
 use tethys_render::{
     AdapterPreference, AlphaMode, ArgusOverlayInput, ArgusOverlayKind, BillboardMode,
     CameraProjectionMode, ColliderOverlayCategory, ColliderOverlayItem, ColliderOverlayShape,
-    DebugView, DirectionalLight, ForwardPlusPipeline, FrameCounters, GpuResourceRegistry,
-    MaterialTag, MeshTag, OffscreenTarget, PresentationAuxInputs, PresentationExtractor,
-    RenderCamera, RenderDevice, RenderDeviceConfig, RenderEnvironment, RenderMaterial,
-    ScreenshotFormat, SetOfMarkTable, SetOfMarkTarget, SpriteCardInstance, TextureTag,
-    VelocityOverlayItem, blake3_rgba8_digest, build_collider_proxy_cooked_mesh,
-    decompose_signed_trs, encode_rgba8,
+    DebugView, DirectionalLight, Entity3DBindingInput, ForwardPlusPipeline, FrameCounters,
+    GpuResourceRegistry, MaterialTag, MeshTag, OffscreenTarget, PresentationAuxInputs,
+    PresentationExtractor, RenderCamera, RenderDevice, RenderDeviceConfig, RenderEnvironment,
+    RenderMaterial, ResolvedMaterialBindingSpec, ScreenshotFormat, SetOfMarkTable, SetOfMarkTarget,
+    SpriteCardInstance, TextureTag, VelocityOverlayItem, World3DAssetResolver, WorldCameraPolicy,
+    blake3_rgba8_digest, build_collider_proxy_cooked_mesh, decompose_signed_trs, encode_rgba8,
+    get_or_register_entity_material, populate_3d_world_aux, resolve_active_camera_3d,
+    validate_skeletal_clip_hashes,
 };
 use tethys_scene::{CameraProjection, CameraSpec, EntityAssetBindings};
 use tethys_sim::{
@@ -262,6 +265,62 @@ pub fn build_and_validate_render_camera(
     Ok(render_camera)
 }
 
+/// Resolves and validates the screenshot [`RenderCamera`] for a reconstructed ECS `world`:
+///
+/// 1. When `camera_override` is `Some(_)`, layers the override on top of the active ECS
+///    [`tethys_sim::Camera3D`] (when present and valid) or `scene_cam` with highest precedence.
+/// 2. Otherwise, when [`resolve_active_camera_3d`] finds a valid active [`tethys_sim::Camera3D`]
+///    in `world`, validates and returns its collinearity-guarded [`RenderCamera`].
+/// 3. Otherwise, falls back to [`build_and_validate_render_camera`] over `scene_cam`.
+pub fn build_and_validate_render_camera_for_world(
+    world: &World,
+    scene_cam: &CameraSpec,
+    camera_override: Option<&ScreenshotCameraOverride>,
+    resolution: [u32; 2],
+    world_profile: WorldProfile,
+) -> McpResult<RenderCamera> {
+    let resolved_world_cam = resolve_active_camera_3d(world);
+
+    if let Some(ov) = camera_override {
+        let base_spec = if let Some(resolved) = resolved_world_cam {
+            let fov_deg = match resolved.render_camera.projection {
+                CameraProjectionMode::Perspective { fov_y_rad } => Some(fov_y_rad.to_degrees()),
+                CameraProjectionMode::Orthographic { .. } => None,
+            };
+            CameraSpec {
+                projection: CameraProjection::Perspective,
+                pos: resolved.eye,
+                target: resolved.target,
+                up: resolved.up,
+                fov_deg,
+                ortho_height: None,
+                near: resolved.render_camera.near,
+                far: resolved.render_camera.far,
+            }
+        } else {
+            scene_cam.clone()
+        };
+        return build_and_validate_render_camera(&base_spec, Some(ov), resolution, world_profile);
+    }
+
+    if let Some(resolved) = resolved_world_cam {
+        resolved
+            .render_camera
+            .validate()
+            .and_then(|()| {
+                resolved
+                    .render_camera
+                    .compute_camera_matrices(resolution, world_profile)
+            })
+            .map_err(|err| McpError::InvalidParams {
+                reason: format!("invalid screenshot camera: {err}"),
+            })?;
+        return Ok(resolved.render_camera);
+    }
+
+    build_and_validate_render_camera(scene_cam, None, resolution, world_profile)
+}
+
 /// Self-contained reconstructed world + play-time snapshot input handed to
 /// [`OffscreenScreenshotEngine::capture_screenshot`] strictly after releasing any `SimSession`
 /// lock.
@@ -484,6 +543,8 @@ pub struct OffscreenScreenshotEngine {
     mesh_lru: VecDeque<String>,
     texture_cache: BTreeMap<String, CachedGpuTexture>,
     texture_lru: VecDeque<String>,
+    material_cache: BTreeMap<String, Handle<MaterialTag>>,
+    rig_cache: BTreeMap<String, Arc<(CookedSkeleton, CookedAnimSet)>>,
     atlas_cache: BTreeMap<String, CookedAtlas>,
     flipbook_cache: BTreeMap<String, CookedFlipbook>,
 }
@@ -552,6 +613,8 @@ impl OffscreenScreenshotEngine {
             mesh_lru: VecDeque::new(),
             texture_cache: BTreeMap::new(),
             texture_lru: VecDeque::new(),
+            material_cache: BTreeMap::new(),
+            rig_cache: BTreeMap::new(),
             atlas_cache: BTreeMap::new(),
             flipbook_cache: BTreeMap::new(),
         })
@@ -639,6 +702,7 @@ impl OffscreenScreenshotEngine {
         let mut ecs_collider_entities: BTreeSet<EntityId> = BTreeSet::new();
         let mut ecs_collider_names: BTreeSet<String> = BTreeSet::new();
         let mut sprite_sort_counter: u64 = 1;
+        let mut mesh_3d_bindings: Vec<Entity3DBindingInput<'_>> = Vec::new();
 
         let static_by_name: BTreeMap<&str, &SceneColliderSummary> = req
             .geometry
@@ -679,6 +743,13 @@ impl OffscreenScreenshotEngine {
                     aux.mesh_handles.insert(entity, cached.handle);
                     aux.material_handles.insert(entity, self.mat_default);
                     bound_mesh_bounds = Some((cached.bounds_min, cached.bounds_max));
+                    mesh_3d_bindings.push(Entity3DBindingInput {
+                        entity,
+                        mesh_asset_id: mesh_id.as_str(),
+                        materials: &asset_bindings.materials,
+                        shading: asset_bindings.shading.as_deref(),
+                        fallback_clip_name: asset_bindings.anim_clip.as_deref(),
+                    });
                 }
 
                 if bound_mesh_bounds.is_none()
@@ -829,6 +900,23 @@ impl OffscreenScreenshotEngine {
                 shape,
                 category,
             });
+        }
+
+        {
+            let mut resolver = ScreenshotEngine3DResolver {
+                engine: self,
+                catalog: &req.catalog,
+                world_profile,
+                protected_textures: &mut protected_textures,
+            };
+            let _ = populate_3d_world_aux(
+                &req.world,
+                req.tick,
+                WorldCameraPolicy::Explicit(req.camera),
+                &mesh_3d_bindings,
+                &mut resolver,
+                &mut aux,
+            );
         }
 
         let mut extractor = PresentationExtractor::new();
@@ -1175,6 +1263,116 @@ impl OffscreenScreenshotEngine {
         Some(cached)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn try_load_material_texture(
+        &mut self,
+        catalog: &AssetCatalog,
+        asset_id: &str,
+        preferred_role: &str,
+        color_space: TextureColorSpace,
+        world_profile: WorldProfile,
+        protected_textures: &mut BTreeSet<String>,
+    ) -> Option<Handle<TextureTag>> {
+        let manifest = catalog.get(asset_id)?;
+        let (role_name, rel_tex) = if let Some(rel) = manifest.cooked_artifacts.get("texture") {
+            ("texture", rel)
+        } else if let Some(rel) = manifest.cooked_artifacts.get(preferred_role) {
+            (preferred_role, rel)
+        } else if preferred_role == "albedo"
+            && let Some(rel) = manifest.cooked_artifacts.get("albedo")
+        {
+            ("albedo", rel)
+        } else {
+            return None;
+        };
+        self.try_load_cached_ktx2_artifact(
+            catalog,
+            manifest,
+            rel_tex,
+            role_name,
+            color_space,
+            world_profile,
+            protected_textures,
+        )
+        .map(|t| t.handle)
+    }
+
+    fn resolve_entity_material(
+        &mut self,
+        catalog: &AssetCatalog,
+        spec: &ResolvedMaterialBindingSpec,
+        world_profile: WorldProfile,
+        protected_textures: &mut BTreeSet<String>,
+    ) -> Option<Handle<MaterialTag>> {
+        let albedo = spec.albedo_asset.as_deref().and_then(|id| {
+            self.try_load_material_texture(
+                catalog,
+                id,
+                "albedo",
+                TextureColorSpace::Srgb,
+                world_profile,
+                protected_textures,
+            )
+        });
+        let normal = spec.normal_asset.as_deref().and_then(|id| {
+            self.try_load_material_texture(
+                catalog,
+                id,
+                "normal",
+                TextureColorSpace::Linear,
+                world_profile,
+                protected_textures,
+            )
+        });
+        let emissive = spec.emissive_asset.as_deref().and_then(|id| {
+            self.try_load_material_texture(
+                catalog,
+                id,
+                "emissive",
+                TextureColorSpace::Srgb,
+                world_profile,
+                protected_textures,
+            )
+        });
+        get_or_register_entity_material(
+            &mut self.registry,
+            &mut self.material_cache,
+            spec,
+            albedo,
+            normal,
+            emissive,
+        )
+        .ok()
+    }
+
+    fn try_load_cached_rig(
+        &mut self,
+        catalog: &AssetCatalog,
+        mesh_id: &str,
+    ) -> Option<Arc<(CookedSkeleton, CookedAnimSet)>> {
+        let manifest = catalog.get(mesh_id)?;
+        let skel_rel = manifest.cooked_artifacts.get("skeleton")?;
+        let anim_rel = manifest.cooked_artifacts.get("animations")?;
+        let norm_skel = normalize_and_validate_asset_path(skel_rel).ok()?;
+        let norm_anim = normalize_and_validate_asset_path(anim_rel).ok()?;
+        let key = format!("rig:{}:{norm_skel}:{norm_anim}", manifest.content_hash);
+        if let Some(cached) = self.rig_cache.get(&key) {
+            return Some(Arc::clone(cached));
+        }
+        let root = catalog.project_root()?;
+        let skel_path = resolve_safe_cooked_path(root, &norm_skel)?;
+        let anim_path = resolve_safe_cooked_path(root, &norm_anim)?;
+        let skeleton = CookedSkeleton::read_from_file(&skel_path).ok()?;
+        let anim_set = CookedAnimSet::read_from_file(&anim_path).ok()?;
+        validate_skeletal_clip_hashes(&anim_set).ok()?;
+        if self.rig_cache.len() >= MAX_CACHED_GPU_MESHES {
+            self.rig_cache.clear();
+        }
+        let arc = Arc::new((skeleton, anim_set));
+        self.rig_cache.insert(key, Arc::clone(&arc));
+        Some(arc)
+    }
+
     fn get_or_upload_proxy_mesh(
         &mut self,
         shape: ColliderOverlayShape,
@@ -1231,6 +1429,31 @@ impl OffscreenScreenshotEngine {
                 let _ = self.registry.unload_texture(entry.handle);
             }
         }
+    }
+}
+
+struct ScreenshotEngine3DResolver<'a> {
+    engine: &'a mut OffscreenScreenshotEngine,
+    catalog: &'a AssetCatalog,
+    world_profile: WorldProfile,
+    protected_textures: &'a mut BTreeSet<String>,
+}
+
+impl World3DAssetResolver for ScreenshotEngine3DResolver<'_> {
+    fn resolve_material(
+        &mut self,
+        spec: &ResolvedMaterialBindingSpec,
+    ) -> Option<Handle<MaterialTag>> {
+        self.engine.resolve_entity_material(
+            self.catalog,
+            spec,
+            self.world_profile,
+            self.protected_textures,
+        )
+    }
+
+    fn resolve_rig(&mut self, mesh_asset_id: &str) -> Option<Arc<(CookedSkeleton, CookedAnimSet)>> {
+        self.engine.try_load_cached_rig(self.catalog, mesh_asset_id)
     }
 }
 

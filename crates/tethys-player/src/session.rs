@@ -17,6 +17,7 @@ use tethys_audio::{
     AudioBackend, AudioEngine, AudioListener, AudioResult, KiraAudioBackend, MixerConfig,
     PlayVoiceParams, RecordingAudioBackend, SoundBank, SoundClip, SpatialConfig, VoiceId,
 };
+use tethys_core::math::{Vec3, canonicalize_zero_f32};
 use tethys_core::{Handle, StateHash};
 use tethys_ecs::{EntityId, World};
 use tethys_render::{FrameCounters, PresentationExtractor, RenderDevice, SetOfMarkTable};
@@ -1060,6 +1061,18 @@ impl PlayerSession {
         &self.scene_camera
     }
 
+    /// Returns the collinearity-guarded [`AudioListener`] resolved from the active
+    /// [`tethys_sim::Camera3D`] component in the currently displayed world, falling back to
+    /// [`Self::scene_camera`] guarded via [`tethys_render::safe_orthonormal_look_basis`].
+    #[must_use]
+    pub fn resolved_audio_listener(&self) -> AudioListener {
+        let world = match self.mode {
+            PlaybackMode::Live => self.booted.sim.world(),
+            PlaybackMode::Paused { .. } => &self.scratch_world,
+        };
+        resolve_audio_listener_for_world(world, &self.scene_camera)
+    }
+
     /// Returns the active scene [`EnvironmentSpec`].
     #[must_use]
     pub const fn scene_environment(&self) -> &EnvironmentSpec {
@@ -1302,11 +1315,8 @@ impl PlayerSession {
 
         self.sync_checkpoint_ring_after_step(new_tick)?;
 
-        let listener = AudioListener::from_look_at(
-            self.scene_camera.pos,
-            self.scene_camera.target,
-            self.scene_camera.up,
-        );
+        let listener =
+            resolve_audio_listener_for_world(self.booted.sim.world(), &self.scene_camera);
         self.process_live_audio_tick(new_tick, listener)?;
 
         self.metrics.entity_count = self.booted.sim.world().entity_count();
@@ -1485,6 +1495,43 @@ impl PlayerSession {
         self.metrics.recorder_bytes = self.recorder.total_bytes();
         Ok(())
     }
+}
+
+fn resolve_audio_listener_for_world(world: &World, fallback_camera: &CameraSpec) -> AudioListener {
+    if let Some(resolved) = tethys_render::resolve_active_camera_3d(world) {
+        let target = [
+            canonicalize_zero_f32(resolved.eye[0] + resolved.forward[0]),
+            canonicalize_zero_f32(resolved.eye[1] + resolved.forward[1]),
+            canonicalize_zero_f32(resolved.eye[2] + resolved.forward[2]),
+        ];
+        return AudioListener::from_look_at(resolved.eye, target, resolved.up);
+    }
+
+    let raw_eye = Vec3::from_array(fallback_camera.pos);
+    let eye = if raw_eye.is_finite() {
+        raw_eye
+    } else {
+        Vec3::ZERO
+    };
+    let target = Vec3::from_array(fallback_camera.target);
+    let up = Vec3::from_array(fallback_camera.up);
+    let (forward, _right, true_up) = tethys_render::safe_orthonormal_look_basis(eye, target, up);
+    let eye_arr = [
+        canonicalize_zero_f32(eye.x),
+        canonicalize_zero_f32(eye.y),
+        canonicalize_zero_f32(eye.z),
+    ];
+    let look_target = [
+        canonicalize_zero_f32(eye.x + forward.x),
+        canonicalize_zero_f32(eye.y + forward.y),
+        canonicalize_zero_f32(eye.z + forward.z),
+    ];
+    let up_arr = [
+        canonicalize_zero_f32(true_up.x),
+        canonicalize_zero_f32(true_up.y),
+        canonicalize_zero_f32(true_up.z),
+    ];
+    AudioListener::from_look_at(eye_arr, look_target, up_arr)
 }
 
 fn hydrate_sound_bank_from_catalog(
@@ -2643,6 +2690,67 @@ return M
             session.audio().stats().played_count,
             2,
             "genuinely new branched audio cue must still play"
+        );
+    }
+
+    #[test]
+    fn resolved_audio_listener_guards_top_down_and_tps_camera3d_without_nan() {
+        let dir = TempProjectDir::new("audio_listener_camera3d_guard");
+        write_sample_project(dir.path());
+
+        // Replace scene with a vertical Top-Down Camera3D entity (up = [0, 1, 0], looking straight down -Y).
+        let top_down_layer = r#"{
+            "schema_version": 1,
+            "name": "actors",
+            "entities": [
+                {
+                    "id": "cam_rig",
+                    "components": {
+                        "Transform3D": { "pos": [0.0, 12.0, 0.0] },
+                        "Camera3D": {
+                            "target": [0.0, 0.0, 0.0],
+                            "up": [0.0, 1.0, 0.0],
+                            "fov_deg": 50.0,
+                            "near": 0.1,
+                            "far": 200.0,
+                            "flags": 1
+                        }
+                    }
+                }
+            ]
+        }"#;
+        std::fs::write(
+            dir.path().join("scenes/arena/layers/actors.layer.json"),
+            top_down_layer,
+        )
+        .expect("write top_down actors layer");
+
+        let mut cfg = PlayerSessionConfig::new(dir.path());
+        cfg.prefer_silent_audio = true;
+        let mut session = PlayerSession::open(cfg, None).expect("open session");
+
+        let listener = session.resolved_audio_listener();
+        let basis = listener.basis();
+        assert!(
+            basis.position.is_finite()
+                && basis.forward.is_finite()
+                && basis.right.is_finite()
+                && basis.up.is_finite(),
+            "Top-Down AudioListener basis must be completely finite: {basis:?}"
+        );
+        assert!((basis.forward.length() - 1.0).abs() < 1e-5);
+        assert!((basis.right.length() - 1.0).abs() < 1e-5);
+        assert!((basis.up.length() - 1.0).abs() < 1e-5);
+        assert!(basis.forward.dot(basis.up).abs() < 1e-5);
+        assert!(basis.forward.dot(basis.right).abs() < 1e-5);
+        assert!((basis.position - Vec3::new(0.0, 12.0, 0.0)).length() < 1e-5);
+        assert!((basis.up - Vec3::NEG_Z).length() < 1e-5);
+
+        // Stepping live ticks with this Top-Down Camera3D must succeed cleanly.
+        let dt = session.fixed_dt_secs();
+        assert_eq!(
+            session.advance_real_time(dt + 0.0001).expect("live tick"),
+            1
         );
     }
 }
