@@ -1401,6 +1401,7 @@ fn ac3_standalone_runtime_and_sim_boundary_exclude_libslang_and_slang_compiler()
     for pkg in ["tethys-render", "tethys-player"] {
         let out = Command::new("cargo")
             .current_dir(&root)
+            .env("CARGO_TERM_COLOR", "never")
             .args([
                 "tree",
                 "-p",
@@ -1413,6 +1414,8 @@ fn ac3_standalone_runtime_and_sim_boundary_exclude_libslang_and_slang_compiler()
                 "normal,build",
                 "--prefix",
                 "none",
+                "--color",
+                "never",
             ])
             .output()
             .unwrap_or_else(|e| panic!("failed to run cargo tree for {pkg}: {e}"));
@@ -1441,6 +1444,7 @@ fn ac3_standalone_runtime_and_sim_boundary_exclude_libslang_and_slang_compiler()
     //    is enabled, `"slang-compiler"` is NOT enabled, and `"naga"` is NOT a direct dependency.
     let tree_depth1 = Command::new("cargo")
         .current_dir(&root)
+        .env("CARGO_TERM_COLOR", "never")
         .args([
             "tree",
             "-p",
@@ -1455,6 +1459,8 @@ fn ac3_standalone_runtime_and_sim_boundary_exclude_libslang_and_slang_compiler()
             "normal,build",
             "--prefix",
             "none",
+            "--color",
+            "never",
             "--format",
             "{p} [{f}]",
         ])
@@ -1492,6 +1498,7 @@ fn ac3_standalone_runtime_and_sim_boundary_exclude_libslang_and_slang_compiler()
     //     NOT contain `slang-compiler` and no `egui*` crate appears anywhere in the tree.
     let player_tree = Command::new("cargo")
         .current_dir(&root)
+        .env("CARGO_TERM_COLOR", "never")
         .args([
             "tree",
             "-p",
@@ -1501,6 +1508,10 @@ fn ac3_standalone_runtime_and_sim_boundary_exclude_libslang_and_slang_compiler()
             "standalone-runtime",
             "--edges",
             "normal,build",
+            "--prefix",
+            "none",
+            "--color",
+            "never",
             "--format",
             "{p} [{f}]",
             "--locked",
@@ -1515,8 +1526,10 @@ fn ac3_standalone_runtime_and_sim_boundary_exclude_libslang_and_slang_compiler()
     let player_tree_stdout = String::from_utf8_lossy(&player_tree.stdout);
     let mut saw_tethys_render = false;
     for line in player_tree_stdout.lines() {
-        let stripped = line.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
-        let crate_name = stripped.split_whitespace().next().unwrap_or("");
+        let crate_name = line.split_whitespace().next().unwrap_or("");
+        if crate_name.is_empty() {
+            continue;
+        }
         assert!(
             !crate_name.starts_with("egui"),
             "tethys-player standalone-runtime must NOT pull in any egui* crate, found: {line}"
