@@ -47,12 +47,13 @@ use tethys_core::math::{Mat4, Quat, Vec3};
 use tethys_mcp::{DispatchOutcome, SessionPool, SharedProjectBase, dispatch_json_rpc_value};
 use tethys_render::{
     AdapterPreference, AlphaMode, BillboardMode, CameraProjectionMode, DebugView, DirectionalLight,
-    ForwardPlusPipeline, GpuResourceRegistry, LibSlangCliBackend, MaterialTag, MeshTag,
-    OffscreenTarget, PASS_PREPASS, PASS_TSR_RESOLVE, PASS_TSR_SHARPEN, PresentationAuxInputs,
-    PresentationExtractor, RenderCamera, RenderDevice, RenderDeviceConfig, RenderEnvironment,
-    RenderMaterial, RenderProfile, SPIRV_MAGIC, SpriteCardInstance, TemporalUpscaler as _,
-    TemporalUpscalerMode, TextureTag, TsrConfig, blake3_rgba8_digest, camera_jitter_for_profile,
-    normalize_shader_line_endings, scan_slang_core_portability,
+    ERR_SHADER_BINDING_INCOMPATIBLE, ForwardPlusPipeline, GpuResourceRegistry, LibSlangCliBackend,
+    MaterialTag, MeshTag, OffscreenTarget, PASS_PREPASS, PASS_TSR_RESOLVE, PASS_TSR_SHARPEN,
+    PresentationAuxInputs, PresentationExtractor, RenderCamera, RenderDevice, RenderDeviceConfig,
+    RenderEnvironment, RenderMaterial, RenderProfile, SPIRV_MAGIC, ShaderPipelineProfile,
+    SpriteCardInstance, TemporalUpscaler as _, TemporalUpscalerMode, TextureTag, TsrConfig,
+    blake3_rgba8_digest, camera_jitter_for_profile, normalize_shader_line_endings,
+    parse_and_audit_spirv, parse_and_audit_wgsl, scan_slang_core_portability,
 };
 use tethys_sim::{
     GlobalTransform3D, PhysicsPlane, SimWorld, Transform3D, WorldProfile, WorldProfileConfig,
@@ -210,9 +211,17 @@ fn make_quad_mesh(half_w: f32, half_h: f32, uv_repeat: f32) -> CookedMesh {
     }
 }
 
-/// Builds a 32x16 2-frame packed RGBA8 sprite atlas:
-/// - Left 16x16 (`u in [0.0, 0.5]`): bright red `[245, 20, 20, 255]`
-/// - Right 16x16 (`u in [0.5, 1.0]`): bright cyan `[20, 235, 245, 255]`
+/// Builds a 32x16 2-frame packed RGBA8 sprite atlas with high-contrast multi-texel patterns:
+/// - Frame 0 (`x in 0..16`, `u in [0.0, 0.5]`):
+///   - Left half (`x in 0..8`): deep dark red `[90, 15, 15, 255]`
+///   - Right half (`x in 8..16`, directly bordering `u = 0.5` seam): bright red `[245, 20, 20, 255]`
+/// - Frame 1 (`x in 16..32`, `u in [0.5, 1.0]`):
+///   - Left seam columns (`x in 16..20`, all `y`, directly bordering red frame 0 at `u = 0.5`):
+///     bright cyan `[20, 235, 245, 255]`
+///   - Middle-left columns (`x in 20..24`): dark teal `[15, 55, 65, 255]` on top (`y < 8`) and
+///     bright cyan `[20, 235, 245, 255]` on bottom (`y >= 8`), creating sharp internal vertical
+///     AND horizontal high-contrast texel boundaries inside the sprite interior
+///   - Right half (`x in 24..32`, all `y`): dark teal `[15, 55, 65, 255]`
 fn make_red_cyan_flipbook_atlas_rgba8() -> (u32, u32, Vec<u8>) {
     let w = 32u32;
     let h = 16u32;
@@ -220,11 +229,16 @@ fn make_red_cyan_flipbook_atlas_rgba8() -> (u32, u32, Vec<u8>) {
     for y in 0..h {
         for x in 0..w {
             let idx = ((y * w + x) * 4) as usize;
-            if x < 16 {
-                rgba[idx..idx + 4].copy_from_slice(&[245, 20, 20, 255]);
+            let px = if x < 8 {
+                [90, 15, 15, 255]
+            } else if x < 16 {
+                [245, 20, 20, 255]
+            } else if x < 20 || (x < 24 && y >= 8) {
+                [20, 235, 245, 255]
             } else {
-                rgba[idx..idx + 4].copy_from_slice(&[20, 235, 245, 255]);
-            }
+                [15, 55, 65, 255]
+            };
+            rgba[idx..idx + 4].copy_from_slice(&px);
         }
     }
     (w, h, rgba)
@@ -559,16 +573,23 @@ fn ac1_hd2d_animated_flipbook_zero_ghosting_and_subpixel_stability() {
                 .expect("render reactive warmup");
         }
 
-        // Confirm frame 0 warmed up to bright red in the sprite interior [48..80, 48..80].
+        // Confirm frame 0 warmed up to its patterned red halves (bright red right, deep red left).
         let rgba_before = target_final
             .readback_rgba8(&device)
             .expect("readback before transition");
-        let center_before = rgba_pixel(&rgba_before, width, width / 2, height / 2);
+        let right_before = rgba_pixel(&rgba_before, width, 72, height / 2);
+        let left_before = rgba_pixel(&rgba_before, width, 54, height / 2);
         assert!(
-            center_before[0] > 180
-                && center_before[0] > center_before[1].saturating_add(100)
-                && center_before[0] > center_before[2].saturating_add(100),
-            "render_scale={render_scale}: expected red frame 0 before transition, got {center_before:?}"
+            right_before[0] > 180
+                && right_before[0] > right_before[1].saturating_add(100)
+                && right_before[0] > right_before[2].saturating_add(100),
+            "render_scale={render_scale}: expected bright red frame 0 right half before transition, got {right_before:?}"
+        );
+        assert!(
+            left_before[0] > 60
+                && left_before[0] < right_before[0].saturating_sub(40)
+                && left_before[0] > left_before[1].saturating_add(30),
+            "render_scale={render_scale}: expected contrasting deep red frame 0 left half before transition, got {left_before:?}"
         );
 
         // 2. Transition tick: flipbook switches from frame 0 (red) -> frame 1 (cyan)!
@@ -601,7 +622,9 @@ fn ac1_hd2d_animated_flipbook_zero_ghosting_and_subpixel_stability() {
             .readback_rgba8(&device)
             .expect("readback transition reactive");
 
-        // Verify reactive mask == 255 across the sprite interior and ZERO red ghost pixels!
+        // Verify reactive mask == 255 across the sprite interior and ZERO red ghost pixels even
+        // right across the high-contrast internal cyan/dark-teal boundary (where 3x3 YCoCg
+        // variance is wide and reactive-mask rejection is genuinely required).
         for y in 50..78 {
             for x in 50..78 {
                 let r_px = rgba_pixel(&rgba_trans_reactive, width, x, y);
@@ -611,11 +634,44 @@ fn ac1_hd2d_animated_flipbook_zero_ghosting_and_subpixel_stability() {
                 );
                 let c_px = rgba_pixel(&rgba_trans, width, x, y);
                 assert!(
-                    c_px[1] > 160 && c_px[2] > 160 && c_px[0] < 90,
+                    c_px[0] < 75 && c_px[1] >= c_px[0] && c_px[2] >= c_px[0],
                     "render_scale={render_scale}: ZERO red ghost pixels allowed on transition frame at ({x},{y}), got {c_px:?}"
                 );
             }
         }
+        // Confirm both patterned halves of frame 1 (bright cyan + dark teal) rendered cleanly on
+        // the transition frame.
+        let trans_cyan = rgba_pixel(&rgba_trans, width, 52, 72);
+        assert!(
+            trans_cyan[0] < 70 && trans_cyan[1] > 160 && trans_cyan[2] > 160,
+            "render_scale={render_scale}: expected bright cyan region on transition frame, got {trans_cyan:?}"
+        );
+        let trans_teal = rgba_pixel(&rgba_trans, width, 72, 56);
+        assert!(
+            trans_teal[0] < 60 && trans_teal[1] < 120 && trans_teal[2] < 130,
+            "render_scale={render_scale}: expected dark teal region on transition frame, got {trans_teal:?}"
+        );
+
+        // Dynamically detect the leftmost covered sprite column (`x_left`, where `u = 0.5` borders
+        // frame 0's bright red texels) from the exact reactive-mask footprint.
+        let mut seam_columns: Vec<(u32, u32)> = Vec::new();
+        for y in 48..80 {
+            if let Some(x_left) =
+                (20..64).find(|&x| rgba_pixel(&rgba_trans_reactive, width, x, y)[0] == 255)
+            {
+                seam_columns.push((y, x_left));
+            }
+        }
+        assert!(
+            seam_columns.len() >= 28,
+            "render_scale={render_scale}: expected >= 28 covered sprite rows in y=48..80, found {}",
+            seam_columns.len()
+        );
+        let min_x_left = seam_columns.iter().map(|&(_, x)| x).min().unwrap();
+        assert!(
+            (32..=40).contains(&min_x_left),
+            "render_scale={render_scale}: expected leftmost covered sprite column near 35..37, got {min_x_left}"
+        );
 
         // 3. SameTickSubStep (same sim tick, alpha=0.5) MUST clear reactive mask to 0!
         let frame_substep_reactive = extractor_reactive
@@ -651,8 +707,9 @@ fn ac1_hd2d_animated_flipbook_zero_ghosting_and_subpixel_stability() {
         }
 
         // 4. Multi-frame Halton jitter on steady frame 1: reactive_mask == 0, zero atlas neighbor
-        //    red bleed, and sub-pixel silhouette stability (< 0.25 px centroid shift).
-        let mut steady_centroids = Vec::new();
+        //    red bleed right on the `u = 0.5` seam, and sub-pixel internal texel boundary
+        //    stability (< 0.25 px centroid shift).
+        let mut steady_internal_centroids = Vec::new();
         for steady_idx in 0..6 {
             sim.step().expect("step steady");
             let frame_s_final = extractor_final
@@ -684,9 +741,24 @@ fn ac1_hd2d_animated_flipbook_zero_ghosting_and_subpixel_stability() {
                 );
             }
 
-            // Assert zero atlas neighbor bleeding (no red-dominant pixels anywhere near sprite).
-            for y in 40..88 {
-                for x in 40..88 {
+            // Assert zero atlas neighbor bleeding right on the dynamically detected `u = 0.5`
+            // leftmost covered sprite seam (`x_seam = x_left + 1`, ~1px inside the silhouette so
+            // Halton sub-pixel jitter never mixes the grey backdrop, yet still strictly inside the
+            // half-texel `0.5 / 32` seam zone where frame 0's bright red texels border frame 1's
+            // cyan texels): disabling half-texel `uv_rect` clamping in `pixel_art_aa_uv` causes
+            // immediate red contamination on these seam pixels!
+            for &(y, x_left) in &seam_columns {
+                let x_seam = x_left + 1;
+                let seam_px = rgba_pixel(&rgba_s, width, x_seam, y);
+                assert!(
+                    seam_px[0] < 70 && seam_px[1] > 150 && seam_px[2] > 150,
+                    "render_scale={render_scale}: atlas-edge red bleed at leftmost u=0.5 seam ({x_seam},{y}) on steady frame {steady_idx}: {seam_px:?}"
+                );
+            }
+
+            // Also scan the full sprite footprint for any red-dominant atlas neighbor bleed.
+            for y in 32..96 {
+                for x in 32..96 {
                     let px = rgba_pixel(&rgba_s, width, x, y);
                     assert!(
                         !(px[0] > px[1].saturating_add(40) && px[0] > px[2].saturating_add(40)),
@@ -695,18 +767,20 @@ fn ac1_hd2d_animated_flipbook_zero_ghosting_and_subpixel_stability() {
                 }
             }
 
-            steady_centroids.push(bright_region_centroid(
-                &rgba_s, width, 20, 108, 20, 108, 120.0,
+            // Track the sub-pixel centroid of the internal cyan/dark-teal texel boundary strictly
+            // inside the sprite interior [46..82, 46..82] (excluding outer silhouette edges).
+            steady_internal_centroids.push(bright_region_centroid(
+                &rgba_s, width, 46, 82, 46, 82, 120.0,
             ));
         }
 
-        // Compare consecutive centroids across the settled steady frames (indices 2..6).
-        for win in steady_centroids[2..].windows(2) {
+        // Compare consecutive internal-boundary centroids across settled steady frames (2..6).
+        for win in steady_internal_centroids[2..].windows(2) {
             let dx = (win[1].0 - win[0].0).abs();
             let dy = (win[1].1 - win[0].1).abs();
             assert!(
                 dx < 0.25 && dy < 0.25,
-                "render_scale={render_scale}: pixel_art_aa sprite shimmer exceeded 0.25 px (dx={dx:.4}, dy={dy:.4})"
+                "render_scale={render_scale}: pixel_art_aa internal texel boundary shimmer exceeded 0.25 px (dx={dx:.4}, dy={dy:.4})"
             );
         }
     }
@@ -1927,8 +2001,10 @@ den = 60
     );
 
     // 4. Two independent `argus.screenshot` calls with `debug_view: "final"`, `upscaler: "mit_tsr"`,
-    //    `render_scale: 0.7` (with an intervening `passthrough` call) must produce byte-identical `image_blake3`!
-    let (tsr_a, _) = rpc_call_ok(
+    //    `render_scale: 0.7` (with an intervening `passthrough` call at the exact same `tick: 8`)
+    //    must produce byte-identical `image_blake3`, differ from `passthrough` (proving `mit_tsr`
+    //    actually executed rather than silently falling back), and decode to non-blank pixels!
+    let (tsr_a, tsr_a_content) = rpc_call_ok(
         &pool,
         next_id(&mut req_id),
         "argus.screenshot",
@@ -1942,14 +2018,14 @@ den = 60
             "render_scale": 0.7
         }),
     );
-    let _ = rpc_call_ok(
+    let (passthrough_t8, _) = rpc_call_ok(
         &pool,
         next_id(&mut req_id),
         "argus.screenshot",
         json!({
             "session_id": sid,
             "run_id": run_id,
-            "tick": 3,
+            "tick": 8,
             "resolution": [96, 96],
             "debug_view": "final",
             "upscaler": "passthrough"
@@ -1972,6 +2048,25 @@ den = 60
     assert_eq!(
         tsr_a["image_blake3"], tsr_b["image_blake3"],
         "two independent MitTsr 0.7x warmup argus.screenshot calls must produce byte-identical image_blake3"
+    );
+    assert_ne!(
+        tsr_a["image_blake3"], passthrough_t8["image_blake3"],
+        "MitTsr 0.7x at tick 8 must differ from passthrough at tick 8 (proving TSR actually executed)"
+    );
+    let (tw, th, tsr_rgba) = extract_screenshot_rgba8(&tsr_a_content);
+    assert_eq!((tw, th), (96, 96), "MitTsr screenshot must be 96x96");
+    let first_px = rgba_pixel(&tsr_rgba, tw, 0, 0);
+    let non_uniform_count = (0..th)
+        .flat_map(|y| (0..tw).map(move |x| (x, y)))
+        .filter(|&(x, y)| rgba_pixel(&tsr_rgba, tw, x, y) != first_px)
+        .count();
+    let bright_count = (0..th)
+        .flat_map(|y| (0..tw).map(move |x| (x, y)))
+        .filter(|&(x, y)| luma_u8(rgba_pixel(&tsr_rgba, tw, x, y)) > 40.0)
+        .count();
+    assert!(
+        non_uniform_count > 100 && bright_count > 100,
+        "MitTsr 0.7x screenshot must decode to non-blank rendered pixels (non_uniform={non_uniform_count}, bright={bright_count})"
     );
 
     // 5. `"overdraw"` and `"gi_probes"` remain rejected with InvalidParams!
@@ -2015,15 +2110,15 @@ fn ac6_standalone_runtime_and_slang_parity_smoke() {
     let slang_dir = root.join("crates/tethys-render/shaders/slang");
     let generated_dir = root.join("crates/tethys-render/src/shaders/generated");
 
-    let expected_stems = [
-        "pixel_art_aa",
-        "prepass_mesh",
-        "prepass_sprite",
-        "tsr_resolve",
-        "tsr_sharpen",
+    let expected_shaders = [
+        ("pixel_art_aa", ShaderPipelineProfile::PostProcess),
+        ("prepass_mesh", ShaderPipelineProfile::PostProcess),
+        ("prepass_sprite", ShaderPipelineProfile::PostProcess),
+        ("tsr_resolve", ShaderPipelineProfile::Compute),
+        ("tsr_sharpen", ShaderPipelineProfile::Compute),
     ];
 
-    for stem in expected_stems {
+    for (stem, profile) in expected_shaders {
         let slang_path = slang_dir.join(format!("{stem}.slang"));
         let wgsl_path = generated_dir.join(format!("{stem}.wgsl"));
         assert!(
@@ -2045,12 +2140,30 @@ fn ac6_standalone_runtime_and_slang_parity_smoke() {
             diags.is_empty(),
             "Slang-Core portability scan failed for {stem}.slang: {diags:?}"
         );
+
+        // Self-sufficient `naga` (`Capabilities::empty()`) WGSL parse + WebGPU Core audit.
+        let checked_in_wgsl = std::fs::read_to_string(&wgsl_path).expect("read checked-in wgsl");
+        let wgsl_report = parse_and_audit_wgsl(
+            &format!("crates/tethys-render/src/shaders/generated/{stem}.wgsl"),
+            &checked_in_wgsl,
+            profile,
+        )
+        .unwrap_or_else(|errs| panic!("naga WGSL parse failed for {stem}.wgsl: {errs:?}"));
+        let wgsl_portability_errors: Vec<_> = wgsl_report
+            .diagnostics
+            .iter()
+            .filter(|d| d.code != ERR_SHADER_BINDING_INCOMPATIBLE)
+            .collect();
+        assert!(
+            wgsl_portability_errors.is_empty(),
+            "naga WGSL Capabilities::empty() audit failed for {stem}.wgsl: {wgsl_portability_errors:?}"
+        );
     }
 
-    // Live `slangc` parity check (enforced when TETHYS_REQUIRE_SLANG=1).
+    // Live `slangc` parity check + dual `naga` WGSL/SPIR-V audit (enforced when TETHYS_REQUIRE_SLANG=1).
     if let Some(backend) = require_slangc_or_skip() {
         let tmp = TempDirGuard::new("ac6_slang_parity");
-        for stem in expected_stems {
+        for (stem, profile) in expected_shaders {
             let slang_path = slang_dir.join(format!("{stem}.slang"));
             let wgsl_path = generated_dir.join(format!("{stem}.wgsl"));
             let out_wgsl = tmp.path().join(format!("{stem}.wgsl"));
@@ -2089,10 +2202,15 @@ fn ac6_standalone_runtime_and_slang_parity_smoke() {
             let spv_bytes = std::fs::read(&out_spv).expect("read compiled spv");
             assert!(
                 spv_bytes.len() >= 4
+                    && spv_bytes.len() % 4 == 0
                     && u32::from_le_bytes([spv_bytes[0], spv_bytes[1], spv_bytes[2], spv_bytes[3]])
                         == SPIRV_MAGIC,
-                "compiled SPIR-V for {stem} must start with SPIRV_MAGIC"
+                "compiled SPIR-V for {stem} must be 4-byte aligned and start with SPIRV_MAGIC"
             );
+            let spv_words: Vec<u32> = spv_bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
 
             let live_wgsl = std::fs::read_to_string(&out_wgsl).expect("read live wgsl");
             let checked_in_wgsl =
@@ -2102,6 +2220,47 @@ fn ac6_standalone_runtime_and_slang_parity_smoke() {
                 normalize_shader_line_endings(&checked_in_wgsl),
                 "checked-in {}.wgsl drifted from live slangc output",
                 stem
+            );
+
+            // Dual `naga` (`Capabilities::empty()`) audit on live WGSL + SPIR-V outputs.
+            let wgsl_report = parse_and_audit_wgsl(
+                &format!("crates/tethys-render/shaders/slang/{stem}.slang"),
+                &live_wgsl,
+                profile,
+            )
+            .unwrap_or_else(|errs| panic!("naga live WGSL parse failed for {stem}: {errs:?}"));
+            let spv_report = parse_and_audit_spirv(
+                &format!("crates/tethys-render/shaders/slang/{stem}.slang"),
+                &spv_words,
+                profile,
+            )
+            .unwrap_or_else(|errs| panic!("naga live SPIR-V parse failed for {stem}: {errs:?}"));
+            for (target_name, report) in [("WGSL", &wgsl_report), ("SPIR-V", &spv_report)] {
+                let errors: Vec<_> = report
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.code != ERR_SHADER_BINDING_INCOMPATIBLE)
+                    .collect();
+                assert!(
+                    errors.is_empty(),
+                    "naga {target_name} Capabilities::empty() audit failed for {stem}: {errors:?}"
+                );
+            }
+            let wgsl_eps: BTreeSet<_> = wgsl_report
+                .reflection
+                .entry_points
+                .iter()
+                .map(|ep| (ep.stage, ep.name.as_str()))
+                .collect();
+            let spv_eps: BTreeSet<_> = spv_report
+                .reflection
+                .entry_points
+                .iter()
+                .map(|ep| (ep.stage, ep.name.as_str()))
+                .collect();
+            assert_eq!(
+                wgsl_eps, spv_eps,
+                "WGSL and SPIR-V entry points diverged for {stem}: wgsl={wgsl_eps:?}, spv={spv_eps:?}"
             );
         }
     }
@@ -2158,42 +2317,45 @@ fn ac6_standalone_runtime_and_slang_parity_smoke() {
         }
     }
 
-    // Direct dependency check: `naga` must NOT be a direct dependency of `tethys-render` under standalone-runtime.
-    let depth1 = Command::new("cargo")
-        .current_dir(&root)
-        .env("CARGO_TERM_COLOR", "never")
-        .args([
-            "tree",
-            "-p",
-            "tethys-render",
-            "--no-default-features",
-            "--features",
-            "standalone-runtime",
-            "--locked",
-            "--depth",
-            "1",
-            "--edges",
-            "normal,build",
-            "--prefix",
-            "none",
-            "--color",
-            "never",
-        ])
-        .output()
-        .expect("run cargo tree --depth 1 for tethys-render");
-    assert!(
-        depth1.status.success(),
-        "cargo tree --depth 1 failed:\n{}",
-        String::from_utf8_lossy(&depth1.stderr)
-    );
-    let direct_deps: BTreeSet<String> = String::from_utf8_lossy(&depth1.stdout)
-        .lines()
-        .skip(1)
-        .filter_map(|line| line.split_whitespace().next())
-        .map(str::to_owned)
-        .collect();
-    assert!(
-        !direct_deps.contains("naga"),
-        "naga must NOT be a direct dependency of tethys-render under standalone-runtime: {direct_deps:?}"
-    );
+    // Direct dependency check: `naga` must NOT be a direct dependency of `tethys-render` or
+    // `tethys-player` under standalone-runtime.
+    for pkg in ["tethys-render", "tethys-player"] {
+        let depth1 = Command::new("cargo")
+            .current_dir(&root)
+            .env("CARGO_TERM_COLOR", "never")
+            .args([
+                "tree",
+                "-p",
+                pkg,
+                "--no-default-features",
+                "--features",
+                "standalone-runtime",
+                "--locked",
+                "--depth",
+                "1",
+                "--edges",
+                "normal,build",
+                "--prefix",
+                "none",
+                "--color",
+                "never",
+            ])
+            .output()
+            .unwrap_or_else(|e| panic!("run cargo tree --depth 1 for {pkg}: {e}"));
+        assert!(
+            depth1.status.success(),
+            "cargo tree --depth 1 failed for {pkg}:\n{}",
+            String::from_utf8_lossy(&depth1.stderr)
+        );
+        let direct_deps: BTreeSet<String> = String::from_utf8_lossy(&depth1.stdout)
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_whitespace().next())
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            !direct_deps.contains("naga"),
+            "naga must NOT be a direct dependency of {pkg} under standalone-runtime: {direct_deps:?}"
+        );
+    }
 }
