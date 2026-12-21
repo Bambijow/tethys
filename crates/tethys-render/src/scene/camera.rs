@@ -1,8 +1,8 @@
 //! Right-handed Y-up `-Z` forward perspective and pixel-perfect orthographic cameras.
 //!
 //! All camera matrices target `wgpu` / WebGPU `[0.0, 1.0]` clip depth using [`glam::Mat4::perspective_rh`]
-//! and [`glam::Mat4::orthographic_rh`], canonicalize `-0.0 -> +0.0` on public outputs, and apply
-//! **hard-coded zero temporal jitter** in v1.
+//! and [`glam::Mat4::orthographic_rh`], canonicalize `-0.0 -> +0.0` on public outputs, and support
+//! deterministic sub-pixel temporal jitter (strictly disabled on [`WorldProfile::Pure2D`]).
 
 use core::f32::consts::{FRAC_PI_3, PI};
 
@@ -171,14 +171,26 @@ impl Default for RenderCamera {
 pub struct CameraMatrices {
     /// World-to-view matrix (`right`, `up`, `-forward` rows; pixel-snapped when `pixel_snap_active`).
     pub view: Mat4,
-    /// View-to-clip matrix (`[0, 1]` depth, zero Halton jitter in v1).
+    /// View-to-clip matrix (`[0, 1]` depth, including sub-pixel temporal jitter when active).
     pub proj: Mat4,
-    /// Combined world-to-clip matrix (`proj * view`).
+    /// Combined world-to-clip matrix (`proj * view`, jittered when active).
     pub view_proj: Mat4,
     /// Inverse projection matrix (`proj.inverse()`).
     pub inv_proj: Mat4,
     /// Inverse view-projection matrix (`view_proj.inverse()`).
     pub inv_view_proj: Mat4,
+    /// Unjittered view-to-clip matrix (`[0, 1]` depth, zero temporal jitter).
+    pub unjittered_proj: Mat4,
+    /// Unjittered combined world-to-clip matrix (`unjittered_proj * view`, used for motion vectors).
+    pub unjittered_view_proj: Mat4,
+    /// Inverse unjittered view-projection matrix (`unjittered_view_proj.inverse()`, used for analytical skybox velocity).
+    pub inv_unjittered_view_proj: Mat4,
+    /// Effective sub-pixel temporal jitter `[jx, jy]` in physical screen pixels (`+x` right, `+y` down).
+    pub jitter_px: [f32; 2],
+    /// Effective temporal jitter in `wgpu` NDC units (`[+2 * jx / w, -2 * jy / h]`).
+    pub jitter_ndc: [f32; 2],
+    /// Effective temporal jitter in `wgpu` top-left UV units (`[jx / w, jy / h]`).
+    pub jitter_uv: [f32; 2],
     /// Effective camera eye position in world space (pixel-grid-snapped when `pixel_snap_active`).
     pub snapped_position: Vec3,
     /// Unit world-space camera forward vector (`-Z` in view space).
@@ -349,19 +361,50 @@ impl RenderCamera {
     }
 
     /// Computes right-handed `[0, 1]`-depth camera view/projection matrices for physical viewport
-    /// `viewport_phys` and simulation `world_profile` (with hard-coded zero temporal jitter in v1).
+    /// `viewport_phys` and simulation `world_profile` with zero temporal jitter.
     ///
-    /// When orthographic pixel-grid snapping is active (`pixel_snap == true` or
-    /// `world_profile == WorldProfile::Pure2D`), locks the orthographic frustum to
-    /// `viewport_phys / pixels_per_unit` and snaps camera translation along `(right, up)` in
-    /// `1.0 / pixels_per_unit` increments — applying a `0.5`-texel parity offset on odd viewport
-    /// dimensions so integer world texel centers land dead-center (`px + 0.5`) on physical
-    /// framebuffer pixels.
+    /// Delegates to [`Self::compute_camera_matrices_with_jitter`] with `jitter_px = [0.0, 0.0]`.
     pub fn compute_camera_matrices(
         &self,
         viewport_phys: [u32; 2],
         world_profile: WorldProfile,
     ) -> RenderResult<CameraMatrices> {
+        self.compute_camera_matrices_with_jitter(viewport_phys, world_profile, [0.0, 0.0])
+    }
+
+    /// Computes right-handed `[0, 1]`-depth camera view/projection matrices for physical viewport
+    /// `viewport_phys`, simulation `world_profile`, and sub-pixel temporal jitter `jitter_px`
+    /// (`+x` right, `+y` down in screen/UV pixels).
+    ///
+    /// # Coordinate & `Pure2D` Invariants
+    /// - Validates both `jitter_px` components are finite (returning
+    ///   [`RenderError::invalid_resource_desc`] otherwise).
+    /// - Under [`WorldProfile::Pure2D`], hard-forces `effective_jitter_px = [0.0, 0.0]` so 2D
+    ///   pixel-perfect orthographic rendering never jitters.
+    /// - Follows `wgpu` top-left UV origin (`uv = ndc.xy * vec2(0.5, -0.5) + 0.5`):
+    ///   - `jitter_uv = [jx / viewport_phys[0], jy / viewport_phys[1]]`
+    ///   - `jitter_ndc = [2.0 * jitter_uv[0], -2.0 * jitter_uv[1]]`
+    ///   - Shifts `proj` from `unjittered_proj` so `ndc_jittered.xy = ndc_unjittered.xy + jitter_ndc.xy`
+    ///     (perspective: `proj.z_axis.{x,y} -= jitter_ndc.{x,y}`;
+    ///     orthographic: `proj.w_axis.{x,y} += jitter_ndc.{x,y}`), guaranteeing exact cancellation
+    ///     with `tsr_resolve.slang` unjitter sampling at `uv + jitter_uv`.
+    /// - When orthographic pixel-grid snapping is active (`pixel_snap == true` or
+    ///   `world_profile == WorldProfile::Pure2D`), locks the orthographic frustum to
+    ///   `viewport_phys / pixels_per_unit` and snaps camera translation along `(right, up)` in
+    ///   `1.0 / pixels_per_unit` increments — applying a `0.5`-texel parity offset on odd viewport
+    ///   dimensions so integer world texel centers land dead-center (`px + 0.5`) on physical
+    ///   framebuffer pixels.
+    pub fn compute_camera_matrices_with_jitter(
+        &self,
+        viewport_phys: [u32; 2],
+        world_profile: WorldProfile,
+        jitter_px: [f32; 2],
+    ) -> RenderResult<CameraMatrices> {
+        if !jitter_px[0].is_finite() || !jitter_px[1].is_finite() {
+            return Err(RenderError::invalid_resource_desc(format!(
+                "camera jitter_px components must be finite, got {jitter_px:?}"
+            )));
+        }
         if viewport_phys[0] == 0 || viewport_phys[1] == 0 {
             return Err(RenderError::invalid_camera(format!(
                 "viewport_phys must have non-zero width and height, got {:?}",
@@ -369,6 +412,15 @@ impl RenderCamera {
             )));
         }
         self.validate()?;
+
+        let effective_jitter_px = if world_profile == WorldProfile::Pure2D {
+            [0.0, 0.0]
+        } else {
+            [
+                canonicalize_zero_f32(jitter_px[0]),
+                canonicalize_zero_f32(jitter_px[1]),
+            ]
+        };
 
         let raw_pos = Vec3::from_array(self.position);
         let raw_target = Vec3::from_array(self.target);
@@ -382,56 +434,81 @@ impl RenderCamera {
         let height_f = viewport_phys[1] as f32;
         let aspect = width_f / height_f;
 
-        let (snapped_position, proj, pixels_per_unit, ortho_size, is_ortho, pixel_snap_active) =
-            match self.projection {
-                CameraProjectionMode::Perspective { fov_y_rad } => {
-                    let proj = Mat4::perspective_rh(fov_y_rad, aspect, self.near, self.far);
-                    (canonicalize_vec3(raw_pos), proj, 1.0, None, false, false)
-                }
-                CameraProjectionMode::Orthographic {
-                    ortho_height,
-                    pixels_per_unit,
-                    pixel_snap,
-                } => {
-                    let snap_active = pixel_snap || world_profile == WorldProfile::Pure2D;
-                    let (effective_w, effective_h, eye) = if snap_active {
-                        let texel_world = 1.0 / pixels_per_unit;
-                        let eff_w = width_f * texel_world;
-                        let eff_h = height_f * texel_world;
+        let jitter_uv = [
+            canonicalize_zero_f32(effective_jitter_px[0] / width_f),
+            canonicalize_zero_f32(effective_jitter_px[1] / height_f),
+        ];
+        let jitter_ndc = [
+            canonicalize_zero_f32(2.0 * jitter_uv[0]),
+            canonicalize_zero_f32(-2.0 * jitter_uv[1]),
+        ];
 
-                        let u = raw_pos.dot(right);
-                        let v = raw_pos.dot(cam_up);
-                        let odd_x = if viewport_phys[0] % 2 == 1 { 0.5 } else { 0.0 };
-                        let odd_y = if viewport_phys[1] % 2 == 1 { 0.5 } else { 0.0 };
-                        let snapped_u = ((u * pixels_per_unit).round() + odd_x) * texel_world;
-                        let snapped_v = ((v * pixels_per_unit).round() + odd_y) * texel_world;
-                        let snapped_eye =
-                            raw_pos + right * (snapped_u - u) + cam_up * (snapped_v - v);
-                        (eff_w, eff_h, canonicalize_vec3(snapped_eye))
-                    } else {
-                        let eff_h = ortho_height;
-                        let eff_w = ortho_height * aspect;
-                        (eff_w, eff_h, canonicalize_vec3(raw_pos))
-                    };
+        let (
+            snapped_position,
+            unjittered_proj,
+            pixels_per_unit,
+            ortho_size,
+            is_ortho,
+            pixel_snap_active,
+        ) = match self.projection {
+            CameraProjectionMode::Perspective { fov_y_rad } => {
+                let proj = Mat4::perspective_rh(fov_y_rad, aspect, self.near, self.far);
+                (canonicalize_vec3(raw_pos), proj, 1.0, None, false, false)
+            }
+            CameraProjectionMode::Orthographic {
+                ortho_height,
+                pixels_per_unit,
+                pixel_snap,
+            } => {
+                let snap_active = pixel_snap || world_profile == WorldProfile::Pure2D;
+                let (effective_w, effective_h, eye) = if snap_active {
+                    let texel_world = 1.0 / pixels_per_unit;
+                    let eff_w = width_f * texel_world;
+                    let eff_h = height_f * texel_world;
 
-                    let half_w = 0.5 * effective_w;
-                    let half_h = 0.5 * effective_h;
-                    let proj = Mat4::orthographic_rh(
-                        -half_w, half_w, -half_h, half_h, self.near, self.far,
-                    );
-                    (
-                        eye,
-                        proj,
-                        canonicalize_zero_f32(pixels_per_unit),
-                        Some([
-                            canonicalize_zero_f32(effective_w),
-                            canonicalize_zero_f32(effective_h),
-                        ]),
-                        true,
-                        snap_active,
-                    )
-                }
-            };
+                    let u = raw_pos.dot(right);
+                    let v = raw_pos.dot(cam_up);
+                    let odd_x = if viewport_phys[0] % 2 == 1 { 0.5 } else { 0.0 };
+                    let odd_y = if viewport_phys[1] % 2 == 1 { 0.5 } else { 0.0 };
+                    let snapped_u = ((u * pixels_per_unit).round() + odd_x) * texel_world;
+                    let snapped_v = ((v * pixels_per_unit).round() + odd_y) * texel_world;
+                    let snapped_eye = raw_pos + right * (snapped_u - u) + cam_up * (snapped_v - v);
+                    (eff_w, eff_h, canonicalize_vec3(snapped_eye))
+                } else {
+                    let eff_h = ortho_height;
+                    let eff_w = ortho_height * aspect;
+                    (eff_w, eff_h, canonicalize_vec3(raw_pos))
+                };
+
+                let half_w = 0.5 * effective_w;
+                let half_h = 0.5 * effective_h;
+                let proj =
+                    Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, self.near, self.far);
+                (
+                    eye,
+                    proj,
+                    canonicalize_zero_f32(pixels_per_unit),
+                    Some([
+                        canonicalize_zero_f32(effective_w),
+                        canonicalize_zero_f32(effective_h),
+                    ]),
+                    true,
+                    snap_active,
+                )
+            }
+        };
+
+        let mut jittered_proj = unjittered_proj;
+        if is_ortho {
+            // Orthographic (`w_clip = 1.0`): shift col 3 so ndc_j.xy = ndc_u.xy + jitter_ndc.xy.
+            jittered_proj.w_axis.x += jitter_ndc[0];
+            jittered_proj.w_axis.y += jitter_ndc[1];
+        } else {
+            // Perspective (`w_clip = -z_view`, `col2.w = -1.0`): subtract from col 2 so
+            // clip_j.xy = clip_u.xy - jitter_ndc.xy * z_view = clip_u.xy + jitter_ndc.xy * w_clip.
+            jittered_proj.z_axis.x -= jitter_ndc[0];
+            jittered_proj.z_axis.y -= jitter_ndc[1];
+        }
 
         // Right-handed view matrix from explicit orthonormal basis `(right, cam_up, -forward)`.
         let back = -forward;
@@ -446,7 +523,10 @@ impl RenderCamera {
                 1.0,
             ),
         ));
-        let proj = canonicalize_mat4(proj);
+        let unjittered_proj = canonicalize_mat4(unjittered_proj);
+        let unjittered_view_proj = canonicalize_mat4(unjittered_proj * view);
+        let inv_unjittered_view_proj = canonicalize_mat4(unjittered_view_proj.inverse());
+        let proj = canonicalize_mat4(jittered_proj);
         let view_proj = canonicalize_mat4(proj * view);
         let inv_proj = canonicalize_mat4(proj.inverse());
         let inv_view_proj = canonicalize_mat4(view_proj.inverse());
@@ -457,6 +537,12 @@ impl RenderCamera {
             view_proj,
             inv_proj,
             inv_view_proj,
+            unjittered_proj,
+            unjittered_view_proj,
+            inv_unjittered_view_proj,
+            jitter_px: effective_jitter_px,
+            jitter_ndc,
+            jitter_uv,
             snapped_position,
             forward,
             right,
@@ -800,5 +886,117 @@ mod tests {
         assert!(mats.proj.is_finite());
         assert!(mats.view_proj.is_finite());
         assert!((mats.up - Vec3::NEG_Z).length() < 1e-6);
+    }
+
+    #[test]
+    fn jittered_camera_matrices_pin_wgpu_ndc_to_uv_sign_for_perspective_and_ortho() {
+        let viewport = [320_u32, 180];
+        let project_to_uv = |vp: Mat4, world_pt: Vec3| -> [f32; 2] {
+            let clip = vp * world_pt.extend(1.0);
+            let ndc = clip.truncate() / clip.w;
+            [ndc.x * 0.5 + 0.5, -ndc.y * 0.5 + 0.5]
+        };
+
+        let test_jitters = [
+            [0.375_f32, -0.25_f32],
+            [-0.4375_f32, 0.4166667_f32],
+            [0.5_f32, 0.5_f32],
+        ];
+        let world_pts = [
+            Vec3::new(0.0, 0.0, -5.0),
+            Vec3::new(1.25, -0.75, -8.5),
+            Vec3::new(-0.9, 0.6, -3.2),
+        ];
+
+        // 1. Perspective camera (Full3D / Hd2D).
+        let persp_cam = RenderCamera {
+            position: [0.0, 0.0, 0.0],
+            target: [0.0, 0.0, -10.0],
+            up: [0.0, 1.0, 0.0],
+            near: 0.1,
+            far: 100.0,
+            projection: CameraProjectionMode::Perspective {
+                fov_y_rad: core::f32::consts::FRAC_PI_3,
+            },
+        };
+        for jitter_px in test_jitters {
+            let mats = persp_cam
+                .compute_camera_matrices_with_jitter(viewport, WorldProfile::Full3D, jitter_px)
+                .expect("jittered perspective matrices");
+            assert_eq!(mats.jitter_px, jitter_px);
+            assert!((mats.jitter_uv[0] - jitter_px[0] / viewport[0] as f32).abs() < 1e-7);
+            assert!((mats.jitter_uv[1] - jitter_px[1] / viewport[1] as f32).abs() < 1e-7);
+            assert!((mats.jitter_ndc[0] - 2.0 * mats.jitter_uv[0]).abs() < 1e-7);
+            assert!((mats.jitter_ndc[1] + 2.0 * mats.jitter_uv[1]).abs() < 1e-7);
+
+            // inv_unjittered_view_proj * unjittered_view_proj == I
+            let prod = mats.inv_unjittered_view_proj * mats.unjittered_view_proj;
+            assert!((prod - Mat4::IDENTITY).abs_diff_eq(Mat4::ZERO, 1e-4));
+
+            for &pt in &world_pts {
+                let uv_0 = project_to_uv(mats.unjittered_view_proj, pt);
+                let uv_j = project_to_uv(mats.view_proj, pt);
+                assert!(
+                    (uv_j[0] - (uv_0[0] + mats.jitter_uv[0])).abs() < 1e-5,
+                    "perspective X jitter mismatch: uv_j={uv_j:?}, uv_0={uv_0:?}, jitter_uv={:?}",
+                    mats.jitter_uv
+                );
+                assert!(
+                    (uv_j[1] - (uv_0[1] + mats.jitter_uv[1])).abs() < 1e-5,
+                    "perspective Y jitter mismatch: uv_j={uv_j:?}, uv_0={uv_0:?}, jitter_uv={:?}",
+                    mats.jitter_uv
+                );
+            }
+        }
+
+        // 2. Orthographic camera (Hd2D / Side25D).
+        let ortho_cam =
+            RenderCamera::orthographic_2d([0.0, 0.0], 5.0, 6.0, 16.0, 0.1, 100.0, false);
+        for jitter_px in test_jitters {
+            let mats = ortho_cam
+                .compute_camera_matrices_with_jitter(viewport, WorldProfile::Hd2D, jitter_px)
+                .expect("jittered ortho matrices");
+            assert_eq!(mats.jitter_px, jitter_px);
+            for &pt in &world_pts {
+                let uv_0 = project_to_uv(mats.unjittered_view_proj, pt);
+                let uv_j = project_to_uv(mats.view_proj, pt);
+                assert!(
+                    (uv_j[0] - (uv_0[0] + mats.jitter_uv[0])).abs() < 1e-5,
+                    "ortho X jitter mismatch: uv_j={uv_j:?}, uv_0={uv_0:?}, jitter_uv={:?}",
+                    mats.jitter_uv
+                );
+                assert!(
+                    (uv_j[1] - (uv_0[1] + mats.jitter_uv[1])).abs() < 1e-5,
+                    "ortho Y jitter mismatch: uv_j={uv_j:?}, uv_0={uv_0:?}, jitter_uv={:?}",
+                    mats.jitter_uv
+                );
+            }
+        }
+
+        // 3. Strict Pure2D zero-jitter invariant even when non-zero jitter_px is passed.
+        let pure_mats = ortho_cam
+            .compute_camera_matrices_with_jitter(viewport, WorldProfile::Pure2D, [0.375, -0.42])
+            .expect("Pure2D matrices with non-zero requested jitter");
+        assert_eq!(pure_mats.jitter_px, [0.0, 0.0]);
+        assert_eq!(pure_mats.jitter_uv, [0.0, 0.0]);
+        assert_eq!(pure_mats.jitter_ndc, [0.0, 0.0]);
+        assert_eq!(pure_mats.proj, pure_mats.unjittered_proj);
+        assert_eq!(pure_mats.view_proj, pure_mats.unjittered_view_proj);
+        assert_eq!(pure_mats.inv_view_proj, pure_mats.inv_unjittered_view_proj);
+
+        // 4. Non-finite jitter rejected with ErrRenderInvalidResourceDesc.
+        for bad_jitter in [
+            [f32::NAN, 0.0],
+            [0.0, f32::INFINITY],
+            [f32::NEG_INFINITY, 0.0],
+        ] {
+            let err = persp_cam
+                .compute_camera_matrices_with_jitter(viewport, WorldProfile::Full3D, bad_jitter)
+                .expect_err("non-finite jitter must fail");
+            assert_eq!(
+                err.error_code(),
+                RenderErrorCode::ErrRenderInvalidResourceDesc
+            );
+        }
     }
 }

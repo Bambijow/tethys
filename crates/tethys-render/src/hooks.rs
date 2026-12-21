@@ -126,6 +126,159 @@ pub trait TemporalUpscaler: Send + Sync {
 
     /// Validates per-frame resource bindings and prepares internal upscaler frame state.
     fn prepare_frame(&mut self, inputs: &UpscalerFrameInputs) -> RenderResult<()>;
+
+    /// Discards any accumulated temporal history so the next frame initializes cleanly.
+    #[inline]
+    fn reset_history(&mut self) {}
+
+    /// Computes the internal scene render resolution `[width, height]` for a target
+    /// `display_size` and [`WorldProfile`].
+    #[inline]
+    fn render_size_for_display(&self, display_size: [u32; 2], _profile: WorldProfile) -> [u32; 2] {
+        display_size
+    }
+}
+
+/// Validated configuration for the 100% MIT Temporal Super-Resolution (`MitTsr`) upscaler.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TsrConfig {
+    /// Internal scene render scale factor in `[0.5, 1.0]` (`1.0` = native TAA/TSR).
+    pub render_scale: f32,
+    /// Post-resolve non-feedback RCAS sharpening strength in `[0.0, 1.0]`.
+    pub sharpening: f32,
+    /// Maximum temporal history blend weight in `[0.0, 0.99]`.
+    pub history_weight_max: f32,
+    /// YCoCg neighborhood variance clamp half-width `gamma` in `[0.5, 4.0]`.
+    pub variance_clamp_gamma: f32,
+}
+
+impl Default for TsrConfig {
+    fn default() -> Self {
+        Self {
+            render_scale: 1.0,
+            sharpening: 0.25,
+            history_weight_max: 0.92,
+            variance_clamp_gamma: 1.25,
+        }
+    }
+}
+
+impl TsrConfig {
+    /// Returns a copy of `self` with `-0.0` canonicalized to `+0.0`.
+    #[inline]
+    pub fn canonicalized(mut self) -> Self {
+        self.render_scale = canonicalize_zero_f32(self.render_scale);
+        self.sharpening = canonicalize_zero_f32(self.sharpening);
+        self.history_weight_max = canonicalize_zero_f32(self.history_weight_max);
+        self.variance_clamp_gamma = canonicalize_zero_f32(self.variance_clamp_gamma);
+        self
+    }
+
+    /// Validates that all TSR parameters are finite and within their documented bounds.
+    pub fn validate(&self) -> RenderResult<()> {
+        if !self.render_scale.is_finite() || !(0.5..=1.0).contains(&self.render_scale) {
+            return Err(RenderError::invalid_resource_desc(format!(
+                "TsrConfig.render_scale must be finite and within [0.5, 1.0], got {}",
+                self.render_scale
+            )));
+        }
+        if !self.sharpening.is_finite() || !(0.0..=1.0).contains(&self.sharpening) {
+            return Err(RenderError::invalid_resource_desc(format!(
+                "TsrConfig.sharpening must be finite and within [0.0, 1.0], got {}",
+                self.sharpening
+            )));
+        }
+        if !self.history_weight_max.is_finite() || !(0.0..=0.99).contains(&self.history_weight_max)
+        {
+            return Err(RenderError::invalid_resource_desc(format!(
+                "TsrConfig.history_weight_max must be finite and within [0.0, 0.99], got {}",
+                self.history_weight_max
+            )));
+        }
+        if !self.variance_clamp_gamma.is_finite()
+            || !(0.5..=4.0).contains(&self.variance_clamp_gamma)
+        {
+            return Err(RenderError::invalid_resource_desc(format!(
+                "TsrConfig.variance_clamp_gamma must be finite and within [0.5, 4.0], got {}",
+                self.variance_clamp_gamma
+            )));
+        }
+        Ok(())
+    }
+
+    /// Computes the internal scene render resolution for `display_size` under `profile`.
+    ///
+    /// Strictly enforces native `display_size` on [`WorldProfile::Pure2D`]. For 2.5D/3D profiles,
+    /// scales each non-zero axis by clamped `render_scale` and clamps to `1..=display_size[i]`.
+    pub fn render_size_for_display(
+        &self,
+        display_size: [u32; 2],
+        profile: WorldProfile,
+    ) -> [u32; 2] {
+        if profile == WorldProfile::Pure2D {
+            return display_size;
+        }
+        let scale = if self.render_scale.is_finite() {
+            self.render_scale.clamp(0.5, 1.0)
+        } else {
+            1.0
+        };
+        let scale_dim = |dim: u32| -> u32 {
+            if dim == 0 {
+                0
+            } else {
+                ((dim as f32) * scale).round().clamp(1.0, dim as f32) as u32
+            }
+        };
+        [scale_dim(display_size[0]), scale_dim(display_size[1])]
+    }
+
+    /// Computes the deterministic Halton jitter phase count for `(render_size, display_size)`,
+    /// scaling as `8 * ceil((display / render)^2)` clamped to `8..=32`.
+    pub fn jitter_phase_count(&self, render_size: [u32; 2], display_size: [u32; 2]) -> u32 {
+        if render_size[0] == 0
+            || render_size[1] == 0
+            || display_size[0] == 0
+            || display_size[1] == 0
+        {
+            return 8;
+        }
+        let ratio_x = (display_size[0] as f32) / (render_size[0] as f32);
+        let ratio_y = (display_size[1] as f32) / (render_size[1] as f32);
+        let ratio = ratio_x.max(ratio_y).max(1.0);
+        let mult = (ratio * ratio).ceil() as u32;
+        8_u32.saturating_mul(mult).clamp(8, 32)
+    }
+
+    /// Computes the texture mip LOD bias for spatial upscaling (`0.0` on [`WorldProfile::Pure2D`]
+    /// or native scale; `clamp(log2(render_h / display_h), -2.0, 0.0)` when upscaling).
+    pub fn mip_lod_bias(
+        &self,
+        render_size: [u32; 2],
+        display_size: [u32; 2],
+        profile: WorldProfile,
+    ) -> f32 {
+        if profile == WorldProfile::Pure2D
+            || render_size[1] == 0
+            || display_size[1] == 0
+            || render_size[1] >= display_size[1]
+        {
+            return 0.0;
+        }
+        let ratio = (render_size[1] as f32) / (display_size[1] as f32);
+        canonicalize_zero_f32(ratio.log2().clamp(-2.0, 0.0))
+    }
+}
+
+/// Active temporal upscaler mode configured on the forward rendering pipeline.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TemporalUpscalerMode {
+    /// Zero-cost native passthrough (prepass & TSR compute bypassed when debug views do not require prepass).
+    #[default]
+    Passthrough,
+    /// 100% MIT Temporal Super-Resolution (`MitTsr`) compute pipeline with validated [`TsrConfig`].
+    MitTsr(TsrConfig),
 }
 
 /// Zero-cost 1.0 no-op temporal upscaler backend used when TSR is bypassed or inactive.
@@ -400,5 +553,118 @@ mod tests {
         lighting
             .prepare_frame(&light_inputs)
             .expect("zero-bake stub prepare_frame");
+    }
+
+    #[test]
+    fn tsr_config_validation_render_size_jitter_phase_and_mip_lod_bias() {
+        let def = TsrConfig::default();
+        assert_eq!(def.render_scale, 1.0);
+        assert_eq!(def.sharpening, 0.25);
+        assert_eq!(def.history_weight_max, 0.92);
+        assert_eq!(def.variance_clamp_gamma, 1.25);
+        def.validate().expect("default TsrConfig is valid");
+        assert_eq!(
+            TemporalUpscalerMode::default(),
+            TemporalUpscalerMode::Passthrough
+        );
+
+        // PassthroughUpscaler defaulted methods.
+        let mut passthrough = PassthroughUpscaler::new();
+        passthrough.reset_history();
+        assert_eq!(
+            passthrough.render_size_for_display([1920, 1080], WorldProfile::Full3D),
+            [1920, 1080]
+        );
+
+        // Out-of-range and non-finite validation.
+        for bad in [
+            TsrConfig {
+                render_scale: 0.49,
+                ..def
+            },
+            TsrConfig {
+                render_scale: 1.01,
+                ..def
+            },
+            TsrConfig {
+                render_scale: f32::NAN,
+                ..def
+            },
+            TsrConfig {
+                sharpening: -0.01,
+                ..def
+            },
+            TsrConfig {
+                sharpening: 1.01,
+                ..def
+            },
+            TsrConfig {
+                history_weight_max: -0.1,
+                ..def
+            },
+            TsrConfig {
+                history_weight_max: 1.0,
+                ..def
+            },
+            TsrConfig {
+                variance_clamp_gamma: 0.49,
+                ..def
+            },
+            TsrConfig {
+                variance_clamp_gamma: 4.01,
+                ..def
+            },
+        ] {
+            assert_eq!(
+                bad.validate().unwrap_err().error_code(),
+                RenderErrorCode::ErrRenderInvalidResourceDesc
+            );
+        }
+
+        // Spatial upscale at 0.7x and 0.5x + Pure2D native enforcement.
+        let cfg_70 = TsrConfig {
+            render_scale: 0.7,
+            ..def
+        };
+        cfg_70.validate().expect("0.7x config valid");
+        assert_eq!(
+            cfg_70.render_size_for_display([1280, 720], WorldProfile::Pure2D),
+            [1280, 720]
+        );
+        let rs_70 = cfg_70.render_size_for_display([1280, 720], WorldProfile::Hd2D);
+        assert_eq!(rs_70, [896, 504]);
+        assert_eq!(
+            cfg_70.render_size_for_display([1, 1], WorldProfile::Full3D),
+            [1, 1]
+        );
+
+        // Jitter phase count scales as 8 * ceil((display/render)^2) clamped 8..=32.
+        assert_eq!(def.jitter_phase_count([1280, 720], [1280, 720]), 8);
+        assert_eq!(cfg_70.jitter_phase_count(rs_70, [1280, 720]), 24);
+        assert_eq!(def.jitter_phase_count([640, 360], [1280, 720]), 32);
+        assert_eq!(def.jitter_phase_count([100, 100], [1280, 720]), 32);
+
+        // Mip LOD bias: 0.0 on Pure2D or native scale; log2(render_h / display_h) clamped [-2, 0] when upscaling.
+        assert_eq!(
+            cfg_70
+                .mip_lod_bias(rs_70, [1280, 720], WorldProfile::Pure2D)
+                .to_bits(),
+            0.0_f32.to_bits()
+        );
+        assert_eq!(
+            def.mip_lod_bias([1280, 720], [1280, 720], WorldProfile::Full3D)
+                .to_bits(),
+            0.0_f32.to_bits()
+        );
+        let bias_70 = cfg_70.mip_lod_bias(rs_70, [1280, 720], WorldProfile::Hd2D);
+        assert!((bias_70 - (504.0_f32 / 720.0_f32).log2()).abs() < 1e-6);
+        assert_eq!(
+            def.mip_lod_bias([640, 360], [1280, 720], WorldProfile::Full3D),
+            -1.0
+        );
+        assert_eq!(
+            def.mip_lod_bias([100, 100], [1280, 720], WorldProfile::Full3D),
+            -2.0
+        );
     }
 }

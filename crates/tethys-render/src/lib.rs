@@ -46,8 +46,8 @@ pub use graph::{
 };
 pub use hooks::{
     LightingBackend, LightingBackendCapabilities, LightingFrameInputs, PassthroughUpscaler,
-    TemporalUpscaler, UpscalerCapabilities, UpscalerFrameInputs, ZeroBakeRasterStub,
-    camera_jitter_for_profile, halton_jitter_2d, halton_sequence,
+    TemporalUpscaler, TemporalUpscalerMode, TsrConfig, UpscalerCapabilities, UpscalerFrameInputs,
+    ZeroBakeRasterStub, camera_jitter_for_profile, halton_jitter_2d, halton_sequence,
 };
 pub use overlay::{
     ARGUS_OVERLAY_SHADER_WGSL, ArgusOverlayInput, ArgusOverlayKind, ArgusOverlayPass,

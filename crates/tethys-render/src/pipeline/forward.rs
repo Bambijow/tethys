@@ -2545,11 +2545,14 @@ mod tests {
             ui_primitives: Vec::new(),
             audio_commands: Vec::new(),
             camera,
+            prev_camera: None,
             environment: RenderEnvironment::default(),
             directional_light: None,
             punctual_lights: Vec::new(),
             sprite_cards: Vec::new(),
             joint_palettes: Vec::new(),
+            prev_joint_palettes: Vec::new(),
+            temporal_frame_index: 0,
             ui_visuals: BTreeMap::new(),
             scale_factor: 1.0,
             render_profile: RenderProfile::IndieStandard,
@@ -2842,6 +2845,8 @@ mod tests {
             material_handle,
             flipbook: None,
             animation_pose,
+            prev_animation_pose: animation_pose,
+            reactive_weight: 0.0,
         }
     }
 
