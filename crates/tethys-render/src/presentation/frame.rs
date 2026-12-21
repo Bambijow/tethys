@@ -41,6 +41,16 @@ fn canon_arr4(a: [f32; 4]) -> [f32; 4] {
     ]
 }
 
+/// Clamps and canonicalizes a reactive mask weight into `[0.0, 1.0]` (`0.0` for non-finite inputs).
+#[inline]
+pub(crate) fn canonicalize_reactive_weight(weight: f32) -> f32 {
+    if weight.is_finite() {
+        canonicalize_zero_f32(weight.clamp(0.0, 1.0))
+    } else {
+        0.0
+    }
+}
+
 /// Validates a logical-to-physical UI `scale_factor` (`must be finite and > 0.0`).
 pub fn validate_ui_scale_factor(scale_factor: f32) -> RenderResult<f32> {
     if !scale_factor.is_finite() || scale_factor <= 0.0 {
@@ -598,8 +608,13 @@ pub enum BillboardMode {
 pub struct SpriteCardInstance {
     /// Deterministic tie-breaker and paint/draw sort identifier.
     pub sort_id: u64,
+    /// Optional generational ECS entity owner used by [`super::PresentationExtractor`] for
+    /// generational temporal tracking (falls back to [`Self::sort_id`] when `None`).
+    pub entity_id: Option<EntityId>,
     /// World-space card transform (position, rotation for `BillboardMode::None`, and scale).
     pub world_transform: GlobalTransform3D,
+    /// Previous presented frame's rendered world transform (for 3D motion vectors).
+    pub prev_world_transform: GlobalTransform3D,
     /// Unscaled card quad dimensions `[width, height]` in world meters/units.
     pub size: [f32; 2],
     /// Normalized local anchor point `[pivot_x, pivot_y]` (`[0.5, 0.5]` = center, `[0.5, 0.0]` = bottom-center).
@@ -636,13 +651,21 @@ pub struct SpriteCardInstance {
     /// When `true`, evaluates 3D ambient + directional + clustered punctual lighting; when `false`,
     /// emits unlit `albedo * tint + emissive`.
     pub lit: bool,
+    /// `true` on the exact first rendered frame displaying a changed flipbook `uv_rect`.
+    pub flipbook_changed_this_frame: bool,
+    /// Temporal reactive mask weight in `[0.0, 1.0]` (`1.0` on flipbook transitions, spawns, or VFX).
+    pub reactive_weight: f32,
+    /// When `true` (and not under [`WorldProfile::Pure2D`]), applies analytical `pixel_art_aa_uv` filtering.
+    pub pixel_art_aa: bool,
 }
 
 impl Default for SpriteCardInstance {
     fn default() -> Self {
         Self {
             sort_id: 0,
+            entity_id: None,
             world_transform: GlobalTransform3D::IDENTITY,
+            prev_world_transform: GlobalTransform3D::IDENTITY,
             size: [1.0, 1.0],
             pivot: [0.5, 0.5],
             uv_rect: [0.0, 0.0, 1.0, 1.0],
@@ -659,21 +682,26 @@ impl Default for SpriteCardInstance {
             cast_shadows: true,
             receive_shadows: true,
             lit: true,
+            flipbook_changed_this_frame: false,
+            reactive_weight: 0.0,
+            pixel_art_aa: false,
         }
     }
 }
 
 impl SpriteCardInstance {
-    /// Returns a copy of `self` with `-0.0` canonicalized to `+0.0`.
+    /// Returns a copy of `self` with `-0.0` canonicalized to `+0.0` and `reactive_weight` clamped to `[0.0, 1.0]`.
     #[inline]
     pub fn canonicalized(mut self) -> Self {
         self.world_transform.canonicalize();
+        self.prev_world_transform.canonicalize();
         self.size = canon_arr2(self.size);
         self.pivot = canon_arr2(self.pivot);
         self.uv_rect = canon_arr4(self.uv_rect);
         self.tint = canon_arr4(self.tint);
         self.emissive_factor = canon_arr3(self.emissive_factor);
         self.alpha_mode = self.alpha_mode.canonicalized();
+        self.reactive_weight = canonicalize_reactive_weight(self.reactive_weight);
         self
     }
 }
@@ -830,6 +858,12 @@ pub struct ExtractedEntity {
     pub flipbook: Option<FlipbookRenderState>,
     /// Optional skeletal/skinning animation pose reference (`joint_palette_offset`, `joint_count`).
     pub animation_pose: Option<AnimationPoseRef>,
+    /// Optional previous rendered frame's skeletal/skinning pose reference into
+    /// [`PresentationFrame::prev_joint_palettes`].
+    pub prev_animation_pose: Option<AnimationPoseRef>,
+    /// Temporal reactive mask weight in `[0.0, 1.0]` (`1.0` on first-seen/spawned/recycled entities
+    /// on non-reset frames or explicit overrides).
+    pub reactive_weight: f32,
 }
 
 /// Optional read-only per-tick metadata supplied alongside `&SimWorld` during extraction.
@@ -853,6 +887,8 @@ pub struct PresentationAuxInputs {
     pub flipbooks: BTreeMap<EntityId, FlipbookRenderState>,
     /// Per-entity animation pose references for the current simulation tick.
     pub animation_poses: BTreeMap<EntityId, AnimationPoseRef>,
+    /// Optional explicit per-entity reactive mask weight overrides in `[0.0, 1.0]`.
+    pub reactive_weights: BTreeMap<EntityId, f32>,
     /// One-shot audio commands emitted for the current simulation tick.
     pub audio_commands: Vec<AudioCmd>,
     /// Active presentation camera (defaults to [`RenderCamera::default`]).
@@ -874,7 +910,7 @@ pub struct PresentationAuxInputs {
     pub scale_factor: f32,
     /// Active rendering quality profile (`WebLite` or `IndieStandard`).
     pub render_profile: RenderProfile,
-    /// Visual inspection render mode (`Final`, `Albedo`, `Normals`, or `Depth`).
+    /// Visual inspection render mode (`Final`, `Albedo`, `Normals`, `Depth`, `MotionVectors`, or `ReactiveMask`).
     pub debug_view: DebugView,
 }
 
@@ -888,6 +924,7 @@ impl Default for PresentationAuxInputs {
             material_handles: BTreeMap::new(),
             flipbooks: BTreeMap::new(),
             animation_poses: BTreeMap::new(),
+            reactive_weights: BTreeMap::new(),
             audio_commands: Vec::new(),
             camera: RenderCamera::default(),
             environment: RenderEnvironment::default(),
@@ -928,6 +965,8 @@ pub struct PresentationFrame {
     pub audio_commands: Vec<AudioCmd>,
     /// Active presentation camera.
     pub camera: RenderCamera,
+    /// Previous rendered frame's presentation camera (`None` on `reset_history`).
+    pub prev_camera: Option<RenderCamera>,
     /// Global ambient fill lighting and scene clear color.
     pub environment: RenderEnvironment,
     /// Optional primary directional sun/key light (`None` culls CSM shadow pass).
@@ -938,6 +977,12 @@ pub struct PresentationFrame {
     pub sprite_cards: Vec<SpriteCardInstance>,
     /// Canonicalized frame-wide skeletal skinning joint matrices (`world * inverse_bind_matrix`).
     pub joint_palettes: Vec<Mat4>,
+    /// Canonicalized previous rendered frame's skeletal skinning joint matrices, indexed by
+    /// [`ExtractedEntity::prev_animation_pose`].
+    pub prev_joint_palettes: Vec<Mat4>,
+    /// Monotonic rendered-frame counter (`0` on `reset_history`, `+1` on every consecutive extracted
+    /// render frame including `SameTickSubStep`).
+    pub temporal_frame_index: u64,
     /// Presentation visual styles keyed by [`UiRenderPrimitive::node_id_hash`].
     pub ui_visuals: BTreeMap<u64, UiVisualStyle>,
     /// Logical-to-physical HiDPI UI scale factor (`default = 1.0`, validated finite and `> 0.0`).
@@ -948,7 +993,7 @@ pub struct PresentationFrame {
     pub scale_factor: f32,
     /// Active rendering quality profile (`WebLite` or `IndieStandard`).
     pub render_profile: RenderProfile,
-    /// Visual inspection render mode (`Final`, `Albedo`, `Normals`, or `Depth`).
+    /// Visual inspection render mode (`Final`, `Albedo`, `Normals`, `Depth`, `MotionVectors`, or `ReactiveMask`).
     pub debug_view: DebugView,
 }
 

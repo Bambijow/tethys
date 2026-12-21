@@ -7,7 +7,9 @@
 
 pub mod cluster;
 pub mod forward;
+pub mod prepass;
 pub mod shadow;
+pub mod tsr;
 pub mod ui;
 pub mod unified;
 pub mod uniforms;
@@ -28,10 +30,22 @@ pub use forward::{
     linear_channel_to_srgb_iec61966, linear_to_srgb_u8_iec61966, sort_transparent_draw_items,
     sprite_card_shader_source, srgb_channel_to_linear, srgb_u8_to_linear, tonemap_shader_source,
 };
+pub use prepass::{
+    PASS_PREPASS, PREPASS_DEPTH_FORMAT, PREPASS_MESH_WGSL, PREPASS_MOTION_VECTORS_FORMAT,
+    PREPASS_NORMALS_FORMAT, PREPASS_REACTIVE_MASK_FORMAT, PREPASS_SPRITE_WGSL,
+    PrepassFrameUniforms, PrepassGraphParams, PrepassMeshInstanceUniform, PrepassPass,
+    PrepassSpriteInstanceUniform, PrepassTargets,
+};
 pub use shadow::{
     CSM_PSSM_LAMBDA, CascadedShadowPass, MeshShadowDraw, SHADOW_CASTER_BODY_WGSL,
     ShadowCascadeData, SpriteShadowDraw, compute_shadow_cascades, create_shadow_array_view,
     shadow_caster_wgsl_source, shadow_map_texture_desc,
+};
+pub use tsr::{
+    DEFAULT_TSR_DISOCCLUSION_THRESHOLD, MitTsrUpscaler, PASS_TSR_RESOLVE, PASS_TSR_SHARPEN,
+    PIXEL_ART_AA_WGSL, TSR_HISTORY_COLOR_FORMAT, TSR_HISTORY_DEPTH_FORMAT, TSR_RESOLVE_WGSL,
+    TSR_SHARPEN_WGSL, TSR_WORKGROUP_SIZE, TsrComputePass, TsrResolveGraphResources,
+    TsrSharpenGraphResources, TsrTargets, TsrUniforms,
 };
 pub use ui::{
     DEFAULT_UI_LINE_HEIGHT_RATIO, PhysicalScissorRect, UI_QUAD_SHADER_WGSL, UiPassPlan,
@@ -46,13 +60,14 @@ pub use unified::{
 pub use uniforms::{
     ALPHA_MODE_BLEND, ALPHA_MODE_MASK, ALPHA_MODE_OPAQUE, BILLBOARD_MODE_CYLINDRICAL_Y,
     BILLBOARD_MODE_NONE, BILLBOARD_MODE_SPHERICAL, CLUSTER_GRID_X, CLUSTER_GRID_Y, CLUSTER_GRID_Z,
-    ClusterMeta, DEBUG_VIEW_ALBEDO, DEBUG_VIEW_DEPTH, DEBUG_VIEW_FINAL, DEBUG_VIEW_NORMALS,
-    FrameUniforms, GROUP0_CLUSTER_CULL_WGSL, GROUP0_FRAME_LIGHTING_WGSL, GROUP0_SHADOW_PASS_WGSL,
-    GROUP0_TONEMAP_WGSL, GROUP1_MATERIAL_WGSL, GROUP2_MESH_INSTANCE_WGSL,
-    GROUP2_SPRITE_INSTANCE_WGSL, GpuPunctualLight, MAX_LIGHTS_PER_CLUSTER, MAX_PUNCTUAL_LIGHTS,
-    MAX_SHADOW_CASCADES, MAX_SKIN_JOINTS, MIN_SHADOW_CASCADES, MaterialUniform,
-    MeshInstanceUniform, SHADING_MODEL_PBR, SHADING_MODEL_TOON, SHARED_ABI_WGSL, SPRITE_FLIP_X_BIT,
-    SPRITE_FLIP_Y_BIT, SPRITE_LIT_BIT, SPRITE_PIXEL_PERFECT_BIT, SPRITE_RECEIVE_SHADOWS_BIT,
+    ClusterMeta, DEBUG_VIEW_ALBEDO, DEBUG_VIEW_DEPTH, DEBUG_VIEW_FINAL, DEBUG_VIEW_MOTION_VECTORS,
+    DEBUG_VIEW_NORMALS, DEBUG_VIEW_REACTIVE_MASK, FrameUniforms, GROUP0_CLUSTER_CULL_WGSL,
+    GROUP0_FRAME_LIGHTING_WGSL, GROUP0_SHADOW_PASS_WGSL, GROUP0_TONEMAP_WGSL, GROUP1_MATERIAL_WGSL,
+    GROUP2_MESH_INSTANCE_WGSL, GROUP2_SPRITE_INSTANCE_WGSL, GpuPunctualLight,
+    MAX_LIGHTS_PER_CLUSTER, MAX_PUNCTUAL_LIGHTS, MAX_SHADOW_CASCADES, MAX_SKIN_JOINTS,
+    MIN_SHADOW_CASCADES, MaterialUniform, MeshInstanceUniform, SHADING_MODEL_PBR,
+    SHADING_MODEL_TOON, SHARED_ABI_WGSL, SPRITE_FLIP_X_BIT, SPRITE_FLIP_Y_BIT, SPRITE_LIT_BIT,
+    SPRITE_PIXEL_ART_AA_BIT, SPRITE_PIXEL_PERFECT_BIT, SPRITE_RECEIVE_SHADOWS_BIT,
     ShadowCascadePassUniform, ShadowUniforms, SharedPipelineLayouts, SkinningPaletteUniform,
     SpriteCardGpuInstance, TOTAL_CLUSTER_LIGHT_INDICES, TOTAL_CLUSTERS, TonemapUniform,
     cluster_linear_index, compute_cluster_z_bounds, compute_cluster_z_params,

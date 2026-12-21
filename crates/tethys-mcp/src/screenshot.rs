@@ -26,8 +26,8 @@ use tethys_render::{
     PresentationExtractor, RenderCamera, RenderDevice, RenderDeviceConfig, RenderEnvironment,
     RenderMaterial, ScreenshotFormat, SetOfMarkTable, SetOfMarkTarget, ShaderDiagnostic,
     ShaderPipelineProfile, ShaderTag, Shared3DAssetCache, Shared3DAssetResolver,
-    SpriteCardInstance, TextureTag, VelocityOverlayItem, WorldCameraPolicy, blake3_rgba8_digest,
-    build_collider_proxy_cooked_mesh, decompose_signed_trs, encode_rgba8,
+    SpriteCardInstance, TemporalUpscalerMode, TextureTag, VelocityOverlayItem, WorldCameraPolicy,
+    blake3_rgba8_digest, build_collider_proxy_cooked_mesh, decompose_signed_trs, encode_rgba8,
     populate_3d_world_aux_with_shaders, resolve_active_camera_3d, resolve_safe_cooked_path,
     touch_lru,
 };
@@ -320,6 +320,18 @@ pub fn build_and_validate_render_camera_for_world(
     build_and_validate_render_camera(scene_cam, None, resolution, world_profile)
 }
 
+/// Deterministic prefix frame strictly prior to [`ScreenshotRequestData::tick`] used to
+/// establish previous-frame transforms/flipbook state (`MotionVectors`/`ReactiveMask`) or
+/// warm up GPU temporal history ping-pong (`MitTsr`).
+pub struct TemporalScreenshotPrefixFrame {
+    /// Reconstructed simulation tick (strictly `< ScreenshotRequestData::tick`, ordered ascending).
+    pub tick: u64,
+    /// Reconstructed ECS [`World`] at [`Self::tick`].
+    pub world: World,
+    /// Validated [`RenderCamera`] resolved for [`Self::world`] at [`Self::tick`].
+    pub camera: RenderCamera,
+}
+
 /// Self-contained reconstructed world + play-time snapshot input handed to
 /// [`OffscreenScreenshotEngine::capture_screenshot`] strictly after releasing any `SimSession`
 /// lock.
@@ -345,10 +357,16 @@ pub struct ScreenshotRequestData {
     pub height: u32,
     /// Enabled diagnostic overlay layers.
     pub overlays: BTreeSet<ArgusOverlayKind>,
-    /// Active visual inspection render mode (`Final`, `Albedo`, `Normals`, `Depth`).
+    /// Active visual inspection render mode (`Final`, `Albedo`, `Normals`, `Depth`,
+    /// `MotionVectors`, `ReactiveMask`).
     pub debug_view: DebugView,
     /// Encoded output image format (`Png` or `Webp`).
     pub format: ScreenshotFormat,
+    /// Ordered ascending prefix frames strictly prior to [`Self::tick`] for temporal extraction
+    /// (`MotionVectors`/`ReactiveMask`) or bounded `MitTsr` GPU history warmup.
+    pub temporal_prefix: Vec<TemporalScreenshotPrefixFrame>,
+    /// Active temporal upscaler mode (`Passthrough` or `MitTsr`).
+    pub upscaler_mode: TemporalUpscalerMode,
 }
 
 /// Completed offscreen screenshot capture returned by [`OffscreenScreenshotEngine`].
@@ -538,6 +556,12 @@ pub struct OffscreenScreenshotEngine {
     flipbook_cache: BTreeMap<String, CookedFlipbook>,
 }
 
+struct PreparedWorldAux {
+    aux: PresentationAuxInputs,
+    proxy_local_offsets: BTreeMap<EntityId, [f32; 3]>,
+    overlay_input: Option<ArgusOverlayInput>,
+}
+
 impl OffscreenScreenshotEngine {
     /// Initializes an offscreen `wgpu` device (hardware GPU or automatic Lavapipe software
     /// fallback), unified Clustered Forward+ pipeline, built-in proxy materials, and initial
@@ -719,56 +743,22 @@ impl OffscreenScreenshotEngine {
         self.capture_screenshot_inner(req, &session_handles)
     }
 
-    fn capture_screenshot_inner(
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_world_aux(
         &mut self,
         req: &ScreenshotRequestData,
+        world: &World,
+        tick: u64,
+        camera: RenderCamera,
+        world_profile: WorldProfile,
+        physics_plane: PhysicsPlane,
+        directional_light: Option<DirectionalLight>,
         shader_handles: &BTreeMap<String, Handle<ShaderTag>>,
-    ) -> McpResult<ScreenshotCapture> {
-        self.ensure_resolution(req.width, req.height)?;
-
-        let world_profile = req
-            .scene_snapshot
-            .world_profile
-            .world_profile()
-            .map_err(tethys_render::RenderError::from)?;
-        let physics_plane = req
-            .scene_snapshot
-            .world_profile
-            .plane()
-            .map_err(tethys_render::RenderError::from)?;
-
-        let ui_tree = match req.scene_snapshot.ui_document {
-            Some(ref doc) => Some(
-                UiTree::from_document_with_metrics(
-                    doc,
-                    [req.width as f32, req.height as f32],
-                    Arc::new(DeterministicMonospaceMetrics::default()),
-                )
-                .map_err(tethys_render::RenderError::from)?,
-            ),
-            None => None,
-        };
-
+        collect_overlays: bool,
+    ) -> McpResult<PreparedWorldAux> {
         let env_spec = &req.scene_snapshot.environment;
-        let directional_light = if world_profile == WorldProfile::Pure2D {
-            None
-        } else {
-            let key_dir = Vec3::new(-0.4, -0.8, -0.45).normalize();
-            Some(DirectionalLight {
-                direction: [
-                    canonicalize_zero_f32(key_dir.x),
-                    canonicalize_zero_f32(key_dir.y),
-                    canonicalize_zero_f32(key_dir.z),
-                ],
-                color: [1.0, 0.98, 0.95],
-                intensity: 1.4,
-                cast_shadows: true,
-                ..DirectionalLight::default()
-            })
-        };
-
         let mut aux = PresentationAuxInputs {
-            camera: req.camera,
+            camera,
             environment: RenderEnvironment {
                 ambient_color: env_spec.ambient_color,
                 ambient_intensity: env_spec.ambient_intensity,
@@ -799,8 +789,8 @@ impl OffscreenScreenshotEngine {
             .map(|s| (s.entity_name.as_str(), s))
             .collect();
 
-        for entity in req.world.iter_entities() {
-            let Some(world_mat) = resolve_entity_world_mat(&req.world, entity)? else {
+        for entity in world.iter_entities() {
+            let Some(world_mat) = resolve_entity_world_mat(world, entity)? else {
                 continue;
             };
             let (world_pos, world_rot, world_scale) = decompose_signed_trs(world_mat).unwrap_or((
@@ -814,8 +804,7 @@ impl OffscreenScreenshotEngine {
                 world_scale.z.abs().max(1e-4),
             );
 
-            let label = req
-                .world
+            let label = world
                 .stable_name(entity)
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{}:{}", entity.index, entity.generation));
@@ -849,8 +838,7 @@ impl OffscreenScreenshotEngine {
                         .as_deref()
                         .or(asset_bindings.sprite.as_deref())
                 {
-                    let flipbook_state = req
-                        .world
+                    let flipbook_state = world
                         .get::<FlipbookState>(entity)
                         .map_err(map_ecs_err)?
                         .copied();
@@ -859,7 +847,7 @@ impl OffscreenScreenshotEngine {
                         sprite_id,
                         flipbook_state,
                         asset_bindings.anim_clip.as_deref(),
-                        req.tick,
+                        tick,
                         world_profile,
                     ) {
                         let aspect =
@@ -867,6 +855,7 @@ impl OffscreenScreenshotEngine {
                         let card_size = [aspect.max(0.1), 1.0];
                         aux.sprite_cards.push(SpriteCardInstance {
                             sort_id: sprite_sort_counter,
+                            entity_id: Some(entity),
                             world_transform: GlobalTransform3D::from_mat4(world_mat),
                             size: card_size,
                             pivot: [0.5, 0.5],
@@ -877,6 +866,7 @@ impl OffscreenScreenshotEngine {
                             alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
                             billboard: BillboardMode::None,
                             pixel_perfect: world_profile == WorldProfile::Pure2D,
+                            pixel_art_aa: world_profile != WorldProfile::Pure2D,
                             cast_shadows: world_profile != WorldProfile::Pure2D,
                             receive_shadows: world_profile != WorldProfile::Pure2D,
                             lit: world_profile != WorldProfile::Pure2D,
@@ -892,29 +882,31 @@ impl OffscreenScreenshotEngine {
 
             let mut collider_world_aabb: Option<([f32; 3], [f32; 3])> = None;
 
-            if let Some(col) = req.world.get::<Collider>(entity).map_err(map_ecs_err)?
+            if let Some(col) = world.get::<Collider>(entity).map_err(map_ecs_err)?
                 && let Ok(shape_kind) = col.kind()
             {
-                ecs_collider_entities.insert(entity);
-                ecs_collider_names.insert(label.clone());
-
                 let category = classify_collider(col);
                 let local_shape = collider_to_local_overlay_shape(col, shape_kind);
-                let scaled_shape = collider_to_scaled_overlay_shape(col, shape_kind, abs_scale);
-                let world_center = world_mat.transform_point3(Vec3::from_array(col.offset));
+                if collect_overlays {
+                    ecs_collider_entities.insert(entity);
+                    ecs_collider_names.insert(label.clone());
 
-                collider_items.push(ColliderOverlayItem {
-                    world_position: canonical_vec3_arr(world_center),
-                    world_rotation: canonical_quat_arr(world_rot),
-                    shape: scaled_shape,
-                    category,
-                });
+                    let scaled_shape = collider_to_scaled_overlay_shape(col, shape_kind, abs_scale);
+                    let world_center = world_mat.transform_point3(Vec3::from_array(col.offset));
 
-                collider_world_aabb = Some(compute_collider_world_aabb(
-                    world_center,
-                    world_rot,
-                    scaled_shape,
-                ));
+                    collider_items.push(ColliderOverlayItem {
+                        world_position: canonical_vec3_arr(world_center),
+                        world_rotation: canonical_quat_arr(world_rot),
+                        shape: scaled_shape,
+                        category,
+                    });
+
+                    collider_world_aabb = Some(compute_collider_world_aabb(
+                        world_center,
+                        world_rot,
+                        scaled_shape,
+                    ));
+                }
 
                 if bound_mesh_bounds.is_none() && bound_sprite_bounds.is_none() {
                     let proxy =
@@ -940,7 +932,7 @@ impl OffscreenScreenshotEngine {
                         });
                     }
                 }
-            } else if let Some(summary) = static_by_name.get(label.as_str()) {
+            } else if collect_overlays && let Some(summary) = static_by_name.get(label.as_str()) {
                 // Entity has no valid ECS `Collider` component but has a cooked `.tcol` static
                 // summary captured at play-time.
                 let summary_shape = summary_to_overlay_shape(summary);
@@ -953,57 +945,61 @@ impl OffscreenScreenshotEngine {
                 ));
             }
 
-            if let Some(vel) = resolve_entity_velocity(&req.world, entity, physics_plane)? {
-                velocity_items.push(VelocityOverlayItem::new(
-                    canonical_vec3_arr(world_pos),
-                    canonical_arr3(vel),
-                ));
+            if collect_overlays {
+                if let Some(vel) = resolve_entity_velocity(world, entity, physics_plane)? {
+                    velocity_items.push(VelocityOverlayItem::new(
+                        canonical_vec3_arr(world_pos),
+                        canonical_arr3(vel),
+                    ));
+                }
+
+                let (aabb_min, aabb_max) = if let Some((lmin, lmax)) = bound_mesh_bounds {
+                    transform_local_aabb_to_world(world_mat, lmin, lmax)
+                } else if let Some((lmin, lmax)) = bound_sprite_bounds {
+                    transform_local_aabb_to_world(world_mat, lmin, lmax)
+                } else if let Some(caabb) = collider_world_aabb {
+                    caabb
+                } else {
+                    let d = Vec3::splat(DEFAULT_ANCHOR_HALF_EXTENT_M);
+                    (
+                        canonical_vec3_arr(world_pos - d),
+                        canonical_vec3_arr(world_pos + d),
+                    )
+                };
+
+                som_targets.push(SetOfMarkTarget {
+                    entity_id: entity,
+                    label,
+                    world_aabb_min: aabb_min,
+                    world_aabb_max: aabb_max,
+                });
             }
-
-            let (aabb_min, aabb_max) = if let Some((lmin, lmax)) = bound_mesh_bounds {
-                transform_local_aabb_to_world(world_mat, lmin, lmax)
-            } else if let Some((lmin, lmax)) = bound_sprite_bounds {
-                transform_local_aabb_to_world(world_mat, lmin, lmax)
-            } else if let Some(caabb) = collider_world_aabb {
-                caabb
-            } else {
-                let d = Vec3::splat(DEFAULT_ANCHOR_HALF_EXTENT_M);
-                (
-                    canonical_vec3_arr(world_pos - d),
-                    canonical_vec3_arr(world_pos + d),
-                )
-            };
-
-            som_targets.push(SetOfMarkTarget {
-                entity_id: entity,
-                label,
-                world_aabb_min: aabb_min,
-                world_aabb_max: aabb_max,
-            });
         }
 
-        // Fall back to play-time `RecordedRun::geometry.static_colliders` ONLY for cooked `.tcol`
-        // static colliders that have no ECS `Collider` row in `scratch_world`.
-        for summary in &req.geometry.static_colliders {
-            if ecs_collider_entities.contains(&summary.entity_id())
-                || ecs_collider_names.contains(&summary.entity_name)
-            {
-                continue;
+        if collect_overlays {
+            // Fall back to play-time `RecordedRun::geometry.static_colliders` ONLY for cooked `.tcol`
+            // static colliders that have no ECS `Collider` row in `scratch_world`.
+            for summary in &req.geometry.static_colliders {
+                if ecs_collider_entities.contains(&summary.entity_id())
+                    || ecs_collider_names.contains(&summary.entity_name)
+                {
+                    continue;
+                }
+                let category = if summary.is_sensor {
+                    ColliderOverlayCategory::Trigger
+                } else if summary.is_static {
+                    ColliderOverlayCategory::Static
+                } else {
+                    ColliderOverlayCategory::Dynamic
+                };
+                let shape = summary_to_overlay_shape(summary);
+                collider_items.push(ColliderOverlayItem {
+                    world_position: canonical_arr3(summary.world_position),
+                    world_rotation: canonical_quat_arr(decode_unit_quat(summary.world_rotation)),
+                    shape,
+                    category,
+                });
             }
-            let category = if summary.is_sensor {
-                ColliderOverlayCategory::Trigger
-            } else if summary.is_static {
-                ColliderOverlayCategory::Static
-            } else {
-                ColliderOverlayCategory::Dynamic
-            };
-            let shape = summary_to_overlay_shape(summary);
-            collider_items.push(ColliderOverlayItem {
-                world_position: canonical_arr3(summary.world_position),
-                world_rotation: canonical_quat_arr(decode_unit_quat(summary.world_rotation)),
-                shape,
-                category,
-            });
         }
 
         {
@@ -1016,9 +1012,9 @@ impl OffscreenScreenshotEngine {
                 Some(decode_ktx2_zstd_to_uncompressed),
             );
             let _ = populate_3d_world_aux_with_shaders(
-                &req.world,
-                req.tick,
-                WorldCameraPolicy::Explicit(req.camera),
+                world,
+                tick,
+                WorldCameraPolicy::Explicit(camera),
                 &mesh_3d_bindings,
                 Some(&entity_shader_paths),
                 Some(shader_handles),
@@ -1027,30 +1023,7 @@ impl OffscreenScreenshotEngine {
             );
         }
 
-        let mut extractor = PresentationExtractor::new();
-        let mut frame = extractor.extract_from_world(
-            &req.world,
-            req.tick,
-            world_profile,
-            physics_plane,
-            ui_tree.as_ref(),
-            1.0,
-            &aux,
-        )?;
-
-        if !proxy_local_offsets.is_empty() {
-            for ext in &mut frame.entities {
-                if let Some(&offset) = proxy_local_offsets.get(&ext.entity) {
-                    let shifted = ext.world_transform.to_mat4()
-                        * Mat4::from_translation(Vec3::from_array(offset));
-                    let shifted_gt = GlobalTransform3D::from_mat4(shifted);
-                    ext.world_transform = shifted_gt;
-                    ext.prev_world_transform = shifted_gt;
-                }
-            }
-        }
-
-        let overlay_input = if req.overlays.is_empty() {
+        let overlay_input = if !collect_overlays || req.overlays.is_empty() {
             None
         } else {
             Some(ArgusOverlayInput {
@@ -1061,13 +1034,168 @@ impl OffscreenScreenshotEngine {
             })
         };
 
+        Ok(PreparedWorldAux {
+            aux,
+            proxy_local_offsets,
+            overlay_input,
+        })
+    }
+
+    fn apply_proxy_local_offsets(
+        frame: &mut tethys_render::PresentationFrame,
+        proxy_local_offsets: &BTreeMap<EntityId, [f32; 3]>,
+    ) {
+        if proxy_local_offsets.is_empty() {
+            return;
+        }
+        for ext in &mut frame.entities {
+            if let Some(&offset) = proxy_local_offsets.get(&ext.entity) {
+                let shift = Mat4::from_translation(Vec3::from_array(offset));
+                ext.world_transform =
+                    GlobalTransform3D::from_mat4(ext.world_transform.to_mat4() * shift);
+                ext.prev_world_transform =
+                    GlobalTransform3D::from_mat4(ext.prev_world_transform.to_mat4() * shift);
+            }
+        }
+    }
+
+    fn capture_screenshot_inner(
+        &mut self,
+        req: &ScreenshotRequestData,
+        shader_handles: &BTreeMap<String, Handle<ShaderTag>>,
+    ) -> McpResult<ScreenshotCapture> {
+        self.ensure_resolution(req.width, req.height)?;
+
+        let world_profile = req
+            .scene_snapshot
+            .world_profile
+            .world_profile()
+            .map_err(tethys_render::RenderError::from)?;
+        let physics_plane = req
+            .scene_snapshot
+            .world_profile
+            .plane()
+            .map_err(tethys_render::RenderError::from)?;
+
+        let ui_tree = match req.scene_snapshot.ui_document {
+            Some(ref doc) => Some(
+                UiTree::from_document_with_metrics(
+                    doc,
+                    [req.width as f32, req.height as f32],
+                    Arc::new(DeterministicMonospaceMetrics::default()),
+                )
+                .map_err(tethys_render::RenderError::from)?,
+            ),
+            None => None,
+        };
+
+        let directional_light = if world_profile == WorldProfile::Pure2D {
+            None
+        } else {
+            let key_dir = Vec3::new(-0.4, -0.8, -0.45).normalize();
+            Some(DirectionalLight {
+                direction: [
+                    canonicalize_zero_f32(key_dir.x),
+                    canonicalize_zero_f32(key_dir.y),
+                    canonicalize_zero_f32(key_dir.z),
+                ],
+                color: [1.0, 0.98, 0.95],
+                intensity: 1.4,
+                cast_shadows: true,
+                ..DirectionalLight::default()
+            })
+        };
+
+        // Configure deterministic per-call upscaler mode and always reset GPU temporal history so
+        // every offscreen capture is 100% isolated and byte-reproducible regardless of prior calls.
+        let effective_upscaler_mode = if world_profile == WorldProfile::Pure2D {
+            TemporalUpscalerMode::Passthrough
+        } else {
+            req.upscaler_mode
+        };
+        self.pipeline
+            .set_temporal_upscaler_mode(effective_upscaler_mode)?;
+        self.pipeline.reset_temporal_history();
+
+        let warmup_gpu_tsr = req.debug_view == DebugView::Final
+            && matches!(effective_upscaler_mode, TemporalUpscalerMode::MitTsr(_));
+        let run_prefix = warmup_gpu_tsr || req.debug_view.requires_prepass();
+
+        let mut extractor = PresentationExtractor::new();
+        if run_prefix {
+            for prefix in &req.temporal_prefix {
+                let prepared_prefix = self.prepare_world_aux(
+                    req,
+                    &prefix.world,
+                    prefix.tick,
+                    prefix.camera,
+                    world_profile,
+                    physics_plane,
+                    directional_light,
+                    shader_handles,
+                    false,
+                )?;
+                let mut prefix_frame = extractor.extract_from_world(
+                    &prefix.world,
+                    prefix.tick,
+                    world_profile,
+                    physics_plane,
+                    ui_tree.as_ref(),
+                    1.0,
+                    &prepared_prefix.aux,
+                )?;
+                Self::apply_proxy_local_offsets(
+                    &mut prefix_frame,
+                    &prepared_prefix.proxy_local_offsets,
+                );
+                if warmup_gpu_tsr {
+                    let _ = self.pipeline.render_offscreen(
+                        &self.device,
+                        &self.registry,
+                        &prefix_frame,
+                        &self.target,
+                    )?;
+                }
+            }
+        }
+
+        let prepared = self.prepare_world_aux(
+            req,
+            &req.world,
+            req.tick,
+            req.camera,
+            world_profile,
+            physics_plane,
+            directional_light,
+            shader_handles,
+            !req.overlays.is_empty(),
+        )?;
+
+        let mut frame = extractor.extract_from_world(
+            &req.world,
+            req.tick,
+            world_profile,
+            physics_plane,
+            ui_tree.as_ref(),
+            1.0,
+            &prepared.aux,
+        )?;
+        Self::apply_proxy_local_offsets(&mut frame, &prepared.proxy_local_offsets);
+
         let (frame_counters, set_of_mark) = self.pipeline.render_offscreen_with_overlays(
             &self.device,
             &self.registry,
             &frame,
             &self.target,
-            overlay_input.as_ref(),
+            prepared.overlay_input.as_ref(),
         )?;
+
+        // Restore neutral Passthrough state & clean history after capture so subsequent calls on
+        // the shared offscreen engine never inherit stale mode or GPU history.
+        let _ = self
+            .pipeline
+            .set_temporal_upscaler_mode(TemporalUpscalerMode::Passthrough);
+        self.pipeline.reset_temporal_history();
 
         let rgba = self.target.readback_rgba8(&self.device)?;
         let encoded_bytes = encode_rgba8(req.format, req.width, req.height, &rgba)?;

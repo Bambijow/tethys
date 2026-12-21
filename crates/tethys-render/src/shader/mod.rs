@@ -45,7 +45,8 @@ pub use model::{
 pub use naga_audit::{
     NagaAuditReport, audit_and_validate_naga_module, audit_naga_module,
     cross_check_spirv_wgsl_reflection, parse_and_audit_spirv, parse_and_audit_wgsl,
-    parse_slang_reflection_json, reconcile_reflections,
+    parse_slang_reflection_json, reconcile_reflections, validate_spirv_webgpu_core,
+    validate_wgsl_webgpu_core,
 };
 #[cfg(feature = "slang-compiler")]
 pub use prelude::{

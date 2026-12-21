@@ -19,9 +19,11 @@ use tethys_sim::{
 use crate::error::{RenderError, RenderResult};
 use crate::presentation::frame::{
     AnimationPoseRef, AudioCmd, DirectionalLight, ExtractedEntity, PresentationAuxInputs,
-    PresentationFrame, PunctualLight, SpriteCardInstance, UiRenderPrimitive, sort_punctual_lights,
-    sort_sprite_cards, validate_ui_scale_factor,
+    PresentationFrame, PunctualLight, SpriteCardInstance, UiRenderPrimitive,
+    canonicalize_reactive_weight, sort_punctual_lights, sort_sprite_cards,
+    validate_ui_scale_factor,
 };
+use crate::scene::camera::RenderCamera;
 
 /// Minimum absolute upper-left 3x3 determinant required for TRS decomposition.
 const TRS_DET_EPSILON: f32 = 1e-6;
@@ -47,12 +49,26 @@ enum TickTransition {
     SameTickSubStep,
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+enum SpriteTemporalKey {
+    Entity(EntityId),
+    SortId(u64),
+}
+
 #[derive(Copy, Clone, Debug)]
 struct EntityHistoryEntry {
     sim_prev: GlobalTransform3D,
     sim_curr: GlobalTransform3D,
     last_rendered: GlobalTransform3D,
-    last_seen_generation: u64,
+    last_pose: Option<AnimationPoseRef>,
+    last_seen_temporal_frame: u64,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct SpriteHistoryEntry {
+    last_rendered: GlobalTransform3D,
+    last_rendered_uv_rect: [f32; 4],
+    last_seen_temporal_frame: u64,
 }
 
 #[inline]
@@ -191,15 +207,23 @@ pub fn interpolate_global_transform(
 
 /// Read-only temporal extractor converting `&SimWorld` into immutable [`PresentationFrame`] snapshots.
 ///
-/// Tracks per-entity `(sim_prev, sim_curr, last_rendered)` transform history across ticks and
-/// same-tick sub-steps, discriminates normal advances from rollbacks/jumps and unlocked-FPS
-/// sub-stepping, and garbage-collects despawned entity entries via a monotonic extraction generation.
+/// Sole owner of presentation-plane temporal history: tracks per-entity `(sim_prev, sim_curr,
+/// last_rendered, last_pose)` and per-sprite `(last_rendered, last_rendered_uv_rect)` caches keyed
+/// by generational [`EntityId`] (falling back to `sort_id` for synthetic non-entity cards),
+/// anchors previous camera/transforms/poses/UVs to the last extracted render frame
+/// (`temporal_frame_index`), sweeps despawned entries in-place via epoch tags, stamps newly
+/// spawned or recycled generational slots with `reactive_weight = 1.0`, suppresses duplicate
+/// one-shot events across same-tick sub-steps, and reuses internal joint-palette buffer capacity.
 #[derive(Clone, Debug, Default)]
 pub struct PresentationExtractor {
     last_tick: Option<u64>,
     prev_sim_tick: u64,
-    extraction_generation: u64,
+    temporal_frame_index: u64,
+    last_camera: Option<RenderCamera>,
     history: BTreeMap<EntityId, EntityHistoryEntry>,
+    sprite_history: BTreeMap<SpriteTemporalKey, SpriteHistoryEntry>,
+    last_joint_palettes: Vec<Mat4>,
+    prev_joint_palettes_scratch: Vec<Mat4>,
 }
 
 impl PresentationExtractor {
@@ -208,10 +232,35 @@ impl PresentationExtractor {
         Self::default()
     }
 
+    /// Clears all retained temporal caches, previous camera, and joint-palette history while
+    /// preserving internal vector capacity so the next extraction begins from a clean `Reset`.
+    pub fn reset(&mut self) {
+        self.last_tick = None;
+        self.prev_sim_tick = 0;
+        self.temporal_frame_index = 0;
+        self.last_camera = None;
+        self.history.clear();
+        self.sprite_history.clear();
+        self.last_joint_palettes.clear();
+        self.prev_joint_palettes_scratch.clear();
+    }
+
     /// Returns the number of live entities currently retained in the temporal history table.
     #[inline]
     pub fn tracked_entity_count(&self) -> usize {
         self.history.len()
+    }
+
+    /// Returns the number of live sprite cards currently retained in the temporal history table.
+    #[inline]
+    pub fn tracked_sprite_count(&self) -> usize {
+        self.sprite_history.len()
+    }
+
+    /// Returns the most recently extracted monotonic rendered-frame index (`0` before or after `Reset`).
+    #[inline]
+    pub const fn temporal_frame_index(&self) -> u64 {
+        self.temporal_frame_index
     }
 
     /// Returns the most recently extracted simulation tick, or `None` prior to the first extraction.
@@ -324,7 +373,27 @@ impl PresentationExtractor {
             TickTransition::SameTickSubStep => (false, self.prev_sim_tick, false),
         };
 
-        let current_generation = self.extraction_generation.wrapping_add(1);
+        let prev_temporal_frame = self.temporal_frame_index;
+        let current_temporal_frame = if reset_history {
+            0
+        } else {
+            prev_temporal_frame.wrapping_add(1)
+        };
+
+        if reset_history {
+            self.history.clear();
+            self.sprite_history.clear();
+            self.last_joint_palettes.clear();
+        }
+
+        let prev_camera = if reset_history {
+            None
+        } else {
+            self.last_camera
+        };
+
+        let joint_palettes = PresentationFrame::canonicalize_joint_palettes(&aux.joint_palettes);
+        self.prev_joint_palettes_scratch.clear();
 
         let mut entities = Vec::new();
         for entity in world.iter_entities() {
@@ -341,84 +410,35 @@ impl PresentationExtractor {
                 continue;
             };
 
+            let prev_entry = if reset_history {
+                None
+            } else {
+                self.history
+                    .get(&entity)
+                    .copied()
+                    .filter(|entry| entry.last_seen_temporal_frame == prev_temporal_frame)
+            };
+            let is_first_seen = prev_entry.is_none();
+
             let (sim_prev, effective_sim_curr, world_transform, prev_world_transform) =
-                match transition {
-                    TickTransition::Reset => {
-                        self.history.insert(
-                            entity,
-                            EntityHistoryEntry {
-                                sim_prev: sim_curr,
-                                sim_curr,
-                                last_rendered: sim_curr,
-                                last_seen_generation: current_generation,
-                            },
-                        );
-                        (sim_curr, sim_curr, sim_curr, sim_curr)
+                match (transition, prev_entry) {
+                    (TickTransition::Advance, Some(prev)) => {
+                        let sim_prev = prev.sim_curr;
+                        let rendered_curr = interpolate_global_transform(sim_prev, sim_curr, alpha);
+                        (sim_prev, sim_curr, rendered_curr, prev.last_rendered)
                     }
-                    TickTransition::Advance => {
-                        if let Some(prev_entry) = self.history.get(&entity).copied() {
-                            let sim_prev = prev_entry.sim_curr;
-                            let rendered_curr =
-                                interpolate_global_transform(sim_prev, sim_curr, alpha);
-                            self.history.insert(
-                                entity,
-                                EntityHistoryEntry {
-                                    sim_prev,
-                                    sim_curr,
-                                    last_rendered: rendered_curr,
-                                    last_seen_generation: current_generation,
-                                },
-                            );
-                            (sim_prev, sim_curr, rendered_curr, prev_entry.last_rendered)
-                        } else {
-                            // Newly spawned entity snaps cleanly with zero false motion blur.
-                            self.history.insert(
-                                entity,
-                                EntityHistoryEntry {
-                                    sim_prev: sim_curr,
-                                    sim_curr,
-                                    last_rendered: sim_curr,
-                                    last_seen_generation: current_generation,
-                                },
-                            );
-                            (sim_curr, sim_curr, sim_curr, sim_curr)
-                        }
+                    (TickTransition::SameTickSubStep, Some(prev)) => {
+                        let rendered_curr =
+                            interpolate_global_transform(prev.sim_prev, prev.sim_curr, alpha);
+                        (
+                            prev.sim_prev,
+                            prev.sim_curr,
+                            rendered_curr,
+                            prev.last_rendered,
+                        )
                     }
-                    TickTransition::SameTickSubStep => {
-                        if let Some(prev_entry) = self.history.get(&entity).copied() {
-                            let rendered_curr = interpolate_global_transform(
-                                prev_entry.sim_prev,
-                                prev_entry.sim_curr,
-                                alpha,
-                            );
-                            self.history.insert(
-                                entity,
-                                EntityHistoryEntry {
-                                    sim_prev: prev_entry.sim_prev,
-                                    sim_curr: prev_entry.sim_curr,
-                                    last_rendered: rendered_curr,
-                                    last_seen_generation: current_generation,
-                                },
-                            );
-                            (
-                                prev_entry.sim_prev,
-                                prev_entry.sim_curr,
-                                rendered_curr,
-                                prev_entry.last_rendered,
-                            )
-                        } else {
-                            self.history.insert(
-                                entity,
-                                EntityHistoryEntry {
-                                    sim_prev: sim_curr,
-                                    sim_curr,
-                                    last_rendered: sim_curr,
-                                    last_seen_generation: current_generation,
-                                },
-                            );
-                            (sim_curr, sim_curr, sim_curr, sim_curr)
-                        }
-                    }
+                    // Reset or first-seen / spawned / recycled generational EntityId snaps cleanly.
+                    _ => (sim_curr, sim_curr, sim_curr, sim_curr),
                 };
 
             let stable_name = world.stable_name(entity).map(str::to_owned);
@@ -436,7 +456,7 @@ impl PresentationExtractor {
                 .copied()
                 .unwrap_or(Handle::INVALID);
             let flipbook = aux.flipbooks.get(&entity).copied().map(|mut fb| {
-                if !emit_one_shot_events {
+                if !emit_one_shot_events || is_first_seen {
                     fb.changed_this_frame = false;
                 }
                 fb
@@ -446,6 +466,63 @@ impl PresentationExtractor {
                 .get(&entity)
                 .copied()
                 .map(AnimationPoseRef::canonicalized);
+
+            let prev_animation_pose = if let Some(curr_pose) = animation_pose {
+                let prev_offset =
+                    u32::try_from(self.prev_joint_palettes_scratch.len()).map_err(|_| {
+                        RenderError::invalid_skeleton(
+                            "prev_joint_palettes buffer offset exceeded u32::MAX",
+                        )
+                    })?;
+                let prev_from_history = prev_entry.and_then(|entry| entry.last_pose).filter(|pp| {
+                    let off = pp.joint_palette_offset as usize;
+                    let cnt = pp.joint_count as usize;
+                    pp.joint_count == curr_pose.joint_count
+                        && off
+                            .checked_add(cnt)
+                            .is_some_and(|end| end <= self.last_joint_palettes.len())
+                });
+                if let Some(pp) = prev_from_history {
+                    let off = pp.joint_palette_offset as usize;
+                    let end = off + (pp.joint_count as usize);
+                    self.prev_joint_palettes_scratch
+                        .extend_from_slice(&self.last_joint_palettes[off..end]);
+                    Some(AnimationPoseRef {
+                        joint_palette_offset: prev_offset,
+                        ..pp
+                    })
+                } else {
+                    let off = curr_pose.joint_palette_offset as usize;
+                    let end = off + (curr_pose.joint_count as usize);
+                    self.prev_joint_palettes_scratch
+                        .extend_from_slice(&joint_palettes[off..end]);
+                    Some(AnimationPoseRef {
+                        joint_palette_offset: prev_offset,
+                        ..curr_pose
+                    })
+                }
+            } else {
+                None
+            };
+
+            let mut reactive_weight = canonicalize_reactive_weight(
+                aux.reactive_weights.get(&entity).copied().unwrap_or(0.0),
+            );
+            if (!reset_history && is_first_seen) || flipbook.is_some_and(|fb| fb.changed_this_frame)
+            {
+                reactive_weight = 1.0;
+            }
+
+            self.history.insert(
+                entity,
+                EntityHistoryEntry {
+                    sim_prev,
+                    sim_curr: effective_sim_curr,
+                    last_rendered: world_transform,
+                    last_pose: animation_pose,
+                    last_seen_temporal_frame: current_temporal_frame,
+                },
+            );
 
             entities.push(ExtractedEntity {
                 entity,
@@ -461,15 +538,14 @@ impl PresentationExtractor {
                 material_handle,
                 flipbook,
                 animation_pose,
+                prev_animation_pose,
+                reactive_weight,
             });
         }
 
-        // Purge despawned or non-transform entities so stale T-1 history never leaks or aliases.
+        // Purge despawned or non-transform entities in-place so stale history never leaks or aliases.
         self.history
-            .retain(|_, entry| entry.last_seen_generation == current_generation);
-        self.extraction_generation = current_generation;
-        self.last_tick = Some(new_tick);
-        self.prev_sim_tick = prev_tick;
+            .retain(|_, entry| entry.last_seen_temporal_frame == current_temporal_frame);
 
         let audio_commands = if emit_one_shot_events {
             aux.audio_commands
@@ -527,7 +603,81 @@ impl PresentationExtractor {
             .collect();
         sort_sprite_cards(&mut sprite_cards);
 
-        let joint_palettes = PresentationFrame::canonicalize_joint_palettes(&aux.joint_palettes);
+        for card in &mut sprite_cards {
+            let key = card.entity_id.map_or(
+                SpriteTemporalKey::SortId(card.sort_id),
+                SpriteTemporalKey::Entity,
+            );
+            let prev_entry = if reset_history {
+                None
+            } else {
+                self.sprite_history
+                    .get(&key)
+                    .copied()
+                    .filter(|entry| entry.last_seen_temporal_frame == prev_temporal_frame)
+            };
+
+            if let Some(eid) = card.entity_id
+                && let Some(&override_w) = aux.reactive_weights.get(&eid)
+            {
+                card.reactive_weight = card
+                    .reactive_weight
+                    .max(canonicalize_reactive_weight(override_w));
+            }
+
+            if let Some(prev) = prev_entry {
+                card.prev_world_transform = prev.last_rendered;
+                let uv_changed = card.uv_rect != prev.last_rendered_uv_rect;
+                let aux_fb_changed = emit_one_shot_events
+                    && card.entity_id.is_some_and(|eid| {
+                        aux.flipbooks
+                            .get(&eid)
+                            .is_some_and(|fb| fb.changed_this_frame)
+                    });
+                card.flipbook_changed_this_frame = uv_changed
+                    || aux_fb_changed
+                    || (emit_one_shot_events && card.flipbook_changed_this_frame);
+                if card.flipbook_changed_this_frame {
+                    card.reactive_weight = 1.0;
+                }
+            } else {
+                // First-seen / spawn / recycled generational EntityId / Reset.
+                card.prev_world_transform = card.world_transform;
+                card.flipbook_changed_this_frame = false;
+                if !reset_history {
+                    card.reactive_weight = 1.0;
+                }
+            }
+
+            self.sprite_history.insert(
+                key,
+                SpriteHistoryEntry {
+                    last_rendered: card.world_transform,
+                    last_rendered_uv_rect: card.uv_rect,
+                    last_seen_temporal_frame: current_temporal_frame,
+                },
+            );
+        }
+
+        // Sweep despawned sprites in-place (zero per-frame BTreeMap reallocation).
+        self.sprite_history
+            .retain(|_, entry| entry.last_seen_temporal_frame == current_temporal_frame);
+
+        let prev_joint_palettes = if self.prev_joint_palettes_scratch.is_empty() {
+            Vec::new()
+        } else {
+            self.prev_joint_palettes_scratch.clone()
+        };
+
+        // Reuse internal joint-palette capacity across frames.
+        self.last_joint_palettes.clear();
+        self.last_joint_palettes.extend_from_slice(&joint_palettes);
+
+        self.temporal_frame_index = current_temporal_frame;
+        self.last_camera = Some(camera);
+        self.last_tick = Some(new_tick);
+        self.prev_sim_tick = prev_tick;
+
         let ui_visuals = aux
             .ui_visuals
             .iter()
@@ -546,11 +696,14 @@ impl PresentationExtractor {
             ui_primitives,
             audio_commands,
             camera,
+            prev_camera,
             environment,
             directional_light,
             punctual_lights,
             sprite_cards,
             joint_palettes,
+            prev_joint_palettes,
+            temporal_frame_index: current_temporal_frame,
             ui_visuals,
             scale_factor,
             render_profile: aux.render_profile,
@@ -1208,5 +1361,282 @@ mod tests {
             frame_no_ui.entities[0].stable_name.as_deref(),
             Some("crystal")
         );
+    }
+
+    #[test]
+    fn temporal_frame_index_prev_camera_and_reset_align_to_rendered_frames() {
+        let mut sim = SimWorld::builder().build().expect("build SimWorld");
+        let _e = spawn_entity_at(&mut sim, Some("hero"), Vec3::ZERO);
+
+        let mut extractor = PresentationExtractor::new();
+        let cam0 = RenderCamera {
+            position: [0.0, 2.0, 5.0],
+            ..RenderCamera::default()
+        };
+        let cam1 = RenderCamera {
+            position: [1.0, 2.0, 5.0],
+            ..RenderCamera::default()
+        };
+        let cam2 = RenderCamera {
+            position: [2.0, 2.0, 5.0],
+            ..RenderCamera::default()
+        };
+
+        // Frame 0 (Reset): temporal_frame_index == 0, prev_camera == None.
+        let aux0 = PresentationAuxInputs {
+            camera: cam0,
+            ..PresentationAuxInputs::default()
+        };
+        let f0 = extractor.extract_with_aux(&sim, 0.0, &aux0).expect("f0");
+        assert!(f0.reset_history);
+        assert_eq!(f0.temporal_frame_index, 0);
+        assert_eq!(f0.prev_camera, None);
+
+        // Advance to tick 1, sub-step 1: temporal_frame_index == 1, prev_camera == Some(cam0).
+        let _ = sim.step().expect("step 1");
+        let aux1 = PresentationAuxInputs {
+            camera: cam1,
+            ..PresentationAuxInputs::default()
+        };
+        let f1 = extractor.extract_with_aux(&sim, 0.25, &aux1).expect("f1");
+        assert!(!f1.reset_history);
+        assert_eq!(f1.temporal_frame_index, 1);
+        assert_eq!(f1.prev_camera, Some(cam0.canonicalized()));
+
+        // SameTickSubStep on tick 1: temporal_frame_index == 2, prev_camera == Some(cam1) (last rendered!).
+        let aux2 = PresentationAuxInputs {
+            camera: cam2,
+            ..PresentationAuxInputs::default()
+        };
+        let f2 = extractor.extract_with_aux(&sim, 0.75, &aux2).expect("f2");
+        assert!(!f2.reset_history);
+        assert_eq!(f2.temporal_frame_index, 2);
+        assert_eq!(f2.prev_camera, Some(cam1.canonicalized()));
+        assert_eq!(extractor.temporal_frame_index(), 2);
+
+        // Explicit reset clears caches & resets temporal_frame_index so next extraction is a clean Reset.
+        extractor.reset();
+        assert_eq!(extractor.tracked_entity_count(), 0);
+        assert_eq!(extractor.tracked_sprite_count(), 0);
+        assert_eq!(extractor.temporal_frame_index(), 0);
+        assert_eq!(extractor.last_tick(), None);
+
+        let f_after_reset = extractor
+            .extract_with_aux(&sim, 0.5, &aux2)
+            .expect("f_after_reset");
+        assert!(f_after_reset.reset_history);
+        assert_eq!(f_after_reset.temporal_frame_index, 0);
+        assert_eq!(f_after_reset.prev_camera, None);
+    }
+
+    #[test]
+    fn first_seen_and_recycled_entity_sets_reactive_weight_and_tracks_prev_joint_palettes() {
+        let mut sim = SimWorld::builder().build().expect("build SimWorld");
+        let e_old = spawn_entity_at(&mut sim, Some("old"), Vec3::new(10.0, 0.0, 0.0));
+        let e_keep = spawn_entity_at(&mut sim, Some("keep"), Vec3::new(0.0, 0.0, 0.0));
+
+        let mut extractor = PresentationExtractor::new();
+
+        let mat_a0 = Mat4::from_translation(Vec3::new(1.0, 0.0, 0.0));
+        let mat_a1 = Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0));
+        let mut aux0 = PresentationAuxInputs {
+            joint_palettes: vec![mat_a0, mat_a1],
+            ..PresentationAuxInputs::default()
+        };
+        aux0.animation_poses.insert(
+            e_keep,
+            AnimationPoseRef {
+                clip_hash: 11,
+                normalized_time: 0.1,
+                joint_palette_offset: 0,
+                joint_count: 2,
+            },
+        );
+        let f0 = extractor.extract_with_aux(&sim, 0.0, &aux0).expect("f0");
+        assert!(f0.reset_history);
+        // On Reset, reactive_weight is 0.0 (reset_history already discards history) and prev_pose == curr_pose.
+        let keep0 = f0.entities.iter().find(|e| e.entity == e_keep).unwrap();
+        assert_eq!(keep0.reactive_weight, 0.0);
+        let prev_pose0 = keep0.prev_animation_pose.expect("prev pose on reset");
+        assert_eq!(
+            &f0.prev_joint_palettes[prev_pose0.joint_palette_offset as usize
+                ..(prev_pose0.joint_palette_offset as usize + prev_pose0.joint_count as usize)],
+            &[mat_a0, mat_a1]
+        );
+
+        // Despawn e_old and immediately recycle its slot with a new generation on tick 1.
+        sim.world_mut().despawn(e_old).expect("despawn e_old");
+        let e_new = spawn_entity_at(&mut sim, Some("recycled"), Vec3::new(-5.0, 0.0, 0.0));
+        assert_eq!(e_new.index, e_old.index);
+        assert_ne!(e_new.generation, e_old.generation);
+        let _ = sim.step().expect("step 1");
+
+        let mat_b0 = Mat4::from_translation(Vec3::new(3.0, 0.0, 0.0));
+        let mat_b1 = Mat4::from_translation(Vec3::new(4.0, 0.0, 0.0));
+        let mat_new = Mat4::from_translation(Vec3::new(9.0, 0.0, 0.0));
+        let mut aux1 = PresentationAuxInputs {
+            joint_palettes: vec![mat_b0, mat_b1, mat_new],
+            ..PresentationAuxInputs::default()
+        };
+        aux1.animation_poses.insert(
+            e_keep,
+            AnimationPoseRef {
+                clip_hash: 11,
+                normalized_time: 0.2,
+                joint_palette_offset: 0,
+                joint_count: 2,
+            },
+        );
+        aux1.animation_poses.insert(
+            e_new,
+            AnimationPoseRef {
+                clip_hash: 22,
+                normalized_time: 0.0,
+                joint_palette_offset: 2,
+                joint_count: 1,
+            },
+        );
+
+        let f1 = extractor.extract_with_aux(&sim, 0.5, &aux1).expect("f1");
+        assert!(!f1.reset_history);
+
+        // Consecutive entity keeps reactive_weight == 0.0 and gets previous rendered frame's joint palette [mat_a0, mat_a1].
+        let keep1 = f1.entities.iter().find(|e| e.entity == e_keep).unwrap();
+        assert_eq!(keep1.reactive_weight, 0.0);
+        let kp1 = keep1.prev_animation_pose.expect("keep prev pose");
+        assert_eq!(
+            &f1.prev_joint_palettes[kp1.joint_palette_offset as usize
+                ..(kp1.joint_palette_offset as usize + kp1.joint_count as usize)],
+            &[mat_a0, mat_a1]
+        );
+
+        // Recycled/spawned entity snaps prev == curr, copies curr pose into prev_joint_palettes, and forces reactive_weight == 1.0!
+        let new1 = f1.entities.iter().find(|e| e.entity == e_new).unwrap();
+        assert_eq!(new1.prev_world_transform, new1.world_transform);
+        assert_eq!(new1.reactive_weight, 1.0);
+        let np1 = new1.prev_animation_pose.expect("new prev pose");
+        assert_eq!(
+            &f1.prev_joint_palettes[np1.joint_palette_offset as usize
+                ..(np1.joint_palette_offset as usize + np1.joint_count as usize)],
+            &[mat_new]
+        );
+
+        // Next SameTickSubStep: e_new is now consecutive (reactive_weight drops to 0.0) and e_keep's
+        // prev_joint_palettes advances to [mat_b0, mat_b1] (previous rendered frame, not raw tick!).
+        let f1_sub = extractor
+            .extract_with_aux(&sim, 0.75, &aux1)
+            .expect("f1_sub");
+        let new1_sub = f1_sub.entities.iter().find(|e| e.entity == e_new).unwrap();
+        assert_eq!(new1_sub.reactive_weight, 0.0);
+        let keep1_sub = f1_sub.entities.iter().find(|e| e.entity == e_keep).unwrap();
+        let kp1_sub = keep1_sub.prev_animation_pose.expect("keep sub prev pose");
+        assert_eq!(
+            &f1_sub.prev_joint_palettes[kp1_sub.joint_palette_offset as usize
+                ..(kp1_sub.joint_palette_offset as usize + kp1_sub.joint_count as usize)],
+            &[mat_b0, mat_b1]
+        );
+    }
+
+    #[test]
+    fn sprite_temporal_tracking_aligns_flipbook_uv_changes_sweeps_despawns_and_marks_spawns_reactive()
+     {
+        let mut sim = SimWorld::builder().build().expect("build SimWorld");
+        let e_sprite = spawn_entity_at(&mut sim, Some("sprite_actor"), Vec3::ZERO);
+
+        let mut extractor = PresentationExtractor::new();
+
+        // Tick 0 (Reset): one entity-owned sprite and one synthetic sort_id sprite.
+        let tf0 = GlobalTransform3D::from_mat4(Mat4::from_translation(Vec3::new(0.0, 0.0, 0.0)));
+        let aux0 = PresentationAuxInputs {
+            sprite_cards: vec![
+                SpriteCardInstance {
+                    sort_id: 10,
+                    entity_id: Some(e_sprite),
+                    world_transform: tf0,
+                    uv_rect: [0.0, 0.0, 0.5, 1.0],
+                    ..SpriteCardInstance::default()
+                },
+                SpriteCardInstance {
+                    sort_id: 20,
+                    entity_id: None,
+                    world_transform: tf0,
+                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    ..SpriteCardInstance::default()
+                },
+            ],
+            ..PresentationAuxInputs::default()
+        };
+        let f0 = extractor.extract_with_aux(&sim, 0.0, &aux0).expect("f0");
+        assert_eq!(extractor.tracked_sprite_count(), 2);
+        assert_eq!(f0.sprite_cards[0].prev_world_transform, tf0);
+        assert!(!f0.sprite_cards[0].flipbook_changed_this_frame);
+        assert_eq!(f0.sprite_cards[0].reactive_weight, 0.0);
+
+        // Tick 1 sub-step 1 (Advance):
+        // - e_sprite moves to x=2 and changes uv_rect -> prev == tf0, flipbook_changed == true, reactive == 1.0.
+        // - synthetic sprite 20 is despawned -> swept in-place.
+        // - new synthetic sprite 30 spawns -> prev == curr, flipbook_changed == false, reactive == 1.0!
+        let _ = sim.step().expect("step 1");
+        let tf1 = GlobalTransform3D::from_mat4(Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0)));
+        let tf_new = GlobalTransform3D::from_mat4(Mat4::from_translation(Vec3::new(5.0, 0.0, 0.0)));
+        let aux1 = PresentationAuxInputs {
+            sprite_cards: vec![
+                SpriteCardInstance {
+                    sort_id: 10,
+                    entity_id: Some(e_sprite),
+                    world_transform: tf1,
+                    uv_rect: [0.5, 0.0, 1.0, 1.0],
+                    ..SpriteCardInstance::default()
+                },
+                SpriteCardInstance {
+                    sort_id: 30,
+                    entity_id: None,
+                    world_transform: tf_new,
+                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    ..SpriteCardInstance::default()
+                },
+            ],
+            ..PresentationAuxInputs::default()
+        };
+        let f1 = extractor.extract_with_aux(&sim, 0.25, &aux1).expect("f1");
+        assert_eq!(extractor.tracked_sprite_count(), 2);
+        assert_eq!(f1.sprite_cards[0].prev_world_transform, tf0);
+        assert!(f1.sprite_cards[0].flipbook_changed_this_frame);
+        assert_eq!(f1.sprite_cards[0].reactive_weight, 1.0);
+
+        assert_eq!(f1.sprite_cards[1].sort_id, 30);
+        assert_eq!(f1.sprite_cards[1].prev_world_transform, tf_new);
+        assert!(!f1.sprite_cards[1].flipbook_changed_this_frame);
+        assert_eq!(f1.sprite_cards[1].reactive_weight, 1.0);
+
+        // Tick 1 sub-step 2 (SameTickSubStep):
+        // - e_sprite moves to x=3 with SAME uv_rect -> prev == tf1 (previous rendered frame!),
+        //   flipbook_changed clears to false, reactive_weight == 0.0!
+        // - sprite 30 is now consecutive -> reactive_weight == 0.0.
+        let tf2 = GlobalTransform3D::from_mat4(Mat4::from_translation(Vec3::new(3.0, 0.0, 0.0)));
+        let aux2 = PresentationAuxInputs {
+            sprite_cards: vec![
+                SpriteCardInstance {
+                    sort_id: 10,
+                    entity_id: Some(e_sprite),
+                    world_transform: tf2,
+                    uv_rect: [0.5, 0.0, 1.0, 1.0],
+                    ..SpriteCardInstance::default()
+                },
+                SpriteCardInstance {
+                    sort_id: 30,
+                    entity_id: None,
+                    world_transform: tf_new,
+                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    ..SpriteCardInstance::default()
+                },
+            ],
+            ..PresentationAuxInputs::default()
+        };
+        let f2 = extractor.extract_with_aux(&sim, 0.75, &aux2).expect("f2");
+        assert_eq!(f2.sprite_cards[0].prev_world_transform, tf1);
+        assert!(!f2.sprite_cards[0].flipbook_changed_this_frame);
+        assert_eq!(f2.sprite_cards[0].reactive_weight, 0.0);
+        assert_eq!(f2.sprite_cards[1].reactive_weight, 0.0);
     }
 }

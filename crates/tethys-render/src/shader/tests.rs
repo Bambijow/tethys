@@ -1611,6 +1611,148 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {{
             );
         }
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn live_slangc_builtin_t18_shaders_validate_dual_spirv_wgsl_and_match_checked_in_wgsl_parity() {
+        use std::path::Path;
+        use std::process::Command;
+
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        let require = std::env::var("TETHYS_REQUIRE_SLANG")
+            .ok()
+            .is_some_and(|v| v == "1");
+        let backend = match LibSlangCliBackend::discover() {
+            Ok(b) => b,
+            Err(err) if require => {
+                panic!("TETHYS_REQUIRE_SLANG=1 but slangc discovery failed: {err:?}")
+            }
+            Err(_) => return,
+        };
+
+        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let slang_dir = crate_dir.join("shaders").join("slang");
+        let generated_dir = crate_dir.join("src").join("shaders").join("generated");
+
+        let mut slang_files: Vec<String> = std::fs::read_dir(&slang_dir)
+            .expect("read crates/tethys-render/shaders/slang")
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("slang") {
+                    path.file_stem().and_then(|s| s.to_str()).map(str::to_owned)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        slang_files.sort();
+        assert_eq!(
+            slang_files,
+            vec![
+                "pixel_art_aa".to_owned(),
+                "prepass_mesh".to_owned(),
+                "prepass_sprite".to_owned(),
+                "tsr_resolve".to_owned(),
+                "tsr_sharpen".to_owned(),
+            ],
+            "all five canonical T-18 Slang-Core shaders must be present"
+        );
+
+        let temp_dir = crate::shader::compiler::ScopedTempDir::create("tethys_t18_slang_parity")
+            .expect("create temp dir for slang parity");
+
+        for stem in &slang_files {
+            let slang_path = slang_dir.join(format!("{stem}.slang"));
+            let checked_in_wgsl_path = generated_dir.join(format!("{stem}.wgsl"));
+            let canonical_rel = format!("crates/tethys-render/shaders/slang/{stem}.slang");
+
+            let slang_src = std::fs::read_to_string(&slang_path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", slang_path.display()));
+            let scan_diags = scan_slang_core_portability(&canonical_rel, &slang_src);
+            assert!(
+                scan_diags.is_empty(),
+                "Slang-Core portability pre-scan failed for {canonical_rel}: {scan_diags:?}"
+            );
+
+            let out_wgsl = temp_dir.path().join(format!("{stem}.wgsl"));
+            let out_spv = temp_dir.path().join(format!("{stem}.spv"));
+
+            let wgsl_status = Command::new(backend.slangc_path())
+                .arg(&slang_path)
+                .args(["-target", "wgsl", "-matrix-layout-column-major", "-o"])
+                .arg(&out_wgsl)
+                .output()
+                .expect("run slangc for WGSL");
+            assert!(
+                wgsl_status.status.success(),
+                "slangc WGSL compile failed for {stem}: {}",
+                String::from_utf8_lossy(&wgsl_status.stderr)
+            );
+
+            let spv_status = Command::new(backend.slangc_path())
+                .arg(&slang_path)
+                .args([
+                    "-target",
+                    "spirv",
+                    "-emit-spirv-directly",
+                    "-fvk-use-entrypoint-name",
+                    "-matrix-layout-column-major",
+                    "-o",
+                ])
+                .arg(&out_spv)
+                .output()
+                .expect("run slangc for SPIR-V");
+            assert!(
+                spv_status.status.success(),
+                "slangc SPIR-V compile failed for {stem}: {}",
+                String::from_utf8_lossy(&spv_status.stderr)
+            );
+
+            let compiled_wgsl = std::fs::read_to_string(&out_wgsl).expect("read compiled WGSL");
+            let checked_in_wgsl =
+                std::fs::read_to_string(&checked_in_wgsl_path).unwrap_or_else(|e| {
+                    panic!(
+                        "missing checked-in generated WGSL {}: {e}",
+                        checked_in_wgsl_path.display()
+                    )
+                });
+            assert_eq!(
+                normalize_shader_line_endings(&compiled_wgsl),
+                normalize_shader_line_endings(&checked_in_wgsl),
+                "checked-in generated WGSL {} drifted from live slangc output for {stem}.slang",
+                checked_in_wgsl_path.display()
+            );
+
+            // Validate BOTH WGSL and SPIR-V strictly through naga 25 (`ValidationFlags::all()`, `Capabilities::empty()`).
+            let wgsl_mod = naga::front::wgsl::parse_str(&compiled_wgsl).unwrap_or_else(|e| {
+                panic!(
+                    "naga WGSL parse failed for {stem}: {}",
+                    e.emit_to_string(&compiled_wgsl)
+                )
+            });
+            let mut wgsl_validator = Validator::new(ValidationFlags::all(), Capabilities::empty());
+            wgsl_validator.validate(&wgsl_mod).unwrap_or_else(|e| {
+                panic!(
+                    "naga WGSL Capabilities::empty() validation failed for {stem}: {}",
+                    e.emit_to_string(&compiled_wgsl)
+                )
+            });
+
+            let spv_bytes = std::fs::read(&out_spv).expect("read compiled SPIR-V");
+            assert!(spv_bytes.len() >= 4 && spv_bytes.len() % 4 == 0);
+            let spv_mod =
+                naga::front::spv::parse_u8_slice(&spv_bytes, &naga::front::spv::Options::default())
+                    .unwrap_or_else(|e| panic!("naga SPIR-V parse failed for {stem}: {e}"));
+            let mut spv_validator = Validator::new(ValidationFlags::all(), Capabilities::empty());
+            spv_validator.validate(&spv_mod).unwrap_or_else(|e| {
+                panic!(
+                    "naga SPIR-V Capabilities::empty() validation failed for {stem}: {}",
+                    e.emit_to_string("")
+                )
+            });
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1709,6 +1851,7 @@ mod lavapipe_gpu_tests {
                     fov_y_rad: 60.0_f32.to_radians(),
                 },
             },
+            prev_camera: None,
             environment: RenderEnvironment {
                 ambient_color: [1.0, 1.0, 1.0],
                 ambient_intensity: 0.5,
@@ -1733,9 +1876,13 @@ mod lavapipe_gpu_tests {
                 receive_shadows: false,
                 flipbook: None,
                 animation_pose: None,
+                prev_animation_pose: None,
+                reactive_weight: 0.0,
             }],
             sprite_cards: Vec::new(),
             joint_palettes: Vec::new(),
+            prev_joint_palettes: Vec::new(),
+            temporal_frame_index: 0,
             ui_primitives: Vec::new(),
             ui_visuals: BTreeMap::new(),
             audio_commands: Vec::new(),

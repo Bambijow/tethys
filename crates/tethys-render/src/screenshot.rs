@@ -28,11 +28,15 @@ pub enum DebugView {
     Normals,
     /// Linearized view-space depth (`1.0` near, `0.0` far/background) (`3`).
     Depth,
+    /// Prepass 3D motion vectors (`xy` screen-space velocity + `|z|` depth delta) (`4`).
+    MotionVectors,
+    /// Prepass 8-bit reactive mask (`1.0` on flipbook transitions, spawns, and transparent VFX) (`5`).
+    ReactiveMask,
 }
 
 impl DebugView {
     /// Returns the frozen GPU uniform ABI discriminant
-    /// (`0 = Final`, `1 = Albedo`, `2 = Normals`, `3 = Depth`).
+    /// (`0 = Final`, `1 = Albedo`, `2 = Normals`, `3 = Depth`, `4 = MotionVectors`, `5 = ReactiveMask`).
     #[inline]
     pub const fn as_u32(self) -> u32 {
         match self {
@@ -40,10 +44,13 @@ impl DebugView {
             Self::Albedo => 1,
             Self::Normals => 2,
             Self::Depth => 3,
+            Self::MotionVectors => 4,
+            Self::ReactiveMask => 5,
         }
     }
 
-    /// Returns the canonical `snake_case` identifier (`"final"`, `"albedo"`, `"normals"`, `"depth"`).
+    /// Returns the canonical `snake_case` identifier (`"final"`, `"albedo"`, `"normals"`,
+    /// `"depth"`, `"motion_vectors"`, `"reactive_mask"`).
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -51,7 +58,16 @@ impl DebugView {
             Self::Albedo => "albedo",
             Self::Normals => "normals",
             Self::Depth => "depth",
+            Self::MotionVectors => "motion_vectors",
+            Self::ReactiveMask => "reactive_mask",
         }
+    }
+
+    /// Returns `true` when visualizing this debug view requires executing `PASS_PREPASS`
+    /// (`MotionVectors` or `ReactiveMask`).
+    #[inline]
+    pub const fn requires_prepass(self) -> bool {
+        matches!(self, Self::MotionVectors | Self::ReactiveMask)
     }
 }
 
@@ -411,11 +427,22 @@ mod tests {
         assert_eq!(DebugView::Albedo.as_u32(), 1);
         assert_eq!(DebugView::Normals.as_u32(), 2);
         assert_eq!(DebugView::Depth.as_u32(), 3);
+        assert_eq!(DebugView::MotionVectors.as_u32(), 4);
+        assert_eq!(DebugView::ReactiveMask.as_u32(), 5);
 
         assert_eq!(DebugView::Final.as_str(), "final");
         assert_eq!(DebugView::Albedo.as_str(), "albedo");
         assert_eq!(DebugView::Normals.as_str(), "normals");
         assert_eq!(DebugView::Depth.as_str(), "depth");
+        assert_eq!(DebugView::MotionVectors.as_str(), "motion_vectors");
+        assert_eq!(DebugView::ReactiveMask.as_str(), "reactive_mask");
+
+        assert!(!DebugView::Final.requires_prepass());
+        assert!(!DebugView::Albedo.requires_prepass());
+        assert!(!DebugView::Normals.requires_prepass());
+        assert!(!DebugView::Depth.requires_prepass());
+        assert!(DebugView::MotionVectors.requires_prepass());
+        assert!(DebugView::ReactiveMask.requires_prepass());
 
         assert_eq!(ScreenshotFormat::default(), ScreenshotFormat::Png);
         assert_eq!(ScreenshotFormat::Png.as_str(), "png");

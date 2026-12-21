@@ -861,6 +861,9 @@ include_default_ui_bindings = true
 
     #[test]
     fn headless_player_cold_boot_and_overlay_composite_render_non_blank_pixels() {
+        let _lavapipe_guard = crate::LAVAPIPE_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let temp = TempAppProject::new("cold_boot");
         write_minimal_renderable_project(temp.path());
 

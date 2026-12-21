@@ -535,7 +535,7 @@ impl PlayerSession {
     pub fn on_timeline_discontinuity(&mut self, target_tick: u64) -> PlayerResult<()> {
         self.input.clear_latched();
         self.input.discard_pending_non_release_events();
-        self.extractor = PresentationExtractor::new();
+        self.extractor.reset();
         self.discontinuity_generation = self.discontinuity_generation.saturating_add(1);
         let _ = self.audio.scrub_to_tick(target_tick)?;
         Ok(())
@@ -1306,7 +1306,7 @@ impl PlayerSession {
         };
         self.input.clear_latched();
         self.input.discard_pending();
-        self.extractor = PresentationExtractor::new();
+        self.extractor.reset();
         self.discontinuity_generation = self.discontinuity_generation.saturating_add(1);
         self.presented_audio_high_water = None;
         self.presented_audio_cues.clear();
@@ -2779,6 +2779,9 @@ return M
 
     #[test]
     fn remove_compiled_shader_reverts_rendered_frame_to_builtin_pipeline() {
+        let _lavapipe_guard = crate::LAVAPIPE_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         use tethys_render::{
             OffscreenTarget, ReflectedEntryPoint, ReflectedVertexInput, RenderDeviceConfig,
             ShaderPipelineProfile, ShaderReflection, ShaderStageKind,

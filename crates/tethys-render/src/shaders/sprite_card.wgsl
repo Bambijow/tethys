@@ -342,16 +342,64 @@ fn shade_sprite_card_surface(
     return vec4<f32>(total_lighting + emissive, clamp(base_color.a, 0.0, 1.0));
 }
 
+fn pixel_art_aa_uv(
+    uv: vec2<f32>,
+    tex_dims: vec2<f32>,
+    uv_rect: vec4<f32>,
+    render_to_display_scale: vec2<f32>,
+) -> vec2<f32> {
+    let texel = uv * tex_dims;
+    let box_size = clamp(fwidth(texel) * render_to_display_scale, vec2<f32>(1e-5), vec2<f32>(1.0));
+    let tx = texel - 0.5 * box_size;
+    let tx_offset = smoothstep(vec2<f32>(1.0) - box_size, vec2<f32>(1.0), fract(tx));
+    let filtered_texel = floor(tx) + 0.5 + tx_offset;
+    let half_texel = vec2<f32>(0.5) / tex_dims;
+    let rect_min = min(uv_rect.xy, uv_rect.zw) + half_texel;
+    let rect_max = max(uv_rect.xy, uv_rect.zw) - half_texel;
+    let safe_min = min(rect_min, rect_max);
+    let safe_max = max(rect_min, rect_max);
+    return clamp(filtered_texel / tex_dims, safe_min, safe_max);
+}
+
+struct SampledSpriteTextures {
+    albedo: vec4<f32>,
+    normal: vec3<f32>,
+    emissive: vec3<f32>,
+};
+
+fn sample_sprite_textures(raw_uv: vec2<f32>) -> SampledSpriteTextures {
+    let tex_dims = vec2<f32>(max(textureDimensions(sprite_albedo_tex, 0), vec2<u32>(1u)));
+    let raw_scale_x = bitcast<f32>(frame.debug_flags.z);
+    let raw_scale_y = bitcast<f32>(frame.debug_flags.w);
+    let render_to_display_scale = vec2<f32>(
+        select(raw_scale_x, 1.0, raw_scale_x <= 1e-4),
+        select(raw_scale_y, 1.0, raw_scale_y <= 1e-4),
+    );
+    let aa_uv = pixel_art_aa_uv(raw_uv, tex_dims, sprite.uv_rect, render_to_display_scale);
+    let use_pixel_art_aa = ((sprite.flags.z & SPRITE_PIXEL_ART_AA_BIT) != 0u) && (frame.camera_up.w <= 0.5);
+    let mip_lod_bias = clamp(bitcast<f32>(frame.debug_flags.y), -2.0, 0.0);
+
+    var out: SampledSpriteTextures;
+    if (use_pixel_art_aa) {
+        out.albedo = textureSampleLevel(sprite_albedo_tex, sprite_sampler, aa_uv, 0.0);
+        out.normal = textureSampleLevel(sprite_normal_tex, sprite_sampler, aa_uv, 0.0).rgb;
+        out.emissive = textureSampleLevel(sprite_emissive_tex, sprite_sampler, aa_uv, 0.0).rgb;
+    } else {
+        out.albedo = textureSampleBias(sprite_albedo_tex, sprite_sampler, raw_uv, mip_lod_bias);
+        out.normal = textureSampleBias(sprite_normal_tex, sprite_sampler, raw_uv, mip_lod_bias).rgb;
+        out.emissive = textureSampleBias(sprite_emissive_tex, sprite_sampler, raw_uv, mip_lod_bias).rgb;
+    }
+    return out;
+}
+
 @fragment
 fn fs_sprite_card(
     in: SpriteVaryings,
     @builtin(front_facing) front_facing: bool,
 ) -> @location(0) vec4<f32> {
-    let albedo_tex = textureSample(sprite_albedo_tex, sprite_sampler, in.uv);
-    let normal_tex = textureSample(sprite_normal_tex, sprite_sampler, in.uv).rgb;
-    let emissive_tex = textureSample(sprite_emissive_tex, sprite_sampler, in.uv).rgb;
-    let base_color = albedo_tex * sprite.tint;
-    return shade_sprite_card_surface(in, front_facing, base_color, normal_tex, emissive_tex);
+    let tex = sample_sprite_textures(in.uv);
+    let base_color = tex.albedo * sprite.tint;
+    return shade_sprite_card_surface(in, front_facing, base_color, tex.normal, tex.emissive);
 }
 
 @fragment
@@ -360,12 +408,10 @@ fn fs_sprite_card_mask(
     @builtin(front_facing) front_facing: bool,
 ) -> @location(0) vec4<f32> {
     // Sample all 2D sprite textures in 100% uniform control flow BEFORE `discard`.
-    let albedo_tex = textureSample(sprite_albedo_tex, sprite_sampler, in.uv);
-    let normal_tex = textureSample(sprite_normal_tex, sprite_sampler, in.uv).rgb;
-    let emissive_tex = textureSample(sprite_emissive_tex, sprite_sampler, in.uv).rgb;
-    let base_color = albedo_tex * sprite.tint;
+    let tex = sample_sprite_textures(in.uv);
+    let base_color = tex.albedo * sprite.tint;
     if (base_color.a < sprite.emissive_alpha_cutoff.w) {
         discard;
     }
-    return shade_sprite_card_surface(in, front_facing, base_color, normal_tex, emissive_tex);
+    return shade_sprite_card_surface(in, front_facing, base_color, tex.normal, tex.emissive);
 }

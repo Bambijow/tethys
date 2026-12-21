@@ -20,23 +20,29 @@ use tethys_assets::{
 use tethys_core::math::{Mat4, Quat, Vec3, canonicalize_zero_f32};
 use tethys_render::{
     ArgusOverlayKind, DebugView, ScreenshotFormat, ShaderDiagnosticSeverity, ShaderPipelineProfile,
-    validate_reflection_against_pipeline,
+    TemporalUpscalerMode, TsrConfig, validate_reflection_against_pipeline,
 };
 use tethys_scene::{
     PATCH_SCHEMA_VERSION, ProjectProfile, ResolvedEntity, SceneError, SceneErrorCode, ScenePatch,
     SchemaKind, resolve_entity,
 };
 use tethys_script::ScriptPhase;
+use tethys_sim::WorldProfile;
 
 use crate::error::{McpError, McpResult};
 use crate::measure_wall_time_ms;
 use crate::screenshot::{
     DEFAULT_SCREENSHOT_HEIGHT, DEFAULT_SCREENSHOT_WIDTH, MAX_SCREENSHOT_DIMENSION,
-    ScreenshotCameraOverride, ScreenshotRequestData, build_and_validate_render_camera_for_world,
+    ScreenshotCameraOverride, ScreenshotRequestData, TemporalScreenshotPrefixFrame,
+    build_and_validate_render_camera_for_world,
 };
 use crate::session::{
     SessionPool, SimSession, SimSessionId, TransportSessionId, validate_shader_path,
 };
+
+/// Bounded deterministic `MitTsr` warmup window (in ticks) preceding `args.tick` when capturing
+/// `DebugView::Final` screenshots with `upscaler = "mit_tsr"`.
+const TSR_SCREENSHOT_WARMUP_TICKS: u64 = 6;
 
 /// Default row limit for `scene.query` (`100`).
 pub const DEFAULT_SCENE_QUERY_LIMIT: usize = 100;
@@ -409,8 +415,26 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "debug_view": {
                         "type": "string",
-                        "enum": ["final", "albedo", "normals", "depth"],
+                        "enum": [
+                            "final",
+                            "albedo",
+                            "normals",
+                            "depth",
+                            "motion_vectors",
+                            "reactive_mask"
+                        ],
                         "default": "final"
+                    },
+                    "upscaler": {
+                        "type": "string",
+                        "enum": ["passthrough", "mit_tsr"],
+                        "default": "passthrough"
+                    },
+                    "render_scale": {
+                        "type": "number",
+                        "minimum": 0.5,
+                        "maximum": 1.0,
+                        "default": 1.0
                     },
                     "format": {
                         "type": "string",
@@ -1564,6 +1588,10 @@ struct ArgusScreenshotArgs {
     #[serde(default)]
     debug_view: Option<String>,
     #[serde(default)]
+    upscaler: Option<String>,
+    #[serde(default)]
+    render_scale: Option<f32>,
+    #[serde(default)]
     format: Option<String>,
 }
 
@@ -1596,16 +1624,41 @@ fn parse_screenshot_debug_view(raw: Option<&str>) -> McpResult<DebugView> {
         Some("albedo") => Ok(DebugView::Albedo),
         Some("normals") => Ok(DebugView::Normals),
         Some("depth") => Ok(DebugView::Depth),
-        Some(deferred @ ("motion_vectors" | "reactive_mask" | "overdraw" | "gi_probes")) => {
-            Err(McpError::InvalidParams {
-                reason: format!(
-                    "argus.screenshot debug_view '{deferred}' is deferred and not supported in v1 (expected 'final', 'albedo', 'normals', or 'depth')"
-                ),
-            })
-        }
+        Some("motion_vectors") => Ok(DebugView::MotionVectors),
+        Some("reactive_mask") => Ok(DebugView::ReactiveMask),
+        Some(deferred @ ("overdraw" | "gi_probes")) => Err(McpError::InvalidParams {
+            reason: format!(
+                "argus.screenshot debug_view '{deferred}' is deferred and not supported in v1 (expected 'final', 'albedo', 'normals', 'depth', 'motion_vectors', or 'reactive_mask')"
+            ),
+        }),
         Some(other) => Err(McpError::InvalidParams {
             reason: format!(
-                "invalid argus.screenshot debug_view '{other}' (expected 'final', 'albedo', 'normals', or 'depth')"
+                "invalid argus.screenshot debug_view '{other}' (expected 'final', 'albedo', 'normals', 'depth', 'motion_vectors', or 'reactive_mask')"
+            ),
+        }),
+    }
+}
+
+fn parse_screenshot_upscaler_mode(
+    upscaler: Option<&str>,
+    render_scale: Option<f32>,
+) -> McpResult<TemporalUpscalerMode> {
+    let scale = render_scale.unwrap_or(1.0);
+    let tsr_cfg = TsrConfig {
+        render_scale: scale,
+        ..TsrConfig::default()
+    }
+    .canonicalized();
+    tsr_cfg.validate().map_err(|err| McpError::InvalidParams {
+        reason: format!("invalid argus.screenshot render_scale: {err}"),
+    })?;
+
+    match upscaler {
+        None | Some("passthrough") => Ok(TemporalUpscalerMode::Passthrough),
+        Some("mit_tsr") => Ok(TemporalUpscalerMode::MitTsr(tsr_cfg)),
+        Some(other) => Err(McpError::InvalidParams {
+            reason: format!(
+                "invalid argus.screenshot upscaler '{other}' (expected 'passthrough' or 'mit_tsr')"
             ),
         }),
     }
@@ -1647,35 +1700,86 @@ fn handle_argus_screenshot(
     }
     let overlays = parse_screenshot_overlays(args.overlays)?;
     let debug_view = parse_screenshot_debug_view(args.debug_view.as_deref())?;
+    let upscaler_mode =
+        parse_screenshot_upscaler_mode(args.upscaler.as_deref(), args.render_scale)?;
     let format = parse_screenshot_format(args.format.as_deref())?;
 
     // 2. Acquire `SimSession` lock ONLY long enough to reconstruct the historical `World` at
-    //    `args.tick` and clone immutable play-time snapshot data (including the play-time
-    //    `Arc<AssetCatalog>` and session-scoped compiled shaders), then RELEASE the session lock.
+    //    `args.tick` (plus any bounded temporal prefix ticks strictly prior to `args.tick`) and
+    //    clone immutable play-time snapshot data, then RELEASE the session lock.
     let sim_id = SimSessionId(args.session_id.clone());
-    let (scratch_world, scene_snapshot, geometry, scene, catalog, session_compiled_shaders) = pool
-        .with_session(&sim_id, transport_id, |session, _cancel| {
-            let (run, catalog) = session.get_run_with_catalog(&args.run_id)?;
-            let mut scratch_world = run.build_scratch_world()?;
-            run.recorder
-                .reconstruct_ecs_at(args.tick, &mut scratch_world)?;
-            Ok((
-                scratch_world,
-                run.scene_snapshot.clone(),
-                run.geometry.clone(),
-                run.report.scene.clone(),
-                catalog,
-                session.compiled_shaders.clone(),
-            ))
-        })?;
+    let (
+        scratch_world,
+        prefix_worlds,
+        world_profile,
+        scene_snapshot,
+        geometry,
+        scene,
+        catalog,
+        session_compiled_shaders,
+    ) = pool.with_session(&sim_id, transport_id, |session, _cancel| {
+        let (run, catalog) = session.get_run_with_catalog(&args.run_id)?;
+        let world_profile = run
+            .scene_snapshot
+            .world_profile
+            .world_profile()
+            .map_err(|err| McpError::InvalidParams {
+                reason: format!("invalid recorded world_profile: {err}"),
+            })?;
+        let mut scratch_world = run.build_scratch_world()?;
+        run.recorder
+            .reconstruct_ecs_at(args.tick, &mut scratch_world)?;
+
+        let segment_start = run.recorder.oldest_reconstructible_tick().unwrap_or(0);
+        let prefix_start = if debug_view.requires_prepass() {
+            if args.tick > 0 && args.tick > segment_start {
+                Some(args.tick - 1)
+            } else {
+                None
+            }
+        } else if debug_view == DebugView::Final
+            && world_profile != WorldProfile::Pure2D
+            && matches!(upscaler_mode, TemporalUpscalerMode::MitTsr(_))
+        {
+            if args.tick > segment_start {
+                Some(segment_start.max(args.tick.saturating_sub(TSR_SCREENSHOT_WARMUP_TICKS)))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut prefix_worlds: Vec<(u64, tethys_ecs::World)> = Vec::new();
+        if let Some(start_tick) = prefix_start {
+            for t in start_tick..args.tick {
+                let mut prefix_world = run.build_scratch_world()?;
+                if run
+                    .recorder
+                    .reconstruct_ecs_at(t, &mut prefix_world)
+                    .is_ok()
+                {
+                    prefix_worlds.push((t, prefix_world));
+                } else {
+                    // Treat any un-reconstructible gap as a segment boundary.
+                    prefix_worlds.clear();
+                }
+            }
+        }
+
+        Ok((
+            scratch_world,
+            prefix_worlds,
+            world_profile,
+            run.scene_snapshot.clone(),
+            run.geometry.clone(),
+            run.report.scene.clone(),
+            catalog,
+            session.compiled_shaders.clone(),
+        ))
+    })?;
 
     // 3. Validate merged camera + projection matrices strictly BEFORE initializing `wgpu`.
-    let world_profile = scene_snapshot
-        .world_profile
-        .world_profile()
-        .map_err(|err| McpError::InvalidParams {
-            reason: format!("invalid recorded world_profile: {err}"),
-        })?;
     let camera = build_and_validate_render_camera_for_world(
         &scratch_world,
         &scene_snapshot.camera,
@@ -1683,6 +1787,22 @@ fn handle_argus_screenshot(
         [width, height],
         world_profile,
     )?;
+
+    let mut temporal_prefix = Vec::with_capacity(prefix_worlds.len());
+    for (prefix_tick, prefix_world) in prefix_worlds {
+        let prefix_camera = build_and_validate_render_camera_for_world(
+            &prefix_world,
+            &scene_snapshot.camera,
+            args.camera.as_ref(),
+            [width, height],
+            world_profile,
+        )?;
+        temporal_prefix.push(TemporalScreenshotPrefixFrame {
+            tick: prefix_tick,
+            world: prefix_world,
+            camera: prefix_camera,
+        });
+    }
 
     let request_data = ScreenshotRequestData {
         tick: args.tick,
@@ -1697,6 +1817,8 @@ fn handle_argus_screenshot(
         overlays: overlays.clone(),
         debug_view,
         format,
+        temporal_prefix,
+        upscaler_mode,
     };
 
     // 4. Lazily acquire/initialize the offscreen `wgpu` engine (with NO `SimSession` lock held)
@@ -2832,6 +2954,7 @@ den = 60
 
         // 6. Background `fast_preview` upgrade atomically bumps `catalog_rev` in `AssetStore` so
         //    subsequent `asset.manifest` reflects `cook_quality: "final"`!
+        let rev_before_preview = pool.asset_store().catalog_rev();
         let preview_ing = call_tool(
             &pool,
             None,
@@ -2848,13 +2971,21 @@ den = 60
             true
         );
         let rev_during_preview = preview_ing["catalog_rev"].as_u64().unwrap();
+        assert!(
+            rev_during_preview > rev_before_preview,
+            "fast_preview ingest must bump catalog_rev ({rev_before_preview} -> {rev_during_preview})"
+        );
 
         pool.asset_store().wait_background_jobs();
 
         let rev_after_upgrade = pool.asset_store().catalog_rev();
         assert!(
-            rev_after_upgrade > rev_during_preview,
-            "background fast_preview upgrade must bump catalog_rev ({rev_during_preview} -> {rev_after_upgrade})"
+            rev_after_upgrade >= rev_during_preview,
+            "catalog_rev must not regress after background upgrade ({rev_during_preview} -> {rev_after_upgrade})"
+        );
+        assert!(
+            rev_after_upgrade >= rev_before_preview + 2,
+            "preview + background fast_preview upgrade must bump catalog_rev by at least 2 ({rev_before_preview} -> {rev_after_upgrade})"
         );
         let upgraded_manifest = call_tool(
             &pool,
@@ -3148,8 +3279,16 @@ den = 60
         tethys_scene::ProjectWorkspace::load_from_files(&files).unwrap()
     }
 
+    fn lock_lavapipe_gpu() -> std::sync::MutexGuard<'static, ()> {
+        match crate::LAVAPIPE_TEST_MUTEX.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
     #[test]
     fn shader_put_transactional_hot_reload_rollback_cache_bounds_and_patch_clear() {
+        let _gpu_guard = lock_lavapipe_gpu();
         let backend = MockSlangBackend::new();
         let ws = build_shader_scene_workspace(Some("shaders/custom.slang"));
         let base = SharedProjectBase::from_in_memory_with_shaders_and_backend(
@@ -3677,6 +3816,466 @@ den = 60
                         && d["entity"] == "hero"
                 ),
             "expected ERR_SHADER_BINDING_INCOMPATIBLE on entity 'hero', got: {check_bad}"
+        );
+    }
+
+    #[test]
+    fn argus_screenshot_schema_and_temporal_params_validation() {
+        let defs = list_tool_definitions();
+        let shot_def = defs
+            .iter()
+            .find(|d| d.name == "argus.screenshot")
+            .expect("argus.screenshot tool definition");
+        let props = &shot_def.input_schema["properties"];
+        let debug_views: Vec<&str> = props["debug_view"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            debug_views,
+            vec![
+                "final",
+                "albedo",
+                "normals",
+                "depth",
+                "motion_vectors",
+                "reactive_mask"
+            ]
+        );
+        let upscalers: Vec<&str> = props["upscaler"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(upscalers, vec!["passthrough", "mit_tsr"]);
+        assert_eq!(props["render_scale"]["minimum"], json!(0.5));
+        assert_eq!(props["render_scale"]["maximum"], json!(1.0));
+
+        // Parser accepts motion_vectors and reactive_mask; still rejects deferred overdraw/gi_probes.
+        assert_eq!(
+            parse_screenshot_debug_view(Some("motion_vectors")).unwrap(),
+            DebugView::MotionVectors
+        );
+        assert_eq!(
+            parse_screenshot_debug_view(Some("reactive_mask")).unwrap(),
+            DebugView::ReactiveMask
+        );
+        for deferred in ["overdraw", "gi_probes"] {
+            let err = parse_screenshot_debug_view(Some(deferred)).unwrap_err();
+            assert_eq!(err.code(), "ERR_INVALID_PARAMS");
+        }
+
+        // Upscaler & render_scale parser validation.
+        assert_eq!(
+            parse_screenshot_upscaler_mode(None, None).unwrap(),
+            TemporalUpscalerMode::Passthrough
+        );
+        assert_eq!(
+            parse_screenshot_upscaler_mode(Some("passthrough"), Some(1.0)).unwrap(),
+            TemporalUpscalerMode::Passthrough
+        );
+        assert_eq!(
+            parse_screenshot_upscaler_mode(Some("mit_tsr"), Some(0.7)).unwrap(),
+            TemporalUpscalerMode::MitTsr(
+                TsrConfig {
+                    render_scale: 0.7,
+                    ..TsrConfig::default()
+                }
+                .canonicalized()
+            )
+        );
+        assert_eq!(
+            parse_screenshot_upscaler_mode(Some("fsr3"), Some(0.7))
+                .unwrap_err()
+                .code(),
+            "ERR_INVALID_PARAMS"
+        );
+        for bad_scale in [0.49_f32, 1.01, 0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                parse_screenshot_upscaler_mode(Some("mit_tsr"), Some(bad_scale))
+                    .unwrap_err()
+                    .code(),
+                "ERR_INVALID_PARAMS"
+            );
+        }
+    }
+
+    fn decode_base64_png_rgba8(b64: &str) -> (u32, u32, Vec<u8>) {
+        use base64::Engine as _;
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("decode base64 png");
+        let decoder = png::Decoder::new(std::io::Cursor::new(&png_bytes));
+        let mut reader = decoder.read_info().expect("read png info");
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).expect("decode png frame");
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+        buf.truncate(info.buffer_size());
+        (info.width, info.height, buf)
+    }
+
+    #[test]
+    fn argus_screenshot_temporal_motion_vectors_reactive_mask_and_mit_tsr_warmup_lavapipe() {
+        let _gpu_guard = lock_lavapipe_gpu();
+        let tmp = TempWorkspaceDir::new("temporal_screenshot");
+        let root = &tmp.0;
+
+        // 1. Write a minimal Hd2D workspace with a moving cuboid and a 2-frame animated flipbook sprite.
+        let project_toml = r#"
+schema_version = 1
+name = "temporal_screenshot_test"
+profile = "Hd2D"
+physics_plane = "XY"
+gravity = [0.0, 0.0, 0.0]
+entry_scene = "scenes/arena/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+"#;
+        let scene_json = r#"{
+            "schema_version": 1,
+            "id": "arena",
+            "camera": {
+                "projection": "perspective",
+                "pos": [0.0, 0.0, 4.5],
+                "target": [0.0, 0.0, 0.0],
+                "fov_deg": 60.0
+            },
+            "layers": ["actors"]
+        }"#;
+        let actors_layer = r#"{
+            "schema_version": 1,
+            "name": "actors",
+            "entities": [
+                {
+                    "id": "mover",
+                    "components": {
+                        "Transform3D": { "pos": [-0.8, 0.0, 0.0] },
+                        "RigidBody": {
+                            "body_type": 0,
+                            "linear_velocity": [6.0, 0.0, 0.0],
+                            "gravity_scale": 0.0
+                        },
+                        "Collider": {
+                            "shape_kind": 0,
+                            "half_extents": [0.6, 0.6, 0.4]
+                        }
+                    }
+                },
+                {
+                    "id": "hero_sprite",
+                    "assets": {
+                        "flipbook": "sprites/hero.aseprite",
+                        "anim_clip": "idle"
+                    },
+                    "components": {
+                        "Transform3D": { "pos": [0.9, 0.0, 0.2] },
+                        "FlipbookState": {
+                            "clip_hash": 0,
+                            "start_tick": 0,
+                            "flags": 1
+                        }
+                    }
+                }
+            ]
+        }"#;
+
+        atomic_write_bytes(&root.join("project.toml"), project_toml.as_bytes()).unwrap();
+        atomic_write_bytes(&root.join("scenes/arena/scene.json"), scene_json.as_bytes()).unwrap();
+        atomic_write_bytes(
+            &root.join("scenes/arena/layers/actors.layer.json"),
+            actors_layer.as_bytes(),
+        )
+        .unwrap();
+
+        // 2. Write cooked 64x32 sprite atlas (2 opaque 32x32 frames), flipbook (2 ticks/frame),
+        //    and manifest so `hero_sprite` transitions from frame 0 -> frame 1 at tick 2!
+        let mut atlas_rgba = vec![0u8; 64 * 32 * 4];
+        for y in 0..32usize {
+            for x in 0..64usize {
+                let idx = (y * 64 + x) * 4;
+                if x < 32 {
+                    atlas_rgba[idx..idx + 4].copy_from_slice(&[240, 40, 40, 255]);
+                } else {
+                    atlas_rgba[idx..idx + 4].copy_from_slice(&[40, 220, 80, 255]);
+                }
+            }
+        }
+        let (ktx2_bytes, _) = tethys_assets::ingest::texture::encode_rgba_to_ktx2(
+            64,
+            32,
+            &atlas_rgba,
+            TextureColorSpace::Srgb,
+            false,
+            true,
+        )
+        .expect("encode atlas ktx2");
+        let tex_rel = ".tethys/cooked/hero/hero.ktx2";
+        atomic_write_bytes(&root.join(tex_rel), &ktx2_bytes).unwrap();
+
+        let atlas = tethys_assets::CookedAtlas {
+            width: 64,
+            height: 32,
+            padding: 0,
+            channels: vec!["albedo".to_owned()],
+            sprites: vec![
+                tethys_assets::AtlasSpriteEntry {
+                    name: "f0".to_owned(),
+                    x: 0,
+                    y: 0,
+                    w: 32,
+                    h: 32,
+                    pivot_px: [16.0, 16.0],
+                    uv_min: [0.0, 0.0],
+                    uv_max: [0.5, 1.0],
+                },
+                tethys_assets::AtlasSpriteEntry {
+                    name: "f1".to_owned(),
+                    x: 32,
+                    y: 0,
+                    w: 32,
+                    h: 32,
+                    pivot_px: [16.0, 16.0],
+                    uv_min: [0.5, 0.0],
+                    uv_max: [1.0, 1.0],
+                },
+            ],
+        };
+        let atlas_rel = ".tethys/cooked/hero/hero.tatlas";
+        atlas.write_to_file(&root.join(atlas_rel)).unwrap();
+
+        let flipbook = tethys_assets::CookedFlipbook {
+            atlas_ref: atlas_rel.to_owned(),
+            tags: vec![tethys_assets::FlipbookTag {
+                name: "idle".to_owned(),
+                direction: "forward".to_owned(),
+                looping: true,
+                frames: vec![
+                    tethys_assets::FlipbookFrame {
+                        sprite_index: 0,
+                        duration_ms: 33,
+                        duration_ticks_60hz: 2,
+                    },
+                    tethys_assets::FlipbookFrame {
+                        sprite_index: 1,
+                        duration_ms: 33,
+                        duration_ticks_60hz: 2,
+                    },
+                ],
+            }],
+        };
+        let fb_rel = ".tethys/cooked/hero/hero.tflipbook";
+        flipbook.write_to_file(&root.join(fb_rel)).unwrap();
+
+        let manifest = AssetManifest {
+            asset_id: "sprites/hero.aseprite".to_owned(),
+            content_hash: "b3_1111111111111111111111111111111111111111111111111111111111111111"
+                .to_owned(),
+            kind: AssetKind::SpriteAtlas,
+            cook_quality: CookQuality::Final,
+            bounds_m: None,
+            pivot: None,
+            lods: Vec::new(),
+            collider: None,
+            materials: Vec::new(),
+            skeleton: None,
+            animations: Vec::new(),
+            sprite: Some(tethys_assets::SpriteManifest {
+                atlas_width: 64,
+                atlas_height: 32,
+                frames: 2,
+                layers: vec!["albedo".to_owned()],
+                tags: vec![tethys_assets::SpriteTagManifest {
+                    name: "idle".to_owned(),
+                    frames: 2,
+                    duration_ms: 66,
+                    looping: true,
+                }],
+            }),
+            texture: None,
+            audio: None,
+            cooked_artifacts: BTreeMap::from([
+                ("texture".to_owned(), tex_rel.to_owned()),
+                ("atlas".to_owned(), atlas_rel.to_owned()),
+                ("flipbook".to_owned(), fb_rel.to_owned()),
+            ]),
+            warnings: Vec::new(),
+        };
+        let manifest_path = root.join(".tethys/manifests/sprites/hero.aseprite.manifest.json");
+        atomic_write_bytes(
+            &manifest_path,
+            serde_json::to_string_pretty(&manifest).unwrap().as_bytes(),
+        )
+        .unwrap();
+
+        let base = SharedProjectBase::load_from_dir(root).expect("load project base");
+        let pool = SessionPool::new(base);
+        let sid = call_tool(&pool, None, "session.fork", json!({})).unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let play = call_tool(
+            &pool,
+            None,
+            "critic.play",
+            json!({
+                "session_id": sid,
+                "max_ticks": 10,
+                "seeds": [1],
+                "scenario": { "kind": "timeline", "entries": [] }
+            }),
+        )
+        .unwrap();
+        let run_id = play["run_id"].as_str().unwrap().to_owned();
+
+        // 3a. `motion_vectors` at tick == 0 -> clean Reset: only sky (0,0,0) or static foreground (128,128,0).
+        let mv_t0 = match call_tool_with_attachments(
+            &pool,
+            None,
+            "argus.screenshot",
+            json!({
+                "session_id": sid,
+                "run_id": run_id,
+                "tick": 0,
+                "resolution": [64, 64],
+                "debug_view": "motion_vectors"
+            }),
+        ) {
+            Ok(out) => out,
+            Err(err) => {
+                if std::env::var("TETHYS_REQUIRE_LAVAPIPE").ok().as_deref() == Some("1") {
+                    panic!("argus.screenshot failed with TETHYS_REQUIRE_LAVAPIPE=1: {err}");
+                }
+                return;
+            }
+        };
+        assert_eq!(mv_t0.structured["debug_view"], "motion_vectors");
+        let (_, _, rgba_t0) = decode_base64_png_rgba8(&mv_t0.image.as_ref().unwrap().base64_data);
+        let mut static_fg_t0 = 0usize;
+        for px in rgba_t0.chunks_exact(4) {
+            let is_sky = px[0] == 0 && px[1] == 0 && px[2] == 0;
+            let is_static_fg =
+                (127..=128).contains(&px[0]) && (127..=128).contains(&px[1]) && px[2] == 0;
+            assert!(
+                is_sky || is_static_fg,
+                "tick 0 motion_vectors must only contain sky (0,0,0) or static foreground (~128,~128,0), got {px:?}"
+            );
+            if is_static_fg {
+                static_fg_t0 += 1;
+            }
+        }
+        assert!(
+            static_fg_t0 > 0,
+            "expected visible static foreground at tick 0"
+        );
+
+        // 3b. `motion_vectors` at tick == 4 -> moving cuboid produces non-zero velocity pixels!
+        let mv_t4 = call_tool_with_attachments(
+            &pool,
+            None,
+            "argus.screenshot",
+            json!({
+                "session_id": sid,
+                "run_id": run_id,
+                "tick": 4,
+                "resolution": [64, 64],
+                "debug_view": "motion_vectors"
+            }),
+        )
+        .unwrap();
+        let (_, _, rgba_t4) = decode_base64_png_rgba8(&mv_t4.image.as_ref().unwrap().base64_data);
+        let moving_pixels = rgba_t4
+            .chunks_exact(4)
+            .filter(|px| {
+                !(px[0] == 0 && px[1] == 0 && px[2] == 0)
+                    && (!(127..=128).contains(&px[0]) || !(127..=128).contains(&px[1]))
+            })
+            .count();
+        assert!(
+            moving_pixels > 0,
+            "tick 4 motion_vectors must contain non-zero velocity pixels for moving entity"
+        );
+
+        // 3c. `reactive_mask` at tick == 2 -> flipbook frame transition (f0 -> f1) produces 255 reactive pixels!
+        let reactive_t2 = call_tool_with_attachments(
+            &pool,
+            None,
+            "argus.screenshot",
+            json!({
+                "session_id": sid,
+                "run_id": run_id,
+                "tick": 2,
+                "resolution": [64, 64],
+                "debug_view": "reactive_mask"
+            }),
+        )
+        .unwrap();
+        assert_eq!(reactive_t2.structured["debug_view"], "reactive_mask");
+        let (_, _, rgba_reactive) =
+            decode_base64_png_rgba8(&reactive_t2.image.as_ref().unwrap().base64_data);
+        let reactive_255_pixels = rgba_reactive
+            .chunks_exact(4)
+            .filter(|px| px[0] == 255 && px[1] == 255 && px[2] == 255)
+            .count();
+        assert!(
+            reactive_255_pixels > 0,
+            "tick 2 reactive_mask must contain 255 reactive pixels on flipbook transition frame"
+        );
+
+        // 3d. `final` with `upscaler: "mit_tsr"` and `render_scale: 0.7` warms up deterministically
+        //     and produces identical `image_blake3` across two independent calls (even with an
+        //     intervening Passthrough call on the shared offscreen engine!).
+        let tsr_a = call_tool_with_attachments(
+            &pool,
+            None,
+            "argus.screenshot",
+            json!({
+                "session_id": sid,
+                "run_id": run_id,
+                "tick": 8,
+                "resolution": [64, 64],
+                "debug_view": "final",
+                "upscaler": "mit_tsr",
+                "render_scale": 0.7
+            }),
+        )
+        .unwrap();
+        let _intervening_passthrough = call_tool_with_attachments(
+            &pool,
+            None,
+            "argus.screenshot",
+            json!({
+                "session_id": sid,
+                "run_id": run_id,
+                "tick": 3,
+                "resolution": [64, 64],
+                "debug_view": "final",
+                "upscaler": "passthrough"
+            }),
+        )
+        .unwrap();
+        let tsr_b = call_tool_with_attachments(
+            &pool,
+            None,
+            "argus.screenshot",
+            json!({
+                "session_id": sid,
+                "run_id": run_id,
+                "tick": 8,
+                "resolution": [64, 64],
+                "debug_view": "final",
+                "upscaler": "mit_tsr",
+                "render_scale": 0.7
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            tsr_a.structured["image_blake3"], tsr_b.structured["image_blake3"],
+            "MitTsr warmup screenshots must be byte-identical across independent calls"
         );
     }
 }

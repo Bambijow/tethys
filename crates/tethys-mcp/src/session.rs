@@ -3546,6 +3546,9 @@ return M
 
     #[test]
     fn offscreen_renderer_mutex_recovers_from_poison() {
+        let _lavapipe_guard = crate::LAVAPIPE_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let pool = build_test_pool();
 
         let pool_poison = Arc::clone(&pool);

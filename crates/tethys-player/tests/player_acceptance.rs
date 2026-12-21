@@ -848,6 +848,7 @@ fn debug_toggles_and_egui_overlay_render_and_isolate_input() {
         show_set_of_mark: true,
         debug_view: DebugView::Final,
         show_metrics: true,
+        ..DebugToggles::default()
     };
     let (counters_on, som_on) = session
         .render_to_target(
