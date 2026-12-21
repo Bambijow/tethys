@@ -16,6 +16,7 @@ pub mod graph;
 pub mod hooks;
 pub mod overlay;
 pub mod pipeline;
+pub mod postprocess;
 pub mod presentation;
 pub mod resource;
 pub mod rhi;
@@ -73,7 +74,9 @@ pub use pipeline::{
     ForwardPassRenderParams, ForwardPlusPipeline, FrameUniforms, GpuPunctualLight,
     MAX_LIGHTS_PER_CLUSTER, MAX_PUNCTUAL_LIGHTS, MAX_SHADOW_CASCADES, MIN_SHADOW_CASCADES,
     MaterialUniform, MeshInstanceUniform, MeshShadowDraw, MitTsrUpscaler, PASS_ARGUS_OVERLAY,
-    PASS_CLUSTER_LIGHT_CULL, PASS_CSM_SHADOW, PASS_FORWARD_PLUS, PASS_PREPASS,
+    PASS_BLOOM_DOWNSAMPLE, PASS_BLOOM_UPSAMPLE, PASS_CLUSTER_LIGHT_CULL, PASS_CSM_SHADOW,
+    PASS_DEPTH_PREPASS, PASS_FORWARD_PLUS, PASS_PREPASS, PASS_SDSM_BUILD_CASCADES,
+    PASS_SDSM_DEPTH_REDUCE, PASS_TILT_SHIFT_DOF_BOKEH, PASS_TILT_SHIFT_DOF_COC,
     PASS_TONEMAP_RESOLVE, PASS_TSR_RESOLVE, PASS_TSR_SHARPEN, PASS_UI_OVERLAY, PIXEL_ART_AA_WGSL,
     PREPASS_DEPTH_FORMAT, PREPASS_MESH_WGSL, PREPASS_MOTION_VECTORS_FORMAT, PREPASS_NORMALS_FORMAT,
     PREPASS_REACTIVE_MASK_FORMAT, PREPASS_SPRITE_WGSL, PhysicalScissorRect, PrepassFrameUniforms,
@@ -96,6 +99,16 @@ pub use pipeline::{
     sort_transparent_draw_items, sphere_intersects_aabb, spot_cone_bounding_sphere,
     spot_intersects_aabb, sprite_card_shader_source, srgb_channel_to_linear, srgb_u8_to_linear,
     tonemap_shader_source,
+};
+pub use postprocess::{
+    AUTO_SHADOW_BIAS_SENTINEL, AUTO_SHADOW_DEPTH_EPSILON_MAX, AUTO_SHADOW_DEPTH_EPSILON_MIN,
+    AUTO_SHADOW_NORMAL_BIAS_BASE_TEXELS, AUTO_SHADOW_NORMAL_BIAS_SLOPE_TEXELS, BloomConfig,
+    DOF_REFERENCE_VIEWPORT_HEIGHT, MAX_BLOOM_MIPS, MAX_BOKEH_RADIUS_PX, MIN_BLOOM_MIPS,
+    PostProcessConfig, SDSM_CASCADE_PASS_STRIDE_BYTES, SdsmConfig, ShadowBiasMode,
+    TiltShiftDofConfig, TiltShiftDofMode, TonemapOperator, apply_tonemap_operator,
+    bloom_mip_count_for_extent, compute_analytical_normal_offset_bias, compute_sdsm_splits,
+    compute_tilt_shift_coc_px, effective_dof_max_radius_px, tonemap_aces_filmic, tonemap_agx,
+    tonemap_neutral,
 };
 pub use presentation::{
     AlphaMode, AnimationPoseRef, AnimationPoseTag, AtlasTag, AudioCmd, BillboardMode,

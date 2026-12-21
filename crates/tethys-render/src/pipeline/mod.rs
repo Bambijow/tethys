@@ -5,15 +5,19 @@
 //! `shadow` ([`CascadedShadowPass`]), `forward` ([`ForwardPass`], [`TonemapPass`]), `ui`
 //! ([`UiPassRenderer`]), and `unified` ([`ForwardPlusPipeline`]).
 
+pub mod bloom;
 pub mod cluster;
+pub mod dof;
 pub mod forward;
 pub mod prepass;
+pub mod sdsm;
 pub mod shadow;
 pub mod tsr;
 pub mod ui;
 pub mod unified;
 pub mod uniforms;
 
+pub use bloom::{PASS_BLOOM_DOWNSAMPLE, PASS_BLOOM_UPSAMPLE};
 pub use cluster::{
     CLUSTER_CULL_BODY_WGSL, CLUSTER_DISPATCH_X, CLUSTER_DISPATCH_Y, CLUSTER_DISPATCH_Z,
     CLUSTER_LIGHT_INDICES_BUFFER_BYTES, CLUSTER_META_BUFFER_BYTES, CLUSTER_OVERFLOW_BUFFER_BYTES,
@@ -21,6 +25,7 @@ pub use cluster::{
     ClusterLightCullPass, cluster_cull_wgsl_source, compute_cluster_aabb, sphere_intersects_aabb,
     spot_cone_bounding_sphere, spot_intersects_aabb,
 };
+pub use dof::{PASS_TILT_SHIFT_DOF_BOKEH, PASS_TILT_SHIFT_DOF_COC};
 pub use forward::{
     DEFAULT_SCENE_EXPOSURE, FORWARD_DEPTH_FORMAT, FORWARD_HDR_COLOR_FORMAT,
     ForwardFrameLightingBuffers, ForwardLightingResources, ForwardPass, ForwardPassGraphParams,
@@ -36,6 +41,7 @@ pub use prepass::{
     PrepassFrameUniforms, PrepassGraphParams, PrepassMeshInstanceUniform, PrepassPass,
     PrepassSpriteInstanceUniform, PrepassTargets,
 };
+pub use sdsm::{PASS_DEPTH_PREPASS, PASS_SDSM_BUILD_CASCADES, PASS_SDSM_DEPTH_REDUCE};
 pub use shadow::{
     CSM_PSSM_LAMBDA, CascadedShadowPass, MeshShadowDraw, SHADOW_CASTER_BODY_WGSL,
     ShadowCascadeData, SpriteShadowDraw, compute_shadow_cascades, create_shadow_array_view,
