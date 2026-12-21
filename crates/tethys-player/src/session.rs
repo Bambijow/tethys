@@ -2779,6 +2779,9 @@ return M
 
     #[test]
     fn remove_compiled_shader_reverts_rendered_frame_to_builtin_pipeline() {
+        let _lavapipe_guard = crate::LAVAPIPE_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         use tethys_render::{
             OffscreenTarget, ReflectedEntryPoint, ReflectedVertexInput, RenderDeviceConfig,
             ShaderPipelineProfile, ShaderReflection, ShaderStageKind,

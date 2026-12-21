@@ -26,6 +26,9 @@ pub mod overlay;
 pub mod scene_bridge;
 pub mod session;
 
+#[cfg(test)]
+pub(crate) static LAVAPIPE_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub use app::{
     BootMetrics, DEFAULT_PLAYER_HEIGHT, DEFAULT_PLAYER_TITLE, DEFAULT_PLAYER_WIDTH,
     HeadlessRunReport, PlayerLaunchConfig, run_headless, run_windowed,

@@ -3279,10 +3279,8 @@ den = 60
         tethys_scene::ProjectWorkspace::load_from_files(&files).unwrap()
     }
 
-    static LAVAPIPE_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn lock_lavapipe_gpu() -> std::sync::MutexGuard<'static, ()> {
-        match LAVAPIPE_TEST_MUTEX.lock() {
+        match crate::LAVAPIPE_TEST_MUTEX.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         }

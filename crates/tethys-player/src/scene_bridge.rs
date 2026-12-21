@@ -1670,6 +1670,9 @@ mod tests {
 
     #[test]
     fn lavapipe_offscreen_render_produces_non_blank_pixels_overlays_and_som_table() {
+        let _lavapipe_guard = crate::LAVAPIPE_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let device = RenderDevice::new_offscreen(RenderDeviceConfig::default())
             .expect("offscreen RenderDevice (GPU or Lavapipe)");
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -2159,6 +2162,9 @@ mod tests {
             );
         }
 
+        let _lavapipe_guard = crate::LAVAPIPE_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let device = match RenderDevice::new_offscreen(RenderDeviceConfig::default()) {
             Ok(dev) => dev,
             Err(err) => {
@@ -2456,6 +2462,9 @@ fn fs_forward_opaque() -> @location(0) vec4<f32> {{
 
     #[test]
     fn scene_bridge_tsr_debug_views_and_discontinuity_reset() {
+        let _lavapipe_guard = crate::LAVAPIPE_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let device = match RenderDevice::new_offscreen(
             RenderDeviceConfig::default()
                 .with_preference(tethys_render::AdapterPreference::SoftwareFallback),

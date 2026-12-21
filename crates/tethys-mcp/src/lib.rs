@@ -18,6 +18,9 @@ pub mod tools;
 pub mod transport_http;
 pub mod transport_stdio;
 
+#[cfg(test)]
+pub(crate) static LAVAPIPE_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub use error::{
     JSONRPC_ASSET_ERROR, JSONRPC_RENDER_ERROR, JSONRPC_SHADER_ERROR, McpError, McpResult,
 };
