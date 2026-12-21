@@ -639,16 +639,12 @@ pub fn compute_tilt_shift_coc_px(
     };
 
     let raw_rel_defocus = (safe_z - safe_focus) / safe_z;
-    let rel_defocus = if tilt_norm == 0.0 {
-        let abs_defocus = raw_rel_defocus.abs();
-        if abs_defocus <= FOCUS_BAND_DEPTH_DEADZONE {
-            0.0
-        } else {
-            raw_rel_defocus.signum()
-                * ((abs_defocus - FOCUS_BAND_DEPTH_DEADZONE) / (1.0 - FOCUS_BAND_DEPTH_DEADZONE))
-        }
+    let deadzone = FOCUS_BAND_DEPTH_DEADZONE * (1.0 - tilt_smooth);
+    let abs_defocus = raw_rel_defocus.abs();
+    let rel_defocus = if abs_defocus <= deadzone {
+        0.0
     } else {
-        raw_rel_defocus
+        raw_rel_defocus.signum() * ((abs_defocus - deadzone) / (1.0 - deadzone))
     };
 
     let aperture = if config.aperture_f_stop.is_finite() {
@@ -1105,6 +1101,68 @@ mod tests {
             let c = compute_tilt_shift_coc_px(focus, uv_y, near, focus, 1080, &cfg);
             assert!(c < prev_bot, "expected monotonic bottom CoC at uv_y={uv_y}");
             prev_bot = c;
+        }
+    }
+
+    #[test]
+    fn tilt_shift_coc_is_continuous_across_focal_band_edge_for_off_focus_depth() {
+        let cfg = TiltShiftDofConfig::default();
+        let focus = 10.0;
+        let linear_depth = 10.42;
+        let near = 0.1;
+
+        let top_in = compute_tilt_shift_coc_px(linear_depth, 0.3000, near, focus, 1080, &cfg);
+        let top_out = compute_tilt_shift_coc_px(linear_depth, 0.2999, near, focus, 1080, &cfg);
+        assert!(
+            (top_out - top_in).abs() < 0.01,
+            "expected continuous top band edge for off-focus depth: in={top_in}, out={top_out}"
+        );
+
+        let bot_in = compute_tilt_shift_coc_px(linear_depth, 0.7000, near, focus, 1080, &cfg);
+        let bot_out = compute_tilt_shift_coc_px(linear_depth, 0.7001, near, focus, 1080, &cfg);
+        assert!(
+            (bot_out - bot_in).abs() < 0.01,
+            "expected continuous bottom band edge for off-focus depth: in={bot_in}, out={bot_out}"
+        );
+    }
+
+    #[test]
+    fn tilt_shift_coc_handles_depth_zero_and_band_extrema() {
+        let focus = 10.0;
+        let near = 0.1;
+
+        // linear_depth == 0.0 clamps safely to near and produces finite CoC.
+        let default_cfg = TiltShiftDofConfig::default();
+        let coc_zero = compute_tilt_shift_coc_px(0.0, 0.5, near, focus, 1080, &default_cfg);
+        let coc_near = compute_tilt_shift_coc_px(near, 0.5, near, focus, 1080, &default_cfg);
+        assert!(coc_zero.is_finite());
+        assert_eq!(coc_zero, coc_near);
+
+        // focus_band_half_height == 0.0 ramps smoothly from center.
+        let zero_band_cfg = TiltShiftDofConfig {
+            focus_band_half_height: 0.0,
+            ..TiltShiftDofConfig::default()
+        };
+        let center_coc = compute_tilt_shift_coc_px(focus, 0.5, near, focus, 1080, &zero_band_cfg);
+        assert_eq!(center_coc, 0.0);
+        let mut prev_top = 0.0_f32;
+        for step in 1..=5 {
+            let uv_y = 0.5 - (step as f32) * 0.1;
+            let c = compute_tilt_shift_coc_px(focus, uv_y, near, focus, 1080, &zero_band_cfg);
+            assert!(c.is_finite());
+            assert!(c > prev_top, "expected smooth top ramp at uv_y={uv_y}");
+            prev_top = c;
+        }
+
+        // focus_band_half_height == 0.5 produces zero tilt across entire height without div-by-zero.
+        let full_band_cfg = TiltShiftDofConfig {
+            focus_band_half_height: 0.5,
+            ..TiltShiftDofConfig::default()
+        };
+        for &uv_y in &[0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+            let c = compute_tilt_shift_coc_px(focus, uv_y, near, focus, 1080, &full_band_cfg);
+            assert!(c.is_finite());
+            assert_eq!(c, 0.0, "expected zero tilt CoC at uv_y={uv_y}");
         }
     }
 
