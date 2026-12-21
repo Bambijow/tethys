@@ -824,10 +824,10 @@ fn fs_forward_opaque() -> @location(0) vec4<f32> {
         // 1. Pinned v3 schema version reflecting -matrix-layout-column-major ABI.
         assert_eq!(SLANG_CACHE_SCHEMA_VERSION, "tethys.slang_core_cache.v3");
 
-        // 2. Prelude retains shadow_map_array + shadow_sampler and provides tethys_sample_shadow_cmp.
+        // 2. Prelude retains shadow_map_array (DepthTexture2DArray) + shadow_sampler and provides tethys_sample_shadow_cmp.
         assert!(
             TETHYS_CORE_SLANG_PRELUDE
-                .contains("[[vk::binding(5, 0)]] Texture2DArray shadow_map_array;")
+                .contains("[[vk::binding(5, 0)]] DepthTexture2DArray shadow_map_array;")
         );
         assert!(
             TETHYS_CORE_SLANG_PRELUDE
@@ -1120,6 +1120,183 @@ fn fs_forward_opaque() -> @location(0) vec4<f32> {
         assert_eq!(parsed.bindings.len(), 1);
         assert_eq!(parsed.bindings[0].name, "frame");
         assert_eq!(parsed.bindings[0].min_binding_size, Some(416));
+    }
+
+    #[test]
+    fn slangc_stderr_parser_handles_v2026_rust_style_multiline_errors_warnings_and_notes() {
+        // 1. Multi-line error + warning in Rust-style slangc v2026.24.2 output.
+        let stderr = r#"error[E20001]: unexpected token
+ --> shaders/bad_syntax.slang:3:19
+  |
+3 | INVALID_TOKEN @@@ ;
+  |               ^ unexpected '@', expected identifier
+--'
+warning[E30001]: unused variable 'tmp'
+ --> shaders/bad_syntax.slang:7:11
+  |
+7 |     float tmp = 1.0;
+  |           ^^^
+---'
+"#;
+        let diags = parse_slangc_stderr("shaders/bad_syntax.slang", stderr);
+        assert_eq!(
+            diags.len(),
+            2,
+            "expected exactly 2 diagnostics (1 error + 1 warning), got: {diags:?}"
+        );
+        assert_eq!(diags[0].code, ERR_SLANG_SYNTAX);
+        assert_eq!(diags[0].severity, ShaderDiagnosticSeverity::Error);
+        assert_eq!(diags[0].file, "shaders/bad_syntax.slang");
+        assert_eq!(diags[0].line, Some(3));
+        assert!(
+            diags[0].message.contains("unexpected token")
+                && diags[0].message.contains("unexpected '@'"),
+            "unexpected error message: {:?}",
+            diags[0].message
+        );
+        assert_eq!(diags[1].code, ERR_SLANG_SYNTAX);
+        assert_eq!(diags[1].severity, ShaderDiagnosticSeverity::Warning);
+        assert_eq!(diags[1].file, "shaders/bad_syntax.slang");
+        assert_eq!(diags[1].line, Some(7));
+        assert!(diags[1].message.contains("unused variable"));
+
+        // 2. Internal file (`hlsl.meta.slang`) error followed by `note:` stack pointing back to
+        //    the user's `canonical_path`: must emit ONE diagnostic attributed to user file + line
+        //    without misclassifying `note:` frames as separate errors.
+        let meta_stderr = r#"error[E41400]: static assertion failed
+--> hlsl.meta.slang:1394:18
+ | static assertion failed, WGSL comparison sampling (SampleCmp, GatherCmp) needs a depth texture: declare the texture as DepthTexture2D, DepthTexture2DArray, DepthTextureCube or DepthTextureCubeArray
+-'
+note: see call to '__wgsl_check_compare_texture'
+--> hlsl.meta.slang:3559:51
+-'
+note: see call to '_Texture.SampleCmpLevelZero'
+  --> /tmp/tethys_slangc_12345_0/shader.slang:87:47
+   |
+87 | return shadow_map_array.SampleCmpLevelZero(shadow_sampler, float3(uv, float(layer)), depth_ref);
+   |                                           ^
+---'
+note: see call to 'tethys_sample_shadow_cmp'
+  --> shaders/custom_tint.slang:17:51
+   |
+17 | float shadow_factor = tethys_sample_shadow_cmp(input.uv, 0, 0.5);
+   |                                               ^
+---'
+"#;
+        let meta_diags = parse_slangc_stderr("shaders/custom_tint.slang", meta_stderr);
+        assert_eq!(
+            meta_diags.len(),
+            1,
+            "note continuations must not spawn separate diagnostics: {meta_diags:?}"
+        );
+        assert_eq!(meta_diags[0].code, ERR_SLANG_SYNTAX);
+        assert_eq!(meta_diags[0].severity, ShaderDiagnosticSeverity::Error);
+        assert_eq!(meta_diags[0].file, "shaders/custom_tint.slang");
+        assert_eq!(meta_diags[0].line, Some(17));
+        assert!(
+            meta_diags[0]
+                .message
+                .contains("WGSL comparison sampling (SampleCmp, GatherCmp) needs a depth texture"),
+            "detail message should be preserved: {:?}",
+            meta_diags[0].message
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn live_slangc_forward_mesh_shadow_cmp_reflects_depth_texture_2d_array_and_caches_syntax_err() {
+        let require = std::env::var("TETHYS_REQUIRE_SLANG")
+            .ok()
+            .is_some_and(|v| v == "1");
+        let backend = match LibSlangCliBackend::discover() {
+            Ok(b) => b,
+            Err(err) if require => {
+                panic!("TETHYS_REQUIRE_SLANG=1 but slangc discovery failed: {err:?}")
+            }
+            Err(_) => return,
+        };
+
+        let mut compiler = SlangShaderCompiler::new(backend, SlangShaderCache::new_in_memory());
+
+        let shadow_slang = r#"
+struct VsOut {
+    float4 clip_pos : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+
+[shader("vertex")]
+VsOut vs_forward_mesh(TethysVertexInput v) {
+    VsOut o;
+    float4 world_pos = mul(instance.model, float4(v.pos, 1.0));
+    o.clip_pos = mul(frame.view_proj, world_pos);
+    o.uv = v.uv0;
+    return o;
+}
+
+[shader("fragment")]
+float4 fs_forward_opaque(VsOut input) : SV_Target {
+    float shadow = tethys_sample_shadow_cmp(input.uv, 0, 0.5);
+    return float4(material.albedo_color.rgb * shadow, 1.0);
+}
+"#;
+        let art = compiler
+            .compile(
+                "shaders/live_shadow_cmp.slang",
+                shadow_slang,
+                ShaderPipelineProfile::ForwardMesh,
+            )
+            .expect("live slangc ForwardMesh shader calling tethys_sample_shadow_cmp must succeed");
+        assert_eq!(art.spirv.first().copied(), Some(SPIRV_MAGIC));
+        assert!(!art.wgsl.is_empty());
+
+        let depth_binding = art
+            .reflection
+            .bindings
+            .iter()
+            .find(|b| b.group == 0 && b.binding == 5)
+            .expect("binding (0, 5) shadow_map_array must be reflected");
+        assert_eq!(
+            depth_binding.kind,
+            ReflectedBindingKind::TextureDepth2DArray,
+            "binding (0, 5) must reflect as TextureDepth2DArray, got: {depth_binding:?}"
+        );
+        let cmp_sampler = art
+            .reflection
+            .bindings
+            .iter()
+            .find(|b| b.group == 0 && b.binding == 6)
+            .expect("binding (0, 6) shadow_sampler must be reflected");
+        assert_eq!(
+            cmp_sampler.kind,
+            ReflectedBindingKind::SamplerComparison,
+            "binding (0, 6) must reflect as SamplerComparison, got: {cmp_sampler:?}"
+        );
+
+        // Verify live slangc syntax error returns structured ERR_SLANG_SYNTAX with exact file/line
+        // AND is negatively cached in SlangShaderCache!
+        let bad_syntax =
+            "struct VsOut {\n    float4 clip_pos : SV_Position;\n    INVALID_TOKEN @@@ ;\n};\n";
+        let cache_len_before = compiler.cache().len();
+        let diags = compiler
+            .compile(
+                "shaders/live_bad_syntax.slang",
+                bad_syntax,
+                ShaderPipelineProfile::ForwardMesh,
+            )
+            .expect_err("invalid syntax must fail");
+        assert!(
+            diags.iter().any(|d| {
+                d.code == ERR_SLANG_SYNTAX
+                    && d.file == "shaders/live_bad_syntax.slang"
+                    && d.line == Some(3)
+            }),
+            "expected ERR_SLANG_SYNTAX at shaders/live_bad_syntax.slang:3, got: {diags:?}"
+        );
+        assert_eq!(
+            compiler.cache().len(),
+            cache_len_before + 1,
+            "structured slangc syntax error must be negatively cached"
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]

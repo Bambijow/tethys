@@ -271,24 +271,254 @@ impl<B: SlangCompilerBackend> SlangShaderCompiler<B> {
     }
 }
 
-/// Parses only structured `slangc` diagnostic lines (`<path>(<line>): ...` or
-/// `<path>:<line>:<col>: ...`) without synthesizing a fallback entry for unstructured stderr.
+enum RustDiagHeader {
+    Diagnostic {
+        severity: ShaderDiagnosticSeverity,
+        has_code: bool,
+        message: String,
+    },
+    Note,
+}
+
+struct PendingRustDiag {
+    severity: ShaderDiagnosticSeverity,
+    has_code: bool,
+    message: String,
+    primary_loc: Option<(String, Option<u32>)>,
+    user_loc: Option<(String, Option<u32>)>,
+    detail: Option<String>,
+    in_note: bool,
+}
+
+impl PendingRustDiag {
+    fn finish(self, default_file: &str) -> Option<ShaderDiagnostic> {
+        if !self.has_code && self.primary_loc.is_none() && self.user_loc.is_none() {
+            return None;
+        }
+        let (file, line) = if let Some((f, l)) = self.user_loc {
+            (f, l)
+        } else if let Some((f, l)) = self.primary_loc {
+            (f, l)
+        } else {
+            (default_file.to_owned(), None)
+        };
+        let message = match self.detail {
+            Some(detail) if detail.starts_with(&self.message) => detail,
+            Some(detail) if !self.message.contains(&detail) => {
+                if self.message.is_empty() {
+                    detail
+                } else {
+                    format!("{}: {detail}", self.message)
+                }
+            }
+            _ => self.message,
+        };
+        Some(ShaderDiagnostic {
+            code: ERR_SLANG_SYNTAX.to_owned(),
+            severity: self.severity,
+            file,
+            line,
+            message,
+            hint: None,
+        })
+    }
+}
+
+fn paths_match(reported: &str, canonical: &str) -> bool {
+    let norm_reported = reported.replace('\\', "/");
+    let norm_canonical = canonical.replace('\\', "/");
+    norm_reported == norm_canonical
+        || norm_reported
+            .strip_prefix("./")
+            .is_some_and(|stripped| stripped == norm_canonical)
+        || norm_canonical
+            .strip_prefix("./")
+            .is_some_and(|stripped| norm_reported == stripped)
+}
+
+fn split_file_and_line(location: &str) -> Option<(String, u32)> {
+    let parts: Vec<&str> = location.rsplitn(3, ':').collect();
+    if let [col_str, line_str, file_part] = parts.as_slice()
+        && col_str.parse::<u32>().is_ok()
+        && let Ok(line_num) = line_str.parse::<u32>()
+    {
+        let file = file_part.trim();
+        if !file.is_empty() {
+            return Some((file.to_owned(), line_num));
+        }
+    }
+    if let Some((file_part, line_str)) = location.rsplit_once(':')
+        && let Ok(line_num) = line_str.parse::<u32>()
+    {
+        let file = file_part.trim();
+        if !file.is_empty() {
+            return Some((file.to_owned(), line_num));
+        }
+    }
+    None
+}
+
+fn parse_rust_location_line(trimmed: &str) -> Option<(String, Option<u32>)> {
+    let rest = trimmed.strip_prefix("-->")?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    split_file_and_line(rest).map(|(file, line)| (file, Some(line)))
+}
+
+fn parse_rust_style_header(trimmed: &str) -> Option<RustDiagHeader> {
+    if let Some(rest) = trimmed.strip_prefix("note")
+        && (rest.starts_with(':') || (rest.starts_with('[') && rest.contains("]:")))
+    {
+        return Some(RustDiagHeader::Note);
+    }
+    for (prefix, severity) in [
+        ("fatal error", ShaderDiagnosticSeverity::Error),
+        ("error", ShaderDiagnosticSeverity::Error),
+        ("warning", ShaderDiagnosticSeverity::Warning),
+    ] {
+        let Some(rest) = trimmed.strip_prefix(prefix) else {
+            continue;
+        };
+        if let Some(msg) = rest.strip_prefix(':') {
+            return Some(RustDiagHeader::Diagnostic {
+                severity,
+                has_code: false,
+                message: msg.trim().to_owned(),
+            });
+        }
+        if let Some(after_open) = rest.strip_prefix('[')
+            && let Some((code_part, after_close)) = after_open.split_once("]:")
+            && !code_part.trim().is_empty()
+        {
+            return Some(RustDiagHeader::Diagnostic {
+                severity,
+                has_code: true,
+                message: after_close.trim().to_owned(),
+            });
+        }
+    }
+    None
+}
+
+fn is_rust_diag_body_line(trimmed: &str) -> bool {
+    if trimmed.starts_with('|') {
+        return true;
+    }
+    if trimmed.ends_with('\'')
+        && trimmed.len() >= 2
+        && trimmed[..trimmed.len() - 1].chars().all(|c| c == '-')
+    {
+        return true;
+    }
+    if let Some((left, _)) = trimmed.split_once('|') {
+        let left_trimmed = left.trim();
+        if !left_trimmed.is_empty() && left_trimmed.chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_rust_annotation_detail(trimmed: &str) -> Option<&str> {
+    let after_bar = trimmed.strip_prefix('|')?.trim();
+    if after_bar.is_empty() {
+        return None;
+    }
+    let after_carets = after_bar.trim_start_matches(['^', '~', '-']).trim();
+    if after_carets.is_empty() {
+        return None;
+    }
+    Some(after_carets)
+}
+
+/// Parses only structured `slangc` diagnostic blocks/lines:
+/// - Legacy single-line `<path>(<line>): error/warning ...` and `<path>:<line>:<col>: error/warning: ...`
+/// - `slangc v2026+` Rust-style multi-line `error[E...]: ...` / `warning[E...]: ...` + `--> path:line:col`
+///   with `note:` continuation frames (preferring the user's `default_file` location when present).
+///
+/// Does not synthesize a fallback entry for unstructured stderr.
 fn parse_structured_slangc_stderr(default_file: &str, stderr: &str) -> Vec<ShaderDiagnostic> {
     let mut diagnostics = Vec::new();
+    let mut active_rust: Option<PendingRustDiag> = None;
+
     for raw_line in stderr.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             continue;
         }
+
+        if let Some((file, line)) = parse_rust_location_line(trimmed) {
+            if let Some(diag) = active_rust.as_mut() {
+                if !diag.in_note && diag.primary_loc.is_none() {
+                    diag.primary_loc = Some((file.clone(), line));
+                }
+                if diag.user_loc.is_none() && paths_match(&file, default_file) {
+                    diag.user_loc = Some((file, line));
+                }
+            }
+            continue;
+        }
+
+        if let Some(header) = parse_rust_style_header(trimmed) {
+            match header {
+                RustDiagHeader::Note => {
+                    if let Some(diag) = active_rust.as_mut() {
+                        diag.in_note = true;
+                    }
+                }
+                RustDiagHeader::Diagnostic {
+                    severity,
+                    has_code,
+                    message,
+                } => {
+                    if let Some(prev) = active_rust.take().and_then(|d| d.finish(default_file)) {
+                        diagnostics.push(prev);
+                    }
+                    active_rust = Some(PendingRustDiag {
+                        severity,
+                        has_code,
+                        message,
+                        primary_loc: None,
+                        user_loc: None,
+                        detail: None,
+                        in_note: false,
+                    });
+                }
+            }
+            continue;
+        }
+
+        if let Some(diag) = active_rust.as_mut()
+            && is_rust_diag_body_line(trimmed)
+        {
+            if !diag.in_note
+                && diag.detail.is_none()
+                && let Some(detail) = extract_rust_annotation_detail(trimmed)
+            {
+                diag.detail = Some(detail.to_owned());
+            }
+            continue;
+        }
+
         if let Some(diag) = parse_single_slangc_diagnostic_line(default_file, trimmed) {
+            if let Some(prev) = active_rust.take().and_then(|d| d.finish(default_file)) {
+                diagnostics.push(prev);
+            }
             diagnostics.push(diag);
         }
     }
+
+    if let Some(prev) = active_rust.take().and_then(|d| d.finish(default_file)) {
+        diagnostics.push(prev);
+    }
+
     diagnostics
 }
 
-/// Parses `slangc` stderr diagnostic lines (`<path>(<line>): error <id>: <msg>` and
-/// `<path>:<line>:<col>: error: <msg>`) into structured [`ShaderDiagnostic`] entries.
+/// Parses `slangc` stderr diagnostics (legacy single-line `<path>(<line>): error <id>: <msg>` /
+/// `<path>:<line>:<col>: error: <msg>` and `slangc v2026+` Rust-style multi-line `error[E...]: ...`
+/// + `--> <path>:<line>:<col>`) into structured [`ShaderDiagnostic`] entries.
 pub fn parse_slangc_stderr(default_file: &str, stderr: &str) -> Vec<ShaderDiagnostic> {
     let mut diagnostics = parse_structured_slangc_stderr(default_file, stderr);
     if diagnostics.is_empty() && !stderr.trim().is_empty() {

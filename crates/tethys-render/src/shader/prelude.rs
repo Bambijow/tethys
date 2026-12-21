@@ -80,7 +80,7 @@ struct TethysVertexInput {
 [[vk::binding(2, 0)]] StructuredBuffer<GpuPunctualLight> punctual_lights;
 [[vk::binding(3, 0)]] StructuredBuffer<ClusterMeta> cluster_meta;
 [[vk::binding(4, 0)]] StructuredBuffer<uint> cluster_light_indices;
-[[vk::binding(5, 0)]] Texture2DArray shadow_map_array;
+[[vk::binding(5, 0)]] DepthTexture2DArray shadow_map_array;
 [[vk::binding(6, 0)]] SamplerComparisonState shadow_sampler;
 
 [[vk::binding(0, 1)]] ConstantBuffer<MaterialUniform> material;
