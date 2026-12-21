@@ -910,7 +910,7 @@ pub struct PresentationAuxInputs {
     pub scale_factor: f32,
     /// Active rendering quality profile (`WebLite` or `IndieStandard`).
     pub render_profile: RenderProfile,
-    /// Visual inspection render mode (`Final`, `Albedo`, `Normals`, or `Depth`).
+    /// Visual inspection render mode (`Final`, `Albedo`, `Normals`, `Depth`, `MotionVectors`, or `ReactiveMask`).
     pub debug_view: DebugView,
 }
 
@@ -993,7 +993,7 @@ pub struct PresentationFrame {
     pub scale_factor: f32,
     /// Active rendering quality profile (`WebLite` or `IndieStandard`).
     pub render_profile: RenderProfile,
-    /// Visual inspection render mode (`Final`, `Albedo`, `Normals`, or `Depth`).
+    /// Visual inspection render mode (`Final`, `Albedo`, `Normals`, `Depth`, `MotionVectors`, or `ReactiveMask`).
     pub debug_view: DebugView,
 }
 

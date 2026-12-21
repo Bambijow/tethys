@@ -134,7 +134,8 @@ impl CameraProjectionMode {
     }
 }
 
-/// Read-only presentation camera specification (right-handed Y-up `-Z` forward, zero jitter in v1).
+/// Read-only presentation camera specification (right-handed Y-up `-Z` forward; optional temporal
+/// jitter is applied per frame via [`RenderCamera::compute_camera_matrices_with_jitter`]).
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RenderCamera {
     /// World-space camera eye position `[x, y, z]` in meters.

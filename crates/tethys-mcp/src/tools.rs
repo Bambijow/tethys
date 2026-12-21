@@ -27,6 +27,7 @@ use tethys_scene::{
     SchemaKind, resolve_entity,
 };
 use tethys_script::ScriptPhase;
+use tethys_sim::WorldProfile;
 
 use crate::error::{McpError, McpResult};
 use crate::measure_wall_time_ms;
@@ -1710,6 +1711,7 @@ fn handle_argus_screenshot(
     let (
         scratch_world,
         prefix_worlds,
+        world_profile,
         scene_snapshot,
         geometry,
         scene,
@@ -1717,6 +1719,13 @@ fn handle_argus_screenshot(
         session_compiled_shaders,
     ) = pool.with_session(&sim_id, transport_id, |session, _cancel| {
         let (run, catalog) = session.get_run_with_catalog(&args.run_id)?;
+        let world_profile = run
+            .scene_snapshot
+            .world_profile
+            .world_profile()
+            .map_err(|err| McpError::InvalidParams {
+                reason: format!("invalid recorded world_profile: {err}"),
+            })?;
         let mut scratch_world = run.build_scratch_world()?;
         run.recorder
             .reconstruct_ecs_at(args.tick, &mut scratch_world)?;
@@ -1729,6 +1738,7 @@ fn handle_argus_screenshot(
                 None
             }
         } else if debug_view == DebugView::Final
+            && world_profile != WorldProfile::Pure2D
             && matches!(upscaler_mode, TemporalUpscalerMode::MitTsr(_))
         {
             if args.tick > segment_start {
@@ -1760,6 +1770,7 @@ fn handle_argus_screenshot(
         Ok((
             scratch_world,
             prefix_worlds,
+            world_profile,
             run.scene_snapshot.clone(),
             run.geometry.clone(),
             run.report.scene.clone(),
@@ -1769,12 +1780,6 @@ fn handle_argus_screenshot(
     })?;
 
     // 3. Validate merged camera + projection matrices strictly BEFORE initializing `wgpu`.
-    let world_profile = scene_snapshot
-        .world_profile
-        .world_profile()
-        .map_err(|err| McpError::InvalidParams {
-            reason: format!("invalid recorded world_profile: {err}"),
-        })?;
     let camera = build_and_validate_render_camera_for_world(
         &scratch_world,
         &scene_snapshot.camera,
@@ -3265,8 +3270,18 @@ den = 60
         tethys_scene::ProjectWorkspace::load_from_files(&files).unwrap()
     }
 
+    static LAVAPIPE_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_lavapipe_gpu() -> std::sync::MutexGuard<'static, ()> {
+        match LAVAPIPE_TEST_MUTEX.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
     #[test]
     fn shader_put_transactional_hot_reload_rollback_cache_bounds_and_patch_clear() {
+        let _gpu_guard = lock_lavapipe_gpu();
         let backend = MockSlangBackend::new();
         let ws = build_shader_scene_workspace(Some("shaders/custom.slang"));
         let base = SharedProjectBase::from_in_memory_with_shaders_and_backend(
@@ -3897,6 +3912,7 @@ den = 60
 
     #[test]
     fn argus_screenshot_temporal_motion_vectors_reactive_mask_and_mit_tsr_warmup_lavapipe() {
+        let _gpu_guard = lock_lavapipe_gpu();
         let tmp = TempWorkspaceDir::new("temporal_screenshot");
         let root = &tmp.0;
 

@@ -52,7 +52,8 @@ pub const PREPASS_MOTION_VECTORS_FORMAT: wgpu::TextureFormat = wgpu::TextureForm
 pub const PREPASS_REACTIVE_MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
 /// Hardware cross-shader FMA depth-reuse guard applied to depth-writing opaque/masked prepass
-/// pipelines (`+2` `Depth32Float` ULPs, `~2e-7` farther in standard `[0, 1]` depth).
+/// pipelines (`constant: 2`, i.e. `+2` `Depth32Float` ULPs at the fragment's depth exponent,
+/// e.g. `~2.4e-7` near `z = 1.0`).
 ///
 /// `prepass_{mesh,sprite}.slang` (compiled via `slangc` WGSL) and hand-written
 /// `forward_plus.wgsl` / `sprite_card.wgsl` (as well as arbitrary custom `Slang-Core`
@@ -1711,9 +1712,9 @@ impl PrepassPass {
             NonZeroU64::new(core::mem::size_of::<PrepassMeshInstanceUniform>() as u64);
         let skin_size = NonZeroU64::new(core::mem::size_of::<SkinningPaletteUniform>() as u64);
 
-        let mesh_same_slot_bg = (!self.mesh_instance_packer.is_empty()).then(|| {
+        let make_mesh_bg = |label: &str, prev_skin_buf: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("tethys-bg-prepass-mesh-same-slot-group2"),
+                label: Some(label),
                 layout: &self.mesh_instance_layout,
                 entries: &[
                     wgpu::BindGroupEntry {
@@ -1735,48 +1736,29 @@ impl PrepassPass {
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: self.skinning_buffers[curr_slot].buffer(),
+                            buffer: prev_skin_buf,
                             offset: 0,
                             size: skin_size,
                         }),
                     },
                 ],
             })
+        };
+
+        let mesh_same_slot_bg = (!self.mesh_instance_packer.is_empty()).then(|| {
+            make_mesh_bg(
+                "tethys-bg-prepass-mesh-same-slot-group2",
+                self.skinning_buffers[curr_slot].buffer(),
+            )
         });
 
         let mesh_pingpong_bg = (!self.mesh_instance_packer.is_empty()
             && (use_gpu_pingpong || need_cpu_prev_skin_upload))
             .then(|| {
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("tethys-bg-prepass-mesh-pingpong-group2"),
-                    layout: &self.mesh_instance_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: self.mesh_instance_buffer.buffer(),
-                                offset: 0,
-                                size: mesh_inst_size,
-                            }),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: self.skinning_buffers[curr_slot].buffer(),
-                                offset: 0,
-                                size: skin_size,
-                            }),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: self.skinning_buffers[prev_slot].buffer(),
-                                offset: 0,
-                                size: skin_size,
-                            }),
-                        },
-                    ],
-                })
+                make_mesh_bg(
+                    "tethys-bg-prepass-mesh-pingpong-group2",
+                    self.skinning_buffers[prev_slot].buffer(),
+                )
             });
 
         let sprite_inst_size =

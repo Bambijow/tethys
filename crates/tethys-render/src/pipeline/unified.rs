@@ -419,6 +419,17 @@ impl ForwardPlusPipeline {
             (0.0, [1.0, 1.0])
         };
 
+        // Invalidate temporal & GPU skinning ping-pong history whenever the corresponding pass is
+        // skipped (e.g. switching `DebugView::Final` -> `Albedo` / `MotionVectors` -> `Final`, or
+        // bypassing under `Pure2D` / `Passthrough`) before any fallible camera calculation so an
+        // error frame on a skipped view cannot leave stale history or skinning slots behind.
+        if !tsr_active {
+            self.mit_tsr_upscaler.reset_history();
+        }
+        if !prepass_active {
+            self.prepass_pass.reset_history();
+        }
+
         let camera_matrices = frame.camera.compute_camera_matrices_with_jitter(
             render_size,
             frame.profile,
@@ -438,17 +449,6 @@ impl ForwardPlusPipeline {
         } else {
             None
         };
-
-        // Invalidate temporal & GPU skinning ping-pong history whenever the corresponding pass is
-        // skipped (e.g. switching `DebugView::Final` -> `Albedo` / `MotionVectors` -> `Final`, or
-        // bypassing under `Pure2D` / `Passthrough`) so returning never reprojects stale history
-        // or stale skinning palette slots from N frames ago.
-        if !tsr_active {
-            self.mit_tsr_upscaler.reset_history();
-        }
-        if !prepass_active {
-            self.prepass_pass.reset_history();
-        }
 
         let forward_active = !prepass_debug_view;
         let shadows_requested = forward_active
@@ -1106,7 +1106,8 @@ impl ForwardPlusPipeline {
                     callbacks.insert(
                         fwd_id,
                         Box::new(move |ctx| {
-                            if shadows_active {
+                            let active_group0;
+                            let frame_lighting_bind_group = if shadows_active {
                                 let shadow_tex = ctx.texture(shadow_map_res)?;
                                 let shadow_array_view =
                                     create_shadow_array_view(shadow_tex, cascade_count);
@@ -1119,48 +1120,30 @@ impl ForwardPlusPipeline {
                                     shadow_array_view: &shadow_array_view,
                                     shadow_comparison_sampler: registry.shadow_comparison_sampler(),
                                 };
-                                let active_group0 = ForwardPass::create_frame_lighting_bind_group(
+                                active_group0 = ForwardPass::create_frame_lighting_bind_group(
                                     ctx.device(),
                                     layouts,
                                     &lighting_res,
                                 );
-                                let params = ForwardPassGraphParams {
-                                    frame,
-                                    camera_matrices: &camera_matrices,
-                                    viewport_phys: render_size,
-                                    registry,
-                                    layouts,
-                                    frame_lighting_bind_group: &active_group0,
-                                    hdr_color_resource: hdr_color_res,
-                                    scene_depth_resource: scene_depth_res,
-                                };
-                                forward_pass.execute_pass_with_depth_load(
-                                    ctx,
-                                    &params,
-                                    depth_load_op,
-                                )
+                                &active_group0
                             } else {
-                                let dummy_bg = dummy_group0.ok_or_else(|| {
+                                dummy_group0.ok_or_else(|| {
                                     RenderError::pipeline(
                                         "dummy-shadow @group(0) bind group was not initialized",
                                     )
-                                })?;
-                                let params = ForwardPassGraphParams {
-                                    frame,
-                                    camera_matrices: &camera_matrices,
-                                    viewport_phys: render_size,
-                                    registry,
-                                    layouts,
-                                    frame_lighting_bind_group: dummy_bg,
-                                    hdr_color_resource: hdr_color_res,
-                                    scene_depth_resource: scene_depth_res,
-                                };
-                                forward_pass.execute_pass_with_depth_load(
-                                    ctx,
-                                    &params,
-                                    depth_load_op,
-                                )
-                            }
+                                })?
+                            };
+                            let params = ForwardPassGraphParams {
+                                frame,
+                                camera_matrices: &camera_matrices,
+                                viewport_phys: render_size,
+                                registry,
+                                layouts,
+                                frame_lighting_bind_group,
+                                hdr_color_resource: hdr_color_res,
+                                scene_depth_resource: scene_depth_res,
+                            };
+                            forward_pass.execute_pass_with_depth_load(ctx, &params, depth_load_op)
                         }),
                     );
                 }
