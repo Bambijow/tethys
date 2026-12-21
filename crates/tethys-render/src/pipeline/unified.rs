@@ -436,11 +436,19 @@ impl ForwardPlusPipeline {
                 [0.0, 0.0],
             )?)
         } else {
-            if frame.reset_history {
-                self.reset_temporal_history();
-            }
             None
         };
+
+        // Invalidate temporal & GPU skinning ping-pong history whenever the corresponding pass is
+        // skipped (e.g. switching `DebugView::Final` -> `Albedo` / `MotionVectors` -> `Final`, or
+        // bypassing under `Pure2D` / `Passthrough`) so returning never reprojects stale history
+        // or stale skinning palette slots from N frames ago.
+        if !tsr_active {
+            self.mit_tsr_upscaler.reset_history();
+        }
+        if !prepass_active {
+            self.prepass_pass.reset_history();
+        }
 
         let forward_active = !prepass_debug_view;
         let shadows_requested = forward_active

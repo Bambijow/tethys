@@ -51,6 +51,26 @@ pub const PREPASS_MOTION_VECTORS_FORMAT: wgpu::TextureFormat = wgpu::TextureForm
 /// Prepass 8-bit reactive mask texture format (`R8Unorm`).
 pub const PREPASS_REACTIVE_MASK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 
+/// Hardware cross-shader FMA depth-reuse guard applied to depth-writing opaque/masked prepass
+/// pipelines (`+2` `Depth32Float` ULPs, `~2e-7` farther in standard `[0, 1]` depth).
+///
+/// `prepass_{mesh,sprite}.slang` (compiled via `slangc` WGSL) and hand-written
+/// `forward_plus.wgsl` / `sprite_card.wgsl` (as well as arbitrary custom `Slang-Core`
+/// `ForwardMesh` shaders) compute clip-space depth in separate shader modules with slightly
+/// different expression trees (`vec * mat` vs `mat * vec`). On real Vulkan/DX12/Metal hardware,
+/// 1–2 ULP FMA contraction variance can cause `ForwardPass` (`LoadOp::Load` +
+/// `CompareFunction::LessEqual`, `depth_write_enabled: true`) to drop foreground fragments.
+/// Pushing opaque/masked prepass depth 2 `Depth32Float` ULPs farther guarantees zero foreground
+/// dropouts while preserving early-Z rejection for occluded geometry.
+///
+/// Strictly NOT applied to the depth-read-only (`depth_write_enabled: false`) reactive VFX
+/// sub-pass.
+pub const PREPASS_DEPTH_REUSE_BIAS: wgpu::DepthBiasState = wgpu::DepthBiasState {
+    constant: 2,
+    slope_scale: 0.0,
+    clamp: 0.0,
+};
+
 /// Embedded `slangc`-compiled WebGPU Core WGSL source for `prepass_mesh.slang`.
 pub const PREPASS_MESH_WGSL: &str = include_str!("../shaders/generated/prepass_mesh.wgsl");
 
@@ -689,7 +709,11 @@ fn build_prepass_mesh_pipeline(
             depth_write_enabled,
             depth_compare: wgpu::CompareFunction::LessEqual,
             stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
+            bias: if depth_write_enabled {
+                PREPASS_DEPTH_REUSE_BIAS
+            } else {
+                wgpu::DepthBiasState::default()
+            },
         }),
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
@@ -735,7 +759,11 @@ fn build_prepass_sprite_pipeline(
             depth_write_enabled,
             depth_compare: wgpu::CompareFunction::LessEqual,
             stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
+            bias: if depth_write_enabled {
+                PREPASS_DEPTH_REUSE_BIAS
+            } else {
+                wgpu::DepthBiasState::default()
+            },
         }),
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {
@@ -1111,6 +1139,13 @@ impl PrepassPass {
     pub fn reset_history(&mut self) {
         self.prev_skinning_valid = false;
         self.prev_entity_skin_offsets.clear();
+    }
+
+    /// Returns `true` when ping-pong GPU skinning palette history from the previous prepass frame
+    /// is valid for zero-upload reuse.
+    #[inline]
+    pub const fn is_skinning_history_valid(&self) -> bool {
+        self.prev_skinning_valid
     }
 
     /// Evicts persistent prepass targets on surface resize and resets ping-pong history.

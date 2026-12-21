@@ -952,7 +952,7 @@ mod tests {
 
         use super::*;
         use crate::hooks::TemporalUpscalerMode;
-        use crate::pipeline::prepass::PASS_PREPASS;
+        use crate::pipeline::prepass::{PASS_PREPASS, PREPASS_DEPTH_REUSE_BIAS};
         use crate::pipeline::unified::{
             ForwardPlusPipeline, PASS_FORWARD_PLUS, PASS_TONEMAP_RESOLVE,
         };
@@ -1930,6 +1930,519 @@ mod tests {
                 sky_center[0] < 90 && sky_center[2] > 140,
                 "uncovered skybox after camera yaw rotation must not smear foreground red: {sky_center:?}"
             );
+
+            assert!(pollster::block_on(dev.device().pop_error_scope()).is_none());
+        }
+
+        #[test]
+        fn lavapipe_skipped_frames_reset_tsr_and_skinning_history_across_debug_view_detours() {
+            let Some((_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device() else {
+                return;
+            };
+            dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
+
+            let mut registry = GpuResourceRegistry::new(dev.device(), dev.queue());
+            let mut pipeline = ForwardPlusPipeline::new(&dev, wgpu::TextureFormat::Rgba8Unorm)
+                .expect("init pipeline");
+            // Native 1.0x TSRAA so `render_size == display_size` across all views and no target
+            // resize can mask a missing history reset.
+            pipeline
+                .set_temporal_upscaler_mode(TemporalUpscalerMode::MitTsr(TsrConfig {
+                    render_scale: 1.0,
+                    ..TsrConfig::default()
+                }))
+                .expect("configure MitTsr 1.0x");
+            let target = OffscreenTarget::new(&dev, 64, 64, wgpu::TextureFormat::Rgba8Unorm)
+                .expect("create target");
+
+            let rigid_quad = registry
+                .upload_mesh(
+                    dev.device(),
+                    dev.queue(),
+                    "detour-rigid-quad",
+                    &make_quad_mesh(1.4, false),
+                )
+                .expect("upload rigid quad");
+            let skinned_quad = registry
+                .upload_mesh(
+                    dev.device(),
+                    dev.queue(),
+                    "detour-skinned-quad",
+                    &make_quad_mesh(1.4, true),
+                )
+                .expect("upload skinned quad");
+            let red_mat = registry
+                .register_material(RenderMaterial {
+                    albedo_color: [1.0, 0.0, 0.0, 1.0],
+                    ..RenderMaterial::default()
+                })
+                .expect("register red mat");
+            let green_mat = registry
+                .register_material(RenderMaterial {
+                    albedo_color: [0.0, 1.0, 0.0, 1.0],
+                    ..RenderMaterial::default()
+                })
+                .expect("register green mat");
+            let blue_mat = registry
+                .register_material(RenderMaterial {
+                    albedo_color: [0.0, 0.0, 1.0, 1.0],
+                    ..RenderMaterial::default()
+                })
+                .expect("register blue mat");
+
+            let pose = AnimationPoseRef {
+                clip_hash: 42,
+                normalized_time: 0.0,
+                joint_palette_offset: 0,
+                joint_count: 1,
+            };
+
+            // 1. `Final (TSR active) -> Albedo (2 frames) -> Final`
+            //    Both `mit_tsr_upscaler` and `prepass_pass` skinning history must reset cleanly
+            //    during `Albedo`, and returning to `Final` (with `reset_history = false`) must
+            //    produce zero stale red ghosting.
+            let mut f = base_frame(64, 64);
+            f.environment.clear_color = [0.0, 0.0, 0.0, 1.0];
+            f.joint_palettes = vec![Mat4::from_translation(Vec3::new(-0.35, 0.0, 0.0))];
+            f.entities.push(ExtractedEntity {
+                entity: EntityId {
+                    index: 10,
+                    generation: 1,
+                },
+                stable_name: None,
+                sim_prev_transform: GlobalTransform3D::IDENTITY,
+                sim_curr_transform: GlobalTransform3D::IDENTITY,
+                world_transform: GlobalTransform3D::IDENTITY,
+                prev_world_transform: GlobalTransform3D::IDENTITY,
+                visible: true,
+                cast_shadows: false,
+                receive_shadows: false,
+                mesh_handle: skinned_quad,
+                material_handle: red_mat,
+                flipbook: None,
+                animation_pose: Some(pose),
+                prev_animation_pose: Some(pose),
+                reactive_weight: 0.0,
+            });
+
+            for idx in 0..3_u64 {
+                f.tick = idx;
+                f.temporal_frame_index = idx;
+                f.reset_history = idx == 0;
+                f.prev_camera = (idx > 0).then_some(f.camera);
+                f.debug_view = DebugView::Final;
+                pipeline
+                    .render_offscreen(&dev, &registry, &f, &target)
+                    .expect("render Final before Albedo detour");
+            }
+            assert!(pipeline.mit_tsr_upscaler().is_history_valid());
+            assert!(pipeline.prepass_pass().is_skinning_history_valid());
+            let px_before_albedo = target.readback_rgba8(&dev).expect("readback pre-albedo");
+            let c_pre = pixel_at(&px_before_albedo, 64, 32, 32);
+            assert!(
+                c_pre[0] > 180 && c_pre[1] < 30 && c_pre[2] < 30,
+                "expected bright red before Albedo detour, got {c_pre:?}"
+            );
+
+            // Detour to `DebugView::Albedo` for 2 frames while pose & color change.
+            f.entities[0].material_handle = green_mat;
+            f.joint_palettes = vec![Mat4::IDENTITY];
+            f.prev_joint_palettes = Vec::new();
+            for step in 0..2_u64 {
+                f.tick = 3 + step;
+                f.temporal_frame_index = 3 + step;
+                f.reset_history = false;
+                f.prev_camera = Some(f.camera);
+                f.debug_view = DebugView::Albedo;
+                pipeline
+                    .render_offscreen(&dev, &registry, &f, &target)
+                    .expect("render Albedo detour frame");
+                let exec = pipeline.last_executed_pass_names();
+                assert!(!exec.iter().any(|n| n == PASS_PREPASS));
+                assert!(!exec.iter().any(|n| n == PASS_TSR_RESOLVE));
+                assert!(!exec.iter().any(|n| n == PASS_TSR_SHARPEN));
+                assert!(
+                    !pipeline.mit_tsr_upscaler().is_history_valid(),
+                    "mit_tsr_upscaler history must reset when !tsr_active (Albedo)"
+                );
+                assert!(
+                    !pipeline.prepass_pass().is_skinning_history_valid(),
+                    "prepass_pass skinning history must reset when !prepass_active (Albedo)"
+                );
+            }
+
+            // Return to `DebugView::Final` with `reset_history = false`: zero stale red ghosting!
+            f.tick = 5;
+            f.temporal_frame_index = 5;
+            f.reset_history = false;
+            f.prev_camera = Some(f.camera);
+            f.debug_view = DebugView::Final;
+            pipeline
+                .render_offscreen(&dev, &registry, &f, &target)
+                .expect("render Final after Albedo detour");
+            let exec_after_albedo = pipeline.last_executed_pass_names();
+            assert!(exec_after_albedo.iter().any(|n| n == PASS_PREPASS));
+            assert!(exec_after_albedo.iter().any(|n| n == PASS_FORWARD_PLUS));
+            assert!(exec_after_albedo.iter().any(|n| n == PASS_TSR_RESOLVE));
+            assert!(exec_after_albedo.iter().any(|n| n == PASS_TSR_SHARPEN));
+            assert!(pipeline.mit_tsr_upscaler().is_history_valid());
+            assert!(pipeline.prepass_pass().is_skinning_history_valid());
+
+            let px_after_albedo = target.readback_rgba8(&dev).expect("readback post-albedo");
+            for y in 24..40_u32 {
+                for x in 24..40_u32 {
+                    let p = pixel_at(&px_after_albedo, 64, x, y);
+                    assert!(
+                        p[1] > 180 && p[0] < 20 && p[2] < 20,
+                        "Final after Albedo detour must have zero stale red ghosting at ({x},{y}), got {p:?}"
+                    );
+                }
+            }
+
+            // Also verify `prepass_pass` does not bind a stale pre-detour GPU skinning slot when
+            // returning from `Albedo` to `MotionVectors` with `reset_history = false` and empty
+            // `prev_joint_palettes`.
+            f.tick = 6;
+            f.temporal_frame_index = 6;
+            f.reset_history = false;
+            f.joint_palettes = vec![Mat4::from_translation(Vec3::new(-0.35, 0.0, 0.0))];
+            f.debug_view = DebugView::Final;
+            pipeline
+                .render_offscreen(&dev, &registry, &f, &target)
+                .expect("prime skinning slot at X=-0.35");
+            assert!(pipeline.prepass_pass().is_skinning_history_valid());
+
+            f.tick = 7;
+            f.temporal_frame_index = 7;
+            f.debug_view = DebugView::Albedo;
+            f.joint_palettes = vec![Mat4::IDENTITY];
+            pipeline
+                .render_offscreen(&dev, &registry, &f, &target)
+                .expect("skip prepass on Albedo");
+            assert!(!pipeline.prepass_pass().is_skinning_history_valid());
+
+            f.tick = 8;
+            f.temporal_frame_index = 8;
+            f.debug_view = DebugView::MotionVectors;
+            f.prev_joint_palettes = Vec::new();
+            pipeline
+                .render_offscreen(&dev, &registry, &f, &target)
+                .expect("render MotionVectors after Albedo skinning reset");
+            let px_mv_post_albedo = target
+                .readback_rgba8(&dev)
+                .expect("readback MV after Albedo");
+            let mv_c = pixel_at(&px_mv_post_albedo, 64, 32, 32);
+            assert!(
+                (mv_c[0] as i32 - 128).abs() <= 1
+                    && (mv_c[1] as i32 - 128).abs() <= 1
+                    && mv_c[2] == 0,
+                "stale pre-Albedo GPU skinning slot must not leak into post-detour motion vectors, got {mv_c:?}"
+            );
+
+            // 2. `Final (TSR active) -> MotionVectors (2 frames) -> Final`
+            //    `mit_tsr_upscaler` must reset when `!tsr_active` during `MotionVectors` while
+            //    `prepass_pass` stays active, and returning to `Final` must have zero red ghosting.
+            let mut mv_detour_f = base_frame(64, 64);
+            mv_detour_f.environment.clear_color = [0.0, 0.0, 0.0, 1.0];
+            mv_detour_f.entities.push(ExtractedEntity {
+                entity: EntityId {
+                    index: 11,
+                    generation: 1,
+                },
+                stable_name: None,
+                sim_prev_transform: GlobalTransform3D::IDENTITY,
+                sim_curr_transform: GlobalTransform3D::IDENTITY,
+                world_transform: GlobalTransform3D::IDENTITY,
+                prev_world_transform: GlobalTransform3D::IDENTITY,
+                visible: true,
+                cast_shadows: false,
+                receive_shadows: false,
+                mesh_handle: rigid_quad,
+                material_handle: red_mat,
+                flipbook: None,
+                animation_pose: None,
+                prev_animation_pose: None,
+                reactive_weight: 0.0,
+            });
+
+            for idx in 0..3_u64 {
+                mv_detour_f.tick = 20 + idx;
+                mv_detour_f.temporal_frame_index = 20 + idx;
+                mv_detour_f.reset_history = idx == 0;
+                mv_detour_f.prev_camera = (idx > 0).then_some(mv_detour_f.camera);
+                mv_detour_f.debug_view = DebugView::Final;
+                pipeline
+                    .render_offscreen(&dev, &registry, &mv_detour_f, &target)
+                    .expect("render Final before MotionVectors detour");
+            }
+            assert!(pipeline.mit_tsr_upscaler().is_history_valid());
+
+            // Detour to `DebugView::MotionVectors` for 2 frames while color switches red -> blue.
+            mv_detour_f.entities[0].material_handle = blue_mat;
+            for step in 0..2_u64 {
+                mv_detour_f.tick = 23 + step;
+                mv_detour_f.temporal_frame_index = 23 + step;
+                mv_detour_f.reset_history = false;
+                mv_detour_f.prev_camera = Some(mv_detour_f.camera);
+                mv_detour_f.debug_view = DebugView::MotionVectors;
+                pipeline
+                    .render_offscreen(&dev, &registry, &mv_detour_f, &target)
+                    .expect("render MotionVectors detour frame");
+                let exec = pipeline.last_executed_pass_names();
+                assert!(exec.iter().any(|n| n == PASS_PREPASS));
+                assert!(!exec.iter().any(|n| n == PASS_TSR_RESOLVE));
+                assert!(!exec.iter().any(|n| n == PASS_TSR_SHARPEN));
+                assert!(
+                    !pipeline.mit_tsr_upscaler().is_history_valid(),
+                    "mit_tsr_upscaler history must reset when !tsr_active (MotionVectors)"
+                );
+                assert!(
+                    pipeline.prepass_pass().is_skinning_history_valid(),
+                    "prepass_pass stays active during MotionVectors"
+                );
+            }
+
+            // Return to `DebugView::Final` with `reset_history = false`: zero stale red ghosting!
+            mv_detour_f.tick = 25;
+            mv_detour_f.temporal_frame_index = 25;
+            mv_detour_f.reset_history = false;
+            mv_detour_f.prev_camera = Some(mv_detour_f.camera);
+            mv_detour_f.debug_view = DebugView::Final;
+            pipeline
+                .render_offscreen(&dev, &registry, &mv_detour_f, &target)
+                .expect("render Final after MotionVectors detour");
+            assert!(pipeline.mit_tsr_upscaler().is_history_valid());
+            let px_after_mv = target.readback_rgba8(&dev).expect("readback post-mv");
+            for y in 24..40_u32 {
+                for x in 24..40_u32 {
+                    let p = pixel_at(&px_after_mv, 64, x, y);
+                    assert!(
+                        p[2] > 180 && p[0] < 20 && p[1] < 30,
+                        "Final after MotionVectors detour must have zero stale red ghosting at ({x},{y}), got {p:?}"
+                    );
+                }
+            }
+
+            assert!(pollster::block_on(dev.device().pop_error_scope()).is_none());
+        }
+
+        #[test]
+        fn lavapipe_prepass_depth_reuse_zero_dropouts_for_rigid_skinned_and_sprite() {
+            assert_eq!(
+                PREPASS_DEPTH_REUSE_BIAS,
+                wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 0.0,
+                    clamp: 0.0,
+                }
+            );
+
+            let Some((_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device() else {
+                return;
+            };
+            dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
+
+            let mut registry = GpuResourceRegistry::new(dev.device(), dev.queue());
+            let mut pipeline = ForwardPlusPipeline::new(&dev, wgpu::TextureFormat::Rgba8Unorm)
+                .expect("init pipeline");
+            pipeline
+                .set_temporal_upscaler_mode(TemporalUpscalerMode::MitTsr(TsrConfig {
+                    render_scale: 1.0,
+                    ..TsrConfig::default()
+                }))
+                .expect("configure MitTsr 1.0x");
+            let target = OffscreenTarget::new(&dev, 64, 64, wgpu::TextureFormat::Rgba8Unorm)
+                .expect("create target");
+
+            let rigid_quad = registry
+                .upload_mesh(
+                    dev.device(),
+                    dev.queue(),
+                    "depth-reuse-rigid",
+                    &make_quad_mesh(1.4, false),
+                )
+                .expect("upload rigid quad");
+            let skinned_quad = registry
+                .upload_mesh(
+                    dev.device(),
+                    dev.queue(),
+                    "depth-reuse-skinned",
+                    &make_quad_mesh(1.4, true),
+                )
+                .expect("upload skinned quad");
+            let red_mat = registry
+                .register_material(RenderMaterial {
+                    albedo_color: [1.0, 0.0, 0.0, 1.0],
+                    ..RenderMaterial::default()
+                })
+                .expect("register red mat");
+            let green_mat = registry
+                .register_material(RenderMaterial {
+                    albedo_color: [0.0, 1.0, 0.0, 1.0],
+                    ..RenderMaterial::default()
+                })
+                .expect("register green mat");
+            let blue_mat = registry
+                .register_material(RenderMaterial {
+                    albedo_color: [0.0, 0.0, 1.0, 1.0],
+                    ..RenderMaterial::default()
+                })
+                .expect("register blue mat");
+
+            // 1. Rigid mesh tilted in depth over an occluded blue background quad:
+            //    zero black depth-test dropouts AND background remains early-Z occluded.
+            let tilted_tf = GlobalTransform3D::from_mat4(Mat4::from_rotation_y(0.18));
+            let bg_tf =
+                GlobalTransform3D::from_mat4(Mat4::from_translation(Vec3::new(0.0, 0.0, -1.0)));
+            let mut rigid_f = base_frame(64, 64);
+            rigid_f.environment.clear_color = [0.0, 0.0, 0.0, 1.0];
+            rigid_f.entities.push(ExtractedEntity {
+                entity: EntityId {
+                    index: 20,
+                    generation: 1,
+                },
+                stable_name: None,
+                sim_prev_transform: tilted_tf,
+                sim_curr_transform: tilted_tf,
+                world_transform: tilted_tf,
+                prev_world_transform: tilted_tf,
+                visible: true,
+                cast_shadows: false,
+                receive_shadows: false,
+                mesh_handle: rigid_quad,
+                material_handle: red_mat,
+                flipbook: None,
+                animation_pose: None,
+                prev_animation_pose: None,
+                reactive_weight: 0.0,
+            });
+            rigid_f.entities.push(ExtractedEntity {
+                entity: EntityId {
+                    index: 21,
+                    generation: 1,
+                },
+                stable_name: None,
+                sim_prev_transform: bg_tf,
+                sim_curr_transform: bg_tf,
+                world_transform: bg_tf,
+                prev_world_transform: bg_tf,
+                visible: true,
+                cast_shadows: false,
+                receive_shadows: false,
+                mesh_handle: rigid_quad,
+                material_handle: blue_mat,
+                flipbook: None,
+                animation_pose: None,
+                prev_animation_pose: None,
+                reactive_weight: 0.0,
+            });
+            pipeline
+                .render_offscreen(&dev, &registry, &rigid_f, &target)
+                .expect("render rigid prepass depth reuse");
+            let exec = pipeline.last_executed_pass_names();
+            assert!(exec.iter().any(|n| n == PASS_PREPASS));
+            assert!(exec.iter().any(|n| n == PASS_FORWARD_PLUS));
+            let px_rigid = target.readback_rgba8(&dev).expect("readback rigid");
+            for y in 22..42_u32 {
+                for x in 22..42_u32 {
+                    let p = pixel_at(&px_rigid, 64, x, y);
+                    assert!(
+                        p[0] > 150 && p[2] < 40,
+                        "rigid mesh depth-reuse dropout or occlusion failure at ({x},{y}): {p:?}"
+                    );
+                }
+            }
+
+            // 2. Skinned mesh with non-trivial rotated/translated bone matrix:
+            //    zero black depth-test dropouts across every interior pixel.
+            let pose = AnimationPoseRef {
+                clip_hash: 7,
+                normalized_time: 0.25,
+                joint_palette_offset: 0,
+                joint_count: 1,
+            };
+            let bone_mat =
+                Mat4::from_translation(Vec3::new(0.05, -0.04, 0.1)) * Mat4::from_rotation_x(0.15);
+            let mut skin_f = base_frame(64, 64);
+            skin_f.environment.clear_color = [0.0, 0.0, 0.0, 1.0];
+            skin_f.joint_palettes = vec![bone_mat];
+            skin_f.entities.push(ExtractedEntity {
+                entity: EntityId {
+                    index: 22,
+                    generation: 1,
+                },
+                stable_name: None,
+                sim_prev_transform: GlobalTransform3D::IDENTITY,
+                sim_curr_transform: GlobalTransform3D::IDENTITY,
+                world_transform: GlobalTransform3D::IDENTITY,
+                prev_world_transform: GlobalTransform3D::IDENTITY,
+                visible: true,
+                cast_shadows: false,
+                receive_shadows: false,
+                mesh_handle: skinned_quad,
+                material_handle: green_mat,
+                flipbook: None,
+                animation_pose: Some(pose),
+                prev_animation_pose: Some(pose),
+                reactive_weight: 0.0,
+            });
+            pipeline
+                .render_offscreen(&dev, &registry, &skin_f, &target)
+                .expect("render skinned prepass depth reuse");
+            let px_skin = target.readback_rgba8(&dev).expect("readback skinned");
+            for y in 22..42_u32 {
+                for x in 22..42_u32 {
+                    let p = pixel_at(&px_skin, 64, x, y);
+                    assert!(
+                        p[1] > 150,
+                        "skinned mesh depth-reuse dropout at ({x},{y}): {p:?}"
+                    );
+                }
+            }
+
+            // 3. Sprites (opaque world-oriented tilted card AND alpha-masked spherical billboard):
+            //    zero black depth-test dropouts across every interior pixel.
+            for (label, alpha_mode, billboard, world_tf) in [
+                (
+                    "opaque-tilted-sprite",
+                    AlphaMode::Opaque,
+                    BillboardMode::None,
+                    tilted_tf,
+                ),
+                (
+                    "masked-spherical-sprite",
+                    AlphaMode::Mask { cutoff: 0.5 },
+                    BillboardMode::Spherical,
+                    GlobalTransform3D::IDENTITY,
+                ),
+            ] {
+                let mut sprite_f = base_frame(64, 64);
+                sprite_f.environment.clear_color = [0.0, 0.0, 0.0, 1.0];
+                sprite_f.sprite_cards.push(SpriteCardInstance {
+                    sort_id: 1,
+                    world_transform: world_tf,
+                    prev_world_transform: world_tf,
+                    size: [2.8, 2.8],
+                    tint: [0.2, 0.9, 0.95, 1.0],
+                    lit: false,
+                    alpha_mode,
+                    billboard,
+                    ..SpriteCardInstance::default()
+                });
+                pipeline
+                    .render_offscreen(&dev, &registry, &sprite_f, &target)
+                    .expect("render sprite prepass depth reuse");
+                let px_sprite = target.readback_rgba8(&dev).expect("readback sprite");
+                for y in 22..42_u32 {
+                    for x in 22..42_u32 {
+                        let p = pixel_at(&px_sprite, 64, x, y);
+                        assert!(
+                            p[1] > 150 && p[2] > 150,
+                            "{label} depth-reuse dropout at ({x},{y}): {p:?}"
+                        );
+                    }
+                }
+            }
 
             assert!(pollster::block_on(dev.device().pop_error_scope()).is_none());
         }
