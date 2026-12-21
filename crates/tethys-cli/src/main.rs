@@ -931,6 +931,8 @@ fn capture_and_write_headless_screenshot<WOut: Write>(
         overlays: args.overlays.clone(),
         debug_view: DebugView::Final,
         format: ScreenshotFormat::Png,
+        temporal_prefix: Vec::new(),
+        upscaler_mode: tethys_render::TemporalUpscalerMode::Passthrough,
     };
 
     let pref = if args.software {
@@ -2491,6 +2493,8 @@ return M
             overlays: BTreeSet::new(),
             debug_view: DebugView::Final,
             format: ScreenshotFormat::Png,
+            temporal_prefix: Vec::new(),
+            upscaler_mode: tethys_render::TemporalUpscalerMode::Passthrough,
         };
         let mut engine = OffscreenScreenshotEngine::new_with_preference(
             width,

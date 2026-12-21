@@ -1126,6 +1126,8 @@ fn slice_3d_playable_in_tethys_player_time_travel_skinning_pause_freeze_and_topd
         overlays: BTreeSet::new(),
         debug_view: DebugView::Final,
         format: ScreenshotFormat::Png,
+        temporal_prefix: Vec::new(),
+        upscaler_mode: tethys_render::TemporalUpscalerMode::Passthrough,
     };
     let mut screenshot_engine = OffscreenScreenshotEngine::new_with_preference(
         width,

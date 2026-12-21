@@ -20,10 +20,10 @@ use tethys_render::{
     Entity3DBindingInput, ForwardPlusPipeline, FrameCounters, GpuResourceRegistry, MaterialTag,
     MeshTag, PresentationAuxInputs, PresentationExtractor, RenderCamera, RenderDevice,
     RenderEnvironment, RenderMaterial, SetOfMarkTable, SetOfMarkTarget, ShaderPipelineProfile,
-    ShaderTag, Shared3DAssetCache, Shared3DAssetResolver, SpriteCardInstance, TextureTag,
-    VelocityOverlayItem, WorldCameraPolicy, build_collider_proxy_cooked_mesh, decompose_signed_trs,
-    populate_3d_world_aux_with_shaders, resolve_active_camera_3d, resolve_safe_cooked_path,
-    touch_lru,
+    ShaderTag, Shared3DAssetCache, Shared3DAssetResolver, SpriteCardInstance, TemporalUpscalerMode,
+    TextureTag, TsrConfig, VelocityOverlayItem, WorldCameraPolicy,
+    build_collider_proxy_cooked_mesh, decompose_signed_trs, populate_3d_world_aux_with_shaders,
+    resolve_active_camera_3d, resolve_safe_cooked_path, touch_lru,
 };
 use tethys_scene::{CameraProjection, CameraSpec, EntityAssetBindings, EnvironmentSpec};
 use tethys_sim::{
@@ -60,10 +60,13 @@ pub struct DebugToggles {
     pub show_velocity: bool,
     /// Draw post-cull Set-of-Mark bounding boxes and numeric entity badges.
     pub show_set_of_mark: bool,
-    /// Active visual inspection mode (`Final`, `Albedo`, `Normals`, `Depth`).
+    /// Active visual inspection mode (`Final`, `Albedo`, `Normals`, `Depth`, `MotionVectors`,
+    /// `ReactiveMask`).
     pub debug_view: DebugView,
     /// Show the performance & telemetry HUD metrics readout.
     pub show_metrics: bool,
+    /// Enable the 100% MIT Temporal Super-Resolution (`MitTsr`) upscaler on non-`Pure2D` scenes.
+    pub tsr_enabled: bool,
 }
 
 impl Default for DebugToggles {
@@ -74,6 +77,7 @@ impl Default for DebugToggles {
             show_set_of_mark: false,
             debug_view: DebugView::Final,
             show_metrics: true,
+            tsr_enabled: false,
         }
     }
 }
@@ -369,6 +373,7 @@ pub struct SceneRenderBridge {
     scratch_ecs_collider_entities: BTreeSet<EntityId>,
     scratch_ecs_collider_names: BTreeSet<String>,
 
+    tsr_config: TsrConfig,
     last_discontinuity_generation: u64,
 }
 
@@ -435,8 +440,41 @@ impl SceneRenderBridge {
             scratch_proxy_local_offsets: BTreeMap::new(),
             scratch_ecs_collider_entities: BTreeSet::new(),
             scratch_ecs_collider_names: BTreeSet::new(),
+            tsr_config: TsrConfig::default(),
             last_discontinuity_generation: 0,
         })
+    }
+
+    /// Returns the configured [`TsrConfig`] used whenever [`DebugToggles::tsr_enabled`] activates
+    /// [`TemporalUpscalerMode::MitTsr`].
+    #[must_use]
+    pub const fn tsr_config(&self) -> TsrConfig {
+        self.tsr_config
+    }
+
+    /// Returns the active [`TemporalUpscalerMode`] currently configured on the underlying
+    /// [`ForwardPlusPipeline`].
+    #[must_use]
+    pub const fn temporal_upscaler_mode(&self) -> TemporalUpscalerMode {
+        self.pipeline.temporal_upscaler_mode()
+    }
+
+    /// Updates the validated [`TsrConfig`] used when [`DebugToggles::tsr_enabled`] is active.
+    ///
+    /// If the pipeline is currently in [`TemporalUpscalerMode::MitTsr`], the new configuration is
+    /// immediately propagated to [`ForwardPlusPipeline::set_temporal_upscaler_mode`].
+    pub fn set_tsr_config(&mut self, config: TsrConfig) -> PlayerResult<()> {
+        let canon = config.canonicalized();
+        canon.validate()?;
+        self.tsr_config = canon;
+        if matches!(
+            self.pipeline.temporal_upscaler_mode(),
+            TemporalUpscalerMode::MitTsr(_)
+        ) {
+            self.pipeline
+                .set_temporal_upscaler_mode(TemporalUpscalerMode::MitTsr(canon))?;
+        }
+        Ok(())
     }
 
     /// Evicts pooled transient render-graph targets on swapchain or viewport resize.
@@ -524,10 +562,11 @@ impl SceneRenderBridge {
         self.registry.custom_shader_generation(path)
     }
 
-    /// Evicts transient entity-specific proxy/draw caches cleanly on a timeline discontinuity
-    /// (pause, scrub, step-back, take-control, replay load, or ChangeSet transition) without
-    /// dropping reusable content-addressed cooked GPU assets.
+    /// Evicts transient entity-specific proxy/draw caches and resets GPU temporal history cleanly
+    /// on a timeline discontinuity (pause, scrub, step-back, take-control, replay load, or
+    /// ChangeSet transition) without dropping reusable content-addressed cooked GPU assets.
     pub fn on_timeline_discontinuity(&mut self) {
+        self.pipeline.reset_temporal_history();
         self.scratch_protected_meshes.clear();
         self.asset_cache.clear_frame_protections();
         self.scratch_collider_items.clear();
@@ -687,6 +726,17 @@ impl SceneRenderBridge {
         resolution: [u32; 2],
         toggles: &DebugToggles,
     ) -> PlayerResult<PresentationAuxInputs> {
+        let desired_upscaler_mode =
+            if toggles.tsr_enabled && scene_ctx.world_profile != WorldProfile::Pure2D {
+                TemporalUpscalerMode::MitTsr(self.tsr_config)
+            } else {
+                TemporalUpscalerMode::Passthrough
+            };
+        if self.pipeline.temporal_upscaler_mode() != desired_upscaler_mode {
+            self.pipeline
+                .set_temporal_upscaler_mode(desired_upscaler_mode)?;
+        }
+
         let fallback_camera = if resolve_active_camera_3d(world).is_some() {
             RenderCamera::default()
         } else {
@@ -811,6 +861,7 @@ impl SceneRenderBridge {
                         let card_size = [aspect.max(0.1), 1.0];
                         aux.sprite_cards.push(SpriteCardInstance {
                             sort_id: sprite_sort_counter,
+                            entity_id: Some(entity),
                             world_transform: GlobalTransform3D::from_mat4(world_mat),
                             size: card_size,
                             pivot: [0.5, 0.5],
@@ -821,6 +872,7 @@ impl SceneRenderBridge {
                             alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
                             billboard: BillboardMode::None,
                             pixel_perfect: scene_ctx.world_profile == WorldProfile::Pure2D,
+                            pixel_art_aa: scene_ctx.world_profile != WorldProfile::Pure2D,
                             cast_shadows: scene_ctx.world_profile != WorldProfile::Pure2D,
                             receive_shadows: scene_ctx.world_profile != WorldProfile::Pure2D,
                             lit: scene_ctx.world_profile != WorldProfile::Pure2D,
@@ -1737,6 +1789,7 @@ mod tests {
             show_set_of_mark: true,
             debug_view: DebugView::Albedo,
             show_metrics: true,
+            ..DebugToggles::default()
         };
 
         let (counters, som) = bridge
@@ -2399,5 +2452,269 @@ fn fs_forward_opaque() -> @location(0) vec4<f32> {{
             "syncing empty compiled_shaders must revert rendered frame bit-identically to baseline Forward+"
         );
         assert_eq!(bridge.custom_pipeline_cache_len(), 0);
+    }
+
+    #[test]
+    fn scene_bridge_tsr_debug_views_and_discontinuity_reset() {
+        let device = match RenderDevice::new_offscreen(
+            RenderDeviceConfig::default()
+                .with_preference(tethys_render::AdapterPreference::SoftwareFallback),
+        ) {
+            Ok(d) => d,
+            Err(err) => {
+                if std::env::var("TETHYS_REQUIRE_LAVAPIPE").ok().as_deref() == Some("1") {
+                    panic!("Lavapipe unavailable with TETHYS_REQUIRE_LAVAPIPE=1: {err}");
+                }
+                return;
+            }
+        };
+
+        let width = 64u32;
+        let height = 64u32;
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let target = OffscreenTarget::new(&device, width, height, format).expect("OffscreenTarget");
+        let mut bridge = SceneRenderBridge::new(&device, format).expect("SceneRenderBridge");
+
+        // Validate set_tsr_config bounds checking.
+        assert!(
+            bridge
+                .set_tsr_config(TsrConfig {
+                    render_scale: 0.25,
+                    ..TsrConfig::default()
+                })
+                .is_err()
+        );
+        let tsr_cfg = TsrConfig {
+            render_scale: 0.7,
+            ..TsrConfig::default()
+        };
+        bridge
+            .set_tsr_config(tsr_cfg)
+            .expect("valid TsrConfig accepted");
+        assert_eq!(bridge.tsr_config(), tsr_cfg.canonicalized());
+
+        let mut world = World::with_seed(42);
+        tethys_sim::register_sim_defaults(
+            &mut world,
+            SimClock::default(),
+            tethys_sim::WorldProfileConfig::full_3d(),
+        )
+        .expect("register_sim_defaults");
+        world.seal().expect("seal");
+
+        let hero = world.spawn_named("hero").expect("spawn hero");
+        world
+            .insert(hero, Transform3D::from_translation(Vec3::ZERO))
+            .unwrap();
+        world
+            .insert(
+                hero,
+                GlobalTransform3D::from_mat4(Mat4::from_translation(Vec3::ZERO)),
+            )
+            .unwrap();
+        world.insert(hero, Collider::cuboid(1.2, 1.2, 0.5)).unwrap();
+
+        let camera_spec = CameraSpec {
+            projection: CameraProjection::Perspective,
+            pos: [0.0, 0.0, 4.5],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_deg: Some(60.0),
+            ortho_height: None,
+            near: 0.1,
+            far: 50.0,
+        };
+        let environment = EnvironmentSpec::default();
+        let entity_assets = BTreeMap::new();
+        let geometry = SceneGeometrySummary {
+            scene_dir: "scenes/tsr_test".to_owned(),
+            scene_id: "tsr_test".to_owned(),
+            static_colliders: Vec::new(),
+            dynamic_colliders: Vec::new(),
+        };
+        let catalog = AssetCatalog::default();
+        let scene_ctx = RenderSceneContext {
+            camera_spec: &camera_spec,
+            environment: &environment,
+            world_profile: WorldProfile::Full3D,
+            physics_plane: PhysicsPlane::XY,
+            entity_assets: &entity_assets,
+            geometry: &geometry,
+            catalog: &catalog,
+            ui_tree: None,
+            scale_factor: 1.0,
+        };
+
+        let mut extractor = PresentationExtractor::new();
+
+        // 1. Render Final with TSR enabled -> pipeline activates MitTsr(tsr_cfg).
+        let tsr_final = DebugToggles {
+            tsr_enabled: true,
+            debug_view: DebugView::Final,
+            ..DebugToggles::default()
+        };
+        let (counters_final, _) = bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &scene_ctx,
+                &mut extractor,
+                0,
+                1.0,
+                &tsr_final,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render Final + TSR");
+        assert!(counters_final.draw_calls > 0);
+        assert_eq!(
+            bridge.temporal_upscaler_mode(),
+            TemporalUpscalerMode::MitTsr(tsr_cfg.canonicalized())
+        );
+
+        // 2. Move hero on tick 1 and render MotionVectors & ReactiveMask debug views.
+        let pos_t1 = Vec3::new(0.6, 0.0, 0.0);
+        world
+            .insert(hero, Transform3D::from_translation(pos_t1))
+            .unwrap();
+        world
+            .insert(
+                hero,
+                GlobalTransform3D::from_mat4(Mat4::from_translation(pos_t1)),
+            )
+            .unwrap();
+
+        let mv_toggles = DebugToggles {
+            tsr_enabled: true,
+            debug_view: DebugView::MotionVectors,
+            ..DebugToggles::default()
+        };
+        let (counters_mv, _) = bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &scene_ctx,
+                &mut extractor,
+                1,
+                1.0,
+                &mv_toggles,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render MotionVectors");
+        assert!(counters_mv.draw_calls > 0);
+        let mv_pixels = target.readback_rgba8(&device).expect("readback MV");
+        let has_nonzero_mv = mv_pixels.chunks_exact(4).any(|px| {
+            !(px[0] == 0 && px[1] == 0 && px[2] == 0)
+                && (!(127..=128).contains(&px[0]) || !(127..=128).contains(&px[1]))
+        });
+        assert!(
+            has_nonzero_mv,
+            "moving entity on tick 1 must produce non-zero motion vector pixels"
+        );
+
+        let reactive_toggles = DebugToggles {
+            tsr_enabled: true,
+            debug_view: DebugView::ReactiveMask,
+            ..DebugToggles::default()
+        };
+        let (counters_reactive, _) = bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &scene_ctx,
+                &mut extractor,
+                1,
+                1.0,
+                &reactive_toggles,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render ReactiveMask");
+        assert!(counters_reactive.draw_calls > 0);
+
+        // 3. Timeline discontinuity resets both bridge pipeline temporal history and extractor ->
+        //    next MotionVectors render shows strictly static foreground (128, 128, 0) / sky (0, 0, 0).
+        bridge.on_timeline_discontinuity();
+        extractor.reset();
+        let pos_t2 = Vec3::new(-0.6, 0.0, 0.0);
+        world
+            .insert(hero, Transform3D::from_translation(pos_t2))
+            .unwrap();
+        world
+            .insert(
+                hero,
+                GlobalTransform3D::from_mat4(Mat4::from_translation(pos_t2)),
+            )
+            .unwrap();
+        let _ = bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &scene_ctx,
+                &mut extractor,
+                2,
+                1.0,
+                &mv_toggles,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render MotionVectors after discontinuity");
+        let reset_mv_pixels = target.readback_rgba8(&device).expect("readback reset MV");
+        let mut static_fg_count = 0usize;
+        for px in reset_mv_pixels.chunks_exact(4) {
+            let is_sky = px[0] == 0 && px[1] == 0 && px[2] == 0;
+            let is_static_fg =
+                (127..=128).contains(&px[0]) && (127..=128).contains(&px[1]) && px[2] == 0;
+            assert!(
+                is_sky || is_static_fg,
+                "post-discontinuity MotionVectors must have zero motion, got pixel {px:?}"
+            );
+            if is_static_fg {
+                static_fg_count += 1;
+            }
+        }
+        assert!(
+            static_fg_count > 0,
+            "expected visible static foreground pixels after discontinuity reset"
+        );
+
+        // 4. Pure2D always enforces Passthrough even when `tsr_enabled == true`.
+        let pure2d_ctx = RenderSceneContext {
+            world_profile: WorldProfile::Pure2D,
+            ..scene_ctx
+        };
+        let _ = bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &pure2d_ctx,
+                &mut extractor,
+                3,
+                1.0,
+                &tsr_final,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render Pure2D with tsr_enabled");
+        assert_eq!(
+            bridge.temporal_upscaler_mode(),
+            TemporalUpscalerMode::Passthrough
+        );
     }
 }

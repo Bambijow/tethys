@@ -524,6 +524,7 @@ fn draw_debug_hud(
                     .checkbox(&mut toggles.show_set_of_mark, "Set-of-Mark")
                     .changed();
                 changed |= ui.checkbox(&mut toggles.show_metrics, "Metrics").changed();
+                changed |= ui.checkbox(&mut toggles.tsr_enabled, "TSR").changed();
             });
 
             ui.horizontal_wrapped(|ui| {
@@ -533,6 +534,8 @@ fn draw_debug_hud(
                     (DebugView::Albedo, "Albedo"),
                     (DebugView::Normals, "Normals"),
                     (DebugView::Depth, "Depth"),
+                    (DebugView::MotionVectors, "Motion"),
+                    (DebugView::ReactiveMask, "Reactive"),
                 ] {
                     if ui
                         .selectable_label(toggles.debug_view == view, label)
@@ -841,6 +844,7 @@ mod tests {
                 show_set_of_mark: false,
                 debug_view: DebugView::Final,
                 show_metrics: true,
+                ..DebugToggles::default()
             },
             metrics: PlayerMetrics {
                 fps: 60.0,
@@ -1172,6 +1176,48 @@ mod tests {
             assert!(
                 !report.has_overlap_or_clipping(),
                 "diff_drawer_open={diff_drawer_open}: overlap or clipping detected in layout {report:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn debug_hud_renders_motion_reactive_and_tsr_controls_without_clipping() {
+        let snapshot = sample_overlay_snapshot(PlaybackMode::Live, false);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::default_overlay_font_definitions());
+        let mut ui_state = OverlayUiState {
+            debug_expanded: true,
+            diff_drawer_open: false,
+            ..OverlayUiState::default()
+        };
+
+        let mut last_texts = Vec::new();
+        for _ in 0..2 {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    Vec2::new(1280.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let full_output = ctx.run(raw_input, |ctx| {
+                let _ = draw_overlay(ctx, &snapshot, &mut ui_state);
+            });
+            last_texts.clear();
+            for clipped in &full_output.shapes {
+                collect_shape_texts(&clipped.shape, &mut last_texts);
+            }
+        }
+
+        assert!(
+            !ui_state.last_layout.has_overlap_or_clipping(),
+            "unexpected overlap or clipping with TSR/Motion/Reactive controls: {:?}",
+            ui_state.last_layout
+        );
+        for expected in ["TSR", "Motion", "Reactive"] {
+            assert!(
+                last_texts.iter().any(|t| t == expected),
+                "expected debug HUD control '{expected}' to be rendered, got {last_texts:?}"
             );
         }
     }
