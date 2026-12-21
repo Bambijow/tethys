@@ -28,6 +28,7 @@
 //! diagnostics are exposed exclusively through [`ForwardPlusPipeline::read_cluster_overflow_count_async`]
 //! and native [`ForwardPlusPipeline::read_cluster_overflow_count`].
 
+use core::cell::RefCell;
 use std::collections::BTreeMap;
 
 use tethys_core::Handle;
@@ -43,8 +44,15 @@ use crate::hooks::{
     TemporalUpscaler as _, TemporalUpscalerMode, UpscalerFrameInputs, camera_jitter_for_profile,
 };
 use crate::overlay::{ArgusOverlayInput, ArgusOverlayPass, SetOfMarkTable};
+use crate::pipeline::bloom::{
+    BloomPass, PASS_BLOOM_DOWNSAMPLE, PASS_BLOOM_UPSAMPLE, bloom_mip_texture_desc,
+};
 use crate::pipeline::cluster::{
     CLUSTER_LIGHT_INDICES_BUFFER_BYTES, CLUSTER_META_BUFFER_BYTES, ClusterLightCullPass,
+};
+use crate::pipeline::dof::{
+    DofUniform, PASS_TILT_SHIFT_DOF_BOKEH, PASS_TILT_SHIFT_DOF_COC, TiltShiftDofPass,
+    dof_transient_texture_desc,
 };
 use crate::pipeline::forward::{
     DEFAULT_SCENE_EXPOSURE, FORWARD_DEPTH_FORMAT, FORWARD_HDR_COLOR_FORMAT,
@@ -54,6 +62,10 @@ use crate::pipeline::forward::{
 use crate::pipeline::prepass::{
     PASS_PREPASS, PREPASS_DEPTH_FORMAT, PREPASS_MOTION_VECTORS_FORMAT, PREPASS_NORMALS_FORMAT,
     PREPASS_REACTIVE_MASK_FORMAT, PrepassGraphParams, PrepassPass,
+};
+use crate::pipeline::sdsm::{
+    DepthPrepassGraphParams, DepthPrepassPass, PASS_DEPTH_PREPASS, PASS_SDSM_BUILD_CASCADES,
+    PASS_SDSM_DEPTH_REDUCE, SdsmBuildInputUniform, SdsmPass,
 };
 use crate::pipeline::shadow::{
     CascadedShadowPass, MeshShadowDraw, SpriteShadowDraw, compute_shadow_cascades,
@@ -68,6 +80,7 @@ use crate::pipeline::ui::UiPassRenderer;
 use crate::pipeline::uniforms::{
     FrameUniforms, MIN_SHADOW_CASCADES, ShadowUniforms, SharedPipelineLayouts,
 };
+use crate::postprocess::{PostProcessConfig, SdsmConfig, ShadowBiasMode};
 use crate::presentation::{PresentationFrame, RenderEnvironment, RenderMaterial, ShaderTag};
 use crate::resource::{BufferDesc, TextureDesc};
 use crate::rhi::{OffscreenTarget, RenderDevice};
@@ -112,8 +125,12 @@ pub struct ForwardPlusPipeline {
     cluster_cull_pass: ClusterLightCullPass,
     shadow_pass: CascadedShadowPass,
     prepass_pass: PrepassPass,
+    depth_prepass_pass: DepthPrepassPass,
+    sdsm_pass: SdsmPass,
     forward_pass: ForwardPass,
     tsr_pass: TsrComputePass,
+    dof_pass: TiltShiftDofPass,
+    bloom_pass: BloomPass,
     tonemap_pass: TonemapPass,
     ui_pass: UiPassRenderer,
     argus_overlay_pass: ArgusOverlayPass,
@@ -121,6 +138,8 @@ pub struct ForwardPlusPipeline {
 
     upscaler_mode: TemporalUpscalerMode,
     mit_tsr_upscaler: MitTsrUpscaler,
+    sdsm_config: SdsmConfig,
+    post_process_config: PostProcessConfig,
 
     frame_uniform_buffer: GrowableGpuBuffer,
     shadow_uniform_buffer: GrowableGpuBuffer,
@@ -159,8 +178,12 @@ impl ForwardPlusPipeline {
         let cluster_cull_pass = ClusterLightCullPass::new(raw_device, &layouts);
         let shadow_pass = CascadedShadowPass::new(raw_device, &layouts);
         let prepass_pass = PrepassPass::new(raw_device, &layouts);
+        let depth_prepass_pass = DepthPrepassPass::new(raw_device, &layouts);
+        let sdsm_pass = SdsmPass::new(raw_device);
         let forward_pass = ForwardPass::new(raw_device, &layouts);
         let tsr_pass = TsrComputePass::new(raw_device);
+        let dof_pass = TiltShiftDofPass::new(raw_device);
+        let bloom_pass = BloomPass::new(raw_device);
         let tonemap_pass = TonemapPass::new(raw_device, &layouts, initial_target_format);
         let mut ui_pass = UiPassRenderer::new(raw_device, raw_queue, initial_target_format);
         let argus_overlay_pass =
@@ -174,11 +197,15 @@ impl ForwardPlusPipeline {
             core::mem::size_of::<FrameUniforms>() as u64,
             wgpu::BufferUsages::UNIFORM,
         );
+        // `STORAGE` allows `SdsmPass::execute_build_cascades_in_graph` to overwrite
+        // `ShadowUniforms` directly on GPU in the same command encoder.
         let shadow_uniform_buffer = GrowableGpuBuffer::new(
             raw_device,
             "tethys-unified-shadow-uniforms",
             core::mem::size_of::<ShadowUniforms>() as u64,
-            wgpu::BufferUsages::UNIFORM,
+            wgpu::BufferUsages::UNIFORM
+                | wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST,
         );
         let initial_lights_buf = cluster_cull_pass.lights_buffer().clone();
 
@@ -187,14 +214,20 @@ impl ForwardPlusPipeline {
             cluster_cull_pass,
             shadow_pass,
             prepass_pass,
+            depth_prepass_pass,
+            sdsm_pass,
             forward_pass,
             tsr_pass,
+            dof_pass,
+            bloom_pass,
             tonemap_pass,
             ui_pass,
             argus_overlay_pass,
             executor,
             upscaler_mode: TemporalUpscalerMode::Passthrough,
             mit_tsr_upscaler,
+            sdsm_config: SdsmConfig::default(),
+            post_process_config: PostProcessConfig::default(),
             frame_uniform_buffer,
             shadow_uniform_buffer,
             frame_uniform_gen: 1,
@@ -235,6 +268,34 @@ impl ForwardPlusPipeline {
     #[inline]
     pub const fn temporal_upscaler_mode(&self) -> TemporalUpscalerMode {
         self.upscaler_mode
+    }
+
+    /// Returns the active [`SdsmConfig`] controlling GPU SDSM cascade tightening and shadow bias.
+    #[inline]
+    pub const fn sdsm_config(&self) -> SdsmConfig {
+        self.sdsm_config
+    }
+
+    /// Canonicalizes, validates, and updates the active [`SdsmConfig`].
+    pub fn set_sdsm_config(&mut self, config: SdsmConfig) -> RenderResult<()> {
+        let canon = config.canonicalized();
+        canon.validate()?;
+        self.sdsm_config = canon;
+        Ok(())
+    }
+
+    /// Returns the active [`PostProcessConfig`] controlling Tonemapping, Bloom, and Tilt-Shift DoF.
+    #[inline]
+    pub const fn post_process_config(&self) -> PostProcessConfig {
+        self.post_process_config
+    }
+
+    /// Canonicalizes, validates, and updates the active [`PostProcessConfig`].
+    pub fn set_post_process_config(&mut self, config: PostProcessConfig) -> RenderResult<()> {
+        let canon = config.canonicalized();
+        canon.validate()?;
+        self.post_process_config = canon;
+        Ok(())
     }
 
     /// Configures the active [`TemporalUpscalerMode`], validating [`crate::hooks::TsrConfig`] and
@@ -477,6 +538,19 @@ impl ForwardPlusPipeline {
         );
         let shadows_active =
             shadows_requested && cascades.enabled && cascades.cascade_count >= MIN_SHADOW_CASCADES;
+        let sdsm_active =
+            shadows_active && self.sdsm_config.enabled && forward_active && !is_pure_2d;
+        let depth_prepass_active = sdsm_active && !prepass_active;
+        let dof_active = forward_active
+            && self
+                .post_process_config
+                .dof
+                .is_active(frame.profile, frame.debug_view);
+        let bloom_active = forward_active
+            && self
+                .post_process_config
+                .bloom
+                .is_active(frame.profile, frame.debug_view);
 
         let raw_device = device.device();
         let raw_queue = device.queue();
@@ -538,10 +612,16 @@ impl ForwardPlusPipeline {
         ) {
             self.frame_uniform_gen = self.frame_uniform_gen.wrapping_add(1);
         }
+        let shadow_uniforms =
+            if shadows_active && self.sdsm_config.bias_mode == ShadowBiasMode::Analytical {
+                cascades.uniforms.with_analytical_auto_bias()
+            } else {
+                cascades.uniforms
+            };
         if self.shadow_uniform_buffer.write_contiguous(
             raw_device,
             raw_queue,
-            bytemuck::bytes_of(&cascades.uniforms),
+            bytemuck::bytes_of(&shadow_uniforms),
         ) {
             self.shadow_uniform_gen = self.shadow_uniform_gen.wrapping_add(1);
         }
@@ -560,6 +640,39 @@ impl ForwardPlusPipeline {
                 registry,
             )?;
         }
+
+        let sdsm_build_input = if sdsm_active {
+            let light = frame
+                .directional_light
+                .as_ref()
+                .expect("sdsm_active requires directional_light");
+            Some(SdsmBuildInputUniform::from_scene(
+                &camera_matrices,
+                light,
+                frame.render_profile,
+                cascades.shadow_map_size,
+                &self.sdsm_config,
+                self.shadow_pass.cascade_pass_stride_bytes(),
+            ))
+        } else {
+            None
+        };
+
+        let dof_uniform = if dof_active {
+            let focus_distance = self
+                .post_process_config
+                .dof
+                .effective_focus_distance(&frame.camera);
+            Some(DofUniform::from_camera_matrices(
+                display_size,
+                &camera_matrices,
+                focus_distance,
+                tsr_active,
+                &self.post_process_config.dof,
+            ))
+        } else {
+            None
+        };
 
         // Ensure cached dummy-shadow `@group(0)` bind group is fresh when shadows are disabled.
         if forward_active && !shadows_active {
@@ -740,12 +853,17 @@ impl ForwardPlusPipeline {
             let scene_depth_res = if let Some((depth_res, ..)) = prepass_handles.as_ref() {
                 *depth_res
             } else {
+                let depth_usage = if depth_prepass_active || dof_active {
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+                } else {
+                    wgpu::TextureUsages::RENDER_ATTACHMENT
+                };
                 builder.create_transient_texture(TextureDesc::new_2d(
                     "tethys-forward-scene-depth",
                     render_size[0],
                     render_size[1],
                     FORWARD_DEPTH_FORMAT,
-                    wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    depth_usage,
                 ))?
             };
 
@@ -856,15 +974,40 @@ impl ForwardPlusPipeline {
 
             let prepass_reset_history = frame.reset_history;
 
-            // Declare passes. When `!prepass_active`, `PASS_PREPASS` is NOT declared or executed
-            // (true zero-cost bypass for `Passthrough` and `Pure2D`).
-            let cluster_cull_pass_id = builder.add_pass(PASS_CLUSTER_LIGHT_CULL, |p| {
-                p.write(cluster_meta_res).write(cluster_indices_res);
-            })?;
-            let csm_shadow_pass_id = builder.add_pass(PASS_CSM_SHADOW, |p| {
-                p.write(shadow_map_res);
-            })?;
+            // Transient Tilt-Shift DoF and Bloom resources (allocated strictly when active).
+            let dof_resources = if dof_active {
+                let coc_res = builder.create_transient_texture(dof_transient_texture_desc(
+                    "tethys-dof-coc-packed",
+                    display_size,
+                ))?;
+                let out_res = builder.create_transient_texture(dof_transient_texture_desc(
+                    "tethys-dof-bokeh-out",
+                    display_size,
+                ))?;
+                Some((coc_res, out_res))
+            } else {
+                None
+            };
 
+            let bloom_resources = if bloom_active {
+                let mips = self.post_process_config.bloom.mip_count;
+                let down_res = builder.create_transient_texture(bloom_mip_texture_desc(
+                    "tethys-bloom-down-chain",
+                    display_size,
+                    mips,
+                ))?;
+                let up_res = builder.create_transient_texture(bloom_mip_texture_desc(
+                    "tethys-bloom-up-chain",
+                    display_size,
+                    mips,
+                ))?;
+                Some((down_res, up_res))
+            } else {
+                None
+            };
+
+            // 1. Prepass (`PASS_PREPASS` when TSR/prepass-debug active) OR lightweight alpha-mask
+            //    `PASS_DEPTH_PREPASS` (when SDSM needs depth without full T-18 prepass).
             let prepass_pass_id = if let Some((depth_res, normals_res, mv_res, reactive_res, ..)) =
                 prepass_handles.as_ref()
             {
@@ -878,11 +1021,50 @@ impl ForwardPlusPipeline {
                 None
             };
 
+            let depth_prepass_pass_id = if depth_prepass_active {
+                Some(builder.add_pass(PASS_DEPTH_PREPASS, |p| {
+                    p.write(scene_depth_res);
+                })?)
+            } else {
+                None
+            };
+
+            let depth_producer_id = prepass_pass_id.or(depth_prepass_pass_id);
+
+            // 2. GPU SDSM min/max depth reduction -> cascade split & light-matrix builder.
+            let (sdsm_reduce_pass_id, sdsm_build_pass_id) = if sdsm_active {
+                let dp_id = depth_producer_id
+                    .expect("sdsm_active guarantees either PASS_PREPASS or PASS_DEPTH_PREPASS");
+                let reduce_id = builder.add_pass(PASS_SDSM_DEPTH_REDUCE, |p| {
+                    p.read(scene_depth_res).after(dp_id);
+                })?;
+                let build_id = builder.add_pass(PASS_SDSM_BUILD_CASCADES, |p| {
+                    p.after(reduce_id);
+                })?;
+                (Some(reduce_id), Some(build_id))
+            } else {
+                (None, None)
+            };
+
+            // 3. Clustered punctual light culling.
+            let cluster_cull_pass_id = builder.add_pass(PASS_CLUSTER_LIGHT_CULL, |p| {
+                p.write(cluster_meta_res).write(cluster_indices_res);
+            })?;
+
+            // 4. Directional Cascaded Shadow Map pass (consumes GPU SDSM cascades when active).
+            let csm_shadow_pass_id = builder.add_pass(PASS_CSM_SHADOW, |p| {
+                p.write(shadow_map_res);
+                if let Some(build_id) = sdsm_build_pass_id {
+                    p.after(build_id);
+                }
+            })?;
+
+            // 5. Unified Forward+ HDR scene pass (reuses prepass/depth-prepass depth with LoadOp::Load).
             let forward_pass_id = if forward_active {
                 Some(builder.add_pass(PASS_FORWARD_PLUS, |p| {
                     p.write(hdr_color_res);
-                    if let Some(pp_id) = prepass_pass_id {
-                        p.read_write(scene_depth_res).after(pp_id);
+                    if let Some(dp_id) = depth_producer_id {
+                        p.read_write(scene_depth_res).after(dp_id);
                     } else {
                         p.write(scene_depth_res);
                     }
@@ -897,6 +1079,7 @@ impl ForwardPlusPipeline {
                 None
             };
 
+            // 6. MIT TSR temporal resolve -> CAS sharpen (when `tsr_active`).
             let (tsr_resolve_pass_id, tsr_sharpen_pass_id) = if let (
                 Some((depth_res, _, mv_res, reactive_res, ..)),
                 Some((
@@ -932,6 +1115,58 @@ impl ForwardPlusPipeline {
                 (None, None)
             };
 
+            // 7. Physical Tilt-Shift Bokeh Depth of Field (`PASS_TILT_SHIFT_DOF_COC` -> `BOKEH`).
+            let (dof_color_in_res, dof_depth_in_res) =
+                if let Some((_, _, _, hist_depth_write_res, resolved_out_res, ..)) =
+                    tsr_handles.as_ref()
+                {
+                    (*resolved_out_res, *hist_depth_write_res)
+                } else {
+                    (hdr_color_res, scene_depth_res)
+                };
+
+            let (dof_coc_pass_id, dof_bokeh_pass_id) =
+                if let Some((dof_coc_res, dof_out_res)) = dof_resources {
+                    let dof_pred = tsr_sharpen_pass_id
+                        .or(forward_pass_id)
+                        .expect("dof_active requires forward_pass_id or tsr_sharpen_pass_id");
+                    let coc_id = builder.add_pass(PASS_TILT_SHIFT_DOF_COC, |p| {
+                        p.read(dof_color_in_res)
+                            .read(dof_depth_in_res)
+                            .write(dof_coc_res)
+                            .after(dof_pred);
+                    })?;
+                    let bokeh_id = builder.add_pass(PASS_TILT_SHIFT_DOF_BOKEH, |p| {
+                        p.read(dof_coc_res).write(dof_out_res).after(coc_id);
+                    })?;
+                    (Some(coc_id), Some(bokeh_id))
+                } else {
+                    (None, None)
+                };
+
+            // 8. Energy-conserving Jimenez HDR Bloom (`PASS_BLOOM_DOWNSAMPLE` -> `UPSAMPLE`).
+            let bloom_hdr_in_res = if let Some((_, dof_out_res)) = dof_resources {
+                dof_out_res
+            } else if let Some((_, _, _, _, resolved_out_res, ..)) = tsr_handles.as_ref() {
+                *resolved_out_res
+            } else {
+                hdr_color_res
+            };
+
+            let (bloom_down_pass_id, bloom_up_pass_id) =
+                if let Some((bloom_down_res, bloom_up_res)) = bloom_resources {
+                    let down_id = builder.add_pass(PASS_BLOOM_DOWNSAMPLE, |p| {
+                        p.read(bloom_hdr_in_res).write(bloom_down_res);
+                    })?;
+                    let up_id = builder.add_pass(PASS_BLOOM_UPSAMPLE, |p| {
+                        p.read(bloom_down_res).write(bloom_up_res).after(down_id);
+                    })?;
+                    (Some(down_id), Some(up_id))
+                } else {
+                    (None, None)
+                };
+
+            // 9. Format-aware HDR Tonemap (`AgX` / `AcesFilmic` / `Neutral`) + Bloom composite.
             let tonemap_input_res = if prepass_debug_view {
                 let (_, _, mv_res, reactive_res, ..) = prepass_handles
                     .as_ref()
@@ -941,6 +1176,8 @@ impl ForwardPlusPipeline {
                     DebugView::ReactiveMask => *reactive_res,
                     _ => hdr_color_res,
                 }
+            } else if let Some((_, dof_out_res)) = dof_resources {
+                dof_out_res
             } else if let Some((_, _, _, _, resolved_out_res, ..)) = tsr_handles.as_ref() {
                 *resolved_out_res
             } else {
@@ -949,6 +1186,9 @@ impl ForwardPlusPipeline {
 
             let tonemap_pass_id = builder.add_pass(PASS_TONEMAP_RESOLVE, |p| {
                 p.read(tonemap_input_res).write(final_output_res);
+                if let Some((_, bloom_up_res)) = bloom_resources {
+                    p.read(bloom_up_res);
+                }
             })?;
             let ui_pass_id = if prepared_ui.is_some() {
                 Some(builder.add_pass(PASS_UI_OVERLAY, |p| {
@@ -1021,11 +1261,19 @@ impl ForwardPlusPipeline {
 
             let exposure = self.exposure;
             let cascade_count = cascades.cascade_count;
-            let depth_load_op = if prepass_pass_id.is_some() {
+            let depth_load_op = if depth_producer_id.is_some() {
                 wgpu::LoadOp::Load
             } else {
                 wgpu::LoadOp::Clear(1.0)
             };
+            let tonemap_operator = self.post_process_config.tonemap;
+            let bloom_cfg = self.post_process_config.bloom;
+            let bloom_intensity = if bloom_active {
+                bloom_cfg.intensity
+            } else {
+                0.0
+            };
+            let bloom_up_opt = bloom_resources.map(|(_, up)| up);
 
             let counters = {
                 let layouts = &self.layouts;
@@ -1037,19 +1285,75 @@ impl ForwardPlusPipeline {
                 let cluster_cull_pass = &mut self.cluster_cull_pass;
                 let shadow_pass = &self.shadow_pass;
                 let prepass_pass = &mut self.prepass_pass;
+                let depth_prepass_pass = &mut self.depth_prepass_pass;
+                let sdsm_pass_cell = RefCell::new(&mut self.sdsm_pass);
                 let forward_pass = &mut self.forward_pass;
                 let tsr_pass = &self.tsr_pass;
+                let dof_pass_cell = RefCell::new(&mut self.dof_pass);
+                let bloom_pass_cell = RefCell::new(&mut self.bloom_pass);
                 let tonemap_pass = &mut self.tonemap_pass;
                 let ui_pass = &self.ui_pass;
                 let argus_overlay_pass = &self.argus_overlay_pass;
                 let prepared_ui_ref = prepared_ui.as_ref();
                 let prev_cam_ref = prev_camera_matrices.as_ref();
+                let sdsm_build_input_ref = sdsm_build_input.as_ref();
+                let dof_uniform_ref = dof_uniform.as_ref();
                 let dummy_group0 = self
                     .cached_dummy_group0
                     .as_ref()
                     .map(|cached| &cached.bind_group);
 
                 let mut callbacks: BTreeMap<PassId, PassCallback<'_>> = BTreeMap::new();
+
+                if let Some(dp_id) = depth_prepass_pass_id {
+                    callbacks.insert(
+                        dp_id,
+                        Box::new(move |ctx| {
+                            let params = DepthPrepassGraphParams {
+                                frame,
+                                camera_matrices: &camera_matrices,
+                                render_size,
+                                mip_lod_bias,
+                                render_to_display_scale,
+                                registry,
+                                layouts,
+                                scene_depth_resource: scene_depth_res,
+                            };
+                            depth_prepass_pass.execute_in_graph(ctx, &params)
+                        }),
+                    );
+                }
+
+                if let (Some(reduce_id), Some(build_id), Some(build_input)) = (
+                    sdsm_reduce_pass_id,
+                    sdsm_build_pass_id,
+                    sdsm_build_input_ref,
+                ) {
+                    let sdsm_cell_ref = &sdsm_pass_cell;
+                    callbacks.insert(
+                        reduce_id,
+                        Box::new(move |ctx| {
+                            sdsm_cell_ref.borrow_mut().execute_reduce_in_graph(
+                                ctx,
+                                scene_depth_res,
+                                render_size,
+                            )
+                        }),
+                    );
+                    let sdsm_cell_ref2 = &sdsm_pass_cell;
+                    let cascade_pass_buf = shadow_pass.cascade_pass_buffer();
+                    callbacks.insert(
+                        build_id,
+                        Box::new(move |ctx| {
+                            sdsm_cell_ref2.borrow_mut().execute_build_cascades_in_graph(
+                                ctx,
+                                build_input,
+                                shadow_uniform_buf,
+                                cascade_pass_buf,
+                            )
+                        }),
+                    );
+                }
 
                 if cluster_cull_active {
                     callbacks.insert(
@@ -1194,19 +1498,91 @@ impl ForwardPlusPipeline {
                     );
                 }
 
+                if let (
+                    Some(coc_id),
+                    Some(bokeh_id),
+                    Some((dof_coc_res, dof_out_res)),
+                    Some(dof_u),
+                ) = (
+                    dof_coc_pass_id,
+                    dof_bokeh_pass_id,
+                    dof_resources,
+                    dof_uniform_ref,
+                ) {
+                    let dof_cell_ref = &dof_pass_cell;
+                    callbacks.insert(
+                        coc_id,
+                        Box::new(move |ctx| {
+                            dof_cell_ref.borrow_mut().execute_coc_pass(
+                                ctx,
+                                dof_color_in_res,
+                                dof_depth_in_res,
+                                dof_coc_res,
+                                dof_u,
+                            )
+                        }),
+                    );
+                    let dof_cell_ref2 = &dof_pass_cell;
+                    callbacks.insert(
+                        bokeh_id,
+                        Box::new(move |ctx| {
+                            dof_cell_ref2.borrow().execute_bokeh_pass(
+                                ctx,
+                                dof_coc_res,
+                                dof_out_res,
+                                display_size,
+                            )
+                        }),
+                    );
+                }
+
+                if let (Some(down_id), Some(up_id), Some((bloom_down_res, bloom_up_res))) =
+                    (bloom_down_pass_id, bloom_up_pass_id, bloom_resources)
+                {
+                    let bloom_cell_ref = &bloom_pass_cell;
+                    callbacks.insert(
+                        down_id,
+                        Box::new(move |ctx| {
+                            bloom_cell_ref.borrow_mut().execute_downsample_pass(
+                                ctx,
+                                bloom_hdr_in_res,
+                                bloom_down_res,
+                                display_size,
+                                &bloom_cfg,
+                            )
+                        }),
+                    );
+                    let bloom_cell_ref2 = &bloom_pass_cell;
+                    callbacks.insert(
+                        up_id,
+                        Box::new(move |ctx| {
+                            bloom_cell_ref2.borrow_mut().execute_upsample_pass(
+                                ctx,
+                                bloom_down_res,
+                                bloom_up_res,
+                                display_size,
+                                &bloom_cfg,
+                            )
+                        }),
+                    );
+                }
+
                 callbacks.insert(
                     tonemap_pass_id,
                     Box::new(move |ctx| {
-                        tonemap_pass.execute_pass_with_debug_view(
+                        tonemap_pass.execute_pass_postprocess(
                             ctx,
                             layouts,
                             registry,
                             tonemap_input_res,
+                            bloom_up_opt,
                             final_output_res,
                             target_format,
                             frame.profile,
                             exposure,
                             frame.debug_view,
+                            tonemap_operator,
+                            bloom_intensity,
                         )
                     }),
                 );
@@ -1438,6 +1814,30 @@ impl ForwardPlusPipeline {
         &self.prepass_pass
     }
 
+    /// Returns a read-only reference to the owned [`DepthPrepassPass`].
+    #[inline]
+    pub fn depth_prepass_pass(&self) -> &DepthPrepassPass {
+        &self.depth_prepass_pass
+    }
+
+    /// Returns a read-only reference to the owned [`SdsmPass`].
+    #[inline]
+    pub fn sdsm_pass(&self) -> &SdsmPass {
+        &self.sdsm_pass
+    }
+
+    /// Returns a read-only reference to the owned [`TiltShiftDofPass`].
+    #[inline]
+    pub fn dof_pass(&self) -> &TiltShiftDofPass {
+        &self.dof_pass
+    }
+
+    /// Returns a read-only reference to the owned [`BloomPass`].
+    #[inline]
+    pub fn bloom_pass(&self) -> &BloomPass {
+        &self.bloom_pass
+    }
+
     /// Returns a read-only reference to the owned [`MitTsrUpscaler`].
     #[inline]
     pub fn mit_tsr_upscaler(&self) -> &MitTsrUpscaler {
@@ -1467,9 +1867,13 @@ impl ForwardPlusPipeline {
             .saturating_add(self.shadow_pass.estimated_vram_bytes())
             .saturating_add(self.prepass_pass.persistent_buffer_vram_bytes())
             .saturating_add(self.prepass_pass.persistent_target_vram_bytes())
+            .saturating_add(self.depth_prepass_pass.persistent_buffer_vram_bytes())
+            .saturating_add(self.sdsm_pass.persistent_buffer_vram_bytes())
             .saturating_add(self.forward_pass.persistent_buffer_vram_bytes())
             .saturating_add(self.tsr_pass.persistent_buffer_vram_bytes())
             .saturating_add(self.tsr_pass.persistent_target_vram_bytes())
+            .saturating_add(self.dof_pass.persistent_buffer_vram_bytes())
+            .saturating_add(self.bloom_pass.persistent_buffer_vram_bytes())
             .saturating_add(self.tonemap_pass.persistent_buffer_vram_bytes())
             .saturating_add(self.argus_overlay_pass.persistent_buffer_vram_bytes())
     }
