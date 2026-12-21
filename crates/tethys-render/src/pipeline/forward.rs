@@ -2349,10 +2349,18 @@ impl TonemapPass {
         bloom_intensity: f32,
     ) -> RenderResult<()> {
         let hdr_view = ctx.texture_view(hdr_color_resource)?;
-        let bloom_view = match bloom_resource {
-            Some(res_id) => Some(ctx.texture_view(res_id)?),
-            None => None,
-        };
+        let bloom_mip0_view = bloom_resource
+            .map(|res_id| -> RenderResult<wgpu::TextureView> {
+                Ok(ctx
+                    .texture(res_id)?
+                    .create_view(&wgpu::TextureViewDescriptor {
+                        label: Some("tethys-bloom-up-mip0-view"),
+                        base_mip_level: 0,
+                        mip_level_count: Some(1),
+                        ..Default::default()
+                    }))
+            })
+            .transpose()?;
         let target_view = ctx.texture_view(target_resource)?;
         let device = ctx.device();
         let queue = ctx.queue();
@@ -2371,7 +2379,7 @@ impl TonemapPass {
             exposure,
             debug_view,
             tonemap_operator,
-            bloom_view,
+            bloom_mip0_view.as_ref(),
             bloom_intensity,
         );
         ctx.counters.draw_calls = ctx

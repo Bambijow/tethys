@@ -456,48 +456,16 @@ impl BloomPass {
                 queue,
                 self.upsample_packer.as_bytes(),
             );
-
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("tethys-bg-bloom-upsample-single-mip"),
-                layout: &self.upsample_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: self.upsample_uniform_buffer.buffer(),
-                            offset: 0,
-                            size: ub_size,
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&down_views[0]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&down_views[0]),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(&up_views[0]),
-                    },
-                ],
-            });
-
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(PASS_BLOOM_UPSAMPLE),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(&self.upsample_pipeline);
-            cpass.set_bind_group(0, &bind_group, &[dyn_offset]);
-            cpass.dispatch_workgroups(
-                mip0_size[0].div_ceil(BLOOM_WORKGROUP_SIZE),
-                mip0_size[1].div_ceil(BLOOM_WORKGROUP_SIZE),
-                1,
+            self.dispatch_upsample_step(
+                device,
+                encoder,
+                "tethys-bg-bloom-upsample-single-mip",
+                ub_size,
+                &down_views[0],
+                &down_views[0],
+                &up_views[0],
+                mip0_size,
+                dyn_offset,
             );
             return Ok(());
         }
@@ -535,55 +503,77 @@ impl BloomPass {
             } else {
                 &up_views[(mip + 1) as usize]
             };
-            let curr_down_view = &down_views[mip as usize];
-            let dst_up_view = &up_views[mip as usize];
-            let dst_size = dst_sizes[step_idx];
-            let dyn_offset = offsets[step_idx];
-
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("tethys-bg-bloom-upsample-group0"),
-                layout: &self.upsample_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: self.upsample_uniform_buffer.buffer(),
-                            offset: 0,
-                            size: ub_size,
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(lower_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(curr_down_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::TextureView(dst_up_view),
-                    },
-                ],
-            });
-
-            let dispatch_x = dst_size[0].div_ceil(BLOOM_WORKGROUP_SIZE);
-            let dispatch_y = dst_size[1].div_ceil(BLOOM_WORKGROUP_SIZE);
-
-            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(PASS_BLOOM_UPSAMPLE),
-                timestamp_writes: None,
-            });
-            cpass.set_pipeline(&self.upsample_pipeline);
-            cpass.set_bind_group(0, &bind_group, &[dyn_offset]);
-            cpass.dispatch_workgroups(dispatch_x, dispatch_y, 1);
+            self.dispatch_upsample_step(
+                device,
+                encoder,
+                "tethys-bg-bloom-upsample-group0",
+                ub_size,
+                lower_view,
+                &down_views[mip as usize],
+                &up_views[mip as usize],
+                dst_sizes[step_idx],
+                offsets[step_idx],
+            );
         }
 
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_upsample_step(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        bind_group_label: &str,
+        ub_size: Option<NonZeroU64>,
+        lower_view: &wgpu::TextureView,
+        curr_down_view: &wgpu::TextureView,
+        dst_up_view: &wgpu::TextureView,
+        dst_size: [u32; 2],
+        dyn_offset: u32,
+    ) {
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(bind_group_label),
+            layout: &self.upsample_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: self.upsample_uniform_buffer.buffer(),
+                        offset: 0,
+                        size: ub_size,
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(lower_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(curr_down_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(dst_up_view),
+                },
+            ],
+        });
+
+        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(PASS_BLOOM_UPSAMPLE),
+            timestamp_writes: None,
+        });
+        cpass.set_pipeline(&self.upsample_pipeline);
+        cpass.set_bind_group(0, &bind_group, &[dyn_offset]);
+        cpass.dispatch_workgroups(
+            dst_size[0].div_ceil(BLOOM_WORKGROUP_SIZE),
+            dst_size[1].div_ceil(BLOOM_WORKGROUP_SIZE),
+            1,
+        );
     }
 
     /// Executes `PASS_BLOOM_DOWNSAMPLE` inside a [`PassExecutionContext`] callback.
