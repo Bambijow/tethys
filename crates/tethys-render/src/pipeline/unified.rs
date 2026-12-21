@@ -513,6 +513,7 @@ impl ForwardPlusPipeline {
 
         let forward_active = !prepass_debug_view;
         let shadows_requested = forward_active
+            && frame.debug_view == DebugView::Final
             && !is_pure_2d
             && frame
                 .directional_light
@@ -538,8 +539,11 @@ impl ForwardPlusPipeline {
         );
         let shadows_active =
             shadows_requested && cascades.enabled && cascades.cascade_count >= MIN_SHADOW_CASCADES;
-        let sdsm_active =
-            shadows_active && self.sdsm_config.enabled && forward_active && !is_pure_2d;
+        let sdsm_active = shadows_active
+            && self.sdsm_config.enabled
+            && forward_active
+            && frame.debug_view == DebugView::Final
+            && !is_pure_2d;
         let depth_prepass_active = sdsm_active && !prepass_active;
         let dof_active = forward_active
             && self
@@ -1570,20 +1574,47 @@ impl ForwardPlusPipeline {
                 callbacks.insert(
                     tonemap_pass_id,
                     Box::new(move |ctx| {
-                        tonemap_pass.execute_pass_postprocess(
-                            ctx,
+                        let hdr_view = ctx.texture_view(tonemap_input_res)?;
+                        let bloom_mip0_view = bloom_up_opt
+                            .map(|res| -> RenderResult<wgpu::TextureView> {
+                                Ok(ctx.texture(res)?.create_view(&wgpu::TextureViewDescriptor {
+                                    label: Some("tethys-bloom-up-mip0-view"),
+                                    base_mip_level: 0,
+                                    mip_level_count: Some(1),
+                                    ..Default::default()
+                                }))
+                            })
+                            .transpose()?;
+                        let target_view = ctx.texture_view(final_output_res)?;
+                        let device = ctx.device();
+                        let queue = ctx.queue();
+                        let mut local_counters = FrameCounters::default();
+                        tonemap_pass.render_postprocess(
+                            device,
+                            queue,
+                            ctx.encoder(),
+                            &mut local_counters,
                             layouts,
                             registry,
-                            tonemap_input_res,
-                            bloom_up_opt,
-                            final_output_res,
+                            hdr_view,
+                            target_view,
                             target_format,
                             frame.profile,
                             exposure,
                             frame.debug_view,
                             tonemap_operator,
+                            bloom_mip0_view.as_ref(),
                             bloom_intensity,
-                        )
+                        );
+                        ctx.counters.draw_calls = ctx
+                            .counters
+                            .draw_calls
+                            .saturating_add(local_counters.draw_calls);
+                        ctx.counters.triangles = ctx
+                            .counters
+                            .triangles
+                            .saturating_add(local_counters.triangles);
+                        Ok(())
                     }),
                 );
 

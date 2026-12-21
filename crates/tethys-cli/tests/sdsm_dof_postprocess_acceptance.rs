@@ -51,9 +51,10 @@ use tethys_render::{
     PASS_SDSM_BUILD_CASCADES, PASS_SDSM_DEPTH_REDUCE, PASS_TILT_SHIFT_DOF_BOKEH,
     PASS_TILT_SHIFT_DOF_COC, PASS_TONEMAP_RESOLVE, PASS_TSR_RESOLVE, PASS_TSR_SHARPEN,
     PostProcessConfig, PresentationFrame, RenderCamera, RenderDevice, RenderDeviceConfig,
-    RenderEnvironment, RenderMaterial, RenderProfile, SDSM_CASCADE_PASS_STRIDE_BYTES, SPIRV_MAGIC,
-    SdsmConfig, SpriteCardInstance, TemporalUpscalerMode, TiltShiftDofConfig, TiltShiftDofMode,
-    TonemapOperator, TsrConfig, blake3_rgba8_digest, normalize_shader_line_endings,
+    RenderEnvironment, RenderMaterial, RenderProfile, SDSM_BOUNDS_BUFFER_BYTES,
+    SDSM_CASCADE_PASS_STRIDE_BYTES, SPIRV_MAGIC, SdsmConfig, SpriteCardInstance,
+    TemporalUpscalerMode, TiltShiftDofConfig, TiltShiftDofMode, TonemapOperator, TsrConfig,
+    blake3_rgba8_digest, decode_sdsm_bounds, normalize_shader_line_endings,
     scan_slang_core_portability, validate_spirv_webgpu_core, validate_wgsl_webgpu_core,
 };
 use tethys_sim::{GlobalTransform3D, PhysicsPlane, WorldProfile};
@@ -137,6 +138,50 @@ fn rgba_pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
 
 fn luma_u8(px: [u8; 4]) -> f64 {
     0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2])
+}
+
+/// Test-only diagnostic GPU buffer readback of the 16-byte SDSM atomic bounds storage buffer.
+fn readback_sdsm_bounds_u32(device: &RenderDevice, src: &wgpu::Buffer) -> [u32; 4] {
+    let size = SDSM_BOUNDS_BUFFER_BYTES;
+    let staging = device.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some("ac1-sdsm-bounds-readback"),
+        size,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ac1-sdsm-bounds-readback-enc"),
+        });
+    encoder.copy_buffer_to_buffer(src, 0, &staging, 0, size);
+    device.queue().submit(core::iter::once(encoder.finish()));
+
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    device
+        .device()
+        .poll(wgpu::PollType::Wait)
+        .expect("poll wait for SDSM bounds readback");
+    rx.recv()
+        .expect("receive SDSM bounds map_async callback")
+        .expect("map_async SDSM bounds staging buffer");
+    let mapped = slice.get_mapped_range();
+    let mut out = [0_u32; 4];
+    for (dst, chunk) in out.iter_mut().zip(mapped.chunks_exact(4)) {
+        *dst = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    drop(mapped);
+    staging.unmap();
+    out
+}
+
+/// Converts a standard WebGPU `[0, 1]` perspective depth sample into positive view-space `z`.
+fn linearize_perspective_depth(raw_depth: f32, near: f32, far: f32) -> f32 {
+    (near * far) / (far - raw_depth * (far - near))
 }
 
 fn count_distinct_rgba_colors(rgba: &[u8]) -> usize {
@@ -513,7 +558,7 @@ fn ac1_sdsm_zero_manual_scene_json_and_4cascade_webgpu_validation() {
             dev.device(),
             dev.queue(),
             "ac1_ground",
-            &make_xz_plane_mesh(5.0, 5.0, 1.0),
+            &make_xz_plane_mesh(3.0, 3.0, 1.0),
         )
         .expect("upload ground");
     let caster_mesh = registry
@@ -521,7 +566,7 @@ fn ac1_sdsm_zero_manual_scene_json_and_4cascade_webgpu_validation() {
             dev.device(),
             dev.queue(),
             "ac1_caster",
-            &make_box_mesh(0.6, 0.25, 0.6),
+            &make_box_mesh(1.0, 0.35, 1.0),
         )
         .expect("upload caster");
     let ground_mat = registry
@@ -541,15 +586,17 @@ fn ac1_sdsm_zero_manual_scene_json_and_4cascade_webgpu_validation() {
         })
         .expect("register caster mat");
 
-    // Narrow visible depth [~4m..~12m] inside a huge camera frustum [0.1m..200m].
+    // Narrow visible depth [~19m..~26m] inside a deep camera frustum [0.1m..200m].
+    // Under full-frustum PSSM, cascade 0 is wasted on empty [0.1..~10m] space and the receiver
+    // lands in a coarse mid-range cascade, whereas GPU SDSM tightens all 4 cascades onto [19..26m].
     let cam = RenderCamera {
-        position: [0.0, 5.2, 6.8],
+        position: [0.0, 14.0, 18.0],
         target: [0.0, 0.0, 0.0],
         up: [0.0, 1.0, 0.0],
         near: 0.1,
         far: 200.0,
         projection: CameraProjectionMode::Perspective {
-            fov_y_rad: 45.0_f32.to_radians(),
+            fov_y_rad: 26.0_f32.to_radians(),
         },
     }
     .canonicalized();
@@ -559,7 +606,7 @@ fn ac1_sdsm_zero_manual_scene_json_and_4cascade_webgpu_validation() {
         color: [1.0, 1.0, 1.0],
         intensity: 3.0,
         cast_shadows: true,
-        shadow_map_size: 512,
+        shadow_map_size: 256,
         cascade_count: Some(4),
         ..DirectionalLight::default()
     };
@@ -624,6 +671,24 @@ fn ac1_sdsm_zero_manual_scene_json_and_4cascade_webgpu_validation() {
         SDSM_CASCADE_PASS_STRIDE_BYTES
     );
 
+    // Read back the GPU SDSM bounds buffer after rendering through ForwardPlusPipeline and prove
+    // `PASS_SDSM_DEPTH_REDUCE` tightly brackets the foreground [~19..26m] span vs [0.1..200.0].
+    let bounds_raw = readback_sdsm_bounds_u32(&dev, pipeline.sdsm_pass().sdsm_bounds_buffer());
+    let (min_d, max_d, valid_count) = decode_sdsm_bounds(bounds_raw)
+        .expect("SDSM bounds buffer must record non-empty scene depth");
+    let min_z = linearize_perspective_depth(min_d, cam.near, cam.far);
+    let max_z = linearize_perspective_depth(max_d, cam.near, cam.far);
+    assert!(
+        valid_count > 0,
+        "expected valid_count > 0 in SDSM bounds buffer"
+    );
+    assert!(
+        min_z > 5.0 && max_z < 60.0 && min_z < max_z,
+        "expected SDSM recovered depth [{min_z:.2}, {max_z:.2}] to tightly bracket foreground vs [{}, {}] (valid_count={valid_count})",
+        cam.near,
+        cam.far
+    );
+
     let sdsm_rgba = target.readback_rgba8(&dev).expect("readback SDSM frame");
 
     // 3. Render with GPU SDSM disabled (full-frustum PSSM [0.1..200.0]) and compare shadow sharpness.
@@ -645,23 +710,40 @@ fn ac1_sdsm_zero_manual_scene_json_and_4cascade_webgpu_validation() {
 
     let pssm_rgba = target.readback_rgba8(&dev).expect("readback PSSM frame");
 
+    assert_ne!(
+        sdsm_rgba, pssm_rgba,
+        "tightened GPU SDSM must measurably change shadow rendering vs full-frustum PSSM"
+    );
+
     // Both renders must contain lit and shadowed receiver pixels, and SDSM's tightened cascades
-    // must achieve at least as sharp a shadow-edge transition as full-frustum PSSM.
+    // must achieve strictly sharper shadow-edge fidelity than full-frustum PSSM on the flat
+    // neutral-gray receiver (excluding caster & sky geometric silhouettes).
+    let is_receiver_gray = |px: [u8; 4]| -> bool {
+        px[0].abs_diff(px[1]) <= 4 && px[1].abs_diff(px[2]) <= 4 && px[0].abs_diff(px[2]) <= 4
+    };
     let mut sdsm_max_edge = 0.0_f64;
     let mut pssm_max_edge = 0.0_f64;
     let mut sdsm_min_luma = 255.0_f64;
     let mut sdsm_max_luma = 0.0_f64;
-    for y in 65..125_u32 {
-        for x in 25..135_u32 {
-            let l_s = luma_u8(rgba_pixel(&sdsm_rgba, w, x, y));
-            let l_s_r = luma_u8(rgba_pixel(&sdsm_rgba, w, x + 1, y));
-            sdsm_max_edge = sdsm_max_edge.max((l_s_r - l_s).abs());
-            sdsm_min_luma = sdsm_min_luma.min(l_s);
-            sdsm_max_luma = sdsm_max_luma.max(l_s);
+    for y in 4..(h - 4) {
+        for x in 4..(w - 5) {
+            let s0 = rgba_pixel(&sdsm_rgba, w, x, y);
+            let s1 = rgba_pixel(&sdsm_rgba, w, x + 1, y);
+            let p0 = rgba_pixel(&pssm_rgba, w, x, y);
+            let p1 = rgba_pixel(&pssm_rgba, w, x + 1, y);
+            if is_receiver_gray(s0) && is_receiver_gray(p0) {
+                let l_s = luma_u8(s0);
+                sdsm_min_luma = sdsm_min_luma.min(l_s);
+                sdsm_max_luma = sdsm_max_luma.max(l_s);
+                if is_receiver_gray(s1) && is_receiver_gray(p1) {
+                    let l_s_r = luma_u8(s1);
+                    sdsm_max_edge = sdsm_max_edge.max((l_s_r - l_s).abs());
 
-            let l_p = luma_u8(rgba_pixel(&pssm_rgba, w, x, y));
-            let l_p_r = luma_u8(rgba_pixel(&pssm_rgba, w, x + 1, y));
-            pssm_max_edge = pssm_max_edge.max((l_p_r - l_p).abs());
+                    let l_p = luma_u8(p0);
+                    let l_p_r = luma_u8(p1);
+                    pssm_max_edge = pssm_max_edge.max((l_p_r - l_p).abs());
+                }
+            }
         }
     }
     assert!(
@@ -669,8 +751,8 @@ fn ac1_sdsm_zero_manual_scene_json_and_4cascade_webgpu_validation() {
         "expected clear lit & shadowed receiver contrast under SDSM (min={sdsm_min_luma:.1}, max={sdsm_max_luma:.1})"
     );
     assert!(
-        sdsm_max_edge >= pssm_max_edge * 0.95 && sdsm_max_edge > 20.0,
-        "expected sharp SDSM shadow boundary (sdsm_max_edge={sdsm_max_edge:.2}, pssm_max_edge={pssm_max_edge:.2})"
+        sdsm_max_edge > pssm_max_edge && sdsm_max_edge > 20.0,
+        "expected strictly sharper SDSM shadow boundary than full-frustum PSSM (sdsm_max_edge={sdsm_max_edge:.2}, pssm_max_edge={pssm_max_edge:.2})"
     );
 
     // 4. Empty / all-sky scene with SDSM active must render cleanly with zero validation errors
@@ -1329,7 +1411,8 @@ fn ac3_hd2d_tilt_shift_bokeh_dof_progressive_blur_and_tsr_combined() {
     assert!(count_distinct_rgba_colors(&combo_rgba) >= 16);
 
     // 4. Bypass verification: Full3D (AutoHd2D), Pure2D, and all non-Final DebugViews strictly
-    //    omit PASS_TILT_SHIFT_DOF_COC and PASS_TILT_SHIFT_DOF_BOKEH.
+    //    omit DoF passes, and with a real shadow-casting DirectionalLight attached, all non-Final
+    //    DebugViews also omit depth prepass, SDSM, CSM shadow, DoF, and Bloom passes.
     pipeline
         .set_temporal_upscaler_mode(TemporalUpscalerMode::Passthrough)
         .expect("reset to Passthrough");
@@ -1353,6 +1436,7 @@ fn ac3_hd2d_tilt_shift_bokeh_dof_progressive_blur_and_tsr_combined() {
         let mut f = frame.clone();
         f.profile = profile;
         f.debug_view = debug_view;
+        f.directional_light = combo_frame.directional_light;
         pipeline
             .render_offscreen(&dev, &registry, &f, &target)
             .unwrap_or_else(|e| panic!("render {label}: {e}"));
@@ -1362,6 +1446,23 @@ fn ac3_hd2d_tilt_shift_bokeh_dof_progressive_blur_and_tsr_combined() {
                 && !exec.iter().any(|n| n == PASS_TILT_SHIFT_DOF_BOKEH),
             "{label} must bypass DoF passes, got {exec:?}"
         );
+        if debug_view != DebugView::Final {
+            for forbidden in [
+                PASS_DEPTH_PREPASS,
+                PASS_SDSM_DEPTH_REDUCE,
+                PASS_SDSM_BUILD_CASCADES,
+                PASS_CSM_SHADOW,
+                PASS_TILT_SHIFT_DOF_COC,
+                PASS_TILT_SHIFT_DOF_BOKEH,
+                PASS_BLOOM_DOWNSAMPLE,
+                PASS_BLOOM_UPSAMPLE,
+            ] {
+                assert!(
+                    !exec.iter().any(|n| n == forbidden),
+                    "{label} must bypass {forbidden} even with shadow-casting light, got {exec:?}"
+                );
+            }
+        }
     }
 }
 
