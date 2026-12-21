@@ -15,8 +15,8 @@ use crate::shader::cache::{
     CachedCompileOutcome, SLANG_CACHE_SCHEMA_VERSION, SlangShaderCache, compute_slang_cache_key,
 };
 use crate::shader::model::{
-    CompiledShaderArtifact, ERR_SLANG_COMPILE, ERR_SLANG_SYNTAX, ShaderDiagnostic,
-    ShaderDiagnosticSeverity, ShaderPipelineProfile,
+    CompiledShaderArtifact, ERR_SLANG_COMPILE, ERR_SLANG_INCLUDE_FORBIDDEN, ERR_SLANG_SYNTAX,
+    ShaderDiagnostic, ShaderDiagnosticSeverity, ShaderPipelineProfile,
 };
 use crate::shader::naga_audit::{
     cross_check_spirv_wgsl_reflection, parse_and_audit_spirv, parse_and_audit_wgsl,
@@ -432,13 +432,15 @@ fn extract_rust_annotation_detail(trimmed: &str) -> Option<&str> {
     Some(after_carets)
 }
 
-/// Parses only structured `slangc` diagnostic blocks/lines:
+/// Parses `slangc` stderr diagnostics into structured [`ShaderDiagnostic`] entries:
 /// - Legacy single-line `<path>(<line>): error/warning ...` and `<path>:<line>:<col>: error/warning: ...`
 /// - `slangc v2026+` Rust-style multi-line `error[E...]: ...` / `warning[E...]: ...` + `--> path:line:col`
 ///   with `note:` continuation frames (preferring the user's `default_file` location when present).
 ///
-/// Does not synthesize a fallback entry for unstructured stderr.
-fn parse_structured_slangc_stderr(default_file: &str, stderr: &str) -> Vec<ShaderDiagnostic> {
+/// Unlocated tool/I/O failures (such as `slangc: error: failed to write output: No space left on device`)
+/// are intentionally NOT matched and yield an empty `Vec` so callers classify them as transient
+/// [`SlangBackendError::Infra`] rather than negatively cacheable source diagnostics.
+pub fn parse_slangc_stderr(default_file: &str, stderr: &str) -> Vec<ShaderDiagnostic> {
     let mut diagnostics = Vec::new();
     let mut active_rust: Option<PendingRustDiag> = None;
 
@@ -522,25 +524,6 @@ fn parse_structured_slangc_stderr(default_file: &str, stderr: &str) -> Vec<Shade
     diagnostics
 }
 
-/// Parses `slangc` stderr diagnostics (legacy single-line `<path>(<line>): error <id>: <msg>` /
-/// `<path>:<line>:<col>: error: <msg>` and `slangc v2026+` Rust-style multi-line `error[E...]: ...`
-/// + `--> <path>:<line>:<col>`) into structured [`ShaderDiagnostic`] entries.
-pub fn parse_slangc_stderr(default_file: &str, stderr: &str) -> Vec<ShaderDiagnostic> {
-    let mut diagnostics = parse_structured_slangc_stderr(default_file, stderr);
-    if diagnostics.is_empty() && !stderr.trim().is_empty() {
-        diagnostics.push(ShaderDiagnostic::error(
-            ERR_SLANG_COMPILE,
-            default_file,
-            None,
-            stderr.trim().to_owned(),
-            Some(
-                "Inspect the Slang compiler message and ensure valid Slang-Core syntax.".to_owned(),
-            ),
-        ));
-    }
-    diagnostics
-}
-
 fn parse_single_slangc_diagnostic_line(
     default_file: &str,
     line_text: &str,
@@ -574,6 +557,8 @@ fn parse_single_slangc_diagnostic_line(
 
     // Pattern B: `<file>:<line>:<col>: error: <msg>` or `<file>:<line>: error: <msg>`
     // Locate severity marker first so Windows drive letters (`C:\...`) or paths with colons work cleanly.
+    // Unlocated tool/I/O lines (e.g. `slangc: error: failed to write output: ...`) carry no
+    // `<file>:<line>` prefix and return `None` so they remain `SlangBackendError::Infra`.
     for (marker, severity) in [
         (": error", ShaderDiagnosticSeverity::Error),
         (": fatal error", ShaderDiagnosticSeverity::Error),
@@ -581,37 +566,22 @@ fn parse_single_slangc_diagnostic_line(
     ] {
         if let Some(sev_pos) = line_text.find(marker) {
             let prefix = &line_text[..sev_pos];
+            let (raw_file, line_num) = split_file_and_line(prefix)?;
             let after_marker = line_text[sev_pos + 2..].trim();
             let msg = after_marker
                 .find(':')
                 .map_or(after_marker, |idx| after_marker[idx + 1..].trim());
 
-            let parts: Vec<&str> = prefix.rsplitn(3, ':').collect();
-            let (file, line_num) = match parts.as_slice() {
-                [col_or_line, maybe_line, file_prefix]
-                    if col_or_line.parse::<u32>().is_ok() && maybe_line.parse::<u32>().is_ok() =>
-                {
-                    (
-                        (*file_prefix).trim().to_owned(),
-                        maybe_line.parse::<u32>().ok(),
-                    )
-                }
-                [maybe_line, file_prefix] if maybe_line.parse::<u32>().is_ok() => (
-                    (*file_prefix).trim().to_owned(),
-                    maybe_line.parse::<u32>().ok(),
-                ),
-                _ => (default_file.to_owned(), None),
-            };
-            let file = if file.is_empty() || paths_match(&file, default_file) {
+            let file = if paths_match(&raw_file, default_file) {
                 default_file.to_owned()
             } else {
-                file
+                raw_file
             };
             return Some(ShaderDiagnostic {
                 code: ERR_SLANG_SYNTAX.to_owned(),
                 severity,
                 file,
-                line: line_num,
+                line: Some(line_num),
                 message: msg.to_owned(),
                 hint: None,
             });
@@ -634,6 +604,247 @@ fn split_severity_and_message(rest: &str) -> Option<(ShaderDiagnosticSeverity, &
         }
     }
     None
+}
+
+/// Parses a Makefile-style dependency file (`<target>: <dep1> <dep2> ...`) produced by
+/// `slangc -depfile`, handling `\<LF>` / `\<CRLF>` line continuations and backslash-escaped
+/// spaces (`\ `) or delimiters (`\:`, `\#`).
+pub(crate) fn parse_makefile_depfile(content: &str) -> Result<Vec<String>, String> {
+    let mut deps = Vec::new();
+    let mut saw_rule = false;
+    let bytes = content.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Scan target up to an unescaped `:` (ignoring Windows drive letters `X:\` or `X:/`).
+        let rule_start = i;
+        let mut found_colon = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 2;
+                    continue;
+                }
+                if i + 2 < bytes.len() && bytes[i + 1] == b'\r' && bytes[i + 2] == b'\n' {
+                    i += 3;
+                    continue;
+                }
+                if i + 1 < bytes.len() && matches!(bytes[i + 1], b' ' | b'\t' | b':' | b'#') {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'\n' {
+                break;
+            }
+            if b == b':' {
+                let is_drive_letter = (i == rule_start + 1
+                    || (i >= 2 && matches!(bytes[i - 2], b' ' | b'\t')))
+                    && i >= 1
+                    && bytes[i - 1].is_ascii_alphabetic()
+                    && i + 1 < bytes.len()
+                    && matches!(bytes[i + 1], b'\\' | b'/');
+                if !is_drive_letter {
+                    found_colon = true;
+                    i += 1;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if !found_colon {
+            return Err("malformed depfile: missing ':' target separator".to_owned());
+        }
+        saw_rule = true;
+
+        // Parse whitespace-delimited prerequisite paths until an unescaped newline or EOF.
+        let mut current = Vec::<u8>::new();
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\\' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    if !current.is_empty() {
+                        deps.push(
+                            String::from_utf8(std::mem::take(&mut current))
+                                .map_err(|e| format!("non-UTF8 depfile path: {e}"))?,
+                        );
+                    }
+                    i += 2;
+                    continue;
+                }
+                if i + 2 < bytes.len() && bytes[i + 1] == b'\r' && bytes[i + 2] == b'\n' {
+                    if !current.is_empty() {
+                        deps.push(
+                            String::from_utf8(std::mem::take(&mut current))
+                                .map_err(|e| format!("non-UTF8 depfile path: {e}"))?,
+                        );
+                    }
+                    i += 3;
+                    continue;
+                }
+                if i + 1 < bytes.len() && matches!(bytes[i + 1], b' ' | b'\t' | b'#' | b':') {
+                    current.push(bytes[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                current.push(b'\\');
+                i += 1;
+                continue;
+            }
+            if b == b'\n' {
+                i += 1;
+                break;
+            }
+            if matches!(b, b' ' | b'\t' | b'\r') {
+                if !current.is_empty() {
+                    deps.push(
+                        String::from_utf8(std::mem::take(&mut current))
+                            .map_err(|e| format!("non-UTF8 depfile path: {e}"))?,
+                    );
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+                current.push(b'$');
+                i += 2;
+                continue;
+            }
+            current.push(b);
+            i += 1;
+        }
+        if !current.is_empty() {
+            deps.push(
+                String::from_utf8(current).map_err(|e| format!("non-UTF8 depfile path: {e}"))?,
+            );
+        }
+    }
+
+    if !saw_rule {
+        return Err("empty depfile: no dependency rule found".to_owned());
+    }
+    Ok(deps)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match normalized.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    normalized.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => normalized.push(comp.as_os_str()),
+            },
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn normalize_dep_path(path: &Path, base_dir: &Path) -> PathBuf {
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base_dir.join(path)
+    };
+    std::fs::canonicalize(&resolved).unwrap_or_else(|_| lexical_normalize_path(&resolved))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn verify_hermetic_depfile_content(
+    canonical_path: &str,
+    depfile_content: &str,
+    base_dir: &Path,
+    allowed_input: &Path,
+) -> Result<(), SlangBackendError> {
+    let deps = parse_makefile_depfile(depfile_content).map_err(|err| {
+        SlangBackendError::Infra(ShaderDiagnostic::error(
+            ERR_SLANG_COMPILE,
+            canonical_path,
+            None,
+            format!("failed to parse slangc depfile: {err}"),
+            None,
+        ))
+    })?;
+    if deps.is_empty() {
+        return Err(SlangBackendError::Infra(ShaderDiagnostic::error(
+            ERR_SLANG_COMPILE,
+            canonical_path,
+            None,
+            "slangc depfile recorded zero input dependencies",
+            None,
+        )));
+    }
+
+    let expected = normalize_dep_path(allowed_input, base_dir);
+    let mut forbidden = Vec::new();
+    for dep in deps {
+        let resolved = normalize_dep_path(Path::new(&dep), base_dir);
+        if resolved != expected && !forbidden.contains(&dep) {
+            forbidden.push(dep);
+        }
+    }
+
+    if !forbidden.is_empty() {
+        return Err(SlangBackendError::Diagnostics(vec![ShaderDiagnostic {
+            code: ERR_SLANG_INCLUDE_FORBIDDEN.to_owned(),
+            severity: ShaderDiagnosticSeverity::Error,
+            file: canonical_path.to_owned(),
+            line: None,
+            message: format!(
+                "hermetic Slang-Core compilation forbids external file dependencies (detected via slangc -depfile: {})",
+                forbidden.join(", ")
+            ),
+            hint: Some(
+                "Remove all `#include`, `import`, `__include`, and macro-generated file/module imports; Slang-Core shaders must be self-contained."
+                    .to_owned(),
+            ),
+        }]));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn verify_hermetic_depfile(
+    canonical_path: &str,
+    target_label: &str,
+    base_dir: &Path,
+    allowed_input: &Path,
+    depfile_path: &Path,
+) -> Result<(), SlangBackendError> {
+    let content = std::fs::read_to_string(depfile_path).map_err(|err| {
+        SlangBackendError::Infra(ShaderDiagnostic::error(
+            ERR_SLANG_COMPILE,
+            canonical_path,
+            None,
+            format!("failed to read slangc {target_label} depfile: {err}"),
+            None,
+        ))
+    })?;
+    verify_hermetic_depfile_content(canonical_path, &content, base_dir, allowed_input)
 }
 
 /// Discovers a native Khronos `slangc` executable in canonical precedence order:
@@ -773,6 +984,39 @@ impl LibSlangCliBackend {
             })?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() {
+            let detail = if !stderr.trim().is_empty() {
+                format!(
+                    "`{} -v` exited with {}: {}",
+                    slangc_path.display(),
+                    output.status,
+                    stderr.trim()
+                )
+            } else if !stdout.trim().is_empty() {
+                format!(
+                    "`{} -v` exited with {}: {}",
+                    slangc_path.display(),
+                    output.status,
+                    stdout.trim()
+                )
+            } else {
+                format!(
+                    "`{} -v` exited with {}",
+                    slangc_path.display(),
+                    output.status
+                )
+            };
+            return Err(ShaderDiagnostic::error(
+                ERR_SLANG_COMPILE,
+                "<slangc>",
+                None,
+                detail,
+                Some(
+                    "Verify `slangc` is a valid Khronos Slang executable and has required shared libraries."
+                        .to_owned(),
+                ),
+            ));
+        }
         let raw_version = if !stdout.trim().is_empty() {
             stdout.trim().to_owned()
         } else if !stderr.trim().is_empty() {
@@ -793,13 +1037,13 @@ impl LibSlangCliBackend {
         &self.slangc_path
     }
 
-    fn classify_slangc_failure(
+    pub(crate) fn classify_slangc_failure(
         canonical_path: &str,
         target_label: &str,
         output: &std::process::Output,
     ) -> SlangBackendError {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let diags = parse_structured_slangc_stderr(canonical_path, &stderr);
+        let diags = parse_slangc_stderr(canonical_path, &stderr);
         if !diags.is_empty() {
             return SlangBackendError::Diagnostics(diags);
         }
@@ -849,7 +1093,9 @@ impl SlangCompilerBackend for LibSlangCliBackend {
 
         let input_path = temp_dir.path().join("shader.slang");
         let spv_path = temp_dir.path().join("shader.spv");
+        let spv_dep_path = temp_dir.path().join("shader.spv.d");
         let wgsl_path = temp_dir.path().join("shader.wgsl");
+        let wgsl_dep_path = temp_dir.path().join("shader.wgsl.d");
         let refl_path = temp_dir.path().join("shader.reflection.json");
 
         std::fs::write(&input_path, composed_source).map_err(|err| {
@@ -862,12 +1108,16 @@ impl SlangCompilerBackend for LibSlangCliBackend {
             ))
         })?;
 
-        // 1. Emit SPIR-V + official Slang JSON reflection with pinned column-major matrix layout.
+        // 1. Emit SPIR-V + official Slang JSON reflection + hermetic depfile with pinned
+        //    column-major matrix layout and isolated temp working directory.
         let spv_out = Command::new(&self.slangc_path)
+            .current_dir(temp_dir.path())
             .arg(&input_path)
             .args(SLANGC_SPIRV_ARGS)
             .arg("-o")
             .arg(&spv_path)
+            .arg("-depfile")
+            .arg(&spv_dep_path)
             .arg("-reflection-json")
             .arg(&refl_path)
             .output()
@@ -887,13 +1137,24 @@ impl SlangCompilerBackend for LibSlangCliBackend {
                 &spv_out,
             ));
         }
+        verify_hermetic_depfile(
+            canonical_path,
+            "SPIR-V",
+            temp_dir.path(),
+            &input_path,
+            &spv_dep_path,
+        )?;
 
-        // 2. Emit WebGPU Core WGSL with pinned column-major matrix layout.
+        // 2. Emit WebGPU Core WGSL + hermetic depfile with pinned column-major matrix layout
+        //    and isolated temp working directory.
         let wgsl_out = Command::new(&self.slangc_path)
+            .current_dir(temp_dir.path())
             .arg(&input_path)
             .args(SLANGC_WGSL_ARGS)
             .arg("-o")
             .arg(&wgsl_path)
+            .arg("-depfile")
+            .arg(&wgsl_dep_path)
             .output()
             .map_err(|err| {
                 SlangBackendError::Infra(ShaderDiagnostic::error(
@@ -911,6 +1172,13 @@ impl SlangCompilerBackend for LibSlangCliBackend {
                 &wgsl_out,
             ));
         }
+        verify_hermetic_depfile(
+            canonical_path,
+            "WGSL",
+            temp_dir.path(),
+            &input_path,
+            &wgsl_dep_path,
+        )?;
 
         let spv_bytes = std::fs::read(&spv_path).map_err(|err| {
             SlangBackendError::Infra(ShaderDiagnostic::error(

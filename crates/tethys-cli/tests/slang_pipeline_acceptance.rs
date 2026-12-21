@@ -999,6 +999,49 @@ float4 fs_forward_opaque(VsOut input) : SV_Target {
         bad_macro_paste.to_owned(),
     );
 
+    // Token-pasting macro-generated `__include` targeting a real external helper `.slang` file in
+    // a separate temp directory: slips past the lexical pre-scanner and MUST be rejected by
+    // hermetic `slangc -depfile` ground-truth enforcement with `ERR_SLANG_INCLUDE_FORBIDDEN`.
+    let external_helper_dir = TempDirGuard::create(
+        "ac2_ext_helper",
+        &BTreeMap::from([(
+            "helper_secret.slang".to_owned(),
+            "implementing shader;\nstatic const float SECRET_TINT = 0.75;\n".to_owned(),
+        )]),
+    );
+    let external_helper_path = external_helper_dir
+        .path()
+        .join("helper_secret.slang")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let bad_macro_include = format!(
+        r#"#define CAT(a, b) a##b
+CAT(__inc, lude) "{external_helper_path}";
+struct VsOut {{
+    float4 clip_pos : SV_Position;
+}};
+[shader("vertex")]
+VsOut vs_forward_mesh(TethysVertexInput v) {{
+    VsOut o;
+    o.clip_pos = mul(frame.view_proj, mul(instance.model, float4(v.pos, 1.0)));
+    return o;
+}}
+[shader("fragment")]
+float4 fs_forward_opaque(VsOut input) : SV_Target {{
+    return float4(SECRET_TINT, 0.0, 0.0, 1.0);
+}}
+"#
+    );
+    assert!(
+        scan_slang_core_portability("shaders/bad_macro_include.slang", &bad_macro_include)
+            .is_empty(),
+        "macro-pasted __include must slip past lexical pre-scanner so -depfile enforcement is proven"
+    );
+    files.insert(
+        "shaders/bad_macro_include.slang".to_owned(),
+        bad_macro_include,
+    );
+
     // 5. Incompatible binding layout (`@group(1) @binding(9)` is outside the frozen Forward+
     //    material bind group layout `@binding(0..=4)`).
     let bad_binding = r#"struct ExtraParams {
@@ -1084,6 +1127,15 @@ float4 fs_forward_opaque(VsOut input) : SV_Target {
                 "[{source_label}] expected macro-obfuscated forbidden construct in {macro_file} to be rejected, got: {diags:#?}"
             );
         }
+
+        // 4b. Macro-pasted external `__include` caught by hermetic `slangc -depfile` enforcement.
+        assert!(
+            diags.iter().any(|d| {
+                d["file"].as_str() == Some("shaders/bad_macro_include.slang")
+                    && d["code"].as_str() == Some(ERR_SLANG_INCLUDE_FORBIDDEN)
+            }),
+            "[{source_label}] expected ERR_SLANG_INCLUDE_FORBIDDEN for shaders/bad_macro_include.slang via -depfile, got: {diags:#?}"
+        );
 
         // 5. Incompatible binding layout (`@group(1) @binding(9)`) -> ERR_SHADER_BINDING_INCOMPATIBLE.
         assert!(
@@ -1433,6 +1485,53 @@ fn ac3_standalone_runtime_and_sim_boundary_exclude_libslang_and_slang_compiler()
     assert!(
         !direct_deps.contains("naga"),
         "naga must NOT be a direct dependency of tethys-render under standalone-runtime: {direct_deps:?}"
+    );
+
+    // 2b. Verify via `cargo tree -p tethys-player --no-default-features --features standalone-runtime
+    //     --edges normal,build --format "{p} [{f}]" --locked` that every `tethys-render` line does
+    //     NOT contain `slang-compiler` and no `egui*` crate appears anywhere in the tree.
+    let player_tree = Command::new("cargo")
+        .current_dir(&root)
+        .args([
+            "tree",
+            "-p",
+            "tethys-player",
+            "--no-default-features",
+            "--features",
+            "standalone-runtime",
+            "--edges",
+            "normal,build",
+            "--format",
+            "{p} [{f}]",
+            "--locked",
+        ])
+        .output()
+        .expect("run cargo tree with features for tethys-player");
+    assert!(
+        player_tree.status.success(),
+        "cargo tree for tethys-player standalone-runtime failed:\n{}",
+        String::from_utf8_lossy(&player_tree.stderr)
+    );
+    let player_tree_stdout = String::from_utf8_lossy(&player_tree.stdout);
+    let mut saw_tethys_render = false;
+    for line in player_tree_stdout.lines() {
+        let stripped = line.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+        let crate_name = stripped.split_whitespace().next().unwrap_or("");
+        assert!(
+            !crate_name.starts_with("egui"),
+            "tethys-player standalone-runtime must NOT pull in any egui* crate, found: {line}"
+        );
+        if crate_name == "tethys-render" {
+            saw_tethys_render = true;
+            assert!(
+                !line.contains("slang-compiler"),
+                "tethys-render inside tethys-player standalone-runtime must NOT enable slang-compiler: {line}"
+            );
+        }
+    }
+    assert!(
+        saw_tethys_render,
+        "expected tethys-render to appear in tethys-player standalone-runtime tree:\n{player_tree_stdout}"
     );
 
     // 3. Run Simulation Plane boundary check (`scripts/check_sim_boundary.py`).

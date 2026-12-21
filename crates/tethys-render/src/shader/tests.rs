@@ -1362,6 +1362,255 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         assert_eq!(cs_art.spirv.first().copied(), Some(SPIRV_MAGIC));
         assert!(!cs_art.wgsl.is_empty());
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn depfile_parser_handles_continuations_escaped_spaces_and_rejects_external_deps() {
+        use std::path::Path;
+
+        use crate::shader::compiler::{parse_makefile_depfile, verify_hermetic_depfile_content};
+
+        // 1. Normal single-input depfile passes.
+        let base_dir = Path::new("/tmp/tethys_dep_unit");
+        let allowed = base_dir.join("shader.slang");
+        let normal = "/tmp/tethys_dep_unit/shader.spv: /tmp/tethys_dep_unit/shader.slang\n";
+        assert_eq!(
+            parse_makefile_depfile(normal).expect("parse normal depfile"),
+            vec!["/tmp/tethys_dep_unit/shader.slang".to_owned()]
+        );
+        verify_hermetic_depfile_content("shaders/ok.slang", normal, base_dir, &allowed)
+            .expect("single allowed input must pass hermeticity check");
+
+        // 2. Multi-line `\<LF>` and `\<CRLF>` continuations + escaped spaces `\ ` parse cleanly.
+        let escaped_base = Path::new("/tmp/tethys unit dir");
+        let escaped_allowed = escaped_base.join("shader.slang");
+        let multiline_only_allowed =
+            "/tmp/tethys\\ unit\\ dir/shader.spv: \\\n  /tmp/tethys\\ unit\\ dir/shader.slang\r\n";
+        assert_eq!(
+            parse_makefile_depfile(multiline_only_allowed).expect("parse multiline depfile"),
+            vec!["/tmp/tethys unit dir/shader.slang".to_owned()]
+        );
+        verify_hermetic_depfile_content(
+            "shaders/ok_spaces.slang",
+            multiline_only_allowed,
+            escaped_base,
+            &escaped_allowed,
+        )
+        .expect("single allowed input with escaped spaces and continuation must pass");
+
+        // 3. Multi-line continuation with an extra external dependency (with escaped spaces)
+        //    must be rejected with ERR_SLANG_INCLUDE_FORBIDDEN.
+        let with_extra = concat!(
+            "/tmp/tethys_dep_unit/shader.spv: \\\n",
+            "  /tmp/tethys_dep_unit/shader.slang \\\r\n",
+            "  /etc/secret\\ dir/helper.slang\n",
+        );
+        assert_eq!(
+            parse_makefile_depfile(with_extra).expect("parse multi-dep depfile"),
+            vec![
+                "/tmp/tethys_dep_unit/shader.slang".to_owned(),
+                "/etc/secret dir/helper.slang".to_owned(),
+            ]
+        );
+        let err =
+            verify_hermetic_depfile_content("shaders/escape.slang", with_extra, base_dir, &allowed)
+                .expect_err("extra external dep must be rejected");
+        match err {
+            SlangBackendError::Diagnostics(diags) => {
+                assert_eq!(diags.len(), 1);
+                assert_eq!(diags[0].code, ERR_SLANG_INCLUDE_FORBIDDEN);
+                assert_eq!(diags[0].severity, ShaderDiagnosticSeverity::Error);
+                assert_eq!(diags[0].file, "shaders/escape.slang");
+                assert_eq!(diags[0].line, None);
+                assert!(
+                    diags[0].message.contains("/etc/secret dir/helper.slang"),
+                    "diagnostic should name the offending external dependency: {:?}",
+                    diags[0]
+                );
+            }
+            other => panic!("expected Diagnostics(ERR_SLANG_INCLUDE_FORBIDDEN), got: {other:?}"),
+        }
+
+        // 4. Malformed depfile fails closed as transient Infra error.
+        let malformed_err = verify_hermetic_depfile_content(
+            "shaders/malformed.slang",
+            "no colon separator here\n",
+            base_dir,
+            &allowed,
+        )
+        .expect_err("malformed depfile must fail closed");
+        assert!(
+            matches!(malformed_err, SlangBackendError::Infra(_)),
+            "expected Infra error on malformed depfile, got: {malformed_err:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn live_slangc_rejects_macro_pasted_external_include_and_import_via_depfile() {
+        let require = std::env::var("TETHYS_REQUIRE_SLANG")
+            .ok()
+            .is_some_and(|v| v == "1");
+        let backend = match LibSlangCliBackend::discover() {
+            Ok(b) => b,
+            Err(err) if require => {
+                panic!("TETHYS_REQUIRE_SLANG=1 but slangc discovery failed: {err:?}")
+            }
+            Err(_) => return,
+        };
+
+        // Place real helper `.slang` files in a separate temp directory whose path includes spaces
+        // to simultaneously exercise `slangc -depfile` escaped-space parsing against real slangc.
+        let ext_dir = crate::shader::compiler::ScopedTempDir::create("tethys ext helper")
+            .expect("create separate external temp dir");
+        let helper_inc = ext_dir.path().join("helper_inc.slang");
+        let helper_imp = ext_dir.path().join("helper_imp.slang");
+        std::fs::write(
+            &helper_inc,
+            "implementing shader;\nstatic const uint SECRET_INC = 7u;\n",
+        )
+        .expect("write helper_inc.slang");
+        std::fs::write(&helper_imp, "static const uint SECRET_IMP = 9u;\n")
+            .expect("write helper_imp.slang");
+
+        let helper_inc_str = helper_inc.to_string_lossy().replace('\\', "/");
+        let helper_imp_str = helper_imp.to_string_lossy().replace('\\', "/");
+
+        let macro_include_src = format!(
+            r#"#define CAT(a, b) a##b
+CAT(__inc, lude) "{helper_inc_str}";
+[[vk::binding(0, 0)]] RWStructuredBuffer<uint> out_buf;
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void cs_main(uint3 tid : SV_DispatchThreadID) {{
+    out_buf[tid.x] = SECRET_INC;
+}}
+"#
+        );
+        let macro_import_src = format!(
+            r#"#define CAT(a, b) a##b
+CAT(imp, ort) "{helper_imp_str}";
+[[vk::binding(0, 0)]] RWStructuredBuffer<uint> out_buf;
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void cs_main(uint3 tid : SV_DispatchThreadID) {{
+    out_buf[tid.x] = SECRET_IMP;
+}}
+"#
+        );
+
+        // Both shaders must slip past the lexical pre-scanner so ground-truth `-depfile`
+        // enforcement is proven against real Khronos `slangc`.
+        assert!(
+            scan_slang_core_portability("shaders/macro_include.slang", &macro_include_src)
+                .is_empty(),
+            "CAT(__inc, lude) must bypass lexical pre-scanner to exercise -depfile enforcement"
+        );
+        assert!(
+            scan_slang_core_portability("shaders/macro_import.slang", &macro_import_src).is_empty(),
+            "CAT(imp, ort) must bypass lexical pre-scanner to exercise -depfile enforcement"
+        );
+
+        let mut compiler = SlangShaderCompiler::new(backend, SlangShaderCache::new_in_memory());
+
+        let inc_err = compiler
+            .compile(
+                "shaders/macro_include.slang",
+                &macro_include_src,
+                ShaderPipelineProfile::Compute,
+            )
+            .expect_err("macro-pasted __include of external file must be rejected by -depfile");
+        assert!(
+            inc_err.iter().any(|d| {
+                d.code == ERR_SLANG_INCLUDE_FORBIDDEN
+                    && d.severity == ShaderDiagnosticSeverity::Error
+                    && d.file == "shaders/macro_include.slang"
+                    && d.line.is_none()
+            }),
+            "expected ERR_SLANG_INCLUDE_FORBIDDEN for CAT(__inc, lude), got: {inc_err:?}"
+        );
+
+        let imp_err = compiler
+            .compile(
+                "shaders/macro_import.slang",
+                &macro_import_src,
+                ShaderPipelineProfile::Compute,
+            )
+            .expect_err("macro-pasted import of external file must be rejected by -depfile");
+        assert!(
+            imp_err.iter().any(|d| {
+                d.code == ERR_SLANG_INCLUDE_FORBIDDEN
+                    && d.severity == ShaderDiagnosticSeverity::Error
+                    && d.file == "shaders/macro_import.slang"
+                    && d.line.is_none()
+            }),
+            "expected ERR_SLANG_INCLUDE_FORBIDDEN for CAT(imp, ort), got: {imp_err:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn unlocated_slangc_io_error_classifies_as_infra_and_from_path_checks_exit_status() {
+        let io_stderr = "slangc: error: failed to write output: No space left on device\n";
+
+        // 1. `parse_slangc_stderr` must NOT synthesize a diagnostic for unlocated tool/I/O errors.
+        let parsed = parse_slangc_stderr("shaders/io_fail.slang", io_stderr);
+        assert!(
+            parsed.is_empty(),
+            "unlocated slangc tool/I/O error must parse to empty Vec, got: {parsed:?}"
+        );
+
+        // 2. `classify_slangc_failure` must return `SlangBackendError::Infra` so it is never cached.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt as _;
+
+            let output = std::process::Output {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: Vec::new(),
+                stderr: io_stderr.as_bytes().to_vec(),
+            };
+            let classified = LibSlangCliBackend::classify_slangc_failure(
+                "shaders/io_fail.slang",
+                "SPIR-V",
+                &output,
+            );
+            match classified {
+                SlangBackendError::Infra(diag) => {
+                    assert_eq!(diag.code, ERR_SLANG_COMPILE);
+                    assert_eq!(diag.file, "shaders/io_fail.slang");
+                    assert_eq!(diag.line, None);
+                    assert!(
+                        diag.message.contains("No space left on device"),
+                        "Infra diagnostic should preserve raw stderr detail: {diag:?}"
+                    );
+                }
+                other => {
+                    panic!(
+                        "expected SlangBackendError::Infra for unlocated I/O error, got: {other:?}"
+                    )
+                }
+            }
+
+            // 3. `LibSlangCliBackend::from_path` must reject a binary that exits non-zero.
+            let false_bin = [
+                std::path::Path::new("/bin/false"),
+                std::path::Path::new("/usr/bin/false"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file())
+            .expect("expected /bin/false or /usr/bin/false on unix host");
+            let err = LibSlangCliBackend::from_path(false_bin.to_path_buf())
+                .expect_err("from_path must fail when `slangc -v` exits non-zero");
+            assert_eq!(err.code, ERR_SLANG_COMPILE);
+            assert!(
+                err.message.contains("exited with"),
+                "expected exit status diagnostic from from_path, got: {err:?}"
+            );
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
