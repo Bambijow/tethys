@@ -39,6 +39,9 @@ use crate::error::{RenderError, RenderResult};
 use crate::graph::{
     ExternalBindings, PassCallback, PassId, RenderGraphBuilder, RenderGraphExecutor,
 };
+use crate::hooks::{
+    TemporalUpscaler as _, TemporalUpscalerMode, UpscalerFrameInputs, camera_jitter_for_profile,
+};
 use crate::overlay::{ArgusOverlayInput, ArgusOverlayPass, SetOfMarkTable};
 use crate::pipeline::cluster::{
     CLUSTER_LIGHT_INDICES_BUFFER_BYTES, CLUSTER_META_BUFFER_BYTES, ClusterLightCullPass,
@@ -48,9 +51,18 @@ use crate::pipeline::forward::{
     ForwardLightingResources, ForwardPass, ForwardPassGraphParams, TonemapPass,
     compute_sprite_model_and_world_center,
 };
+use crate::pipeline::prepass::{
+    PASS_PREPASS, PREPASS_DEPTH_FORMAT, PREPASS_MOTION_VECTORS_FORMAT, PREPASS_NORMALS_FORMAT,
+    PREPASS_REACTIVE_MASK_FORMAT, PrepassGraphParams, PrepassPass,
+};
 use crate::pipeline::shadow::{
     CascadedShadowPass, MeshShadowDraw, SpriteShadowDraw, compute_shadow_cascades,
     create_shadow_array_view, shadow_map_texture_desc,
+};
+use crate::pipeline::tsr::{
+    MitTsrUpscaler, PASS_TSR_RESOLVE, PASS_TSR_SHARPEN, TSR_HISTORY_COLOR_FORMAT,
+    TSR_HISTORY_DEPTH_FORMAT, TsrComputePass, TsrResolveGraphResources, TsrSharpenGraphResources,
+    TsrUniforms,
 };
 use crate::pipeline::ui::UiPassRenderer;
 use crate::pipeline::uniforms::{
@@ -99,11 +111,16 @@ pub struct ForwardPlusPipeline {
     layouts: SharedPipelineLayouts,
     cluster_cull_pass: ClusterLightCullPass,
     shadow_pass: CascadedShadowPass,
+    prepass_pass: PrepassPass,
     forward_pass: ForwardPass,
+    tsr_pass: TsrComputePass,
     tonemap_pass: TonemapPass,
     ui_pass: UiPassRenderer,
     argus_overlay_pass: ArgusOverlayPass,
     executor: RenderGraphExecutor,
+
+    upscaler_mode: TemporalUpscalerMode,
+    mit_tsr_upscaler: MitTsrUpscaler,
 
     frame_uniform_buffer: GrowableGpuBuffer,
     shadow_uniform_buffer: GrowableGpuBuffer,
@@ -141,12 +158,15 @@ impl ForwardPlusPipeline {
         let layouts = SharedPipelineLayouts::new(raw_device)?;
         let cluster_cull_pass = ClusterLightCullPass::new(raw_device, &layouts);
         let shadow_pass = CascadedShadowPass::new(raw_device, &layouts);
+        let prepass_pass = PrepassPass::new(raw_device, &layouts);
         let forward_pass = ForwardPass::new(raw_device, &layouts);
+        let tsr_pass = TsrComputePass::new(raw_device);
         let tonemap_pass = TonemapPass::new(raw_device, &layouts, initial_target_format);
         let mut ui_pass = UiPassRenderer::new(raw_device, raw_queue, initial_target_format);
         let argus_overlay_pass =
             ArgusOverlayPass::new(raw_device, &mut ui_pass, initial_target_format);
         let executor = RenderGraphExecutor::new();
+        let mit_tsr_upscaler = MitTsrUpscaler::default();
 
         let frame_uniform_buffer = GrowableGpuBuffer::new(
             raw_device,
@@ -166,11 +186,15 @@ impl ForwardPlusPipeline {
             layouts,
             cluster_cull_pass,
             shadow_pass,
+            prepass_pass,
             forward_pass,
+            tsr_pass,
             tonemap_pass,
             ui_pass,
             argus_overlay_pass,
             executor,
+            upscaler_mode: TemporalUpscalerMode::Passthrough,
+            mit_tsr_upscaler,
             frame_uniform_buffer,
             shadow_uniform_buffer,
             frame_uniform_gen: 1,
@@ -207,11 +231,46 @@ impl ForwardPlusPipeline {
         Ok(())
     }
 
+    /// Returns the active [`TemporalUpscalerMode`] (`Passthrough` or `MitTsr`).
+    #[inline]
+    pub const fn temporal_upscaler_mode(&self) -> TemporalUpscalerMode {
+        self.upscaler_mode
+    }
+
+    /// Configures the active [`TemporalUpscalerMode`], validating [`crate::hooks::TsrConfig`] and
+    /// resetting temporal history whenever the upscaler mode changes.
+    pub fn set_temporal_upscaler_mode(&mut self, mode: TemporalUpscalerMode) -> RenderResult<()> {
+        let normalized = match mode {
+            TemporalUpscalerMode::Passthrough => TemporalUpscalerMode::Passthrough,
+            TemporalUpscalerMode::MitTsr(cfg) => {
+                let canon = cfg.canonicalized();
+                canon.validate()?;
+                self.mit_tsr_upscaler.set_config(canon)?;
+                TemporalUpscalerMode::MitTsr(canon)
+            }
+        };
+        if self.upscaler_mode != normalized {
+            self.upscaler_mode = normalized;
+            self.reset_temporal_history();
+        }
+        Ok(())
+    }
+
+    /// Discards accumulated TSR ping-pong history and GPU skinning palette ping-pong validity.
+    #[inline]
+    pub fn reset_temporal_history(&mut self) {
+        self.mit_tsr_upscaler.reset_history();
+        self.prepass_pass.reset_history();
+    }
+
     /// Evicts all pooled transient GPU targets immediately in response to a swapchain or viewport
-    /// resize and clears any cached frame bind groups.
+    /// resize, clears cached frame bind groups, and resets temporal history.
     #[inline]
     pub fn on_surface_resize(&mut self) {
         self.cached_dummy_group0 = None;
+        self.prepass_pass.on_surface_resize();
+        self.tsr_pass.on_surface_resize();
+        self.mit_tsr_upscaler.reset_history();
         self.executor.on_surface_resize();
     }
 
@@ -314,18 +373,84 @@ impl ForwardPlusPipeline {
             )));
         }
 
-        let viewport_phys = [target_width, target_height];
-        let camera_matrices = frame
-            .camera
-            .compute_camera_matrices(viewport_phys, frame.profile)?;
-
+        let display_size = [target_width, target_height];
         let is_pure_2d = frame.profile == WorldProfile::Pure2D;
-        let shadows_requested = !is_pure_2d
+        let tsr_config = match self.upscaler_mode {
+            TemporalUpscalerMode::MitTsr(cfg) => Some(cfg),
+            TemporalUpscalerMode::Passthrough => None,
+        };
+        let tsr_active =
+            tsr_config.is_some() && !is_pure_2d && frame.debug_view == DebugView::Final;
+        let prepass_debug_view = frame.debug_view.requires_prepass();
+        let prepass_active = tsr_active || prepass_debug_view;
+
+        let render_size = if tsr_active {
+            let cfg = tsr_config.expect("tsr_active requires TsrConfig");
+            cfg.render_size_for_display(display_size, frame.profile)
+        } else {
+            display_size
+        };
+
+        let jitter_px = if tsr_active {
+            self.mit_tsr_upscaler
+                .set_viewport_sizes(render_size, display_size);
+            self.mit_tsr_upscaler
+                .jitter_for_frame(frame.profile, frame.temporal_frame_index)
+        } else if prepass_debug_view && !is_pure_2d {
+            if let Some(cfg) = tsr_config {
+                let phases = cfg.jitter_phase_count(render_size, display_size);
+                camera_jitter_for_profile(frame.profile, frame.temporal_frame_index, phases)
+            } else {
+                [0.0, 0.0]
+            }
+        } else {
+            [0.0, 0.0]
+        };
+
+        let (mip_lod_bias, render_to_display_scale) = if tsr_active {
+            let cfg = tsr_config.expect("tsr_active requires TsrConfig");
+            let bias = cfg.mip_lod_bias(render_size, display_size, frame.profile);
+            let scale = [
+                (render_size[0] as f32) / (display_size[0] as f32),
+                (render_size[1] as f32) / (display_size[1] as f32),
+            ];
+            (bias, scale)
+        } else {
+            (0.0, [1.0, 1.0])
+        };
+
+        let camera_matrices = frame.camera.compute_camera_matrices_with_jitter(
+            render_size,
+            frame.profile,
+            jitter_px,
+        )?;
+        let prev_camera_matrices = if prepass_active {
+            let prev_cam = if frame.reset_history {
+                frame.camera
+            } else {
+                frame.prev_camera.unwrap_or(frame.camera)
+            };
+            Some(prev_cam.compute_camera_matrices_with_jitter(
+                render_size,
+                frame.profile,
+                [0.0, 0.0],
+            )?)
+        } else {
+            if frame.reset_history {
+                self.reset_temporal_history();
+            }
+            None
+        };
+
+        let forward_active = !prepass_debug_view;
+        let shadows_requested = forward_active
+            && !is_pure_2d
             && frame
                 .directional_light
                 .as_ref()
                 .is_some_and(|l| l.cast_shadows);
-        let cluster_cull_requested = !is_pure_2d && !frame.punctual_lights.is_empty();
+        let cluster_cull_requested =
+            forward_active && !is_pure_2d && !frame.punctual_lights.is_empty();
 
         // Compute directional shadow cascades using the exact same gate as `FrameUniforms`.
         let shadow_map_size = frame
@@ -383,7 +508,7 @@ impl ForwardPlusPipeline {
         };
         let frame_uniforms = FrameUniforms::from_scene(
             &camera_matrices,
-            viewport_phys,
+            render_size,
             frame.profile,
             frame.render_profile,
             target_format,
@@ -396,7 +521,8 @@ impl ForwardPlusPipeline {
             active_punctual_count,
             shadows_active,
         )
-        .with_debug_view(frame.debug_view);
+        .with_debug_view(frame.debug_view)
+        .with_upscale_params(mip_lod_bias, render_to_display_scale);
         if self.frame_uniform_buffer.write_contiguous(
             raw_device,
             raw_queue,
@@ -414,7 +540,7 @@ impl ForwardPlusPipeline {
 
         // Stage shadow caster uniforms once pre-pass when directional shadows are active.
         if shadows_active {
-            self.collect_shadow_draws(frame, registry, &camera_matrices, viewport_phys);
+            self.collect_shadow_draws(frame, registry, &camera_matrices, render_size);
             self.shadow_pass.prepare(
                 raw_device,
                 raw_queue,
@@ -428,8 +554,23 @@ impl ForwardPlusPipeline {
         }
 
         // Ensure cached dummy-shadow `@group(0)` bind group is fresh when shadows are disabled.
-        if !shadows_active {
+        if forward_active && !shadows_active {
             self.ensure_dummy_group0_bind_group(raw_device, registry);
+        }
+
+        // Ensure persistent prepass & TSR targets when active (zero VRAM allocated during bypass).
+        let prepass_resized = if prepass_active {
+            self.prepass_pass.ensure_targets(raw_device, render_size)
+        } else {
+            false
+        };
+        let tsr_resized = if tsr_active {
+            self.tsr_pass.ensure_targets(raw_device, display_size)
+        } else {
+            false
+        };
+        if prepass_resized || tsr_resized {
+            self.mit_tsr_upscaler.reset_history();
         }
 
         // Pre-pass preparation of BOTH `PASS_UI_OVERLAY` (strictly gated on `DebugView::Final`)
@@ -461,7 +602,7 @@ impl ForwardPlusPipeline {
                 target_format,
                 target_width,
                 target_height,
-                camera_matrices.view_proj,
+                camera_matrices.unjittered_view_proj,
                 overlay_input,
             ) {
                 Ok(table) => table,
@@ -476,6 +617,9 @@ impl ForwardPlusPipeline {
         let overlay_active = overlays.is_some() && self.argus_overlay_pass.has_draws();
         let needs_atlas_trim = prepared_ui.is_some()
             || (overlay_active && self.argus_overlay_pass.prepared_text_count() > 0);
+
+        let mut imported_prepass_vram = 0_u64;
+        let mut imported_tsr_vram = 0_u64;
 
         // Wrap render-graph construction, compilation, and execution in a fallible closure so
         // `self.ui_pass.trim_text_atlas()` ALWAYS runs on both success and every early-return
@@ -507,17 +651,10 @@ impl ForwardPlusPipeline {
 
             let hdr_color_res = builder.create_transient_texture(TextureDesc::new_2d(
                 "tethys-forward-hdr-color",
-                target_width,
-                target_height,
+                render_size[0],
+                render_size[1],
                 FORWARD_HDR_COLOR_FORMAT,
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            ))?;
-            let scene_depth_res = builder.create_transient_texture(TextureDesc::new_2d(
-                "tethys-forward-scene-depth",
-                target_width,
-                target_height,
-                FORWARD_DEPTH_FORMAT,
-                wgpu::TextureUsages::RENDER_ATTACHMENT,
             ))?;
 
             let final_output_res = builder.import_external_texture(TextureDesc::new_2d(
@@ -529,25 +666,281 @@ impl ForwardPlusPipeline {
             ))?;
             builder.pin_output(final_output_res)?;
 
-            // Declare optional passes without side effects so dead-pass culling eliminates them
-            // whenever `forward_plus_pass` omits the corresponding read edge.
+            // Snapshot cloned buffer handles prior to disjoint field borrows across pass callbacks.
+            let lights_buf_handle = self.cluster_cull_pass.lights_buffer().clone();
+            let cluster_meta_buf_handle = self.cluster_cull_pass.cluster_meta_buffer().clone();
+            let cluster_indices_buf_handle = self
+                .cluster_cull_pass
+                .cluster_light_indices_buffer()
+                .clone();
+
+            // Optionally snapshot persistent Prepass textures when `prepass_active`.
+            let prepass_handles = if prepass_active {
+                let targets = self
+                    .prepass_pass
+                    .targets()
+                    .ok_or_else(|| RenderError::pipeline("prepass targets were not initialized"))?;
+                imported_prepass_vram = targets.estimated_vram_bytes();
+                let prepass_usage =
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+                let depth_res = builder.import_external_texture(TextureDesc::new_2d(
+                    "tethys-prepass-depth",
+                    render_size[0],
+                    render_size[1],
+                    PREPASS_DEPTH_FORMAT,
+                    prepass_usage,
+                ))?;
+                let normals_res = builder.import_external_texture(TextureDesc::new_2d(
+                    "tethys-prepass-oct-normals",
+                    render_size[0],
+                    render_size[1],
+                    PREPASS_NORMALS_FORMAT,
+                    prepass_usage,
+                ))?;
+                let mv_res = builder.import_external_texture(TextureDesc::new_2d(
+                    "tethys-prepass-motion-vectors",
+                    render_size[0],
+                    render_size[1],
+                    PREPASS_MOTION_VECTORS_FORMAT,
+                    prepass_usage,
+                ))?;
+                let reactive_res = builder.import_external_texture(TextureDesc::new_2d(
+                    "tethys-prepass-reactive-mask",
+                    render_size[0],
+                    render_size[1],
+                    PREPASS_REACTIVE_MASK_FORMAT,
+                    prepass_usage,
+                ))?;
+                Some((
+                    depth_res,
+                    normals_res,
+                    mv_res,
+                    reactive_res,
+                    targets.depth_texture().clone(),
+                    targets.depth_view().clone(),
+                    targets.normals_texture().clone(),
+                    targets.normals_view().clone(),
+                    targets.motion_vectors_texture().clone(),
+                    targets.motion_vectors_view().clone(),
+                    targets.reactive_mask_texture().clone(),
+                    targets.reactive_mask_view().clone(),
+                ))
+            } else {
+                None
+            };
+
+            let scene_depth_res = if let Some((depth_res, ..)) = prepass_handles.as_ref() {
+                *depth_res
+            } else {
+                builder.create_transient_texture(TextureDesc::new_2d(
+                    "tethys-forward-scene-depth",
+                    render_size[0],
+                    render_size[1],
+                    FORWARD_DEPTH_FORMAT,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT,
+                ))?
+            };
+
+            // Optionally snapshot persistent TSR ping-pong textures and prepare `MitTsrUpscaler`.
+            let tsr_handles = if tsr_active {
+                let (depth_res, _, mv_res, reactive_res, ..) = prepass_handles
+                    .as_ref()
+                    .ok_or_else(|| RenderError::pipeline("TSR requires active prepass targets"))?;
+                let read_slot = self.mit_tsr_upscaler.history_read_slot();
+                let write_slot = self.mit_tsr_upscaler.history_write_slot();
+
+                let hist_usage = wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::COPY_DST;
+                let out_usage =
+                    wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING;
+
+                let hist_color_read_res = builder.import_external_texture(TextureDesc::new_2d(
+                    "tethys-tsr-history-color-read",
+                    display_size[0],
+                    display_size[1],
+                    TSR_HISTORY_COLOR_FORMAT,
+                    hist_usage,
+                ))?;
+                let hist_depth_read_res = builder.import_external_texture(TextureDesc::new_2d(
+                    "tethys-tsr-history-depth-read",
+                    display_size[0],
+                    display_size[1],
+                    TSR_HISTORY_DEPTH_FORMAT,
+                    hist_usage,
+                ))?;
+                let hist_color_write_res = builder.import_external_texture(TextureDesc::new_2d(
+                    "tethys-tsr-history-color-write",
+                    display_size[0],
+                    display_size[1],
+                    TSR_HISTORY_COLOR_FORMAT,
+                    hist_usage,
+                ))?;
+                let hist_depth_write_res = builder.import_external_texture(TextureDesc::new_2d(
+                    "tethys-tsr-history-depth-write",
+                    display_size[0],
+                    display_size[1],
+                    TSR_HISTORY_DEPTH_FORMAT,
+                    hist_usage,
+                ))?;
+                let resolved_out_res = builder.import_external_texture(TextureDesc::new_2d(
+                    "tethys-tsr-resolved-output",
+                    display_size[0],
+                    display_size[1],
+                    TSR_HISTORY_COLOR_FORMAT,
+                    out_usage,
+                ))?;
+
+                let upscaler_inputs = UpscalerFrameInputs {
+                    halton_jitter: jitter_px,
+                    render_size,
+                    display_size,
+                    color_in: hdr_color_res,
+                    depth_linear: *depth_res,
+                    motion_vectors_3d: *mv_res,
+                    reactive_mask: *reactive_res,
+                    color_out: resolved_out_res,
+                    reset_history: frame.reset_history || prepass_resized || tsr_resized,
+                };
+                self.mit_tsr_upscaler.prepare_frame(&upscaler_inputs)?;
+
+                let cfg = tsr_config.expect("tsr_active requires TsrConfig");
+                let prev_cam = prev_camera_matrices
+                    .as_ref()
+                    .expect("prepass_active guarantees prev_camera_matrices");
+                let tsr_uniforms = TsrUniforms::build(
+                    &camera_matrices,
+                    prev_cam,
+                    render_size,
+                    display_size,
+                    &cfg,
+                    self.mit_tsr_upscaler.pending_reset_history(),
+                    frame.temporal_frame_index,
+                );
+                self.tsr_pass
+                    .upload_uniforms(raw_device, raw_queue, &tsr_uniforms);
+
+                let targets = self
+                    .tsr_pass
+                    .targets()
+                    .ok_or_else(|| RenderError::pipeline("TSR targets were not initialized"))?;
+                imported_tsr_vram = targets.estimated_vram_bytes();
+                Some((
+                    hist_color_read_res,
+                    hist_depth_read_res,
+                    hist_color_write_res,
+                    hist_depth_write_res,
+                    resolved_out_res,
+                    targets.history_color_texture(read_slot).clone(),
+                    targets.history_color_view(read_slot).clone(),
+                    targets.history_depth_texture(read_slot).clone(),
+                    targets.history_depth_view(read_slot).clone(),
+                    targets.history_color_texture(write_slot).clone(),
+                    targets.history_color_view(write_slot).clone(),
+                    targets.history_depth_texture(write_slot).clone(),
+                    targets.history_depth_view(write_slot).clone(),
+                    targets.resolved_output_texture().clone(),
+                    targets.resolved_output_view().clone(),
+                ))
+            } else {
+                None
+            };
+
+            let prepass_reset_history = frame.reset_history;
+
+            // Declare passes. When `!prepass_active`, `PASS_PREPASS` is NOT declared or executed
+            // (true zero-cost bypass for `Passthrough` and `Pure2D`).
             let cluster_cull_pass_id = builder.add_pass(PASS_CLUSTER_LIGHT_CULL, |p| {
                 p.write(cluster_meta_res).write(cluster_indices_res);
             })?;
             let csm_shadow_pass_id = builder.add_pass(PASS_CSM_SHADOW, |p| {
                 p.write(shadow_map_res);
             })?;
-            let forward_pass_id = builder.add_pass(PASS_FORWARD_PLUS, |p| {
-                p.write(hdr_color_res).write(scene_depth_res);
-                if cluster_cull_active {
-                    p.read(cluster_meta_res).read(cluster_indices_res);
+
+            let prepass_pass_id = if let Some((depth_res, normals_res, mv_res, reactive_res, ..)) =
+                prepass_handles.as_ref()
+            {
+                Some(builder.add_pass(PASS_PREPASS, |p| {
+                    p.write(*depth_res)
+                        .write(*normals_res)
+                        .write(*mv_res)
+                        .write(*reactive_res);
+                })?)
+            } else {
+                None
+            };
+
+            let forward_pass_id = if forward_active {
+                Some(builder.add_pass(PASS_FORWARD_PLUS, |p| {
+                    p.write(hdr_color_res);
+                    if let Some(pp_id) = prepass_pass_id {
+                        p.read_write(scene_depth_res).after(pp_id);
+                    } else {
+                        p.write(scene_depth_res);
+                    }
+                    if cluster_cull_active {
+                        p.read(cluster_meta_res).read(cluster_indices_res);
+                    }
+                    if shadows_active {
+                        p.read(shadow_map_res);
+                    }
+                })?)
+            } else {
+                None
+            };
+
+            let (tsr_resolve_pass_id, tsr_sharpen_pass_id) = if let (
+                Some((depth_res, _, mv_res, reactive_res, ..)),
+                Some((
+                    hist_color_read_res,
+                    hist_depth_read_res,
+                    hist_color_write_res,
+                    hist_depth_write_res,
+                    resolved_out_res,
+                    ..,
+                )),
+            ) =
+                (prepass_handles.as_ref(), tsr_handles.as_ref())
+            {
+                let fwd_id = forward_pass_id.expect("tsr_active requires forward_pass_id");
+                let resolve_id = builder.add_pass(PASS_TSR_RESOLVE, |p| {
+                    p.read(hdr_color_res)
+                        .read(*depth_res)
+                        .read(*mv_res)
+                        .read(*reactive_res)
+                        .read(*hist_color_read_res)
+                        .read(*hist_depth_read_res)
+                        .write(*hist_color_write_res)
+                        .write(*hist_depth_write_res)
+                        .after(fwd_id);
+                })?;
+                let sharpen_id = builder.add_pass(PASS_TSR_SHARPEN, |p| {
+                    p.read(*hist_color_write_res)
+                        .write(*resolved_out_res)
+                        .after(resolve_id);
+                })?;
+                (Some(resolve_id), Some(sharpen_id))
+            } else {
+                (None, None)
+            };
+
+            let tonemap_input_res = if prepass_debug_view {
+                let (_, _, mv_res, reactive_res, ..) = prepass_handles
+                    .as_ref()
+                    .expect("prepass_debug_view requires prepass_handles");
+                match frame.debug_view {
+                    DebugView::MotionVectors => *mv_res,
+                    DebugView::ReactiveMask => *reactive_res,
+                    _ => hdr_color_res,
                 }
-                if shadows_active {
-                    p.read(shadow_map_res);
-                }
-            })?;
+            } else if let Some((_, _, _, _, resolved_out_res, ..)) = tsr_handles.as_ref() {
+                *resolved_out_res
+            } else {
+                hdr_color_res
+            };
+
             let tonemap_pass_id = builder.add_pass(PASS_TONEMAP_RESOLVE, |p| {
-                p.read(hdr_color_res).write(final_output_res);
+                p.read(tonemap_input_res).write(final_output_res);
             })?;
             let ui_pass_id = if prepared_ui.is_some() {
                 Some(builder.add_pass(PASS_UI_OVERLAY, |p| {
@@ -567,21 +960,64 @@ impl ForwardPlusPipeline {
 
             let compiled = builder.compile()?;
 
-            // Snapshot cloned buffer handles prior to disjoint field borrows across pass callbacks.
-            let lights_buf_handle = self.cluster_cull_pass.lights_buffer().clone();
-            let cluster_meta_buf_handle = self.cluster_cull_pass.cluster_meta_buffer().clone();
-            let cluster_indices_buf_handle = self
-                .cluster_cull_pass
-                .cluster_light_indices_buffer()
-                .clone();
-
             let mut externals = ExternalBindings::new();
             externals.bind_texture(final_output_res, target_texture, target_view);
             externals.bind_buffer(cluster_meta_res, &cluster_meta_buf_handle);
             externals.bind_buffer(cluster_indices_res, &cluster_indices_buf_handle);
 
+            if let Some((
+                depth_res,
+                normals_res,
+                mv_res,
+                reactive_res,
+                ref depth_tex,
+                ref depth_view,
+                ref normals_tex,
+                ref normals_view,
+                ref mv_tex,
+                ref mv_view,
+                ref reactive_tex,
+                ref reactive_view,
+            )) = prepass_handles
+            {
+                externals.bind_texture(depth_res, depth_tex, depth_view);
+                externals.bind_texture(normals_res, normals_tex, normals_view);
+                externals.bind_texture(mv_res, mv_tex, mv_view);
+                externals.bind_texture(reactive_res, reactive_tex, reactive_view);
+            }
+
+            if let Some((
+                hist_color_read_res,
+                hist_depth_read_res,
+                hist_color_write_res,
+                hist_depth_write_res,
+                resolved_out_res,
+                ref hcr_tex,
+                ref hcr_view,
+                ref hdr_tex,
+                ref hdr_view,
+                ref hcw_tex,
+                ref hcw_view,
+                ref hdw_tex,
+                ref hdw_view,
+                ref out_tex,
+                ref out_view,
+            )) = tsr_handles
+            {
+                externals.bind_texture(hist_color_read_res, hcr_tex, hcr_view);
+                externals.bind_texture(hist_depth_read_res, hdr_tex, hdr_view);
+                externals.bind_texture(hist_color_write_res, hcw_tex, hcw_view);
+                externals.bind_texture(hist_depth_write_res, hdw_tex, hdw_view);
+                externals.bind_texture(resolved_out_res, out_tex, out_view);
+            }
+
             let exposure = self.exposure;
             let cascade_count = cascades.cascade_count;
+            let depth_load_op = if prepass_pass_id.is_some() {
+                wgpu::LoadOp::Load
+            } else {
+                wgpu::LoadOp::Clear(1.0)
+            };
 
             let counters = {
                 let layouts = &self.layouts;
@@ -592,11 +1028,14 @@ impl ForwardPlusPipeline {
                 let cluster_indices_ref = &cluster_indices_buf_handle;
                 let cluster_cull_pass = &mut self.cluster_cull_pass;
                 let shadow_pass = &self.shadow_pass;
+                let prepass_pass = &mut self.prepass_pass;
                 let forward_pass = &mut self.forward_pass;
+                let tsr_pass = &self.tsr_pass;
                 let tonemap_pass = &mut self.tonemap_pass;
                 let ui_pass = &self.ui_pass;
                 let argus_overlay_pass = &self.argus_overlay_pass;
                 let prepared_ui_ref = prepared_ui.as_ref();
+                let prev_cam_ref = prev_camera_matrices.as_ref();
                 let dummy_group0 = self
                     .cached_dummy_group0
                     .as_ref()
@@ -622,58 +1061,147 @@ impl ForwardPlusPipeline {
                     );
                 }
 
-                callbacks.insert(
-                    forward_pass_id,
-                    Box::new(move |ctx| {
-                        if shadows_active {
-                            let shadow_tex = ctx.texture(shadow_map_res)?;
-                            let shadow_array_view =
-                                create_shadow_array_view(shadow_tex, cascade_count);
-                            let lighting_res = ForwardLightingResources {
-                                frame_uniform_buffer: frame_uniform_buf,
-                                shadow_uniform_buffer: shadow_uniform_buf,
-                                punctual_lights_buffer: lights_buf_ref,
-                                cluster_meta_buffer: cluster_meta_ref,
-                                cluster_light_indices_buffer: cluster_indices_ref,
-                                shadow_array_view: &shadow_array_view,
-                                shadow_comparison_sampler: registry.shadow_comparison_sampler(),
-                            };
-                            let active_group0 = ForwardPass::create_frame_lighting_bind_group(
-                                ctx.device(),
-                                layouts,
-                                &lighting_res,
-                            );
-                            let params = ForwardPassGraphParams {
+                if let (
+                    Some(pp_id),
+                    Some((depth_res, normals_res, mv_res, reactive_res, ..)),
+                    Some(prev_cam),
+                ) = (prepass_pass_id, prepass_handles.as_ref(), prev_cam_ref)
+                {
+                    let depth_id = *depth_res;
+                    let normals_id = *normals_res;
+                    let mv_id = *mv_res;
+                    let reactive_id = *reactive_res;
+                    callbacks.insert(
+                        pp_id,
+                        Box::new(move |ctx| {
+                            let params = PrepassGraphParams {
                                 frame,
-                                camera_matrices: &camera_matrices,
-                                viewport_phys,
+                                curr_camera: &camera_matrices,
+                                prev_camera: prev_cam,
+                                render_size,
+                                mip_lod_bias,
+                                render_to_display_scale,
+                                effective_reset_history: prepass_reset_history,
                                 registry,
                                 layouts,
-                                frame_lighting_bind_group: &active_group0,
-                                hdr_color_resource: hdr_color_res,
-                                scene_depth_resource: scene_depth_res,
+                                depth_resource: depth_id,
+                                normals_resource: normals_id,
+                                motion_vectors_resource: mv_id,
+                                reactive_mask_resource: reactive_id,
                             };
-                            forward_pass.execute_pass(ctx, &params)
-                        } else {
-                            let dummy_bg = dummy_group0.ok_or_else(|| {
-                                RenderError::pipeline(
-                                    "dummy-shadow @group(0) bind group was not initialized",
+                            prepass_pass.execute_in_graph(ctx, &params)
+                        }),
+                    );
+                }
+
+                if let Some(fwd_id) = forward_pass_id {
+                    callbacks.insert(
+                        fwd_id,
+                        Box::new(move |ctx| {
+                            if shadows_active {
+                                let shadow_tex = ctx.texture(shadow_map_res)?;
+                                let shadow_array_view =
+                                    create_shadow_array_view(shadow_tex, cascade_count);
+                                let lighting_res = ForwardLightingResources {
+                                    frame_uniform_buffer: frame_uniform_buf,
+                                    shadow_uniform_buffer: shadow_uniform_buf,
+                                    punctual_lights_buffer: lights_buf_ref,
+                                    cluster_meta_buffer: cluster_meta_ref,
+                                    cluster_light_indices_buffer: cluster_indices_ref,
+                                    shadow_array_view: &shadow_array_view,
+                                    shadow_comparison_sampler: registry.shadow_comparison_sampler(),
+                                };
+                                let active_group0 = ForwardPass::create_frame_lighting_bind_group(
+                                    ctx.device(),
+                                    layouts,
+                                    &lighting_res,
+                                );
+                                let params = ForwardPassGraphParams {
+                                    frame,
+                                    camera_matrices: &camera_matrices,
+                                    viewport_phys: render_size,
+                                    registry,
+                                    layouts,
+                                    frame_lighting_bind_group: &active_group0,
+                                    hdr_color_resource: hdr_color_res,
+                                    scene_depth_resource: scene_depth_res,
+                                };
+                                forward_pass.execute_pass_with_depth_load(
+                                    ctx,
+                                    &params,
+                                    depth_load_op,
                                 )
-                            })?;
-                            let params = ForwardPassGraphParams {
-                                frame,
-                                camera_matrices: &camera_matrices,
-                                viewport_phys,
-                                registry,
-                                layouts,
-                                frame_lighting_bind_group: dummy_bg,
-                                hdr_color_resource: hdr_color_res,
-                                scene_depth_resource: scene_depth_res,
-                            };
-                            forward_pass.execute_pass(ctx, &params)
-                        }
-                    }),
-                );
+                            } else {
+                                let dummy_bg = dummy_group0.ok_or_else(|| {
+                                    RenderError::pipeline(
+                                        "dummy-shadow @group(0) bind group was not initialized",
+                                    )
+                                })?;
+                                let params = ForwardPassGraphParams {
+                                    frame,
+                                    camera_matrices: &camera_matrices,
+                                    viewport_phys: render_size,
+                                    registry,
+                                    layouts,
+                                    frame_lighting_bind_group: dummy_bg,
+                                    hdr_color_resource: hdr_color_res,
+                                    scene_depth_resource: scene_depth_res,
+                                };
+                                forward_pass.execute_pass_with_depth_load(
+                                    ctx,
+                                    &params,
+                                    depth_load_op,
+                                )
+                            }
+                        }),
+                    );
+                }
+
+                if let (
+                    Some(resolve_id),
+                    Some(sharpen_id),
+                    Some((depth_res, _, mv_res, reactive_res, ..)),
+                    Some((
+                        hist_color_read_res,
+                        hist_depth_read_res,
+                        hist_color_write_res,
+                        hist_depth_write_res,
+                        resolved_out_res,
+                        ..,
+                    )),
+                ) = (
+                    tsr_resolve_pass_id,
+                    tsr_sharpen_pass_id,
+                    prepass_handles.as_ref(),
+                    tsr_handles.as_ref(),
+                ) {
+                    let resolve_res = TsrResolveGraphResources {
+                        curr_hdr: hdr_color_res,
+                        curr_depth: *depth_res,
+                        motion_vectors: *mv_res,
+                        reactive_mask: *reactive_res,
+                        history_color_read: *hist_color_read_res,
+                        history_depth_read: *hist_depth_read_res,
+                        history_color_write: *hist_color_write_res,
+                        history_depth_write: *hist_depth_write_res,
+                        display_size,
+                    };
+                    let sharpen_res = TsrSharpenGraphResources {
+                        history_resolved: *hist_color_write_res,
+                        sharpened_output: *resolved_out_res,
+                        display_size,
+                    };
+                    callbacks.insert(
+                        resolve_id,
+                        Box::new(move |ctx| {
+                            tsr_pass.execute_resolve_in_graph(ctx, registry, resolve_res)
+                        }),
+                    );
+                    callbacks.insert(
+                        sharpen_id,
+                        Box::new(move |ctx| tsr_pass.execute_sharpen_in_graph(ctx, sharpen_res)),
+                    );
+                }
 
                 callbacks.insert(
                     tonemap_pass_id,
@@ -682,7 +1210,7 @@ impl ForwardPlusPipeline {
                             ctx,
                             layouts,
                             registry,
-                            hdr_color_res,
+                            tonemap_input_res,
                             final_output_res,
                             target_format,
                             frame.profile,
@@ -746,12 +1274,16 @@ impl ForwardPlusPipeline {
             self.ui_pass.trim_text_atlas();
         }
         let (mut counters, compiled) = graph_result?;
+        if tsr_active {
+            self.mit_tsr_upscaler.commit_frame();
+        }
         let cascade_count = cascades.cascade_count;
 
         // Account for persistent pipeline + registry VRAM after pass execution (capturing any
         // first-frame `GrowableGpuBuffer` growth inside sub-passes) without double-counting
-        // external graph buffers.
-        let extra_persistent_vram = self.extra_persistent_vram_bytes(registry);
+        // external graph buffers or textures.
+        let extra_persistent_vram =
+            self.extra_persistent_vram_bytes(registry, imported_prepass_vram, imported_tsr_vram);
         counters.persistent_vram_bytes = counters
             .persistent_vram_bytes
             .saturating_add(extra_persistent_vram);
@@ -909,33 +1441,62 @@ impl ForwardPlusPipeline {
         &self.ui_pass
     }
 
+    /// Returns a read-only reference to the owned [`PrepassPass`].
+    #[inline]
+    pub fn prepass_pass(&self) -> &PrepassPass {
+        &self.prepass_pass
+    }
+
+    /// Returns a read-only reference to the owned [`MitTsrUpscaler`].
+    #[inline]
+    pub fn mit_tsr_upscaler(&self) -> &MitTsrUpscaler {
+        &self.mit_tsr_upscaler
+    }
+
+    /// Returns a read-only reference to the owned [`TsrComputePass`].
+    #[inline]
+    pub fn tsr_pass(&self) -> &TsrComputePass {
+        &self.tsr_pass
+    }
+
     /// Returns a read-only reference to the owned [`ArgusOverlayPass`].
     #[inline]
     pub fn argus_overlay_pass(&self) -> &ArgusOverlayPass {
         &self.argus_overlay_pass
     }
 
-    /// Returns total persistent GPU buffer VRAM bytes owned directly by this pipeline's sub-passes
-    /// and frame/shadow uniform buffers.
+    /// Returns total persistent GPU buffer & texture VRAM bytes owned directly by this pipeline's
+    /// sub-passes and frame/shadow uniform buffers.
     #[inline]
-    pub const fn persistent_vram_bytes(&self) -> u64 {
+    pub fn persistent_vram_bytes(&self) -> u64 {
         self.frame_uniform_buffer
             .capacity()
             .saturating_add(self.shadow_uniform_buffer.capacity())
             .saturating_add(self.cluster_cull_pass.estimated_vram_bytes())
             .saturating_add(self.shadow_pass.estimated_vram_bytes())
+            .saturating_add(self.prepass_pass.persistent_buffer_vram_bytes())
+            .saturating_add(self.prepass_pass.persistent_target_vram_bytes())
             .saturating_add(self.forward_pass.persistent_buffer_vram_bytes())
+            .saturating_add(self.tsr_pass.persistent_buffer_vram_bytes())
+            .saturating_add(self.tsr_pass.persistent_target_vram_bytes())
             .saturating_add(self.tonemap_pass.persistent_buffer_vram_bytes())
             .saturating_add(self.argus_overlay_pass.persistent_buffer_vram_bytes())
     }
 
-    fn extra_persistent_vram_bytes(&self, registry: &GpuResourceRegistry) -> u64 {
-        // `cluster_meta` and `cluster_light_indices` are already accounted for as imported
-        // external graph buffers in `CompiledRenderGraph::persistent_vram_bytes`.
-        let external_cluster_bytes =
-            CLUSTER_META_BUFFER_BYTES.saturating_add(CLUSTER_LIGHT_INDICES_BUFFER_BYTES);
+    fn extra_persistent_vram_bytes(
+        &self,
+        registry: &GpuResourceRegistry,
+        imported_prepass_vram: u64,
+        imported_tsr_vram: u64,
+    ) -> u64 {
+        // External cluster buffers and imported persistent prepass/TSR textures are already
+        // accounted for in `CompiledRenderGraph::persistent_vram_bytes`.
+        let external_already_counted = CLUSTER_META_BUFFER_BYTES
+            .saturating_add(CLUSTER_LIGHT_INDICES_BUFFER_BYTES)
+            .saturating_add(imported_prepass_vram)
+            .saturating_add(imported_tsr_vram);
         self.persistent_vram_bytes()
-            .saturating_sub(external_cluster_bytes)
+            .saturating_sub(external_already_counted)
             .saturating_add(registry.estimated_vram_bytes())
     }
 

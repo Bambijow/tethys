@@ -425,9 +425,10 @@ fn fs_forward_mesh(
     in: MeshVaryings,
     @builtin(front_facing) front_facing: bool,
 ) -> @location(0) vec4<f32> {
-    let albedo_tex = textureSample(material_albedo_tex, material_sampler, in.uv);
-    let normal_tex = textureSample(material_normal_tex, material_sampler, in.uv).rgb;
-    let emissive_tex = textureSample(material_emissive_tex, material_sampler, in.uv).rgb;
+    let mip_lod_bias = clamp(bitcast<f32>(frame.debug_flags.y), -2.0, 0.0);
+    let albedo_tex = textureSampleBias(material_albedo_tex, material_sampler, in.uv, mip_lod_bias);
+    let normal_tex = textureSampleBias(material_normal_tex, material_sampler, in.uv, mip_lod_bias).rgb;
+    let emissive_tex = textureSampleBias(material_emissive_tex, material_sampler, in.uv, mip_lod_bias).rgb;
     let albedo = albedo_tex * material.albedo_color;
     return shade_mesh_surface(in, front_facing, albedo, normal_tex, emissive_tex);
 }
@@ -438,9 +439,10 @@ fn fs_forward_mesh_mask(
     @builtin(front_facing) front_facing: bool,
 ) -> @location(0) vec4<f32> {
     // Sample all mipmapped 2D material textures in 100% uniform control flow BEFORE `discard`.
-    let albedo_tex = textureSample(material_albedo_tex, material_sampler, in.uv);
-    let normal_tex = textureSample(material_normal_tex, material_sampler, in.uv).rgb;
-    let emissive_tex = textureSample(material_emissive_tex, material_sampler, in.uv).rgb;
+    let mip_lod_bias = clamp(bitcast<f32>(frame.debug_flags.y), -2.0, 0.0);
+    let albedo_tex = textureSampleBias(material_albedo_tex, material_sampler, in.uv, mip_lod_bias);
+    let normal_tex = textureSampleBias(material_normal_tex, material_sampler, in.uv, mip_lod_bias).rgb;
+    let emissive_tex = textureSampleBias(material_emissive_tex, material_sampler, in.uv, mip_lod_bias).rgb;
     let albedo = albedo_tex * material.albedo_color;
     if (albedo.a < material.pbr_params.z) {
         discard;

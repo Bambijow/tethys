@@ -64,6 +64,9 @@ pub const SPRITE_RECEIVE_SHADOWS_BIT: u32 = 1 << 1;
 /// Sprite-Card `lighting_flags` bitmask enabling pixel-grid origin snapping (`pixel_perfect`).
 pub const SPRITE_PIXEL_PERFECT_BIT: u32 = 1 << 2;
 
+/// Sprite-Card `lighting_flags` bitmask enabling analytical resolution-aware `pixel_art_aa_uv` filtering.
+pub const SPRITE_PIXEL_ART_AA_BIT: u32 = 1 << 3;
+
 /// Numeric `AlphaMode` ABI discriminant: `Opaque` (`0`).
 pub const ALPHA_MODE_OPAQUE: u32 = 0;
 
@@ -99,6 +102,12 @@ pub const DEBUG_VIEW_NORMALS: u32 = 2;
 
 /// Numeric `DebugView` ABI discriminant: `Depth` (`3`).
 pub const DEBUG_VIEW_DEPTH: u32 = 3;
+
+/// Numeric `DebugView` ABI discriminant: `MotionVectors` (`4`).
+pub const DEBUG_VIEW_MOTION_VECTORS: u32 = 4;
+
+/// Numeric `DebugView` ABI discriminant: `ReactiveMask` (`5`).
+pub const DEBUG_VIEW_REACTIVE_MASK: u32 = 5;
 
 #[inline]
 pub(crate) fn canon4(a: [f32; 4]) -> [f32; 4] {
@@ -231,7 +240,8 @@ pub struct FrameUniforms {
     /// Stale-buffer & format guard flags:
     /// `[punctual_light_count, directional_shadow_enabled, output_needs_srgb_encode, cascade_count]` (`16` B).
     pub flags: [u32; 4],
-    /// Debug visualization flags: `[debug_view (0..=3), 0, 0, 0]` (`16` B).
+    /// Debug & upscale flags:
+    /// `[debug_view (0..=5), mip_lod_bias.to_bits(), render_to_display_scale_x.to_bits(), render_to_display_scale_y.to_bits()]` (`16` B).
     pub debug_flags: [u32; 4],
 }
 
@@ -328,7 +338,12 @@ impl FrameUniforms {
                 output_needs_srgb_encode_flag(target_format),
                 cascade_count,
             ],
-            debug_flags: [DEBUG_VIEW_FINAL, 0, 0, 0],
+            debug_flags: [
+                DEBUG_VIEW_FINAL,
+                0.0_f32.to_bits(),
+                1.0_f32.to_bits(),
+                1.0_f32.to_bits(),
+            ],
         }
     }
 
@@ -336,6 +351,36 @@ impl FrameUniforms {
     #[inline]
     pub const fn with_debug_view(mut self, debug_view: DebugView) -> Self {
         self.debug_flags[0] = debug_view.as_u32();
+        self
+    }
+
+    /// Packs spatial upscaling parameters into the reserved slots `debug_flags[1..=3]`
+    /// (`mip_lod_bias`, `render_to_display_scale_x`, `render_to_display_scale_y`) while preserving
+    /// the frozen 416-byte [`FrameUniforms`] ABI.
+    #[inline]
+    pub fn with_upscale_params(
+        mut self,
+        mip_lod_bias: f32,
+        render_to_display_scale: [f32; 2],
+    ) -> Self {
+        let bias = if mip_lod_bias.is_finite() {
+            canonicalize_zero_f32(mip_lod_bias.clamp(-2.0, 0.0))
+        } else {
+            0.0
+        };
+        let sx = if render_to_display_scale[0].is_finite() && render_to_display_scale[0] > 0.0 {
+            canonicalize_zero_f32(render_to_display_scale[0].clamp(1e-4, 1.0))
+        } else {
+            1.0
+        };
+        let sy = if render_to_display_scale[1].is_finite() && render_to_display_scale[1] > 0.0 {
+            canonicalize_zero_f32(render_to_display_scale[1].clamp(1e-4, 1.0))
+        } else {
+            1.0
+        };
+        self.debug_flags[1] = bias.to_bits();
+        self.debug_flags[2] = sx.to_bits();
+        self.debug_flags[3] = sy.to_bits();
         self
     }
 }
@@ -672,6 +717,16 @@ impl SpriteCardGpuInstance {
     /// Converts a [`SpriteCardInstance`] into a [`SpriteCardGpuInstance`], optionally overriding
     /// `model` (e.g. after pixel-grid origin snapping).
     pub fn from_sprite_card(card: &SpriteCardInstance, model_override: Option<Mat4>) -> Self {
+        Self::from_sprite_card_for_profile(card, model_override, WorldProfile::Full3D)
+    }
+
+    /// Converts a [`SpriteCardInstance`] into a [`SpriteCardGpuInstance`] for `world_profile`,
+    /// setting [`SPRITE_PIXEL_ART_AA_BIT`] only when `card.pixel_art_aa && world_profile != WorldProfile::Pure2D`.
+    pub fn from_sprite_card_for_profile(
+        card: &SpriteCardInstance,
+        model_override: Option<Mat4>,
+        world_profile: WorldProfile,
+    ) -> Self {
         let model = model_override.unwrap_or_else(|| card.world_transform.to_mat4());
         let (alpha_cutoff, alpha_mode_u32) = match card.alpha_mode {
             AlphaMode::Opaque => (0.0, ALPHA_MODE_OPAQUE),
@@ -699,6 +754,9 @@ impl SpriteCardGpuInstance {
         }
         if card.pixel_perfect {
             lighting_flags |= SPRITE_PIXEL_PERFECT_BIT;
+        }
+        if card.pixel_art_aa && world_profile != WorldProfile::Pure2D {
+            lighting_flags |= SPRITE_PIXEL_ART_AA_BIT;
         }
 
         Self {
@@ -807,6 +865,7 @@ const SPRITE_FLIP_Y_BIT: u32 = 2u;
 const SPRITE_LIT_BIT: u32 = 1u;
 const SPRITE_RECEIVE_SHADOWS_BIT: u32 = 2u;
 const SPRITE_PIXEL_PERFECT_BIT: u32 = 4u;
+const SPRITE_PIXEL_ART_AA_BIT: u32 = 8u;
 
 const ALPHA_MODE_OPAQUE: u32 = 0u;
 const ALPHA_MODE_MASK: u32 = 1u;
@@ -820,6 +879,8 @@ const DEBUG_VIEW_FINAL: u32 = 0u;
 const DEBUG_VIEW_ALBEDO: u32 = 1u;
 const DEBUG_VIEW_NORMALS: u32 = 2u;
 const DEBUG_VIEW_DEPTH: u32 = 3u;
+const DEBUG_VIEW_MOTION_VECTORS: u32 = 4u;
+const DEBUG_VIEW_REACTIVE_MASK: u32 = 5u;
 
 struct GpuVertexInput {
     @location(0) pos: vec3<f32>,

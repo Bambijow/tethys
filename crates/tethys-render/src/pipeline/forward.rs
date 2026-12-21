@@ -1202,11 +1202,24 @@ impl ForwardPass {
     }
 
     /// Executes `forward_plus_pass` inside a [`PassExecutionContext`] callback, resolving
-    /// `hdr_color_resource` and `scene_depth_resource` from the render-graph pool.
+    /// `hdr_color_resource` and `scene_depth_resource` from the render-graph pool and clearing
+    /// depth to `1.0`.
     pub fn execute_pass(
         &mut self,
         ctx: &mut PassExecutionContext<'_, '_>,
         params: &ForwardPassGraphParams<'_>,
+    ) -> RenderResult<()> {
+        self.execute_pass_with_depth_load(ctx, params, wgpu::LoadOp::Clear(1.0))
+    }
+
+    /// Executes `forward_plus_pass` inside a [`PassExecutionContext`] callback with an explicit
+    /// `depth_load_op` (`wgpu::LoadOp::Clear(1.0)` when standalone, or `wgpu::LoadOp::Load` when
+    /// reusing depth written by `PASS_PREPASS`).
+    pub fn execute_pass_with_depth_load(
+        &mut self,
+        ctx: &mut PassExecutionContext<'_, '_>,
+        params: &ForwardPassGraphParams<'_>,
+        depth_load_op: wgpu::LoadOp<f32>,
     ) -> RenderResult<()> {
         let hdr_view = ctx.texture_view(params.hdr_color_resource)?;
         let depth_view = ctx.texture_view(params.scene_depth_resource)?;
@@ -1224,12 +1237,13 @@ impl ForwardPass {
         };
         // Split encoder & counters borrows cleanly through `PassExecutionContext`.
         let mut local_counters = FrameCounters::default();
-        self.render(
+        self.render_with_depth_load(
             device,
             queue,
             ctx.encoder(),
             &mut local_counters,
             &render_params,
+            depth_load_op,
         )?;
         ctx.counters.draw_calls = ctx
             .counters
@@ -1244,7 +1258,7 @@ impl ForwardPass {
 
     /// Stages all frame material, mesh-instance, skinning-palette, and Sprite-Card uniforms in
     /// single pre-pass contiguous uploads, sorts the unified 3D + Sprite-Card transparent queue
-    /// back-to-front, and records `forward_plus_pass` onto `encoder`.
+    /// back-to-front, and records `forward_plus_pass` onto `encoder` (clearing depth to `1.0`).
     ///
     /// # Submission Contract
     /// Persistent dynamic uniform buffers are staged via `queue.write_buffer` starting at byte
@@ -1258,6 +1272,27 @@ impl ForwardPass {
         encoder: &mut wgpu::CommandEncoder,
         counters: &mut FrameCounters,
         params: &ForwardPassRenderParams<'_>,
+    ) -> RenderResult<()> {
+        self.render_with_depth_load(
+            device,
+            queue,
+            encoder,
+            counters,
+            params,
+            wgpu::LoadOp::Clear(1.0),
+        )
+    }
+
+    /// Records `forward_plus_pass` onto `encoder` using an explicit `depth_load_op`
+    /// (`wgpu::LoadOp::Load` reuses prepass hardware depth under `CompareFunction::LessEqual`).
+    pub fn render_with_depth_load(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        counters: &mut FrameCounters,
+        params: &ForwardPassRenderParams<'_>,
+        depth_load_op: wgpu::LoadOp<f32>,
     ) -> RenderResult<()> {
         let frame = params.frame;
         let registry = params.registry;
@@ -1470,14 +1505,22 @@ impl ForwardPass {
                 params.viewport_phys,
                 frame.profile,
             );
-            let gpu_sprite = SpriteCardGpuInstance::from_sprite_card(card, Some(snapped_model));
+            let gpu_sprite = SpriteCardGpuInstance::from_sprite_card_for_profile(
+                card,
+                Some(snapped_model),
+                frame.profile,
+            );
             let sprite_dyn_offset = self.sprite_instance_packer.push(&gpu_sprite)?;
 
+            let pixel_art_aa_active = card.pixel_art_aa && !is_pure_2d;
             let force_nearest = card.pixel_perfect || is_pure_2d;
             let tex_prefers_nearest = registry
                 .texture(card.albedo_texture)
                 .is_some_and(|t| t.filter == TextureFilter::Nearest);
-            let use_nearest_sampler = force_nearest || tex_prefers_nearest;
+            // Analytical `pixel_art_aa_uv` requires hardware bilinear filtering (`Linear`)
+            // so sub-texel transitions smooth cleanly without nearest-neighbor aliasing.
+            let use_nearest_sampler =
+                !pixel_art_aa_active && (force_nearest || tex_prefers_nearest);
 
             let tex_key = SpriteTextureGroupKey {
                 albedo: card.albedo_texture,
@@ -1707,7 +1750,7 @@ impl ForwardPass {
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: params.scene_depth_view,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
+                    load: depth_load_op,
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,

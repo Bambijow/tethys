@@ -38,6 +38,35 @@ fn fs_tonemap(in: TonemapVaryings) -> @location(0) vec4<f32> {
     let exact_uv = in.clip_pos.xy / dims;
     let hdr = textureSampleLevel(hdr_color_tex, hdr_color_sampler, exact_uv, 0.0);
 
+    if (tonemap.debug_view == DEBUG_VIEW_MOTION_VECTORS) {
+        // Prepass motion vectors (`Rgba16Float`): `w < 0.5` is uncovered background -> `(0, 0, 0)`,
+        // foreground encodes `(0.5 + mv.x * 8.0, 0.5 + mv.y * 8.0, abs(mv.z) * 0.5)` via linear bypass.
+        var raw_rgb = vec3<f32>(0.0, 0.0, 0.0);
+        if (hdr.w >= 0.5) {
+            raw_rgb = clamp(
+                vec3<f32>(0.5 + hdr.x * 8.0, 0.5 + hdr.y * 8.0, abs(hdr.z) * 0.5),
+                vec3<f32>(0.0),
+                vec3<f32>(1.0),
+            );
+        }
+        var out_rgb = raw_rgb;
+        if (tonemap.output_needs_srgb_encode == 0u) {
+            out_rgb = tethys_srgb_to_linear(raw_rgb);
+        }
+        return vec4<f32>(out_rgb, 1.0);
+    }
+
+    if (tonemap.debug_view == DEBUG_VIEW_REACTIVE_MASK) {
+        // Prepass reactive mask (`R8Unorm`): grayscale `(r, r, r)` via linear bypass.
+        let r = clamp(hdr.x, 0.0, 1.0);
+        let raw_rgb = vec3<f32>(r, r, r);
+        var out_rgb = raw_rgb;
+        if (tonemap.output_needs_srgb_encode == 0u) {
+            out_rgb = tethys_srgb_to_linear(raw_rgb);
+        }
+        return vec4<f32>(out_rgb, 1.0);
+    }
+
     if (tonemap.debug_view == DEBUG_VIEW_NORMALS || tonemap.debug_view == DEBUG_VIEW_DEPTH) {
         // Normals & Depth debug visualizations bypass ACES Filmic and sRGB gamma lift so
         // framebuffer bytes represent exact linear `[0..255]` normal/depth encodings (and
