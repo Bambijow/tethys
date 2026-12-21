@@ -47,13 +47,13 @@ use tethys_core::math::{Mat4, Quat, Vec3};
 use tethys_mcp::{DispatchOutcome, SessionPool, SharedProjectBase, dispatch_json_rpc_value};
 use tethys_render::{
     AdapterPreference, AlphaMode, BillboardMode, CameraProjectionMode, DebugView, DirectionalLight,
-    ERR_SHADER_BINDING_INCOMPATIBLE, ForwardPlusPipeline, GpuResourceRegistry, LibSlangCliBackend,
-    MaterialTag, MeshTag, OffscreenTarget, PASS_PREPASS, PASS_TSR_RESOLVE, PASS_TSR_SHARPEN,
-    PresentationAuxInputs, PresentationExtractor, RenderCamera, RenderDevice, RenderDeviceConfig,
-    RenderEnvironment, RenderMaterial, RenderProfile, SPIRV_MAGIC, ShaderPipelineProfile,
-    SpriteCardInstance, TemporalUpscaler as _, TemporalUpscalerMode, TextureTag, TsrConfig,
-    blake3_rgba8_digest, camera_jitter_for_profile, normalize_shader_line_endings,
-    parse_and_audit_spirv, parse_and_audit_wgsl, scan_slang_core_portability,
+    ForwardPlusPipeline, GpuResourceRegistry, LibSlangCliBackend, MaterialTag, MeshTag,
+    OffscreenTarget, PASS_PREPASS, PASS_TSR_RESOLVE, PASS_TSR_SHARPEN, PresentationAuxInputs,
+    PresentationExtractor, RenderCamera, RenderDevice, RenderDeviceConfig, RenderEnvironment,
+    RenderMaterial, RenderProfile, SPIRV_MAGIC, SpriteCardInstance, TemporalUpscaler as _,
+    TemporalUpscalerMode, TextureTag, TsrConfig, blake3_rgba8_digest, camera_jitter_for_profile,
+    normalize_shader_line_endings, scan_slang_core_portability, validate_spirv_webgpu_core,
+    validate_wgsl_webgpu_core,
 };
 use tethys_sim::{
     GlobalTransform3D, PhysicsPlane, SimWorld, Transform3D, WorldProfile, WorldProfileConfig,
@@ -2110,15 +2110,37 @@ fn ac6_standalone_runtime_and_slang_parity_smoke() {
     let slang_dir = root.join("crates/tethys-render/shaders/slang");
     let generated_dir = root.join("crates/tethys-render/src/shaders/generated");
 
+    // Negative self-check: prove `validate_wgsl_webgpu_core` unconditionally rejects unsupported
+    // WebGPU capabilities (`enable f16;`) and out-of-range bind groups (`@group(4)`).
+    let f16_wgsl = r#"
+enable f16;
+@group(0) @binding(0) var<storage, read_write> buf: array<f16>;
+@compute @workgroup_size(1)
+fn main() { buf[0] = 1.0h; }
+"#;
+    assert!(
+        validate_wgsl_webgpu_core(f16_wgsl).is_err(),
+        "validate_wgsl_webgpu_core must reject unsupported WebGPU capability `enable f16;`"
+    );
+    let group4_wgsl = r#"
+@group(4) @binding(0) var<storage, read_write> buf: array<u32>;
+@compute @workgroup_size(1)
+fn main() { buf[0] = 1u; }
+"#;
+    assert!(
+        validate_wgsl_webgpu_core(group4_wgsl).is_err(),
+        "validate_wgsl_webgpu_core must reject @group(4) bind group"
+    );
+
     let expected_shaders = [
-        ("pixel_art_aa", ShaderPipelineProfile::PostProcess),
-        ("prepass_mesh", ShaderPipelineProfile::PostProcess),
-        ("prepass_sprite", ShaderPipelineProfile::PostProcess),
-        ("tsr_resolve", ShaderPipelineProfile::Compute),
-        ("tsr_sharpen", ShaderPipelineProfile::Compute),
+        "pixel_art_aa",
+        "prepass_mesh",
+        "prepass_sprite",
+        "tsr_resolve",
+        "tsr_sharpen",
     ];
 
-    for (stem, profile) in expected_shaders {
+    for stem in expected_shaders {
         let slang_path = slang_dir.join(format!("{stem}.slang"));
         let wgsl_path = generated_dir.join(format!("{stem}.wgsl"));
         assert!(
@@ -2141,29 +2163,21 @@ fn ac6_standalone_runtime_and_slang_parity_smoke() {
             "Slang-Core portability scan failed for {stem}.slang: {diags:?}"
         );
 
-        // Self-sufficient `naga` (`Capabilities::empty()`) WGSL parse + WebGPU Core audit.
+        // Unconditional `naga` (`Capabilities::empty()`) WebGPU Core WGSL validation.
         let checked_in_wgsl = std::fs::read_to_string(&wgsl_path).expect("read checked-in wgsl");
-        let wgsl_report = parse_and_audit_wgsl(
-            &format!("crates/tethys-render/src/shaders/generated/{stem}.wgsl"),
-            &checked_in_wgsl,
-            profile,
-        )
-        .unwrap_or_else(|errs| panic!("naga WGSL parse failed for {stem}.wgsl: {errs:?}"));
-        let wgsl_portability_errors: Vec<_> = wgsl_report
-            .diagnostics
-            .iter()
-            .filter(|d| d.code != ERR_SHADER_BINDING_INCOMPATIBLE)
-            .collect();
+        let checked_in_eps = validate_wgsl_webgpu_core(&checked_in_wgsl).unwrap_or_else(|err| {
+            panic!("naga WebGPU Core WGSL validation failed for {stem}.wgsl: {err}")
+        });
         assert!(
-            wgsl_portability_errors.is_empty(),
-            "naga WGSL Capabilities::empty() audit failed for {stem}.wgsl: {wgsl_portability_errors:?}"
+            !checked_in_eps.is_empty(),
+            "expected at least one validated entry point in {stem}.wgsl"
         );
     }
 
-    // Live `slangc` parity check + dual `naga` WGSL/SPIR-V audit (enforced when TETHYS_REQUIRE_SLANG=1).
+    // Live `slangc` parity check + dual `naga` WGSL/SPIR-V validation (enforced when TETHYS_REQUIRE_SLANG=1).
     if let Some(backend) = require_slangc_or_skip() {
         let tmp = TempDirGuard::new("ac6_slang_parity");
-        for (stem, profile) in expected_shaders {
+        for stem in expected_shaders {
             let slang_path = slang_dir.join(format!("{stem}.slang"));
             let wgsl_path = generated_dir.join(format!("{stem}.wgsl"));
             let out_wgsl = tmp.path().join(format!("{stem}.wgsl"));
@@ -2222,42 +2236,17 @@ fn ac6_standalone_runtime_and_slang_parity_smoke() {
                 stem
             );
 
-            // Dual `naga` (`Capabilities::empty()`) audit on live WGSL + SPIR-V outputs.
-            let wgsl_report = parse_and_audit_wgsl(
-                &format!("crates/tethys-render/shaders/slang/{stem}.slang"),
-                &live_wgsl,
-                profile,
-            )
-            .unwrap_or_else(|errs| panic!("naga live WGSL parse failed for {stem}: {errs:?}"));
-            let spv_report = parse_and_audit_spirv(
-                &format!("crates/tethys-render/shaders/slang/{stem}.slang"),
-                &spv_words,
-                profile,
-            )
-            .unwrap_or_else(|errs| panic!("naga live SPIR-V parse failed for {stem}: {errs:?}"));
-            for (target_name, report) in [("WGSL", &wgsl_report), ("SPIR-V", &spv_report)] {
-                let errors: Vec<_> = report
-                    .diagnostics
-                    .iter()
-                    .filter(|d| d.code != ERR_SHADER_BINDING_INCOMPATIBLE)
-                    .collect();
-                assert!(
-                    errors.is_empty(),
-                    "naga {target_name} Capabilities::empty() audit failed for {stem}: {errors:?}"
-                );
-            }
-            let wgsl_eps: BTreeSet<_> = wgsl_report
-                .reflection
-                .entry_points
-                .iter()
-                .map(|ep| (ep.stage, ep.name.as_str()))
-                .collect();
-            let spv_eps: BTreeSet<_> = spv_report
-                .reflection
-                .entry_points
-                .iter()
-                .map(|ep| (ep.stage, ep.name.as_str()))
-                .collect();
+            // Unconditional dual `naga` (`Capabilities::empty()`) validation on live WGSL + SPIR-V.
+            let wgsl_eps = validate_wgsl_webgpu_core(&live_wgsl).unwrap_or_else(|err| {
+                panic!("naga WebGPU Core live WGSL validation failed for {stem}: {err}")
+            });
+            let spv_eps = validate_spirv_webgpu_core(&spv_words).unwrap_or_else(|err| {
+                panic!("naga WebGPU Core live SPIR-V validation failed for {stem}: {err}")
+            });
+            assert!(
+                !wgsl_eps.is_empty(),
+                "expected at least one validated entry point for {stem}"
+            );
             assert_eq!(
                 wgsl_eps, spv_eps,
                 "WGSL and SPIR-V entry points diverged for {stem}: wgsl={wgsl_eps:?}, spv={spv_eps:?}"

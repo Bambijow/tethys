@@ -147,7 +147,8 @@ pub use shader::{
     audit_and_validate_naga_module, audit_naga_module, compose_slang_core_source,
     compute_slang_cache_key, normalize_shader_line_endings, parse_and_audit_spirv,
     parse_and_audit_wgsl, parse_slang_reflection_json, parse_slangc_stderr, prelude_for_profile,
-    reconcile_reflections, scan_slang_core_portability,
+    reconcile_reflections, scan_slang_core_portability, validate_spirv_webgpu_core,
+    validate_wgsl_webgpu_core,
 };
 pub use shader::{
     CompiledShaderArtifact, ERR_SHADER_BINDING_INCOMPATIBLE, ERR_SLANG_COMPILE,

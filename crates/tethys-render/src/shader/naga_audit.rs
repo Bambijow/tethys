@@ -898,3 +898,133 @@ pub fn cross_check_spirv_wgsl_reflection(
 
     diagnostics
 }
+
+/// Validates a WGSL shader source directly against WebGPU Core (`Capabilities::empty()`) with
+/// zero diagnostic suppression.
+///
+/// Parses the module via `naga::front::wgsl::parse_str`, runs
+/// `naga::valid::Validator::new(ValidationFlags::all(), Capabilities::empty()).validate(&module)`
+/// unconditionally, verifies every global resource binding uses `group < WEBGPU_CORE_MAX_BIND_GROUPS`
+/// and zero push constants/immediates, and returns the sorted list of validated entry-point names.
+pub fn validate_wgsl_webgpu_core(wgsl_source: &str) -> Result<Vec<String>, String> {
+    let module = naga::front::wgsl::parse_str(wgsl_source).map_err(|err| {
+        format!(
+            "naga WGSL parse failed: {}",
+            err.emit_to_string(wgsl_source)
+        )
+    })?;
+    validate_module_webgpu_core(&module, wgsl_source)
+}
+
+/// Validates a SPIR-V word slice directly against WebGPU Core (`Capabilities::empty()`) with
+/// zero diagnostic suppression.
+///
+/// Parses the module via `naga::front::spv::parse_u8_slice`, runs
+/// `naga::valid::Validator::new(ValidationFlags::all(), Capabilities::empty()).validate(&module)`
+/// unconditionally, verifies every global resource binding uses `group < WEBGPU_CORE_MAX_BIND_GROUPS`
+/// and zero push constants/immediates, and returns the sorted list of validated entry-point names.
+pub fn validate_spirv_webgpu_core(spirv_words: &[u32]) -> Result<Vec<String>, String> {
+    let spirv_bytes: &[u8] = bytemuck::cast_slice(spirv_words);
+    let module =
+        naga::front::spv::parse_u8_slice(spirv_bytes, &naga::front::spv::Options::default())
+            .map_err(|err| format!("naga SPIR-V parse failed: {err}"))?;
+    validate_module_webgpu_core(&module, "")
+}
+
+fn validate_module_webgpu_core(module: &naga::Module, source: &str) -> Result<Vec<String>, String> {
+    let mut validator = Validator::new(ValidationFlags::all(), Capabilities::empty());
+    validator.validate(module).map_err(|err| {
+        format!(
+            "naga WebGPU Core validation failed: {}",
+            err.emit_to_string(source)
+        )
+    })?;
+
+    for (gv_handle, gv) in module.global_variables.iter() {
+        let gv_name = gv
+            .name
+            .as_deref()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("global_{}", gv_handle.index()));
+
+        if gv.space == naga::AddressSpace::PushConstant {
+            return Err(format!(
+                "global '{gv_name}' uses `AddressSpace::PushConstant`, forbidden in WebGPU Core"
+            ));
+        }
+
+        if let Some(res_binding) = gv.binding
+            && res_binding.group >= WEBGPU_CORE_MAX_BIND_GROUPS
+        {
+            return Err(format!(
+                "global '{gv_name}' uses @group({}) >= {WEBGPU_CORE_MAX_BIND_GROUPS} (exceeds WebGPU Core limit)",
+                res_binding.group
+            ));
+        }
+    }
+
+    let mut entry_points: Vec<String> = module
+        .entry_points
+        .iter()
+        .map(|ep| ep.name.clone())
+        .collect();
+    entry_points.sort();
+    Ok(entry_points)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_wgsl_webgpu_core;
+
+    #[test]
+    fn validate_wgsl_webgpu_core_accepts_core_compute_shader() {
+        let wgsl = r#"
+@group(0) @binding(0) var<storage, read_write> buf: array<u32>;
+
+@compute @workgroup_size(1)
+fn main() {
+    buf[0] = 1u;
+}
+"#;
+        let eps = validate_wgsl_webgpu_core(wgsl).expect("valid WebGPU Core WGSL must pass");
+        assert_eq!(eps, vec!["main".to_owned()]);
+    }
+
+    #[test]
+    fn validate_wgsl_webgpu_core_rejects_f16_capability() {
+        let wgsl = r#"
+enable f16;
+
+@group(0) @binding(0) var<storage, read_write> buf: array<f16>;
+
+@compute @workgroup_size(1)
+fn main() {
+    buf[0] = 1.0h;
+}
+"#;
+        let err = validate_wgsl_webgpu_core(wgsl)
+            .expect_err("enable f16 must be rejected under Capabilities::empty()");
+        assert!(
+            !err.is_empty(),
+            "expected non-empty validation error for f16 capability"
+        );
+    }
+
+    #[test]
+    fn validate_wgsl_webgpu_core_rejects_group_4_binding() {
+        let wgsl = r#"
+@group(4) @binding(0) var<storage, read_write> buf: array<u32>;
+
+@compute @workgroup_size(1)
+fn main() {
+    buf[0] = 1u;
+}
+"#;
+        let err = validate_wgsl_webgpu_core(wgsl)
+            .expect_err("@group(4) must be rejected as exceeding WebGPU Core max bind groups");
+        assert!(
+            err.contains("@group(4)"),
+            "expected @group(4) rejection message, got: {err}"
+        );
+    }
+}
