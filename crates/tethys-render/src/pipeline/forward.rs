@@ -9,7 +9,8 @@
 //! transparent queue.
 
 use core::num::NonZeroU64;
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tethys_assets::TextureFilter;
 use tethys_core::Handle;
@@ -27,7 +28,7 @@ use crate::pipeline::uniforms::{
     TOTAL_CLUSTER_LIGHT_INDICES, TOTAL_CLUSTERS, TonemapUniform,
 };
 use crate::presentation::{
-    AlphaMode, BillboardMode, MaterialTag, MeshTag, PresentationFrame, RenderMaterial,
+    AlphaMode, BillboardMode, MaterialTag, MeshTag, PresentationFrame, RenderMaterial, ShaderTag,
     SpriteCardInstance, TextureTag,
 };
 use crate::resource::ResourceId;
@@ -36,6 +37,7 @@ use crate::scene::gpu_assets::{
     AlignedUniformPacker, GpuResourceRegistry, GpuVertex, GrowableGpuBuffer,
 };
 use crate::screenshot::DebugView;
+use crate::shader::{CompiledShaderArtifact, ShaderPipelineProfile};
 
 /// Default transient HDR color attachment format produced by [`ForwardPass`] (`Rgba16Float`).
 pub const FORWARD_HDR_COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -420,7 +422,7 @@ struct SpriteTextureGroupKey {
     use_nearest_sampler: bool,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 enum MeshPipelineVariant {
     OpaqueCullBack,
     OpaqueCullBackMirrored,
@@ -436,6 +438,96 @@ enum MeshPipelineVariant {
     BlendDoubleSidedMirrored,
 }
 
+impl MeshPipelineVariant {
+    fn pipeline_state(
+        self,
+    ) -> (
+        AlphaMode,
+        wgpu::FrontFace,
+        Option<wgpu::Face>,
+        bool,
+        Option<wgpu::BlendState>,
+    ) {
+        let alpha_blend = Some(wgpu::BlendState::ALPHA_BLENDING);
+        match self {
+            Self::OpaqueCullBack => (
+                AlphaMode::Opaque,
+                wgpu::FrontFace::Ccw,
+                Some(wgpu::Face::Back),
+                true,
+                None,
+            ),
+            Self::OpaqueCullBackMirrored => (
+                AlphaMode::Opaque,
+                wgpu::FrontFace::Cw,
+                Some(wgpu::Face::Back),
+                true,
+                None,
+            ),
+            Self::OpaqueDoubleSided => (AlphaMode::Opaque, wgpu::FrontFace::Ccw, None, true, None),
+            Self::OpaqueDoubleSidedMirrored => {
+                (AlphaMode::Opaque, wgpu::FrontFace::Cw, None, true, None)
+            }
+            Self::MaskCullBack => (
+                AlphaMode::Mask { cutoff: 0.5 },
+                wgpu::FrontFace::Ccw,
+                Some(wgpu::Face::Back),
+                true,
+                None,
+            ),
+            Self::MaskCullBackMirrored => (
+                AlphaMode::Mask { cutoff: 0.5 },
+                wgpu::FrontFace::Cw,
+                Some(wgpu::Face::Back),
+                true,
+                None,
+            ),
+            Self::MaskDoubleSided => (
+                AlphaMode::Mask { cutoff: 0.5 },
+                wgpu::FrontFace::Ccw,
+                None,
+                true,
+                None,
+            ),
+            Self::MaskDoubleSidedMirrored => (
+                AlphaMode::Mask { cutoff: 0.5 },
+                wgpu::FrontFace::Cw,
+                None,
+                true,
+                None,
+            ),
+            Self::BlendCullBack => (
+                AlphaMode::Blend,
+                wgpu::FrontFace::Ccw,
+                Some(wgpu::Face::Back),
+                false,
+                alpha_blend,
+            ),
+            Self::BlendCullBackMirrored => (
+                AlphaMode::Blend,
+                wgpu::FrontFace::Cw,
+                Some(wgpu::Face::Back),
+                false,
+                alpha_blend,
+            ),
+            Self::BlendDoubleSided => (
+                AlphaMode::Blend,
+                wgpu::FrontFace::Ccw,
+                None,
+                false,
+                alpha_blend,
+            ),
+            Self::BlendDoubleSidedMirrored => (
+                AlphaMode::Blend,
+                wgpu::FrontFace::Cw,
+                None,
+                false,
+                alpha_blend,
+            ),
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum SpritePipelineVariant {
     Opaque,
@@ -446,6 +538,7 @@ enum SpritePipelineVariant {
 #[derive(Copy, Clone, Debug)]
 struct PreparedMeshSubmeshDraw {
     pipeline: MeshPipelineVariant,
+    custom_shader: Option<Handle<ShaderTag>>,
     material_bg_index: usize,
     mesh_handle: Handle<MeshTag>,
     lod_index: usize,
@@ -471,7 +564,7 @@ enum TransparentDrawPayload {
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum ActivePipelineState {
     None,
-    Mesh(MeshPipelineVariant),
+    Mesh(MeshPipelineVariant, Option<Handle<ShaderTag>>),
     Sprite(SpritePipelineVariant),
 }
 
@@ -482,6 +575,7 @@ pub struct ForwardPass {
     color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
 
+    mesh_pipeline_layout: wgpu::PipelineLayout,
     empty_group1_layout: wgpu::BindGroupLayout,
     empty_group1_bind_group: wgpu::BindGroup,
 
@@ -497,6 +591,9 @@ pub struct ForwardPass {
     mesh_blend_cull_back_cw: wgpu::RenderPipeline,
     mesh_blend_double_sided: wgpu::RenderPipeline,
     mesh_blend_double_sided_cw: wgpu::RenderPipeline,
+
+    custom_pipelines:
+        BTreeMap<(Handle<ShaderTag>, MeshPipelineVariant), (u32, wgpu::RenderPipeline)>,
 
     sprite_opaque: wgpu::RenderPipeline,
     sprite_mask: wgpu::RenderPipeline,
@@ -521,6 +618,7 @@ fn build_mesh_pipeline(
     label: &str,
     layout: &wgpu::PipelineLayout,
     module: &wgpu::ShaderModule,
+    vs_entry: &str,
     fs_entry: &str,
     color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
@@ -534,7 +632,7 @@ fn build_mesh_pipeline(
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module,
-            entry_point: Some("vs_forward_mesh"),
+            entry_point: Some(vs_entry),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             buffers: &[GpuVertex::desc()],
         },
@@ -702,6 +800,7 @@ impl ForwardPass {
                 base_label,
                 &mesh_pipeline_layout,
                 &mesh_module,
+                "vs_forward_mesh",
                 fs_entry,
                 color_format,
                 depth_format,
@@ -716,6 +815,7 @@ impl ForwardPass {
                 &cw_label,
                 &mesh_pipeline_layout,
                 &mesh_module,
+                "vs_forward_mesh",
                 fs_entry,
                 color_format,
                 depth_format,
@@ -833,6 +933,7 @@ impl ForwardPass {
         Self {
             color_format,
             depth_format,
+            mesh_pipeline_layout,
             empty_group1_layout,
             empty_group1_bind_group,
             mesh_opaque_cull_back,
@@ -847,6 +948,7 @@ impl ForwardPass {
             mesh_blend_cull_back_cw,
             mesh_blend_double_sided,
             mesh_blend_double_sided_cw,
+            custom_pipelines: BTreeMap::new(),
             sprite_opaque,
             sprite_mask,
             sprite_blend,
@@ -877,6 +979,164 @@ impl ForwardPass {
     #[inline]
     pub fn sprite_empty_group1_layout(&self) -> &wgpu::BindGroupLayout {
         &self.empty_group1_layout
+    }
+
+    /// Returns the number of cached custom shader pipelines currently retained in this [`ForwardPass`].
+    ///
+    /// Keyed strictly by `(Handle<ShaderTag>, MeshPipelineVariant)` with in-place overwrite on
+    /// generation bump so hot-reloading never leaks stale `wgpu::RenderPipeline` objects.
+    #[inline]
+    pub fn custom_pipeline_cache_len(&self) -> usize {
+        self.custom_pipelines.len()
+    }
+
+    /// Evicts any cached custom render pipelines associated with `handle`.
+    pub fn evict_custom_shader(&mut self, handle: Handle<ShaderTag>) {
+        self.custom_pipelines.retain(|(h, _), _| *h != handle);
+    }
+
+    /// Asynchronously stages and transactionally hot-reloads `artifact` into `registry` and swaps
+    /// the freshly validated `OpaqueCullBack` pipeline into this [`ForwardPass`] in-place (O(1),
+    /// zero VRAM leak).
+    ///
+    /// On any reflection or `wgpu` validation error, leaves both `registry` and any previously
+    /// cached custom pipelines completely untouched.
+    pub async fn stage_and_hot_reload_custom_shader_async(
+        &mut self,
+        device: &wgpu::Device,
+        layouts: &SharedPipelineLayouts,
+        registry: &mut GpuResourceRegistry,
+        artifact: &CompiledShaderArtifact,
+    ) -> RenderResult<(Handle<ShaderTag>, u32)> {
+        let (handle, generation, staged_opaque) = registry
+            .stage_and_commit_custom_shader_with_formats_async(
+                device,
+                layouts,
+                artifact,
+                self.color_format,
+                self.depth_format,
+            )
+            .await?;
+        // Overwrite OpaqueCullBack in-place immediately; any other cached variants retain their
+        // previous generation and overwrite in-place on next draw.
+        self.custom_pipelines.insert(
+            (handle, MeshPipelineVariant::OpaqueCullBack),
+            (generation, staged_opaque),
+        );
+        Ok((handle, generation))
+    }
+
+    /// Synchronously stages and transactionally hot-reloads `artifact` into `registry` and this
+    /// [`ForwardPass`] using `pollster::block_on` (native targets only).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stage_and_hot_reload_custom_shader(
+        &mut self,
+        device: &wgpu::Device,
+        layouts: &SharedPipelineLayouts,
+        registry: &mut GpuResourceRegistry,
+        artifact: &CompiledShaderArtifact,
+    ) -> RenderResult<(Handle<ShaderTag>, u32)> {
+        pollster::block_on(
+            self.stage_and_hot_reload_custom_shader_async(device, layouts, registry, artifact),
+        )
+    }
+
+    fn ensure_custom_pipelines(
+        &mut self,
+        device: &wgpu::Device,
+        registry: &GpuResourceRegistry,
+        required: &BTreeSet<(Handle<ShaderTag>, MeshPipelineVariant)>,
+    ) {
+        // Prune any cached custom pipelines whose shader handle is no longer registered so
+        // `unload_custom_shader*` + re-register cycles never leak orphaned pipelines.
+        self.custom_pipelines
+            .retain(|(handle, _), _| registry.custom_shader(*handle).is_some());
+
+        let mut stale_by_handle: BTreeMap<Handle<ShaderTag>, Vec<MeshPipelineVariant>> =
+            BTreeMap::new();
+        for &(handle, variant) in required {
+            let Some(registered) = registry.custom_shader(handle) else {
+                continue;
+            };
+            if registered.profile != ShaderPipelineProfile::ForwardMesh {
+                continue;
+            }
+            let up_to_date = self
+                .custom_pipelines
+                .get(&(handle, variant))
+                .is_some_and(|(cached_gen, _)| *cached_gen == registered.generation);
+            if !up_to_date {
+                stale_by_handle.entry(handle).or_default().push(variant);
+            }
+        }
+
+        for (handle, variants) in stale_by_handle {
+            let Some(registered) = registry.custom_shader(handle) else {
+                continue;
+            };
+            let Some(vs_entry) = registered.reflection.resolve_forward_vertex_entry() else {
+                continue;
+            };
+            let mod_label = format!(
+                "tethys-custom-shader:{}:gen{}",
+                registered.path, registered.generation
+            );
+
+            #[cfg(not(target_arch = "wasm32"))]
+            device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(&mod_label),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(&registered.wgsl)),
+            });
+            #[cfg(not(target_arch = "wasm32"))]
+            if pollster::block_on(device.pop_error_scope()).is_some() {
+                for variant in variants {
+                    self.custom_pipelines.remove(&(handle, variant));
+                }
+                continue;
+            }
+
+            for variant in variants {
+                let (alpha_mode, front_face, cull_mode, depth_write_enabled, blend) =
+                    variant.pipeline_state();
+                let Some(fs_entry) = registered
+                    .reflection
+                    .resolve_forward_fragment_entry(alpha_mode)
+                else {
+                    continue;
+                };
+                let pipe_label = format!(
+                    "tethys-custom-pipe:{}:{variant:?}:gen{}",
+                    registered.path, registered.generation
+                );
+
+                #[cfg(not(target_arch = "wasm32"))]
+                device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let pipe = build_mesh_pipeline(
+                    device,
+                    &pipe_label,
+                    &self.mesh_pipeline_layout,
+                    &module,
+                    vs_entry,
+                    fs_entry,
+                    self.color_format,
+                    self.depth_format,
+                    front_face,
+                    cull_mode,
+                    depth_write_enabled,
+                    blend,
+                );
+                #[cfg(not(target_arch = "wasm32"))]
+                if pollster::block_on(device.pop_error_scope()).is_some() {
+                    self.custom_pipelines.remove(&(handle, variant));
+                    continue;
+                }
+
+                // In-place O(1) overwrite drops any previous-generation pipeline immediately.
+                self.custom_pipelines
+                    .insert((handle, variant), (registered.generation, pipe));
+            }
+        }
     }
 
     /// Returns total allocated GPU capacity in bytes across all persistent dynamic uniform buffers
@@ -1024,6 +1284,10 @@ impl ForwardPass {
         let mut skeleton_offsets: BTreeMap<(u32, u16), u32> = BTreeMap::new();
         let mut identity_skin_offset: Option<u32> = None;
 
+        // Track custom ForwardMesh shader pipelines needed for this frame.
+        let mut required_custom_pipelines: BTreeSet<(Handle<ShaderTag>, MeshPipelineVariant)> =
+            BTreeSet::new();
+
         // 1. Prepare all visible 3D Mesh entities (opaque, mask, and blend).
         for (entity_seq, entity) in frame.entities.iter().enumerate() {
             if !entity.visible || !entity.mesh_handle.is_valid() {
@@ -1140,6 +1404,14 @@ impl ForwardPass {
                 resolved_mat.double_sided,
                 mirrored,
             );
+            let custom_shader = resolved_mat.custom_shader.filter(|&sh| {
+                registry
+                    .custom_shader(sh)
+                    .is_some_and(|reg| reg.profile == ShaderPipelineProfile::ForwardMesh)
+            });
+            if let Some(sh) = custom_shader {
+                required_custom_pipelines.insert((sh, pipeline));
+            }
 
             // Representative world center for unified transparent back-to-front sorting.
             let local_center = 0.5
@@ -1154,6 +1426,7 @@ impl ForwardPass {
                 }
                 let draw = PreparedMeshSubmeshDraw {
                     pipeline,
+                    custom_shader,
                     material_bg_index,
                     mesh_handle: entity.mesh_handle,
                     lod_index,
@@ -1401,6 +1674,12 @@ impl ForwardPass {
             sprite_bind_groups.push(bg);
         }
 
+        // 5b. Prune unloaded custom shader pipelines and lazily build or overwrite stale variants
+        //     in-place before opening `rpass`.
+        if !required_custom_pipelines.is_empty() || !self.custom_pipelines.is_empty() {
+            self.ensure_custom_pipelines(device, registry, &required_custom_pipelines);
+        }
+
         // 6. Open `forward_plus_pass` and record opaque -> alpha-masked -> unified transparent draws.
         //    For non-Final debug views (`Albedo`, `Normals`, `Depth`), isolate empty background pixels
         //    with exact `wgpu::Color::BLACK` so they deterministically read `0.0` after tonemap bypass.
@@ -1550,9 +1829,17 @@ impl ForwardPass {
         };
         let lod = &gpu_mesh.lods[draw.lod_index];
 
-        let target_state = ActivePipelineState::Mesh(draw.pipeline);
+        let target_state = ActivePipelineState::Mesh(draw.pipeline, draw.custom_shader);
         if *active_pipe != target_state {
-            rpass.set_pipeline(self.mesh_pipeline(draw.pipeline));
+            let resolved_pipe = draw
+                .custom_shader
+                .and_then(|sh| {
+                    self.custom_pipelines
+                        .get(&(sh, draw.pipeline))
+                        .map(|(_, p)| p)
+                })
+                .unwrap_or_else(|| self.mesh_pipeline(draw.pipeline));
+            rpass.set_pipeline(resolved_pipe);
             *active_pipe = target_state;
         }
         if *active_material_bg != Some(draw.material_bg_index) || *sprite_empty_group1_bound {

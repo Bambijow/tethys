@@ -31,6 +31,18 @@ jobs:
       - name: Install Lavapipe Vulkan software rasterizer and ALSA dev libraries
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libasound2-dev pkg-config
 
+      - name: Cache Khronos Slang v2026.24.2
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/tethys/slang/2026.24.2
+          key: slang-2026.24.2-linux-x86_64-glibc-2.28-043e3a4e
+
+      - name: Install Khronos Slang v2026.24.2
+        run: |
+          SLANG_INSTALL_PATH="$(bash scripts/install_slang.sh "$HOME/.local/share/tethys/slang/2026.24.2")"
+          echo "SLANG_DIR=${SLANG_INSTALL_PATH}" >> "$GITHUB_ENV"
+          echo "${SLANG_INSTALL_PATH}/bin" >> "$GITHUB_PATH"
+
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
@@ -43,12 +55,24 @@ jobs:
       - name: Run workspace tests
         env:
           TETHYS_REQUIRE_LAVAPIPE: "1"
+          TETHYS_REQUIRE_SLANG: "1"
         run: cargo test --workspace --locked
 
       - name: Check tethys-render WebGPU (wasm32) compilation
         run: |
           cargo check -p tethys-render --target wasm32-unknown-unknown --all-features --locked
           cargo check -p tethys-render --target wasm32-unknown-unknown --no-default-features --locked
+
+      - name: Check standalone-runtime builds (libslang-stripped)
+        env:
+          TETHYS_REQUIRE_LAVAPIPE: "1"
+        run: |
+          cargo check -p tethys-render --no-default-features --features standalone-runtime --locked
+          cargo test -p tethys-render --no-default-features --features standalone-runtime --locked
+          cargo check -p tethys-render --target wasm32-unknown-unknown --no-default-features --features standalone-runtime --locked
+          cargo check -p tethys-player --no-default-features --features standalone-runtime --locked
+          cargo test -p tethys-player --no-default-features --features standalone-runtime --locked
+          cargo clippy -p tethys-player --no-default-features --features standalone-runtime --all-targets --locked -- -D warnings
 
       - name: Check tethys-audio WebAudio (wasm32) compilation
         run: |

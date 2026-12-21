@@ -28,7 +28,7 @@ use tethys_sim::{
 use crate::error::{RenderError, RenderResult};
 use crate::presentation::{
     AnimationPoseRef, MaterialTag, PresentationAuxInputs, PunctualLight, PunctualLightKind,
-    RenderMaterial, ShadingModel, TextureTag,
+    RenderMaterial, ShaderTag, ShadingModel, TextureTag,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::rhi::RenderDevice;
@@ -237,8 +237,8 @@ pub fn extract_active_point_lights(world: &World) -> Vec<PunctualLight> {
     entries.into_iter().map(|(_, light)| light).collect()
 }
 
-/// Deterministic material binding description derived from an entity's `materials` slot map and
-/// optional `shading` override (`"pbr"` or `"toon"`).
+/// Deterministic material binding description derived from an entity's `materials` slot map,
+/// optional `shading` override (`"pbr"` or `"toon"`), and optional custom shader handle.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedMaterialBindingSpec {
     /// Optional albedo texture asset ID (`"albedo"`, then `"*"`, then first non-`"normal"` /
@@ -250,15 +250,36 @@ pub struct ResolvedMaterialBindingSpec {
     pub emissive_asset: Option<String>,
     /// `true` when stylized Toon shading is enabled (`shading == Some("toon")`).
     pub is_toon: bool,
-    /// Deterministic cache key encoding `(shading, albedo, normal, emissive)`.
+    /// Optional registered custom Forward+ shader handle (`None` uses built-in Forward+ pipeline).
+    pub custom_shader: Option<Handle<ShaderTag>>,
+    /// Deterministic cache key encoding `(shading, albedo, normal, emissive, custom_shader)`.
     pub cache_key: String,
 }
 
+#[inline]
+fn format_opt_shader_handle(handle: Option<Handle<ShaderTag>>) -> String {
+    match handle.and_then(|h| h.index().zip(h.generation())) {
+        Some((idx, generation)) => format!("{idx}:{generation}"),
+        None => "none".to_owned(),
+    }
+}
+
 /// Deterministically resolves albedo/normal/emissive texture slots, shading mode, and a canonical
-/// cache key from an entity's `materials` map and optional `shading` string.
+/// cache key from an entity's `materials` map and optional `shading` string (with `custom_shader: None`).
 pub fn resolve_material_binding_spec(
     materials: &BTreeMap<String, String>,
     shading: Option<&str>,
+) -> ResolvedMaterialBindingSpec {
+    resolve_material_binding_spec_with_shader(materials, shading, None)
+}
+
+/// Deterministically resolves albedo/normal/emissive texture slots, shading mode, optional custom
+/// shader handle, and a canonical cache key from an entity's `materials` map, optional `shading`
+/// string, and optional `custom_shader` handle.
+pub fn resolve_material_binding_spec_with_shader(
+    materials: &BTreeMap<String, String>,
+    shading: Option<&str>,
+    custom_shader: Option<Handle<ShaderTag>>,
 ) -> ResolvedMaterialBindingSpec {
     let albedo_asset = materials
         .get("albedo")
@@ -273,13 +294,15 @@ pub fn resolve_material_binding_spec(
     let normal_asset = materials.get("normal").cloned();
     let emissive_asset = materials.get("emissive").cloned();
     let is_toon = shading == Some("toon");
+    let custom_shader = custom_shader.filter(|h| h.is_valid());
 
     let shading_tag = if is_toon { "toon" } else { "pbr" };
     let a = albedo_asset.as_deref().unwrap_or("");
     let n = normal_asset.as_deref().unwrap_or("");
     let e = emissive_asset.as_deref().unwrap_or("");
+    let s = format_opt_shader_handle(custom_shader);
     let cache_key = format!(
-        "mat:{shading_tag}|a:{}:{a}|n:{}:{n}|e:{}:{e}",
+        "mat:{shading_tag}|a:{}:{a}|n:{}:{n}|e:{}:{e}|s:{s}",
         a.len(),
         n.len(),
         e.len(),
@@ -290,6 +313,7 @@ pub fn resolve_material_binding_spec(
         normal_asset,
         emissive_asset,
         is_toon,
+        custom_shader,
         cache_key,
     }
 }
@@ -302,9 +326,22 @@ pub fn build_entity_render_material(
     normal: Option<Handle<TextureTag>>,
     emissive: Option<Handle<TextureTag>>,
 ) -> RenderMaterial {
+    build_entity_render_material_with_shader(is_toon, albedo, normal, emissive, None)
+}
+
+/// Builds a canonical [`RenderMaterial`] for a 3D entity with optional albedo, normal, emissive
+/// texture handles and an optional registered [`Handle<ShaderTag>`] custom shader override.
+pub fn build_entity_render_material_with_shader(
+    is_toon: bool,
+    albedo: Option<Handle<TextureTag>>,
+    normal: Option<Handle<TextureTag>>,
+    emissive: Option<Handle<TextureTag>>,
+    custom_shader: Option<Handle<ShaderTag>>,
+) -> RenderMaterial {
     let albedo = albedo.filter(|h| h.is_valid());
     let normal = normal.filter(|h| h.is_valid());
     let emissive = emissive.filter(|h| h.is_valid());
+    let custom_shader = custom_shader.filter(|h| h.is_valid());
 
     let (shading_model, albedo_color, metallic, roughness) = if is_toon {
         (
@@ -349,6 +386,7 @@ pub fn build_entity_render_material(
         metallic,
         roughness,
         shading_model,
+        custom_shader,
         ..RenderMaterial::default()
     }
     .canonicalized()
@@ -401,6 +439,7 @@ pub struct CachedGpuTexture {
 struct CachedEntityMaterial {
     handle: Handle<MaterialTag>,
     textures: [Option<Handle<TextureTag>>; 3],
+    custom_shader: Option<Handle<ShaderTag>>,
 }
 
 /// Shared bounded LRU asset cache for GPU textures, stylized/PBR materials, and cooked skeletal
@@ -527,17 +566,27 @@ impl Shared3DAssetCache {
         let albedo = albedo.filter(|h| h.is_valid());
         let normal = normal.filter(|h| h.is_valid());
         let emissive = emissive.filter(|h| h.is_valid());
+        let custom_shader = spec
+            .custom_shader
+            .filter(|h| h.is_valid() && registry.custom_shader(*h).is_some());
 
         let key = format!(
-            "{}|h:{},{},{}",
+            "{}|h:{},{},{}|sh:{}",
             spec.cache_key,
             format_opt_texture_handle(albedo),
             format_opt_texture_handle(normal),
             format_opt_texture_handle(emissive),
+            format_opt_shader_handle(custom_shader),
         );
 
         if let Some(&entry) = self.material_cache.get(&key) {
-            if registry.material(entry.handle).is_some() {
+            let shader_still_valid = entry
+                .custom_shader
+                .is_none_or(|sh| registry.custom_shader(sh).is_some());
+            if registry.material(entry.handle).is_some()
+                && entry.custom_shader == custom_shader
+                && shader_still_valid
+            {
                 touch_lru(&mut self.material_lru, &key);
                 self.protected_materials.insert(key);
                 return Ok(entry.handle);
@@ -548,13 +597,20 @@ impl Shared3DAssetCache {
             }
         }
 
-        let material = build_entity_render_material(spec.is_toon, albedo, normal, emissive);
+        let material = build_entity_render_material_with_shader(
+            spec.is_toon,
+            albedo,
+            normal,
+            emissive,
+            custom_shader,
+        );
         let handle = registry.register_material(material)?;
         self.material_cache.insert(
             key.clone(),
             CachedEntityMaterial {
                 handle,
                 textures: [albedo, normal, emissive],
+                custom_shader,
             },
         );
         self.material_lru.push_back(key.clone());
@@ -1003,6 +1059,35 @@ pub fn populate_3d_world_aux<R: World3DAssetResolver>(
     resolver: &mut R,
     aux: &mut PresentationAuxInputs,
 ) -> Option<ResolvedCamera3D> {
+    populate_3d_world_aux_with_shaders(
+        world,
+        tick,
+        camera_policy,
+        mesh_bindings,
+        None,
+        None,
+        resolver,
+        aux,
+    )
+}
+
+/// Shared world-to-render 3D population helper supporting optional per-entity custom shader path
+/// bindings (`entity_shader_paths`) resolved against registered shader handles (`shader_handles`).
+///
+/// Entities with `None` shader paths or unresolved/unloaded shader paths gracefully resolve
+/// `RenderMaterial::custom_shader = None` (rendering via the built-in Forward+ pipeline) and
+/// automatically bind `Some(handle)` once the shader path is registered.
+#[allow(clippy::too_many_arguments)]
+pub fn populate_3d_world_aux_with_shaders<R: World3DAssetResolver>(
+    world: &World,
+    tick: u64,
+    camera_policy: WorldCameraPolicy,
+    mesh_bindings: &[Entity3DBindingInput<'_>],
+    entity_shader_paths: Option<&BTreeMap<EntityId, String>>,
+    shader_handles: Option<&BTreeMap<String, Handle<ShaderTag>>>,
+    resolver: &mut R,
+    aux: &mut PresentationAuxInputs,
+) -> Option<ResolvedCamera3D> {
     let resolved_camera = resolve_active_camera_3d(world);
     aux.camera = match camera_policy {
         WorldCameraPolicy::PreferWorldCamera { fallback } => {
@@ -1020,7 +1105,17 @@ pub fn populate_3d_world_aux<R: World3DAssetResolver>(
 
     for idx in ordered_indices {
         let binding = mesh_bindings[idx];
-        let mat_spec = resolve_material_binding_spec(binding.materials, binding.shading);
+        let custom_shader = entity_shader_paths
+            .and_then(|paths| paths.get(&binding.entity))
+            .and_then(|shader_path| {
+                shader_handles.and_then(|handles| handles.get(shader_path).copied())
+            })
+            .filter(|h| h.is_valid());
+        let mat_spec = resolve_material_binding_spec_with_shader(
+            binding.materials,
+            binding.shading,
+            custom_shader,
+        );
         if let Some(mat_handle) = resolver.resolve_material(&mat_spec) {
             aux.material_handles.insert(binding.entity, mat_handle);
         }
@@ -1712,5 +1807,155 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn populate_3d_world_aux_with_shaders_resolves_fallback_registration_and_clear() {
+        use crate::pipeline::{
+            GROUP0_FRAME_LIGHTING_WGSL, GROUP1_MATERIAL_WGSL, GROUP2_MESH_INSTANCE_WGSL,
+            SHARED_ABI_WGSL, SharedPipelineLayouts,
+        };
+        use crate::shader::{
+            CompiledShaderArtifact, ReflectedEntryPoint, ShaderPipelineProfile, ShaderReflection,
+            ShaderStageKind,
+        };
+
+        let Some((_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device() else {
+            return;
+        };
+
+        let mut world = new_test_world();
+        let e = world.spawn();
+        let layouts = SharedPipelineLayouts::new(dev.device()).expect("layouts");
+        let mut reg = GpuResourceRegistry::new(dev.device(), dev.queue());
+        let mut cache = Shared3DAssetCache::default();
+        let catalog = AssetCatalog::new(None);
+
+        let slots = BTreeMap::new();
+        let bindings = [Entity3DBindingInput {
+            entity: e,
+            mesh_asset_id: "meshes/hero.glb",
+            materials: &slots,
+            shading: Some("pbr"),
+            fallback_clip_name: None,
+        }];
+        let entity_shaders = BTreeMap::from([(e, "shaders/water.slang".to_owned())]);
+
+        // 1. Unresolved shader path -> resolves cleanly with custom_shader = None.
+        let mut aux1 = PresentationAuxInputs::default();
+        {
+            let mut resolver = Shared3DAssetResolver::new(
+                &mut cache,
+                &mut reg,
+                &dev,
+                &catalog,
+                WorldProfile::Full3D,
+                None,
+            );
+            populate_3d_world_aux_with_shaders(
+                &world,
+                1,
+                WorldCameraPolicy::Explicit(RenderCamera::default()),
+                &bindings,
+                Some(&entity_shaders),
+                Some(&BTreeMap::new()),
+                &mut resolver,
+                &mut aux1,
+            );
+        }
+        let mat_unresolved = *aux1.material_handles.get(&e).expect("unresolved material");
+        assert_eq!(reg.material(mat_unresolved).unwrap().custom_shader, None);
+
+        // 2. Register shader -> same entity now automatically binds Some(shader_handle) on a distinct cached material!
+        let wgsl = format!(
+            "{SHARED_ABI_WGSL}\n{GROUP0_FRAME_LIGHTING_WGSL}\n{GROUP1_MATERIAL_WGSL}\n{GROUP2_MESH_INSTANCE_WGSL}\n\
+             struct V {{ @builtin(position) p: vec4<f32> }};\n\
+             @vertex fn vs_forward_mesh(v: GpuVertexInput) -> V {{ return V(frame.view_proj * instance.model * vec4<f32>(v.pos, 1.0)); }}\n\
+             @fragment fn fs_forward_opaque(in: V) -> @location(0) vec4<f32> {{ return material.albedo_color; }}"
+        );
+        let artifact = CompiledShaderArtifact {
+            path: "shaders/water.slang".to_owned(),
+            content_hash: blake3::hash(wgsl.as_bytes()).to_hex().to_string(),
+            profile: ShaderPipelineProfile::ForwardMesh,
+            spirv: Vec::new(),
+            wgsl,
+            reflection: ShaderReflection {
+                entry_points: vec![
+                    ReflectedEntryPoint {
+                        name: "vs_forward_mesh".to_owned(),
+                        stage: ShaderStageKind::Vertex,
+                        workgroup_size: None,
+                    },
+                    ReflectedEntryPoint {
+                        name: "fs_forward_opaque".to_owned(),
+                        stage: ShaderStageKind::Fragment,
+                        workgroup_size: None,
+                    },
+                ],
+                bindings: Vec::new(),
+                vertex_inputs: Vec::new(),
+            },
+        };
+        let (shader_handle, _) = reg
+            .stage_and_hot_reload_custom_shader(dev.device(), &layouts, &artifact)
+            .expect("stage custom shader");
+        let shader_paths_snapshot = reg.custom_shader_paths().clone();
+
+        cache.clear_frame_protections();
+        let mut aux2 = PresentationAuxInputs::default();
+        {
+            let mut resolver = Shared3DAssetResolver::new(
+                &mut cache,
+                &mut reg,
+                &dev,
+                &catalog,
+                WorldProfile::Full3D,
+                None,
+            );
+            populate_3d_world_aux_with_shaders(
+                &world,
+                2,
+                WorldCameraPolicy::Explicit(RenderCamera::default()),
+                &bindings,
+                Some(&entity_shaders),
+                Some(&shader_paths_snapshot),
+                &mut resolver,
+                &mut aux2,
+            );
+        }
+        let mat_bound = *aux2.material_handles.get(&e).expect("bound material");
+        assert_ne!(mat_bound, mat_unresolved);
+        assert_eq!(
+            reg.material(mat_bound).unwrap().custom_shader,
+            Some(shader_handle)
+        );
+
+        // 3. Clearing the entity shader reverts cleanly to custom_shader = None without stale cache!
+        cache.clear_frame_protections();
+        let mut aux3 = PresentationAuxInputs::default();
+        {
+            let mut resolver = Shared3DAssetResolver::new(
+                &mut cache,
+                &mut reg,
+                &dev,
+                &catalog,
+                WorldProfile::Full3D,
+                None,
+            );
+            populate_3d_world_aux_with_shaders(
+                &world,
+                3,
+                WorldCameraPolicy::Explicit(RenderCamera::default()),
+                &bindings,
+                None,
+                Some(&shader_paths_snapshot),
+                &mut resolver,
+                &mut aux3,
+            );
+        }
+        let mat_cleared = *aux3.material_handles.get(&e).expect("cleared material");
+        assert_eq!(mat_cleared, mat_unresolved);
+        assert_eq!(reg.material(mat_cleared).unwrap().custom_shader, None);
     }
 }

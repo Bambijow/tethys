@@ -58,7 +58,7 @@ pub use model::{
     MAX_SEMANTIC_ID_LEN, PATCH_SCHEMA_VERSION, PREFAB_SCHEMA_VERSION, PrefabDocument,
     SCENE_SCHEMA_VERSION, SceneDocument, is_valid_semantic_id, looks_like_material_path,
     validate_and_normalize_material_value, validate_asset_path, validate_asset_symbol_id,
-    validate_prefab_ref, validate_relative_path, validate_semantic_id,
+    validate_prefab_ref, validate_relative_path, validate_semantic_id, validate_shader_path,
 };
 pub use patch::{AssetBindingsPatch, PatchOp, PatchReceipt, ScenePatch};
 pub use prefab::{

@@ -20,7 +20,9 @@ use tethys_audio::{
 use tethys_core::math::{Vec3, canonicalize_zero_f32};
 use tethys_core::{Handle, StateHash};
 use tethys_ecs::{EntityId, World};
-use tethys_render::{FrameCounters, PresentationExtractor, RenderDevice, SetOfMarkTable};
+use tethys_render::{
+    CompiledShaderArtifact, FrameCounters, PresentationExtractor, RenderDevice, SetOfMarkTable,
+};
 use tethys_scene::{
     CameraSpec, EntityAssetBindings, EnvironmentSpec, LoadedScene, ProjectWorkspace, resolve_entity,
 };
@@ -321,6 +323,7 @@ pub struct PlayerSession {
     scene_camera: CameraSpec,
     scene_environment: EnvironmentSpec,
     entity_assets: BTreeMap<String, EntityAssetBindings>,
+    compiled_shaders: BTreeMap<String, CompiledShaderArtifact>,
     world_profile: WorldProfile,
     physics_plane: PhysicsPlane,
 
@@ -444,6 +447,7 @@ impl PlayerSession {
             scene_camera: meta.camera_spec,
             scene_environment: meta.environment,
             entity_assets: meta.entity_assets,
+            compiled_shaders: BTreeMap::new(),
             world_profile: meta.world_profile,
             physics_plane: meta.physics_plane,
             booted,
@@ -794,6 +798,24 @@ impl PlayerSession {
         Ok(receipt)
     }
 
+    /// Returns the map of precompiled runtime custom shaders staged on this session.
+    #[must_use]
+    pub fn compiled_shaders(&self) -> &BTreeMap<String, CompiledShaderArtifact> {
+        &self.compiled_shaders
+    }
+
+    /// Registers or updates a precompiled [`CompiledShaderArtifact`] on this session so the next
+    /// [`Self::render_to_target`] call synchronizes it into [`SceneRenderBridge`].
+    pub fn register_compiled_shader(&mut self, artifact: CompiledShaderArtifact) {
+        self.compiled_shaders
+            .insert(artifact.path.clone(), artifact);
+    }
+
+    /// Removes a precompiled [`CompiledShaderArtifact`] from this session's shader map.
+    pub fn remove_compiled_shader(&mut self, path: &str) -> Option<CompiledShaderArtifact> {
+        self.compiled_shaders.remove(path)
+    }
+
     /// Renders the active displayed world (live interpolated [`SimWorld`] when
     /// [`PlaybackMode::Live`], or reconstructed `scratch_world` with `alpha = 0.0` when
     /// [`PlaybackMode::Paused`]) through `bridge` into `target_texture`/`target_view`, updating
@@ -811,6 +833,7 @@ impl PlayerSession {
         scale_factor: f32,
     ) -> PlayerResult<(FrameCounters, SetOfMarkTable)> {
         bridge.sync_discontinuity_generation(self.discontinuity_generation);
+        bridge.sync_compiled_shaders(device, &self.compiled_shaders)?;
 
         let alpha = self.presentation_alpha();
         let ctx = RenderSceneContext {
@@ -2752,5 +2775,201 @@ return M
             session.advance_real_time(dt + 0.0001).expect("live tick"),
             1
         );
+    }
+
+    #[test]
+    fn remove_compiled_shader_reverts_rendered_frame_to_builtin_pipeline() {
+        use tethys_render::{
+            OffscreenTarget, ReflectedEntryPoint, ReflectedVertexInput, RenderDeviceConfig,
+            ShaderPipelineProfile, ShaderReflection, ShaderStageKind,
+        };
+
+        let device = match RenderDevice::new_offscreen(RenderDeviceConfig::default()) {
+            Ok(dev) => dev,
+            Err(err) => {
+                if std::env::var("TETHYS_REQUIRE_LAVAPIPE").ok().as_deref() == Some("1") {
+                    panic!("Lavapipe required but RenderDevice::new_offscreen failed: {err}");
+                }
+                return;
+            }
+        };
+
+        let dir = TempProjectDir::new("remove_compiled_shader_reverts");
+        std::fs::create_dir_all(dir.path().join("scenes/arena/layers")).expect("create layers dir");
+
+        let project_toml = r#"
+schema_version = 1
+name = "shader_remove_test"
+profile = "Full3D"
+physics_plane = "XY"
+gravity = [0.0, 0.0, 0.0]
+entry_scene = "scenes/arena/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+"#;
+        let scene_json = r#"{
+            "schema_version": 1,
+            "id": "arena",
+            "camera": {
+                "projection": "perspective",
+                "pos": [0.0, 0.0, 5.0],
+                "target": [0.0, 0.0, 0.0],
+                "fov_deg": 60.0
+            },
+            "layers": ["actors"],
+            "ui": []
+        }"#;
+        let actors_layer = format!(
+            r#"{{
+                "schema_version": 1,
+                "name": "actors",
+                "entities": [
+                    {{
+                        "id": "hero",
+                        "assets": {{ "shader": "shaders/custom.slang" }},
+                        "components": {{
+                            "Transform3D": {{ "pos": [0.0, 0.0, 0.0] }},
+                            "Collider": {{
+                                "shape_kind": 0,
+                                "flags": {},
+                                "half_extents": [1.5, 1.5, 0.5]
+                            }}
+                        }}
+                    }}
+                ]
+            }}"#,
+            ColliderFlags::STATIC
+        );
+        std::fs::write(dir.path().join("project.toml"), project_toml).expect("write project.toml");
+        std::fs::write(dir.path().join("scenes/arena/scene.json"), scene_json)
+            .expect("write scene.json");
+        std::fs::write(
+            dir.path().join("scenes/arena/layers/actors.layer.json"),
+            actors_layer,
+        )
+        .expect("write actors.layer.json");
+
+        let mut cfg = PlayerSessionConfig::new(dir.path());
+        cfg.prefer_silent_audio = true;
+        let mut session = PlayerSession::open(cfg, None).expect("open session");
+
+        let width = 64u32;
+        let height = 64u32;
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let target =
+            OffscreenTarget::new(&device, width, height, format).expect("offscreen target");
+        let mut bridge = SceneRenderBridge::new(&device, format).expect("SceneRenderBridge::new");
+
+        // 1. Baseline render with no compiled shader registered (built-in Forward+ pipeline).
+        let _ = session
+            .render_to_target(
+                &mut bridge,
+                &device,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+                1.0,
+            )
+            .expect("baseline render");
+        let baseline_digest =
+            tethys_render::blake3_rgba8_digest(&target.readback_rgba8(&device).expect("readback"));
+
+        // 2. Register a custom ForwardMesh shader and render -> pixels must differ from baseline.
+        let wgsl = r#"
+@vertex
+fn vs_forward_mesh(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(pos.x * 0.6, pos.y * 0.6, 0.5, 1.0);
+}
+
+@fragment
+fn fs_forward_opaque() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.95, 0.05, 0.05, 1.0);
+}
+"#
+        .to_owned();
+        let content_hash = blake3::hash(wgsl.as_bytes()).to_hex().to_string();
+        let mut reflection = ShaderReflection {
+            entry_points: vec![
+                ReflectedEntryPoint {
+                    name: "vs_forward_mesh".to_owned(),
+                    stage: ShaderStageKind::Vertex,
+                    workgroup_size: None,
+                },
+                ReflectedEntryPoint {
+                    name: "fs_forward_opaque".to_owned(),
+                    stage: ShaderStageKind::Fragment,
+                    workgroup_size: None,
+                },
+            ],
+            bindings: Vec::new(),
+            vertex_inputs: vec![ReflectedVertexInput {
+                location: 0,
+                name: "pos".to_owned(),
+            }],
+        };
+        reflection.canonicalize();
+        session.register_compiled_shader(CompiledShaderArtifact {
+            path: "shaders/custom.slang".to_owned(),
+            content_hash,
+            profile: ShaderPipelineProfile::ForwardMesh,
+            spirv: Vec::new(),
+            wgsl,
+            reflection,
+        });
+
+        let _ = session
+            .render_to_target(
+                &mut bridge,
+                &device,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+                1.0,
+            )
+            .expect("custom shader render");
+        let custom_digest =
+            tethys_render::blake3_rgba8_digest(&target.readback_rgba8(&device).expect("readback"));
+        assert_ne!(
+            custom_digest, baseline_digest,
+            "registering compiled custom shader must change rendered frame"
+        );
+        assert_eq!(bridge.custom_shader_handles().len(), 1);
+        assert_eq!(bridge.custom_pipeline_cache_len(), 1);
+
+        // 3. Remove the custom shader from PlayerSession -> next render immediately reverts
+        //    bit-identically back to the built-in Forward+ pipeline and unloads the handle!
+        assert!(
+            session
+                .remove_compiled_shader("shaders/custom.slang")
+                .is_some()
+        );
+        assert!(session.compiled_shaders().is_empty());
+
+        let _ = session
+            .render_to_target(
+                &mut bridge,
+                &device,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+                1.0,
+            )
+            .expect("reverted render");
+        let reverted_digest =
+            tethys_render::blake3_rgba8_digest(&target.readback_rgba8(&device).expect("readback"));
+        assert_eq!(
+            reverted_digest, baseline_digest,
+            "removing compiled custom shader from PlayerSession must immediately revert rendering bit-identically to built-in Forward+"
+        );
+        assert!(bridge.custom_shader_handles().is_empty());
+        assert_eq!(bridge.custom_pipeline_cache_len(), 0);
     }
 }

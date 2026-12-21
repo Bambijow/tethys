@@ -16,7 +16,7 @@ tethys-argus = { path = "../tethys-argus" }
 tethys-assets = { path = "../tethys-assets" }
 tethys-mcp = { path = "../tethys-mcp" }
 tethys-player = { path = "../tethys-player" }
-tethys-render = { path = "../tethys-render" }
+tethys-render = { path = "../tethys-render", features = ["slang-compiler"] }
 tethys-scene = { path = "../tethys-scene" }
 
 serde_json = "1"

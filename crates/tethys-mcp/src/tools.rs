@@ -1,16 +1,16 @@
-//! All 16 Model Context Protocol (MCP) tools, JSON Schema `inputSchema` definitions,
+//! All 17 Model Context Protocol (MCP) tools, JSON Schema `inputSchema` definitions,
 //! and tool execution handlers for Tethys, Open-Argus, `tethys-render`, and `tethys-assets`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tethys_argus::{
     Aabb3, CheckOptions, DEFAULT_RESTING_CONTACT_SLOP_M, DEFAULT_THIN_WALL_THRESHOLD_M,
     FlightRecorderConfig, PlayBudgets, PlayInvariant, PlayLimits, PlayRequest, PlayScenario,
-    ReplayFile, critic_check_with_assets, critic_play_with_assets, diagnose_failure, diff_entity,
-    quantize_1e3, trace_input,
+    ReplayFile, critic_check_with_assets_and_shaders, critic_play_with_assets, diagnose_failure,
+    diff_entity, quantize_1e3, trace_input,
 };
 use tethys_assets::{
     AssetError, AssetKind, AssetProjectProfile, ColliderMode, IngestOptions,
@@ -18,7 +18,10 @@ use tethys_assets::{
     normalize_and_validate_asset_path,
 };
 use tethys_core::math::{Mat4, Quat, Vec3, canonicalize_zero_f32};
-use tethys_render::{ArgusOverlayKind, DebugView, ScreenshotFormat};
+use tethys_render::{
+    ArgusOverlayKind, DebugView, ScreenshotFormat, ShaderDiagnosticSeverity, ShaderPipelineProfile,
+    validate_reflection_against_pipeline,
+};
 use tethys_scene::{
     PATCH_SCHEMA_VERSION, ProjectProfile, ResolvedEntity, SceneError, SceneErrorCode, ScenePatch,
     SchemaKind, resolve_entity,
@@ -31,7 +34,9 @@ use crate::screenshot::{
     DEFAULT_SCREENSHOT_HEIGHT, DEFAULT_SCREENSHOT_WIDTH, MAX_SCREENSHOT_DIMENSION,
     ScreenshotCameraOverride, ScreenshotRequestData, build_and_validate_render_camera_for_world,
 };
-use crate::session::{SessionPool, SimSession, SimSessionId, TransportSessionId};
+use crate::session::{
+    SessionPool, SimSession, SimSessionId, TransportSessionId, validate_shader_path,
+};
 
 /// Default row limit for `scene.query` (`100`).
 pub const DEFAULT_SCENE_QUERY_LIMIT: usize = 100;
@@ -98,7 +103,7 @@ impl ToolCallOutput {
     }
 }
 
-/// Returns `true` if `name` is one of the 16 registered Tethys MCP tools.
+/// Returns `true` if `name` is one of the 17 registered Tethys MCP tools.
 pub fn is_known_tool(name: &str) -> bool {
     matches!(
         name,
@@ -118,10 +123,11 @@ pub fn is_known_tool(name: &str) -> bool {
             | "asset.ingest"
             | "asset.manifest"
             | "asset.search"
+            | "shader.put"
     )
 }
 
-/// Returns all 16 Tethys MCP tool definitions in deterministic catalog order.
+/// Returns all 17 Tethys MCP tool definitions in deterministic catalog order.
 pub fn list_tool_definitions() -> Vec<ToolDefinition> {
     let vec3_schema = json!({
         "type": "array",
@@ -507,6 +513,25 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                 }
             }),
         },
+        ToolDefinition {
+            name: "shader.put".to_owned(),
+            description: "Compile, dual-naga-audit, and transactionally stage a Slang-Core shader (shaders/**/*.slang) in the session's in-memory RAM overlay and live offscreen wgpu pipeline with atomic rollback on compiler or GPU validation failure and zero disk writes.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["session_id", "path", "source"],
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "path": { "type": "string" },
+                    "source": { "type": "string" },
+                    "profile": {
+                        "type": "string",
+                        "enum": ["forward_mesh", "compute", "post_process"],
+                        "default": "forward_mesh"
+                    }
+                }
+            }),
+        },
     ]
 }
 
@@ -572,6 +597,9 @@ pub fn call_tool_with_attachments(
         "asset.ingest" => handle_asset_ingest(pool, args_obj).map(ToolCallOutput::json_only),
         "asset.manifest" => handle_asset_manifest(pool, args_obj).map(ToolCallOutput::json_only),
         "asset.search" => handle_asset_search(pool, args_obj).map(ToolCallOutput::json_only),
+        "shader.put" => {
+            handle_shader_put(pool, transport_id, args_obj).map(ToolCallOutput::json_only)
+        }
         _ => Err(McpError::UnknownTool {
             tool: name.to_owned(),
         }),
@@ -611,6 +639,7 @@ fn handle_project_info(pool: &Arc<SessionPool>, raw: Value) -> McpResult<Value> 
     let scenes: Vec<String> = base.workspace.scenes.keys().cloned().collect();
     let prefabs: Vec<String> = base.workspace.prefabs.keys().cloned().collect();
     let scripts: Vec<String> = base.scripts.keys().cloned().collect();
+    let shaders: Vec<String> = base.shaders.keys().cloned().collect();
     let ui_docs: Vec<String> = base.workspace.ui_docs.keys().cloned().collect();
     let gravity = [
         canonicalize_zero_f32(cfg.gravity[0]),
@@ -628,6 +657,7 @@ fn handle_project_info(pool: &Arc<SessionPool>, raw: Value) -> McpResult<Value> 
         "scenes": scenes,
         "prefabs": prefabs,
         "scripts": scripts,
+        "shaders": shaders,
         "ui_docs": ui_docs,
         "max_sessions": pool.max_sessions(),
         "active_sessions": pool.active_sessions(),
@@ -1274,13 +1304,22 @@ fn handle_critic_check(
     };
 
     let catalog = pool.base().asset_catalog_snapshot();
+    let base_validator = pool.base().shader_validator();
     pool.with_session(&sim_id, transport_id, |session, _cancel| {
+        let shader_profiles: BTreeMap<String, ShaderPipelineProfile> = session
+            .compiled_shaders
+            .iter()
+            .map(|(path, artifact)| (path.clone(), artifact.profile))
+            .collect();
+        let validator = base_validator.with_profiles(shader_profiles);
         let (report, elapsed_ms) = measure_wall_time_ms(|| {
-            critic_check_with_assets(
+            critic_check_with_assets_and_shaders(
                 &session.workspace,
                 &session.scripts,
+                &session.shaders,
                 &options,
                 Some(catalog.as_ref()),
+                Some(&validator),
             )
         });
 
@@ -1289,6 +1328,7 @@ fn handle_critic_check(
             "elapsed_ms": quantize_1e3(elapsed_ms),
             "checked_scenes": report.checked_scenes,
             "checked_scripts": report.checked_scripts,
+            "checked_shaders": report.checked_shaders,
             "checked_entities": report.checked_entities,
             "diagnostics": report.diagnostics,
         }))
@@ -1611,10 +1651,10 @@ fn handle_argus_screenshot(
 
     // 2. Acquire `SimSession` lock ONLY long enough to reconstruct the historical `World` at
     //    `args.tick` and clone immutable play-time snapshot data (including the play-time
-    //    `Arc<AssetCatalog>`), then RELEASE the session lock.
+    //    `Arc<AssetCatalog>` and session-scoped compiled shaders), then RELEASE the session lock.
     let sim_id = SimSessionId(args.session_id.clone());
-    let (scratch_world, scene_snapshot, geometry, scene, catalog) =
-        pool.with_session(&sim_id, transport_id, |session, _cancel| {
+    let (scratch_world, scene_snapshot, geometry, scene, catalog, session_compiled_shaders) = pool
+        .with_session(&sim_id, transport_id, |session, _cancel| {
             let (run, catalog) = session.get_run_with_catalog(&args.run_id)?;
             let mut scratch_world = run.build_scratch_world()?;
             run.recorder
@@ -1625,6 +1665,7 @@ fn handle_argus_screenshot(
                 run.geometry.clone(),
                 run.report.scene.clone(),
                 catalog,
+                session.compiled_shaders.clone(),
             ))
         })?;
 
@@ -1659,9 +1700,9 @@ fn handle_argus_screenshot(
     };
 
     // 4. Lazily acquire/initialize the offscreen `wgpu` engine (with NO `SimSession` lock held)
-    //    and render the deterministic single-frame capture.
+    //    and render the deterministic single-frame capture with session-isolated custom shaders.
     let capture = pool.with_offscreen_renderer(width, height, |engine| {
-        engine.capture_screenshot(&request_data)
+        engine.capture_screenshot_with_shaders(&request_data, &session_compiled_shaders)
     })?;
 
     let mut overlay_names: Vec<&'static str> = overlays.iter().map(|k| k.as_str()).collect();
@@ -1865,6 +1906,133 @@ fn handle_asset_search(pool: &Arc<SessionPool>, raw: Value) -> McpResult<Value> 
     Ok(json!({
         "total": total,
         "results": results,
+    }))
+}
+
+// =============================================================================
+// 17. `shader.put`
+// =============================================================================
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ShaderPutArgs {
+    session_id: String,
+    path: String,
+    source: String,
+    #[serde(default)]
+    profile: Option<String>,
+}
+
+fn parse_shader_profile(raw: Option<&str>) -> McpResult<ShaderPipelineProfile> {
+    match raw {
+        None | Some("forward_mesh") => Ok(ShaderPipelineProfile::ForwardMesh),
+        Some("compute") => Ok(ShaderPipelineProfile::Compute),
+        Some("post_process") => Ok(ShaderPipelineProfile::PostProcess),
+        Some(other) => Err(McpError::InvalidParams {
+            reason: format!(
+                "invalid shader profile '{other}' (expected 'forward_mesh', 'compute', or 'post_process')"
+            ),
+        }),
+    }
+}
+
+fn handle_shader_put(
+    pool: &Arc<SessionPool>,
+    transport_id: Option<&TransportSessionId>,
+    raw: Value,
+) -> McpResult<Value> {
+    // 1. Parse and validate path/profile strictly BEFORE touching compiler, GPU, or session state.
+    let args: ShaderPutArgs = parse_tool_args("shader.put", raw)?;
+    let profile = parse_shader_profile(args.profile.as_deref())?;
+    let canonical_path = validate_shader_path(&args.path)?;
+    let sim_id = SimSessionId(args.session_id);
+
+    // Confirm session existence & lease ownership before running compiler/GPU staging.
+    pool.with_session(&sim_id, transport_id, |_, _| Ok(()))?;
+
+    // 2. Compile & validate Slang-Core source (lexical scan + slangc + dual naga audit +
+    //    reflection check) outside any SimSession or GPU renderer lock.
+    let (artifact, compile_ms, cache_hit) = {
+        let mut compiler = pool
+            .base()
+            .shader_compiler()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let cache_key = compiler.cache_key_for(&args.source, profile);
+        let cache_hit = compiler.cache_mut().get(&cache_key).is_some();
+        let (compile_res, compile_ms) =
+            measure_wall_time_ms(|| compiler.compile(&canonical_path, &args.source, profile));
+        let artifact = compile_res
+            .map_err(|diags| McpError::from_shader_diagnostics(&canonical_path, diags))?;
+        (artifact, compile_ms, cache_hit)
+    };
+
+    let refl_diags =
+        validate_reflection_against_pipeline(&canonical_path, &artifact.reflection, profile, None);
+    if refl_diags
+        .iter()
+        .any(|d| d.severity == ShaderDiagnosticSeverity::Error)
+    {
+        return Err(McpError::from_shader_diagnostics(
+            &canonical_path,
+            refl_diags,
+        ));
+    }
+
+    // 3. For ForwardMesh graphics shaders, stage & validate inside a `wgpu::ErrorFilter::Validation`
+    //    error scope BEFORE mutating `session.shaders`, `session.compiled_shaders`, or
+    //    `session.shader_rev` so GPU rejection rolls back cleanly with zero session drift.
+    let (gpu_generation, hot_reload_ms) = if profile == ShaderPipelineProfile::ForwardMesh {
+        let (gpu_gen, elapsed_ms) = pool.with_offscreen_renderer(
+            DEFAULT_SCREENSHOT_WIDTH,
+            DEFAULT_SCREENSHOT_HEIGHT,
+            |engine| {
+                let (stage_res, elapsed_ms) =
+                    measure_wall_time_ms(|| engine.stage_and_hot_reload_custom_shader(&artifact));
+                let (_handle, gpu_gen) = stage_res?;
+                Ok((gpu_gen, elapsed_ms))
+            },
+        )?;
+        (Some(gpu_gen), elapsed_ms)
+    } else {
+        (None, 0.0)
+    };
+
+    // 4. ONLY AFTER BOTH compiler validation AND GPU error-scope staging succeed, commit to the
+    //    session's RAM CoW overlay atomically!
+    let artifact_arc = Arc::new(artifact);
+    let session_rev = pool.with_session(&sim_id, transport_id, |session, _cancel| {
+        session
+            .shaders
+            .insert(canonical_path.clone(), args.source.clone());
+        session
+            .compiled_shaders
+            .insert(canonical_path.clone(), Arc::clone(&artifact_arc));
+        session.shader_rev = session.shader_rev.saturating_add(1);
+        Ok(session.shader_rev)
+    })?;
+
+    let generation =
+        gpu_generation.unwrap_or_else(|| u32::try_from(session_rev).unwrap_or(u32::MAX));
+    let spirv_bytes = artifact_arc
+        .spirv
+        .len()
+        .saturating_mul(std::mem::size_of::<u32>());
+    let wgsl_bytes = artifact_arc.wgsl.len();
+
+    Ok(json!({
+        "path": canonical_path,
+        "profile": profile.as_str(),
+        "validated": true,
+        "cache_hit": cache_hit,
+        "compile_ms": quantize_1e3(compile_ms),
+        "hot_reload_ms": quantize_1e3(hot_reload_ms),
+        "content_hash": artifact_arc.content_hash,
+        "generation": generation,
+        "spirv_bytes": spirv_bytes,
+        "wgsl_bytes": wgsl_bytes,
+        "entry_points": artifact_arc.reflection.entry_points,
+        "reflection": artifact_arc.reflection,
     }))
 }
 
@@ -2355,9 +2523,9 @@ den = 60
     }
 
     #[test]
-    fn tools_list_exposes_all_16_mcp_tools_with_valid_schemas() {
+    fn tools_list_exposes_all_17_mcp_tools_with_valid_schemas() {
         let defs = list_tool_definitions();
-        assert_eq!(defs.len(), 16);
+        assert_eq!(defs.len(), 17);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(
             names,
@@ -2378,6 +2546,7 @@ den = 60
                 "asset.ingest",
                 "asset.manifest",
                 "asset.search",
+                "shader.put",
             ]
         );
         for d in &defs {
@@ -2398,7 +2567,7 @@ den = 60
         assert!(base.project_root.is_some());
         let pool = SessionPool::new(base);
 
-        // 0. Verify JSON-RPC `tools/list` returns 16 tools.
+        // 0. Verify JSON-RPC `tools/list` returns 17 tools.
         let DispatchOutcome::Response(list_rpc) = dispatch_json_rpc_value(
             &pool,
             None,
@@ -2406,7 +2575,7 @@ den = 60
         ) else {
             panic!("expected tools/list response");
         };
-        assert_eq!(list_rpc["result"]["tools"].as_array().unwrap().len(), 16);
+        assert_eq!(list_rpc["result"]["tools"].as_array().unwrap().len(), 17);
 
         // 1. Path traversal in `asset.ingest` maps cleanly to `ERR_ASSET_INVALID_PATH` (`-32015`).
         let bad_err = call_tool(
@@ -2695,5 +2864,819 @@ den = 60
         )
         .unwrap();
         assert_eq!(upgraded_manifest["cook_quality"], "final");
+    }
+
+    fn build_test_minimal_spirv_forward_mesh() -> Vec<u32> {
+        let mut words = Vec::new();
+        words.extend_from_slice(&[tethys_render::SPIRV_MAGIC, 0x0001_0300, 0, 32, 0]);
+
+        let push_op = |buf: &mut Vec<u32>, opcode: u16, operands: &[u32]| {
+            let count = (1 + operands.len()) as u32;
+            buf.push((count << 16) | u32::from(opcode));
+            buf.extend_from_slice(operands);
+        };
+        let str_words = |s: &str| -> Vec<u32> {
+            let mut bytes = s.as_bytes().to_vec();
+            bytes.push(0);
+            while bytes.len() % 4 != 0 {
+                bytes.push(0);
+            }
+            bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+
+        push_op(&mut words, 17, &[1]); // OpCapability Shader
+        push_op(&mut words, 14, &[0, 1]); // OpMemoryModel Logical GLSL450
+
+        let mut vs_ep = vec![0, 10];
+        vs_ep.extend(str_words("vs_forward_mesh"));
+        vs_ep.push(12);
+        push_op(&mut words, 15, &vs_ep);
+
+        let mut fs_ep = vec![4, 20];
+        fs_ep.extend(str_words("fs_forward_opaque"));
+        fs_ep.push(22);
+        push_op(&mut words, 15, &fs_ep);
+
+        push_op(&mut words, 16, &[20, 7]); // OpExecutionMode OriginUpperLeft
+        push_op(&mut words, 71, &[12, 11, 0]); // BuiltIn Position
+        push_op(&mut words, 71, &[22, 30, 0]); // Location 0
+
+        push_op(&mut words, 19, &[1]); // void
+        push_op(&mut words, 33, &[2, 1]); // fn() -> void
+        push_op(&mut words, 22, &[3, 32]); // f32
+        push_op(&mut words, 23, &[4, 3, 4]); // vec4<f32>
+        push_op(&mut words, 32, &[5, 3, 4]); // ptr Output vec4<f32>
+        push_op(&mut words, 43, &[3, 6, 0.0_f32.to_bits()]);
+        push_op(&mut words, 43, &[3, 7, 1.0_f32.to_bits()]);
+        push_op(&mut words, 44, &[4, 8, 6, 6, 6, 7]);
+        push_op(&mut words, 44, &[4, 9, 7, 6, 6, 7]);
+        push_op(&mut words, 59, &[5, 12, 3]);
+        push_op(&mut words, 59, &[5, 22, 3]);
+
+        push_op(&mut words, 54, &[1, 10, 0, 2]);
+        push_op(&mut words, 248, &[11]);
+        push_op(&mut words, 62, &[12, 8]);
+        push_op(&mut words, 253, &[]);
+        push_op(&mut words, 56, &[]);
+
+        push_op(&mut words, 54, &[1, 20, 0, 2]);
+        push_op(&mut words, 248, &[21]);
+        push_op(&mut words, 62, &[22, 9]);
+        push_op(&mut words, 253, &[]);
+        push_op(&mut words, 56, &[]);
+
+        words
+    }
+
+    fn build_test_minimal_spirv_compute() -> Vec<u32> {
+        let mut words = Vec::new();
+        words.extend_from_slice(&[tethys_render::SPIRV_MAGIC, 0x0001_0300, 0, 16, 0]);
+
+        let push_op = |buf: &mut Vec<u32>, opcode: u16, operands: &[u32]| {
+            let count = (1 + operands.len()) as u32;
+            buf.push((count << 16) | u32::from(opcode));
+            buf.extend_from_slice(operands);
+        };
+        let str_words = |s: &str| -> Vec<u32> {
+            let mut bytes = s.as_bytes().to_vec();
+            bytes.push(0);
+            while bytes.len() % 4 != 0 {
+                bytes.push(0);
+            }
+            bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+
+        push_op(&mut words, 17, &[1]); // OpCapability Shader
+        push_op(&mut words, 14, &[0, 1]); // OpMemoryModel Logical GLSL450
+
+        let mut ep_ops = vec![5, 4]; // GLCompute (5), %4
+        ep_ops.extend(str_words("cs_main"));
+        push_op(&mut words, 15, &ep_ops); // OpEntryPoint
+
+        push_op(&mut words, 16, &[4, 17, 8, 1, 1]); // OpExecutionMode LocalSize 8 1 1
+        push_op(&mut words, 19, &[1]); // OpTypeVoid
+        push_op(&mut words, 33, &[2, 1]); // OpTypeFunction %1
+        push_op(&mut words, 54, &[1, 4, 0, 2]); // OpFunction
+        push_op(&mut words, 248, &[5]); // OpLabel
+        push_op(&mut words, 253, &[]); // OpReturn
+        push_op(&mut words, 56, &[]); // OpFunctionEnd
+
+        words
+    }
+
+    #[derive(Clone, Debug)]
+    struct MockSlangBackend {
+        calls: Arc<AtomicU64>,
+    }
+
+    impl MockSlangBackend {
+        fn new() -> Self {
+            Self {
+                calls: Arc::new(AtomicU64::new(0)),
+            }
+        }
+    }
+
+    impl tethys_render::SlangCompilerBackend for MockSlangBackend {
+        fn version_fingerprint(&self) -> &str {
+            "mock-slang:1.0"
+        }
+
+        fn compile_slang_source(
+            &self,
+            canonical_path: &str,
+            composed_source: &str,
+            profile: ShaderPipelineProfile,
+        ) -> Result<tethys_render::RawSlangCompileOutput, tethys_render::shader::SlangBackendError>
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+
+            // Parse marker lines embedded in test Slang sources:
+            //   `// MOCK_SYNTAX_ERROR:<line>` -> returns structured ERR_SLANG_SYNTAX
+            //   `// MOCK_WGPU_BAD_VERTEX_TYPE` -> valid naga WGSL/SPIR-V that fails wgpu validation
+            //   `// MOCK_COLOR:<r>,<g>,<b>` -> emits valid solid-color ForwardMesh WGSL + matching SPIR-V
+            if let Some(pos) = composed_source.find("// MOCK_SYNTAX_ERROR:") {
+                let tail = &composed_source[pos + "// MOCK_SYNTAX_ERROR:".len()..];
+                let line_num = tail
+                    .lines()
+                    .next()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(2);
+                return Err(tethys_render::shader::SlangBackendError::Diagnostics(vec![
+                    tethys_render::ShaderDiagnostic::error(
+                        tethys_render::ERR_SLANG_SYNTAX,
+                        canonical_path,
+                        Some(line_num),
+                        "mock syntax error: unexpected token",
+                        Some("Fix Slang syntax at the reported line.".to_owned()),
+                    ),
+                ]));
+            }
+
+            if profile == ShaderPipelineProfile::Compute {
+                return Ok(tethys_render::RawSlangCompileOutput {
+                    spirv: build_test_minimal_spirv_compute(),
+                    wgsl: "@compute @workgroup_size(8, 1, 1) fn cs_main() {}".to_owned(),
+                    reflection_json: None,
+                });
+            }
+
+            if composed_source.contains("// MOCK_WGPU_BAD_VERTEX_TYPE") {
+                // Valid WGSL to naga and valid reflection (`location == 0 <= 5`),
+                // but `vec3<u32>` mismatches `GpuVertex::desc()` (`Float32x3`), triggering a
+                // real `wgpu::ErrorFilter::Validation` rejection during pipeline staging!
+                let bad_wgsl = r#"
+@vertex
+fn vs_forward_mesh(@location(0) pos: vec3<u32>) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(pos.x), f32(pos.y), 0.5, 1.0);
+}
+
+@fragment
+fn fs_forward_opaque() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 1.0, 0.0, 1.0);
+}
+"#
+                .to_owned();
+                return Ok(tethys_render::RawSlangCompileOutput {
+                    spirv: build_test_minimal_spirv_forward_mesh(),
+                    wgsl: bad_wgsl,
+                    reflection_json: None,
+                });
+            }
+
+            let (r, g, b) = if let Some(pos) = composed_source.find("// MOCK_COLOR:") {
+                let tail = &composed_source[pos + "// MOCK_COLOR:".len()..];
+                let parts: Vec<f32> = tail
+                    .lines()
+                    .next()
+                    .unwrap_or("1.0,0.0,0.0")
+                    .split(',')
+                    .filter_map(|p| p.trim().parse::<f32>().ok())
+                    .collect();
+                if parts.len() == 3 {
+                    (parts[0], parts[1], parts[2])
+                } else {
+                    (1.0, 0.0, 0.0)
+                }
+            } else {
+                (0.95, 0.1, 0.1)
+            };
+
+            let wgsl = format!(
+                r#"
+@vertex
+fn vs_forward_mesh(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {{
+    return vec4<f32>(pos.x * 0.6, pos.y * 0.6, 0.5, 1.0);
+}}
+
+@fragment
+fn fs_forward_opaque() -> @location(0) vec4<f32> {{
+    return vec4<f32>({r:.4}, {g:.4}, {b:.4}, 1.0);
+}}
+"#
+            );
+
+            Ok(tethys_render::RawSlangCompileOutput {
+                spirv: build_test_minimal_spirv_forward_mesh(),
+                wgsl,
+                reflection_json: None,
+            })
+        }
+    }
+
+    fn build_shader_scene_workspace(hero_shader: Option<&str>) -> tethys_scene::ProjectWorkspace {
+        let project_toml = r#"
+schema_version = 1
+name = "shader_put_test"
+profile = "Full3D"
+physics_plane = "XY"
+gravity = [0.0, 0.0, 0.0]
+entry_scene = "scenes/arena/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+"#;
+        let scene_json = r#"{
+            "schema_version": 1,
+            "id": "arena",
+            "camera": {
+                "projection": "perspective",
+                "pos": [0.0, 0.0, 5.0],
+                "target": [0.0, 0.0, 0.0],
+                "fov_deg": 60.0
+            },
+            "layers": ["actors"]
+        }"#;
+        let assets_field = match hero_shader {
+            Some(s) => format!(r#""assets": {{ "shader": "{s}" }},"#),
+            None => String::new(),
+        };
+        let actors_layer = format!(
+            r#"{{
+                "schema_version": 1,
+                "name": "actors",
+                "entities": [
+                    {{
+                        "id": "hero",
+                        {assets_field}
+                        "components": {{
+                            "Transform3D": {{ "pos": [0.0, 0.0, 0.0] }},
+                            "Collider": {{
+                                "shape_kind": 0,
+                                "half_extents": [1.5, 1.5, 0.5]
+                            }}
+                        }}
+                    }}
+                ]
+            }}"#
+        );
+        let files = BTreeMap::from([
+            ("project.toml".to_owned(), project_toml.to_owned()),
+            ("scenes/arena/scene.json".to_owned(), scene_json.to_owned()),
+            (
+                "scenes/arena/layers/actors.layer.json".to_owned(),
+                actors_layer,
+            ),
+        ]);
+        tethys_scene::ProjectWorkspace::load_from_files(&files).unwrap()
+    }
+
+    #[test]
+    fn shader_put_transactional_hot_reload_rollback_cache_bounds_and_patch_clear() {
+        let backend = MockSlangBackend::new();
+        let ws = build_shader_scene_workspace(Some("shaders/custom.slang"));
+        let base = SharedProjectBase::from_in_memory_with_shaders_and_backend(
+            ws,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            backend.clone(),
+        )
+        .unwrap();
+        let pool = SessionPool::new(base);
+
+        // Fork two isolated sessions A and B.
+        let fork_a = call_tool(&pool, None, "session.fork", json!({})).unwrap();
+        let sid_a = fork_a["session_id"].as_str().unwrap().to_owned();
+        let fork_b = call_tool(&pool, None, "session.fork", json!({})).unwrap();
+        let sid_b = fork_b["session_id"].as_str().unwrap().to_owned();
+
+        // Reject invalid path before touching GPU.
+        let bad_path_err = call_tool(
+            &pool,
+            None,
+            "shader.put",
+            json!({
+                "session_id": sid_a,
+                "path": "../escape.slang",
+                "source": "// MOCK_COLOR:1.0,0.0,0.0"
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(bad_path_err.code(), "ERR_INVALID_PATH");
+        assert!(!pool.has_initialized_renderer());
+
+        // 1. Valid shader #1 (bright red) commits to session A overlay, passes critic.check, and
+        //    renders via argus.screenshot.
+        let src_v1 = "// MOCK_COLOR:0.95,0.05,0.05\nfloat4 fs() { return float4(1,0,0,1); }\n";
+        let put_v1 = match call_tool(
+            &pool,
+            None,
+            "shader.put",
+            json!({
+                "session_id": sid_a,
+                "path": "shaders/custom.slang",
+                "source": src_v1
+            }),
+        ) {
+            Ok(val) => val,
+            Err(err) => {
+                if std::env::var("TETHYS_REQUIRE_LAVAPIPE").ok().as_deref() == Some("1") {
+                    panic!("shader.put v1 failed with TETHYS_REQUIRE_LAVAPIPE=1: {err}");
+                }
+                return;
+            }
+        };
+        assert_eq!(put_v1["path"], "shaders/custom.slang");
+        assert_eq!(put_v1["profile"], "forward_mesh");
+        assert_eq!(put_v1["validated"], true);
+        assert_eq!(put_v1["cache_hit"], false);
+        assert_eq!(put_v1["generation"], 1);
+        assert!(put_v1["spirv_bytes"].as_u64().unwrap() > 0);
+        assert!(put_v1["wgsl_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(put_v1["entry_points"].as_array().unwrap().len(), 2);
+        assert_eq!(pool.custom_pipeline_cache_len(), 1);
+
+        let check_ok =
+            call_tool(&pool, None, "critic.check", json!({ "session_id": sid_a })).unwrap();
+        assert_eq!(check_ok["ok"], true, "critic.check failed: {check_ok}");
+        assert_eq!(check_ok["checked_shaders"], 1);
+
+        let play_a = call_tool(
+            &pool,
+            None,
+            "critic.play",
+            json!({
+                "session_id": sid_a,
+                "max_ticks": 1,
+                "seeds": [1],
+                "scenario": { "kind": "timeline", "entries": [] }
+            }),
+        )
+        .unwrap();
+        let run_a = play_a["run_id"].as_str().unwrap().to_owned();
+
+        let shot_v1 = call_tool_with_attachments(
+            &pool,
+            None,
+            "argus.screenshot",
+            json!({
+                "session_id": sid_a,
+                "run_id": run_a,
+                "tick": 0,
+                "resolution": [64, 64]
+            }),
+        )
+        .unwrap();
+        let digest_v1 = shot_v1.structured["image_blake3"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Session B does NOT see Session A's shader overlay!
+        let check_b =
+            call_tool(&pool, None, "critic.check", json!({ "session_id": sid_b })).unwrap();
+        assert_eq!(check_b["ok"], false);
+        assert_eq!(check_b["checked_shaders"], 0);
+        assert!(
+            check_b["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "ERR_SHADER_NOT_FOUND")
+        );
+
+        // 2a. Invalid non-portable shader (`#include`) fails WITHOUT mutating session overlay!
+        let err_include = call_tool(
+            &pool,
+            None,
+            "shader.put",
+            json!({
+                "session_id": sid_a,
+                "path": "shaders/custom.slang",
+                "source": "// line 1\n#include \"forbidden.slang\"\n"
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_include.code(),
+            tethys_render::ERR_SLANG_INCLUDE_FORBIDDEN
+        );
+        let inc_json = err_include.to_structured_json();
+        assert_eq!(inc_json["file"], "shaders/custom.slang");
+        assert_eq!(inc_json["line"], 2);
+
+        // 2b. Invalid syntax shader fails with exact line WITHOUT mutating session overlay!
+        let err_syntax = call_tool(
+            &pool,
+            None,
+            "shader.put",
+            json!({
+                "session_id": sid_a,
+                "path": "shaders/custom.slang",
+                "source": "// MOCK_SYNTAX_ERROR:7\nbroken syntax\n"
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err_syntax.code(), tethys_render::ERR_SLANG_SYNTAX);
+        let syn_json = err_syntax.to_structured_json();
+        assert_eq!(syn_json["file"], "shaders/custom.slang");
+        assert_eq!(syn_json["line"], 7);
+
+        // 2c. Shader that passes naga/reflection but fails `wgpu::ErrorFilter::Validation`
+        //     aborts BEFORE mutating session overlay or active GPU pipeline!
+        let err_wgpu = call_tool(
+            &pool,
+            None,
+            "shader.put",
+            json!({
+                "session_id": sid_a,
+                "path": "shaders/custom.slang",
+                "source": "// MOCK_WGPU_BAD_VERTEX_TYPE\n"
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err_wgpu.code(), "ERR_RENDER_SHADER_COMPILE");
+        assert_eq!(
+            err_wgpu.to_structured_json()["file"],
+            "shaders/custom.slang"
+        );
+
+        // Verify atomic rollback: critic.check STILL passes with v1, session.shaders STILL has v1,
+        // and argus.screenshot STILL renders bit-identical v1 pixels!
+        let check_after_failures =
+            call_tool(&pool, None, "critic.check", json!({ "session_id": sid_a })).unwrap();
+        assert_eq!(check_after_failures["ok"], true);
+        pool.with_session(&SimSessionId(sid_a.clone()), None, |session, _| {
+            assert_eq!(session.shaders["shaders/custom.slang"], src_v1);
+            assert_eq!(session.shader_rev, 1);
+            Ok(())
+        })
+        .unwrap();
+
+        let shot_after_rollback = call_tool_with_attachments(
+            &pool,
+            None,
+            "argus.screenshot",
+            json!({
+                "session_id": sid_a,
+                "run_id": run_a,
+                "tick": 0,
+                "resolution": [64, 64]
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            shot_after_rollback.structured["image_blake3"]
+                .as_str()
+                .unwrap(),
+            digest_v1,
+            "failed shader.put must preserve active GPU pipeline pixels bit-identically"
+        );
+        assert_eq!(pool.custom_pipeline_cache_len(), 1);
+
+        // 3. Valid shader #2 (bright green) hot-reloads in-place and visibly changes pixels!
+        let src_v2 = "// MOCK_COLOR:0.05,0.95,0.05\nfloat4 fs() { return float4(0,1,0,1); }\n";
+        let put_v2 = call_tool(
+            &pool,
+            None,
+            "shader.put",
+            json!({
+                "session_id": sid_a,
+                "path": "shaders/custom.slang",
+                "source": src_v2
+            }),
+        )
+        .unwrap();
+        assert_eq!(put_v2["generation"], 2);
+        assert_eq!(pool.custom_pipeline_cache_len(), 1);
+
+        let shot_v2 = call_tool_with_attachments(
+            &pool,
+            None,
+            "argus.screenshot",
+            json!({
+                "session_id": sid_a,
+                "run_id": run_a,
+                "tick": 0,
+                "resolution": [64, 64]
+            }),
+        )
+        .unwrap();
+        let digest_v2 = shot_v2.structured["image_blake3"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(
+            digest_v1, digest_v2,
+            "hot-reloaded shader #2 must visibly change argus.screenshot RGBA8 BLAKE3 digest"
+        );
+
+        // 4. 5+ repeated hot-reloads keep `custom_pipeline_cache_len()` strictly constant (O(1))!
+        for rev in 3..=8u32 {
+            let b = (rev as f32) * 0.1;
+            let src = format!("// MOCK_COLOR:0.10,0.20,{b:.2}\n// rev {rev}\n");
+            let res = call_tool(
+                &pool,
+                None,
+                "shader.put",
+                json!({
+                    "session_id": sid_a,
+                    "path": "shaders/custom.slang",
+                    "source": src
+                }),
+            )
+            .unwrap();
+            assert_eq!(res["generation"], rev);
+            assert_eq!(
+                pool.custom_pipeline_cache_len(),
+                1,
+                "custom pipeline cache must stay O(1) across repeated hot-reloads (rev {rev})"
+            );
+        }
+
+        // Warm cache hit when re-putting identical source.
+        let put_v2_cached = call_tool(
+            &pool,
+            None,
+            "shader.put",
+            json!({
+                "session_id": sid_a,
+                "path": "shaders/custom.slang",
+                "source": src_v2
+            }),
+        )
+        .unwrap();
+        assert_eq!(put_v2_cached["cache_hit"], true);
+
+        // 5. Clearing `shader` via `scene.patch` reverts `argus.screenshot` to default pipeline!
+        let clear_patch = call_tool(
+            &pool,
+            None,
+            "scene.patch",
+            json!({
+                "session_id": sid_a,
+                "ops": [{
+                    "op": "update_assets",
+                    "layer": "actors",
+                    "entity": "hero",
+                    "assets": { "shader": null }
+                }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(clear_patch["applied_ops"], 1);
+
+        let play_cleared = call_tool(
+            &pool,
+            None,
+            "critic.play",
+            json!({
+                "session_id": sid_a,
+                "max_ticks": 1,
+                "seeds": [1],
+                "scenario": { "kind": "timeline", "entries": [] }
+            }),
+        )
+        .unwrap();
+        let run_cleared = play_cleared["run_id"].as_str().unwrap().to_owned();
+        let shot_cleared = call_tool_with_attachments(
+            &pool,
+            None,
+            "argus.screenshot",
+            json!({
+                "session_id": sid_a,
+                "run_id": run_cleared,
+                "tick": 0,
+                "resolution": [64, 64]
+            }),
+        )
+        .unwrap();
+        let digest_cleared = shot_cleared.structured["image_blake3"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(
+            digest_cleared, digest_v2,
+            "clearing assets.shader via scene.patch must revert screenshot to default pipeline"
+        );
+
+        // Compare against a fresh scene with no custom shader at all -> must match bit-identically!
+        let ws_default = build_shader_scene_workspace(None);
+        let pool_default = SessionPool::new(
+            SharedProjectBase::from_in_memory(ws_default, BTreeMap::new()).unwrap(),
+        );
+        let sid_def =
+            call_tool(&pool_default, None, "session.fork", json!({})).unwrap()["session_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        let run_def = call_tool(
+            &pool_default,
+            None,
+            "critic.play",
+            json!({
+                "session_id": sid_def,
+                "max_ticks": 1,
+                "seeds": [1],
+                "scenario": { "kind": "timeline", "entries": [] }
+            }),
+        )
+        .unwrap()["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let shot_default = call_tool_with_attachments(
+            &pool_default,
+            None,
+            "argus.screenshot",
+            json!({
+                "session_id": sid_def,
+                "run_id": run_def,
+                "tick": 0,
+                "resolution": [64, 64]
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            digest_cleared,
+            shot_default.structured["image_blake3"].as_str().unwrap(),
+            "cleared custom shader must render bit-identically to default built-in Forward+ pipeline"
+        );
+    }
+
+    #[test]
+    fn critic_check_warm_shader_cache_preserves_file_and_line_and_skips_invalid_paths() {
+        let backend = MockSlangBackend::new();
+        let ws = build_shader_scene_workspace(Some("shaders/broken.slang"));
+        let shaders = BTreeMap::from([(
+            "shaders/broken.slang".to_owned(),
+            "// line 1\n// line 2\n// MOCK_SYNTAX_ERROR:3\nfoo bar;\n".to_owned(),
+        )]);
+        let base = SharedProjectBase::from_in_memory_with_shaders_and_backend(
+            ws,
+            BTreeMap::new(),
+            shaders,
+            backend.clone(),
+        )
+        .unwrap();
+        let pool = SessionPool::new(base);
+        let sid = call_tool(&pool, None, "session.fork", json!({})).unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // First critic.check compiles and negatively caches the syntax error.
+        let r1 = call_tool(&pool, None, "critic.check", json!({ "session_id": sid })).unwrap();
+        assert_eq!(r1["ok"], false);
+        assert_eq!(r1["checked_shaders"], 1);
+        let calls_after_first = backend.calls.load(Ordering::SeqCst);
+        assert_eq!(calls_after_first, 1);
+
+        let diag1 = r1["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["code"] == tethys_render::ERR_SLANG_SYNTAX)
+            .expect("expected cached ERR_SLANG_SYNTAX diagnostic");
+        assert_eq!(diag1["file"], "shaders/broken.slang");
+        assert_eq!(diag1["line"], 3);
+
+        // Second critic.check serves from composite BLAKE3 cache (zero backend calls!) preserving
+        // exact file and line!
+        let r2 = call_tool(&pool, None, "critic.check", json!({ "session_id": sid })).unwrap();
+        assert_eq!(r2["ok"], false);
+        assert_eq!(
+            backend.calls.load(Ordering::SeqCst),
+            calls_after_first,
+            "second critic.check must hit warm composite BLAKE3 cache"
+        );
+        let diag2 = r2["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["code"] == tethys_render::ERR_SLANG_SYNTAX)
+            .expect("expected warm-cached ERR_SLANG_SYNTAX diagnostic");
+        assert_eq!(diag2["file"], "shaders/broken.slang");
+        assert_eq!(diag2["line"], 3);
+
+        // Also verify `SlangPreFlightValidator` skips invalid shader path keys cleanly without
+        // emitting duplicate diagnostics (already reported by tethys-argus as ERR_INVALID_SHADER_PATH).
+        let validator = pool.base().shader_validator();
+        let bad_map = BTreeMap::from([("../bad.slang".to_owned(), "#include \"x\"".to_owned())]);
+        let skipped =
+            tethys_argus::ShaderPreFlightValidator::validate_shaders(&validator, &bad_map, &[]);
+        assert!(
+            skipped.is_empty(),
+            "invalid shader path keys must be skipped cleanly, got {skipped:?}"
+        );
+    }
+
+    #[test]
+    fn shader_put_compute_profile_passes_critic_check_and_rejects_entity_binding() {
+        let backend = MockSlangBackend::new();
+        let ws = build_shader_scene_workspace(None);
+        let base = SharedProjectBase::from_in_memory_with_shaders_and_backend(
+            ws,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            backend.clone(),
+        )
+        .unwrap();
+        let pool = SessionPool::new(base);
+        let sid = call_tool(&pool, None, "session.fork", json!({})).unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let compute_src = "[shader(\"compute\")]\n[numthreads(8, 1, 1)]\nvoid cs_main() {}\n";
+        let put_cs = call_tool(
+            &pool,
+            None,
+            "shader.put",
+            json!({
+                "session_id": sid,
+                "path": "shaders/sim_step.slang",
+                "profile": "compute",
+                "source": compute_src
+            }),
+        )
+        .unwrap();
+        assert_eq!(put_cs["path"], "shaders/sim_step.slang");
+        assert_eq!(put_cs["profile"], "compute");
+        assert_eq!(put_cs["validated"], true);
+        assert_eq!(put_cs["entry_points"][0]["name"], "cs_main");
+        assert_eq!(put_cs["entry_points"][0]["stage"], "compute");
+
+        let calls_after_put = backend.calls.load(Ordering::SeqCst);
+        assert_eq!(calls_after_put, 1);
+
+        // `critic.check` preserves the `Compute` profile recorded in `session.compiled_shaders`,
+        // hits the warm composite BLAKE3 cache, and passes cleanly.
+        let check_ok =
+            call_tool(&pool, None, "critic.check", json!({ "session_id": sid })).unwrap();
+        assert_eq!(
+            check_ok["ok"], true,
+            "critic.check must preserve Compute profile for compute shaders: {check_ok}"
+        );
+        assert!(
+            check_ok["checked_shaders"].as_u64().unwrap() >= 1,
+            "expected checked_shaders >= 1, got {check_ok}"
+        );
+        assert_eq!(
+            backend.calls.load(Ordering::SeqCst),
+            calls_after_put,
+            "critic.check should reuse cached Compute compilation"
+        );
+
+        // If an entity explicitly binds a Compute shader as its ForwardMesh material shader,
+        // `critic.check` must reject that entity usage against `ForwardMesh`.
+        let bind_patch = call_tool(
+            &pool,
+            None,
+            "scene.patch",
+            json!({
+                "session_id": sid,
+                "ops": [{
+                    "op": "update_assets",
+                    "layer": "actors",
+                    "entity": "hero",
+                    "assets": { "shader": "shaders/sim_step.slang" }
+                }]
+            }),
+        )
+        .unwrap();
+        assert_eq!(bind_patch["applied_ops"], 1);
+
+        let check_bad =
+            call_tool(&pool, None, "critic.check", json!({ "session_id": sid })).unwrap();
+        assert_eq!(check_bad["ok"], false);
+        assert!(
+            check_bad["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(
+                    |d| d["code"] == tethys_render::ERR_SHADER_BINDING_INCOMPATIBLE
+                        && d["entity"] == "hero"
+                ),
+            "expected ERR_SHADER_BINDING_INCOMPATIBLE on entity 'hero', got: {check_bad}"
+        );
     }
 }

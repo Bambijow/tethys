@@ -3,7 +3,7 @@
 //! Covers:
 //! 1. Full Exit Gate M1 loop over `serve_http` (`127.0.0.1:0` + Bearer auth) testing BOTH
 //!    `Accept: application/json` and `Accept: text/event-stream` SSE framing:
-//!    `initialize` -> `tools/list` (12 tools) -> `project.info` -> `session.fork` ->
+//!    `initialize` -> `tools/list` (17 tools) -> `project.info` -> `session.fork` ->
 //!    `scene.patch` -> `script.put` (too-short jump) -> `critic.check` -> `critic.play`
 //!    (`> 150` post-landing ticks, fails `reach_entity_or_zone`) -> `argus.diagnose_failure`
 //!    (`±0.01 m`, `<= 600` tokens) -> `argus.diff_entity` (`< 300` tokens) ->
@@ -432,7 +432,7 @@ fn exit_gate_m1_streamable_http_and_sse_e2e() {
         "Mcp-Session-Id must carry 128-bit hex entropy, got {mcp_sid:?}"
     );
 
-    // 2. `tools/list` -> verifies all 12 tools.
+    // 2. `tools/list` -> verifies all 17 tools including `shader.put`.
     let (list_resp, list_rpc) = mcp_post(
         addr,
         token,
@@ -447,7 +447,11 @@ fn exit_gate_m1_streamable_http_and_sse_e2e() {
     );
     assert_eq!(list_resp.status, 200);
     let tools = list_rpc["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 16, "must expose all 16 MCP tools");
+    assert_eq!(tools.len(), 17, "must expose all 17 MCP tools");
+    assert!(
+        tools.iter().any(|t| t["name"] == "shader.put"),
+        "tools/list must include 'shader.put'"
+    );
 
     // 3. `project.info` (JSON response).
     let (err, info) = call_tool_http(addr, token, &mcp_sid, 3, "project.info", json!({}), false);

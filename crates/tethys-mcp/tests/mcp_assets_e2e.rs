@@ -1,7 +1,7 @@
 //! End-to-End JSON-RPC MCP Asset Pipeline Integration Suite (Issue #9 / T-09: AC-5).
 //!
 //! Exercises the complete MCP asset workflow over `SessionPool` + `dispatch_json_rpc_value`:
-//! 1. `tools/list` returns 16 tools including `argus.screenshot`, `asset.ingest`, `asset.manifest`, `asset.search`.
+//! 1. `tools/list` returns 17 tools including `argus.screenshot`, `asset.ingest`, `asset.manifest`, `asset.search`, `shader.put`.
 //! 2. Concurrent non-blocking execution: `session.fork` + `critic.play` on one thread while
 //!    another thread runs `asset.ingest` -> zero deadlock, zero corruption, active session intact.
 //! 3. `asset.manifest` returns `< 250`-token Draft 2020-12 valid JSON for every ingested asset.
@@ -848,7 +848,7 @@ return M
     let base = SharedProjectBase::load_from_dir(proj.path()).expect("load project base");
     let pool = SessionPool::new(base);
 
-    // 1. `tools/list` returns 16 tools including `argus.screenshot`, `asset.ingest`, `asset.manifest`, `asset.search`.
+    // 1. `tools/list` returns 17 tools including `argus.screenshot`, `asset.ingest`, `asset.manifest`, `asset.search`, `shader.put`.
     let DispatchOutcome::Response(list_resp) = dispatch_json_rpc_value(
         &pool,
         None,
@@ -861,15 +861,20 @@ return M
         .expect("tools array");
     assert_eq!(
         tools.len(),
-        16,
-        "expected 16 MCP tools (12 base + argus.screenshot + 3 asset tools), got {}",
+        17,
+        "expected 17 MCP tools (12 base + argus.screenshot + 3 asset tools + shader.put), got {}",
         tools.len()
     );
     let tool_names: BTreeSet<&str> = tools
         .iter()
         .map(|t| t["name"].as_str().expect("tool name"))
         .collect();
-    for expected in ["asset.ingest", "asset.manifest", "asset.search"] {
+    for expected in [
+        "asset.ingest",
+        "asset.manifest",
+        "asset.search",
+        "shader.put",
+    ] {
         assert!(
             tool_names.contains(expected),
             "missing expected tool '{expected}' in tools/list"

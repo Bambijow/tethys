@@ -18,6 +18,7 @@ use crate::model::{
     ComponentMap, EntityAssetBindings, EntitySpec, MAX_HIERARCHY_DEPTH, PATCH_SCHEMA_VERSION,
     PrefabDocument, validate_and_normalize_material_value, validate_asset_path,
     validate_asset_symbol_id, validate_prefab_ref, validate_relative_path, validate_semantic_id,
+    validate_shader_path,
 };
 use crate::prefab::{
     ResolvedPrefab, lookup_resolved_prefab, minimize_entity_at_path, minimize_prefab,
@@ -83,6 +84,13 @@ pub struct AssetBindingsPatch {
     /// When `true`, clears all existing entries in `materials` before applying `self.materials`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub clear_materials: bool,
+    /// Tri-state `shader` update (`None` = unchanged, `Some(None)` = clear, `Some(Some(p))` = set).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub shader: Option<Option<String>>,
     /// Tri-state `anim_clip` update.
     #[serde(
         default,
@@ -168,6 +176,8 @@ struct RawAssetBindingsPatchWire {
     #[serde(default)]
     clear_materials: bool,
     #[serde(default, with = "double_option")]
+    shader: Option<Option<String>>,
+    #[serde(default, with = "double_option")]
     anim_clip: Option<Option<String>>,
     #[serde(default, with = "double_option")]
     bone_socket: Option<Option<String>>,
@@ -209,6 +219,7 @@ impl<'de> Deserialize<'de> for AssetBindingsPatch {
             mesh: raw.mesh,
             materials: raw.materials,
             clear_materials: raw.clear_materials,
+            shader: raw.shader,
             anim_clip: raw.anim_clip,
             bone_socket: raw.bone_socket,
             sound: raw.sound,
@@ -268,6 +279,22 @@ impl AssetBindingsPatch {
                     staged.cleared.insert(tombstone_key);
                 }
             }
+        }
+
+        if let Some(ref opt_shader) = self.shader {
+            staged.shader = match opt_shader {
+                Some(p) => {
+                    staged.cleared.remove("shader");
+                    Some(validate_shader_path(
+                        p,
+                        &join_json_pointer(base_path, "shader"),
+                    )?)
+                }
+                None => {
+                    staged.cleared.insert("shader".to_owned());
+                    None
+                }
+            };
         }
 
         if let Some(ref opt_clip) = self.anim_clip {
@@ -4137,5 +4164,152 @@ include_default_ui_bindings = true
             .apply_patch_json(&serde_json::to_string(&bad_tombstone).unwrap())
             .unwrap_err();
         assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+    }
+
+    #[test]
+    fn asset_bindings_patch_shader_round_trip_clear_symmetry_and_schema_validation() {
+        let mut files = build_multi_scene_workspace_files();
+        files.insert(
+            "prefabs/shader_base.prefab.json".to_owned(),
+            r#"{
+                "schema_version": 1,
+                "id": "shader_base",
+                "components": {
+                    "Transform3D": {}
+                },
+                "assets": {
+                    "mesh": "props/water_plane.glb",
+                    "shader": "shaders/base_water.slang"
+                }
+            }"#
+            .to_owned(),
+        );
+        files.insert(
+            "scenes/level_01/layers/gameplay.layer.json".to_owned(),
+            r#"{
+                "schema_version": 1,
+                "name": "gameplay",
+                "entities": [
+                    {
+                        "id": "standalone_pool",
+                        "components": {
+                            "Transform3D": {}
+                        }
+                    },
+                    {
+                        "id": "prefab_pool",
+                        "prefab": "prefabs/shader_base.prefab.json"
+                    }
+                ]
+            }"#
+            .to_owned(),
+        );
+
+        let mut ws = ProjectWorkspace::load_from_files(&files).unwrap();
+        let schemas = ws.schemas.clone();
+
+        // 1. Apply patch setting `shader: "shaders/foo.slang"` on both standalone and prefab instance.
+        let set_patch = json!({
+            "scene": "scenes/level_01",
+            "ops": [
+                {
+                    "op": "update_assets",
+                    "layer": "gameplay",
+                    "entity": "standalone_pool",
+                    "assets": {
+                        "shader": "shaders/foo.slang"
+                    }
+                },
+                {
+                    "op": "update_assets",
+                    "layer": "gameplay",
+                    "entity": "prefab_pool",
+                    "assets": {
+                        "shader": "shaders/foo.slang"
+                    }
+                }
+            ]
+        });
+        schemas
+            .validate_value(SchemaKind::ScenePatch, &set_patch)
+            .unwrap();
+        ws.apply_patch_json(&serde_json::to_string(&set_patch).unwrap())
+            .unwrap();
+
+        let resolved_after_set = ws.resolve_scene_entities("scenes/level_01").unwrap();
+        for id in ["standalone_pool", "prefab_pool"] {
+            let ent = resolved_after_set.iter().find(|e| e.id == id).unwrap();
+            assert_eq!(ent.assets.shader.as_deref(), Some("shaders/foo.slang"));
+        }
+
+        // Serialized docs must pass Draft 2020-12 SchemaRegistry validation on reload.
+        let set_canonical_files = ws.serialize_canonical_files().unwrap();
+        let reloaded_after_set = ProjectWorkspace::load_from_files(&set_canonical_files).unwrap();
+        let reloaded_set_entities = reloaded_after_set
+            .resolve_scene_entities("scenes/level_01")
+            .unwrap();
+        assert_eq!(reloaded_set_entities, resolved_after_set);
+
+        // 2. Apply patch clearing `shader: null` (`Some(None)`) on both standalone and prefab instance.
+        let clear_patch = json!({
+            "scene": "scenes/level_01",
+            "ops": [
+                {
+                    "op": "update_assets",
+                    "layer": "gameplay",
+                    "entity": "standalone_pool",
+                    "assets": {
+                        "shader": null
+                    }
+                },
+                {
+                    "op": "update_assets",
+                    "layer": "gameplay",
+                    "entity": "prefab_pool",
+                    "assets": {
+                        "shader": null
+                    }
+                }
+            ]
+        });
+        schemas
+            .validate_value(SchemaKind::ScenePatch, &clear_patch)
+            .unwrap();
+        ws.apply_patch_json(&serde_json::to_string(&clear_patch).unwrap())
+            .unwrap();
+
+        // Check minimized on-disk representations: standalone has no tombstone, prefab instance records `"shader"`.
+        let standalone_spec = ws.scenes["scenes/level_01"].layers["gameplay"]
+            .entities
+            .iter()
+            .find(|e| e.id == "standalone_pool")
+            .unwrap();
+        assert_eq!(standalone_spec.assets.shader, None);
+        assert!(standalone_spec.assets.cleared.is_empty());
+
+        let prefab_pool_spec = ws.scenes["scenes/level_01"].layers["gameplay"]
+            .entities
+            .iter()
+            .find(|e| e.id == "prefab_pool")
+            .unwrap();
+        assert_eq!(prefab_pool_spec.assets.shader, None);
+        assert!(prefab_pool_spec.assets.cleared.contains("shader"));
+
+        // Resolved entities must both have `shader == None`.
+        let resolved_after_clear = ws.resolve_scene_entities("scenes/level_01").unwrap();
+        for id in ["standalone_pool", "prefab_pool"] {
+            let ent = resolved_after_clear.iter().find(|e| e.id == id).unwrap();
+            assert_eq!(ent.assets.shader, None);
+            assert!(ent.assets.cleared.is_empty());
+        }
+
+        // Serialized docs after clearing must pass Draft 2020-12 SchemaRegistry validation on reload.
+        let clear_canonical_files = ws.serialize_canonical_files().unwrap();
+        let reloaded_after_clear =
+            ProjectWorkspace::load_from_files(&clear_canonical_files).unwrap();
+        let reloaded_clear_entities = reloaded_after_clear
+            .resolve_scene_entities("scenes/level_01")
+            .unwrap();
+        assert_eq!(reloaded_clear_entities, resolved_after_clear);
     }
 }

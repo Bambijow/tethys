@@ -30,6 +30,7 @@
 
 use std::collections::BTreeMap;
 
+use tethys_core::Handle;
 use tethys_core::math::canonicalize_zero_f32;
 use tethys_sim::WorldProfile;
 
@@ -55,11 +56,12 @@ use crate::pipeline::ui::UiPassRenderer;
 use crate::pipeline::uniforms::{
     FrameUniforms, MIN_SHADOW_CASCADES, ShadowUniforms, SharedPipelineLayouts,
 };
-use crate::presentation::{PresentationFrame, RenderEnvironment, RenderMaterial};
+use crate::presentation::{PresentationFrame, RenderEnvironment, RenderMaterial, ShaderTag};
 use crate::resource::{BufferDesc, TextureDesc};
 use crate::rhi::{OffscreenTarget, RenderDevice};
 use crate::scene::{CameraMatrices, GpuResourceRegistry, GrowableGpuBuffer};
 use crate::screenshot::DebugView;
+use crate::shader::CompiledShaderArtifact;
 
 /// Canonical render-graph pass name for the `16 × 9 × 24` clustered punctual light culling pass.
 pub const PASS_CLUSTER_LIGHT_CULL: &str = "cluster_light_cull_pass";
@@ -845,6 +847,54 @@ impl ForwardPlusPipeline {
     #[inline]
     pub fn forward_pass(&self) -> &ForwardPass {
         &self.forward_pass
+    }
+
+    /// Returns the number of cached custom shader render pipelines currently retained in
+    /// [`ForwardPass`].
+    #[inline]
+    pub fn custom_pipeline_cache_len(&self) -> usize {
+        self.forward_pass.custom_pipeline_cache_len()
+    }
+
+    /// Evicts any cached custom shader pipelines associated with `handle` from [`ForwardPass`].
+    #[inline]
+    pub fn evict_custom_shader(&mut self, handle: Handle<ShaderTag>) {
+        self.forward_pass.evict_custom_shader(handle);
+    }
+
+    /// Asynchronously validates and transactionally hot-reloads `artifact` into `registry` and
+    /// swaps the staged pipeline into [`ForwardPass`] in-place (O(1), zero leak).
+    pub async fn stage_and_hot_reload_custom_shader_async(
+        &mut self,
+        device: &RenderDevice,
+        registry: &mut GpuResourceRegistry,
+        artifact: &CompiledShaderArtifact,
+    ) -> RenderResult<(Handle<ShaderTag>, u32)> {
+        self.forward_pass
+            .stage_and_hot_reload_custom_shader_async(
+                device.device(),
+                &self.layouts,
+                registry,
+                artifact,
+            )
+            .await
+    }
+
+    /// Synchronously validates and transactionally hot-reloads `artifact` into `registry` and
+    /// [`ForwardPass`] using `pollster::block_on` (native targets only).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stage_and_hot_reload_custom_shader(
+        &mut self,
+        device: &RenderDevice,
+        registry: &mut GpuResourceRegistry,
+        artifact: &CompiledShaderArtifact,
+    ) -> RenderResult<(Handle<ShaderTag>, u32)> {
+        self.forward_pass.stage_and_hot_reload_custom_shader(
+            device.device(),
+            &self.layouts,
+            registry,
+            artifact,
+        )
     }
 
     /// Returns a read-only reference to the owned [`TonemapPass`].

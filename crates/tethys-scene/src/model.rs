@@ -203,10 +203,57 @@ pub fn validate_asset_shading(raw: &str, json_path: &str) -> SceneResult<()> {
     }
 }
 
+/// Validates a workspace-relative Slang shader asset path (e.g. `"shaders/toon_water.slang"`).
+///
+/// Enforces [`validate_relative_path`] safety rules (rejecting `..`, `.`, leading `/`, `\`, `:`,
+/// NUL/control bytes) plus [`MAX_ASSET_PATH_LEN`], a required `"shaders/"` prefix, a required
+/// `".slang"` suffix, and a non-empty filename stem before `".slang"`.
+pub fn validate_shader_path(raw: &str, json_path: &str) -> SceneResult<String> {
+    if raw.len() > MAX_ASSET_PATH_LEN {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrInvalidPath,
+            json_path,
+            format!(
+                "shader path length ({}) exceeds maximum ({MAX_ASSET_PATH_LEN})",
+                raw.len()
+            ),
+        ));
+    }
+    let normalized = validate_relative_path(raw, json_path)?;
+    if !normalized.starts_with("shaders/") {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrInvalidPath,
+            json_path,
+            format!("shader path '{raw}' must start with 'shaders/'"),
+        )
+        .with_hint("place Slang shader modules under 'shaders/<name>.slang'"));
+    }
+    if !normalized.ends_with(".slang") {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrInvalidPath,
+            json_path,
+            format!("shader path '{raw}' must end with '.slang'"),
+        )
+        .with_hint("use a Slang shader file ending in '.slang'"));
+    }
+    let file_name = normalized.rsplit('/').next().unwrap_or("");
+    let stem = file_name.strip_suffix(".slang").unwrap_or("");
+    if stem.is_empty() {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrInvalidPath,
+            json_path,
+            format!("shader path '{raw}' must have a non-empty filename stem before '.slang'"),
+        )
+        .with_hint("use a non-empty shader module name such as 'shaders/toon_water.slang'"));
+    }
+    Ok(normalized)
+}
+
 /// Valid scalar field names permitted in [`EntityAssetBindings::cleared`] tombstones.
 const CLEARABLE_ASSET_FIELDS: &[&str] = &[
     "mesh",
     "shading",
+    "shader",
     "anim_clip",
     "bone_socket",
     "sound",
@@ -257,6 +304,9 @@ pub struct EntityAssetBindings {
     /// Optional surface shading model override (`"pbr"` or `"toon"`; `None` defaults to `"pbr"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shading: Option<String>,
+    /// Optional workspace-relative Slang shader path (e.g. `"shaders/toon_water.slang"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shader: Option<String>,
     /// Optional initial or active 3D animation clip identifier (allows `:` / `|`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anim_clip: Option<String>,
@@ -309,6 +359,8 @@ struct RawEntityAssetBindingsWire {
     #[serde(default)]
     shading: Option<String>,
     #[serde(default)]
+    shader: Option<String>,
+    #[serde(default)]
     anim_clip: Option<String>,
     #[serde(default)]
     bone_socket: Option<String>,
@@ -352,6 +404,7 @@ impl<'de> Deserialize<'de> for EntityAssetBindings {
             mesh: raw.mesh,
             materials: raw.materials,
             shading: raw.shading,
+            shader: raw.shader,
             anim_clip: raw.anim_clip,
             bone_socket: raw.bone_socket,
             sound: raw.sound,
@@ -379,6 +432,7 @@ impl EntityAssetBindings {
         self.mesh.is_none()
             && self.materials.is_empty()
             && self.shading.is_none()
+            && self.shader.is_none()
             && self.anim_clip.is_none()
             && self.bone_socket.is_none()
             && self.sound.is_none()
@@ -396,6 +450,7 @@ impl EntityAssetBindings {
         match entry {
             "mesh" => self.mesh.is_some(),
             "shading" => self.shading.is_some(),
+            "shader" => self.shader.is_some(),
             "anim_clip" => self.anim_clip.is_some(),
             "bone_socket" => self.bone_socket.is_some(),
             "sound" => self.sound.is_some(),
@@ -441,6 +496,13 @@ impl EntityAssetBindings {
         if let Some(shading) = &self.shading {
             validate_asset_shading(shading, &join_json_pointer(base_path, "shading"))?;
         }
+        let shader = match &self.shader {
+            Some(p) => Some(validate_shader_path(
+                p,
+                &join_json_pointer(base_path, "shader"),
+            )?),
+            None => None,
+        };
         if let Some(clip) = &self.anim_clip {
             validate_asset_symbol_id(clip, &join_json_pointer(base_path, "anim_clip"))?;
         }
@@ -494,6 +556,7 @@ impl EntityAssetBindings {
             mesh,
             materials,
             shading: self.shading.clone(),
+            shader,
             anim_clip: self.anim_clip.clone(),
             bone_socket: self.bone_socket.clone(),
             sound,
@@ -566,6 +629,7 @@ impl EntityAssetBindings {
             mesh: resolve_opt("mesh", &child.mesh, &parent.mesh),
             materials,
             shading: resolve_opt("shading", &child.shading, &parent.shading),
+            shader: resolve_opt("shader", &child.shader, &parent.shader),
             anim_clip: resolve_opt("anim_clip", &child.anim_clip, &parent.anim_clip),
             bone_socket: resolve_opt("bone_socket", &child.bone_socket, &parent.bone_socket),
             sound: resolve_opt("sound", &child.sound, &parent.sound),
@@ -632,6 +696,7 @@ impl EntityAssetBindings {
 
         let mesh = min_opt_str("mesh", &self.mesh, &p.mesh);
         let shading = min_opt_str("shading", &self.shading, &p.shading);
+        let shader = min_opt_str("shader", &self.shader, &p.shader);
         let anim_clip = min_opt_str("anim_clip", &self.anim_clip, &p.anim_clip);
         let bone_socket = min_opt_str("bone_socket", &self.bone_socket, &p.bone_socket);
         let sound = min_opt_str("sound", &self.sound, &p.sound);
@@ -676,6 +741,7 @@ impl EntityAssetBindings {
             mesh,
             materials,
             shading,
+            shader,
             anim_clip,
             bone_socket,
             sound,
@@ -1788,5 +1854,41 @@ mod tests {
         assert!(diff.cleared.contains("shading"));
         let rebuilt = EntityAssetBindings::inherit_from(&parent, &diff);
         assert_eq!(rebuilt.shading, None);
+    }
+
+    #[test]
+    fn validate_shader_path_enforces_prefix_extension_stem_and_safety() {
+        assert_eq!(
+            validate_shader_path("shaders/toon_water.slang", "/assets/shader").unwrap(),
+            "shaders/toon_water.slang"
+        );
+        assert_eq!(
+            validate_shader_path("shaders/fx/ripple.slang", "/assets/shader").unwrap(),
+            "shaders/fx/ripple.slang"
+        );
+
+        let too_long = format!("shaders/{}.slang", "a".repeat(MAX_ASSET_PATH_LEN));
+        for bad in [
+            "../a.slang",
+            "scripts/a.slang",
+            "shaders/a.wgsl",
+            "shaders/.slang",
+            "shaders/sub/.slang",
+            "/shaders/a.slang",
+            "shaders\\a.slang",
+            "shaders/./a.slang",
+            "shaders/../a.slang",
+            "shaders/bad\0.slang",
+            "",
+            too_long.as_str(),
+        ] {
+            let err = validate_shader_path(bad, "/assets/shader").unwrap_err();
+            assert_eq!(
+                err.code,
+                SceneErrorCode::ErrInvalidPath,
+                "expected ErrInvalidPath for '{bad}'"
+            );
+            assert_eq!(err.json_path, "/assets/shader");
+        }
     }
 }

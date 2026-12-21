@@ -16,13 +16,14 @@ use tethys_ecs::{EntityId, World};
 use tethys_render::{
     AlphaMode, ArgusOverlayInput, ArgusOverlayKind, BillboardMode, CachedGpuTexture,
     CameraProjectionMode, ColliderOverlayCategory, ColliderOverlayItem, ColliderOverlayShape,
-    DEFAULT_MAX_CACHED_MATERIALS, DebugView, DirectionalLight, Entity3DBindingInput,
-    ForwardPlusPipeline, FrameCounters, GpuResourceRegistry, MaterialTag, MeshTag,
-    PresentationAuxInputs, PresentationExtractor, RenderCamera, RenderDevice, RenderEnvironment,
-    RenderMaterial, SetOfMarkTable, SetOfMarkTarget, Shared3DAssetCache, Shared3DAssetResolver,
-    SpriteCardInstance, TextureTag, VelocityOverlayItem, WorldCameraPolicy,
-    build_collider_proxy_cooked_mesh, decompose_signed_trs, populate_3d_world_aux,
-    resolve_active_camera_3d, resolve_safe_cooked_path, touch_lru,
+    CompiledShaderArtifact, DEFAULT_MAX_CACHED_MATERIALS, DebugView, DirectionalLight,
+    Entity3DBindingInput, ForwardPlusPipeline, FrameCounters, GpuResourceRegistry, MaterialTag,
+    MeshTag, PresentationAuxInputs, PresentationExtractor, RenderCamera, RenderDevice,
+    RenderEnvironment, RenderMaterial, SetOfMarkTable, SetOfMarkTarget, ShaderPipelineProfile,
+    ShaderTag, Shared3DAssetCache, Shared3DAssetResolver, SpriteCardInstance, TextureTag,
+    VelocityOverlayItem, WorldCameraPolicy, build_collider_proxy_cooked_mesh, decompose_signed_trs,
+    populate_3d_world_aux_with_shaders, resolve_active_camera_3d, resolve_safe_cooked_path,
+    touch_lru,
 };
 use tethys_scene::{CameraProjection, CameraSpec, EntityAssetBindings, EnvironmentSpec};
 use tethys_sim::{
@@ -444,6 +445,85 @@ impl SceneRenderBridge {
         self.pipeline.on_surface_resize();
     }
 
+    /// Transactionally validates and hot-reloads a precompiled [`CompiledShaderArtifact`] (pure
+    /// WGSL only; zero `slang-compiler` or `libslang` dependency) into [`GpuResourceRegistry`] and
+    /// [`ForwardPlusPipeline`] inside a `wgpu::ErrorFilter::Validation` error scope.
+    ///
+    /// On failure, returns `Err(PlayerError::Render(_))` while leaving the previous active shader
+    /// generation and cached custom pipeline 100% intact.
+    pub fn hot_reload_shader_artifact(
+        &mut self,
+        device: &RenderDevice,
+        artifact: &CompiledShaderArtifact,
+    ) -> PlayerResult<(Handle<ShaderTag>, u32)> {
+        Ok(self.pipeline.stage_and_hot_reload_custom_shader(
+            device,
+            &mut self.registry,
+            artifact,
+        )?)
+    }
+
+    /// Synchronizes a map of precompiled [`CompiledShaderArtifact`]s into this bridge, skipping
+    /// any shader whose registered `content_hash` already matches the active GPU module and
+    /// unloading any previously registered custom shader absent from `compiled` (or no longer
+    /// using [`ShaderPipelineProfile::ForwardMesh`]) so removed shaders immediately revert
+    /// entities back to the built-in Forward+ pipeline.
+    pub fn sync_compiled_shaders(
+        &mut self,
+        device: &RenderDevice,
+        compiled: &BTreeMap<String, CompiledShaderArtifact>,
+    ) -> PlayerResult<()> {
+        let mut active_keys = BTreeSet::new();
+        for (path, artifact) in compiled {
+            if artifact.profile != ShaderPipelineProfile::ForwardMesh {
+                continue;
+            }
+            active_keys.insert(path.clone());
+            if let Some(existing) = self.registry.custom_shader_handle(path)
+                && self
+                    .registry
+                    .custom_shader(existing)
+                    .is_some_and(|reg| reg.content_hash == artifact.content_hash)
+            {
+                continue;
+            }
+            let _ = self.hot_reload_shader_artifact(device, artifact)?;
+        }
+
+        let stale_paths: Vec<String> = self
+            .registry
+            .custom_shader_paths()
+            .keys()
+            .filter(|path| !active_keys.contains(*path))
+            .cloned()
+            .collect();
+        for stale_path in stale_paths {
+            let _ = self.registry.unload_custom_shader_by_path(&stale_path);
+        }
+
+        Ok(())
+    }
+
+    /// Returns the number of cached custom shader render pipelines currently retained by
+    /// [`ForwardPlusPipeline`].
+    #[must_use]
+    pub fn custom_pipeline_cache_len(&self) -> usize {
+        self.pipeline.custom_pipeline_cache_len()
+    }
+
+    /// Returns the deterministic path-to-handle map of all registered precompiled custom shaders.
+    #[must_use]
+    pub fn custom_shader_handles(&self) -> &BTreeMap<String, Handle<ShaderTag>> {
+        self.registry.custom_shader_paths()
+    }
+
+    /// Returns the active hot-reload generation counter (`>= 1`) for a registered custom shader
+    /// path, if present.
+    #[must_use]
+    pub fn custom_shader_generation(&self, path: &str) -> Option<u32> {
+        self.registry.custom_shader_generation(path)
+    }
+
     /// Evicts transient entity-specific proxy/draw caches cleanly on a timeline discontinuity
     /// (pause, scrub, step-back, take-control, replay load, or ChangeSet transition) without
     /// dropping reusable content-addressed cooked GPU assets.
@@ -662,6 +742,7 @@ impl SceneRenderBridge {
 
         let mut sprite_sort_counter: u64 = 1;
         let mut mesh_3d_bindings: Vec<Entity3DBindingInput<'_>> = Vec::new();
+        let mut entity_shader_paths: BTreeMap<EntityId, String> = BTreeMap::new();
 
         for entity in world.iter_entities() {
             let Some(world_mat) = resolve_entity_world_mat(world, entity)? else {
@@ -687,6 +768,9 @@ impl SceneRenderBridge {
             let mut bound_sprite_bounds: Option<([f32; 3], [f32; 3])> = None;
 
             if let Some(asset_bindings) = scene_ctx.entity_assets.get(&label) {
+                if let Some(ref shader_path) = asset_bindings.shader {
+                    entity_shader_paths.insert(entity, shader_path.clone());
+                }
                 if let Some(ref mesh_id) = asset_bindings.mesh
                     && let Some(cached) =
                         self.try_load_bound_mesh(device, scene_ctx.catalog, mesh_id)
@@ -784,6 +868,20 @@ impl SceneRenderBridge {
                     if col.offset != [0.0, 0.0, 0.0] {
                         self.scratch_proxy_local_offsets.insert(entity, col.offset);
                     }
+                    if let Some(asset_bindings) = scene_ctx.entity_assets.get(&label)
+                        && asset_bindings
+                            .shader
+                            .as_deref()
+                            .is_some_and(|p| self.registry.custom_shader_handle(p).is_some())
+                    {
+                        mesh_3d_bindings.push(Entity3DBindingInput {
+                            entity,
+                            mesh_asset_id: "",
+                            materials: &asset_bindings.materials,
+                            shading: asset_bindings.shading.as_deref(),
+                            fallback_clip_name: None,
+                        });
+                    }
                 }
             } else if let Some(summary) = static_by_name.get(label.as_str()) {
                 let summary_shape = summary_to_overlay_shape(summary);
@@ -854,6 +952,7 @@ impl SceneRenderBridge {
         }
 
         {
+            let shader_handles = self.registry.custom_shader_paths().clone();
             let mut resolver = Shared3DAssetResolver::new(
                 &mut self.asset_cache,
                 &mut self.registry,
@@ -862,13 +961,15 @@ impl SceneRenderBridge {
                 scene_ctx.world_profile,
                 Some(decode_ktx2_zstd_to_uncompressed),
             );
-            let _ = populate_3d_world_aux(
+            let _ = populate_3d_world_aux_with_shaders(
                 world,
                 tick,
                 WorldCameraPolicy::PreferWorldCamera {
                     fallback: fallback_camera,
                 },
                 &mesh_3d_bindings,
+                Some(&entity_shader_paths),
+                Some(&shader_handles),
                 &mut resolver,
                 &mut aux,
             );
@@ -1994,5 +2095,309 @@ mod tests {
                 .to_string()
                 .contains("duplicate 32-bit flipbook clip hash")
         );
+    }
+
+    #[test]
+    fn hot_reload_shader_artifact_changes_rendered_frame_and_rolls_back_on_error() {
+        if crate::standalone_runtime_enabled() {
+            assert!(
+                !tethys_render::slang_compiler_enabled(),
+                "tethys-player hot-reload must operate solely on precompiled WGSL without slang-compiler"
+            );
+        }
+
+        let device = match RenderDevice::new_offscreen(RenderDeviceConfig::default()) {
+            Ok(dev) => dev,
+            Err(err) => {
+                if std::env::var("TETHYS_REQUIRE_LAVAPIPE").ok().as_deref() == Some("1") {
+                    panic!("Lavapipe required but RenderDevice::new_offscreen failed: {err}");
+                }
+                return;
+            }
+        };
+
+        let width = 64u32;
+        let height = 64u32;
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let target =
+            OffscreenTarget::new(&device, width, height, format).expect("offscreen target");
+        let mut bridge = SceneRenderBridge::new(&device, format).expect("SceneRenderBridge::new");
+
+        let mut world = World::with_seed(7);
+        register_sim_defaults(
+            &mut world,
+            SimClock::default(),
+            WorldProfileConfig::full_3d(),
+        )
+        .expect("register_sim_defaults");
+        world.seal().expect("seal");
+
+        let hero = world.spawn_named("hero").expect("spawn hero");
+        world
+            .insert(
+                hero,
+                Transform3D {
+                    pos: [0.0, 0.0, 0.0],
+                    ..Transform3D::IDENTITY
+                },
+            )
+            .expect("insert Transform3D");
+        world
+            .insert(
+                hero,
+                Collider {
+                    shape_kind: ColliderShapeKind::Cuboid as u8,
+                    flags: ColliderFlags::STATIC,
+                    half_extents: [1.5, 1.5, 0.5],
+                    ..Collider::default()
+                },
+            )
+            .expect("insert Collider");
+
+        let camera_spec = CameraSpec {
+            projection: CameraProjection::Perspective,
+            pos: [0.0, 0.0, 5.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_deg: Some(60.0),
+            ortho_height: None,
+            near: 0.1,
+            far: 200.0,
+        };
+        let environment = EnvironmentSpec::default();
+        let entity_assets = BTreeMap::from([(
+            "hero".to_owned(),
+            EntityAssetBindings {
+                shader: Some("shaders/custom.slang".to_owned()),
+                ..EntityAssetBindings::default()
+            },
+        )]);
+        let geometry = SceneGeometrySummary {
+            scene_dir: "scenes/test".to_owned(),
+            scene_id: "test".to_owned(),
+            static_colliders: Vec::new(),
+            dynamic_colliders: Vec::new(),
+        };
+        let catalog = AssetCatalog::default();
+        let scene_ctx = RenderSceneContext {
+            camera_spec: &camera_spec,
+            environment: &environment,
+            world_profile: WorldProfile::Full3D,
+            physics_plane: PhysicsPlane::XY,
+            entity_assets: &entity_assets,
+            geometry: &geometry,
+            catalog: &catalog,
+            ui_tree: None,
+            scale_factor: 1.0,
+        };
+
+        let mut extractor = PresentationExtractor::new();
+        let toggles = DebugToggles::default();
+
+        // 0. Baseline render before any custom shader is registered (falls back to built-in Forward+).
+        let _ = bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &scene_ctx,
+                &mut extractor,
+                0,
+                0.0,
+                &toggles,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("baseline render");
+        let baseline_digest =
+            tethys_render::blake3_rgba8_digest(&target.readback_rgba8(&device).expect("readback"));
+
+        let make_artifact = |rgb: [f32; 3]| -> CompiledShaderArtifact {
+            let wgsl = format!(
+                r#"
+@vertex
+fn vs_forward_mesh(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {{
+    return vec4<f32>(pos.x * 0.6, pos.y * 0.6, 0.5, 1.0);
+}}
+
+@fragment
+fn fs_forward_opaque() -> @location(0) vec4<f32> {{
+    return vec4<f32>({:.4}, {:.4}, {:.4}, 1.0);
+}}
+"#,
+                rgb[0], rgb[1], rgb[2]
+            );
+            let content_hash = blake3::hash(wgsl.as_bytes()).to_hex().to_string();
+            let mut reflection = tethys_render::ShaderReflection {
+                entry_points: vec![
+                    tethys_render::ReflectedEntryPoint {
+                        name: "vs_forward_mesh".to_owned(),
+                        stage: tethys_render::ShaderStageKind::Vertex,
+                        workgroup_size: None,
+                    },
+                    tethys_render::ReflectedEntryPoint {
+                        name: "fs_forward_opaque".to_owned(),
+                        stage: tethys_render::ShaderStageKind::Fragment,
+                        workgroup_size: None,
+                    },
+                ],
+                bindings: Vec::new(),
+                vertex_inputs: vec![tethys_render::ReflectedVertexInput {
+                    location: 0,
+                    name: "pos".to_owned(),
+                }],
+            };
+            reflection.canonicalize();
+            CompiledShaderArtifact {
+                path: "shaders/custom.slang".to_owned(),
+                content_hash,
+                profile: ShaderPipelineProfile::ForwardMesh,
+                spirv: Vec::new(),
+                wgsl,
+                reflection,
+            }
+        };
+
+        // 1. Hot-reload precompiled WGSL v1 (bright red).
+        let art_v1 = make_artifact([0.95, 0.05, 0.05]);
+        let (_handle1, gen1) = bridge
+            .hot_reload_shader_artifact(&device, &art_v1)
+            .expect("hot_reload v1");
+        assert_eq!(gen1, 1);
+        assert_eq!(
+            bridge.custom_shader_generation("shaders/custom.slang"),
+            Some(1)
+        );
+        assert_eq!(bridge.custom_pipeline_cache_len(), 1);
+
+        let _ = bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &scene_ctx,
+                &mut extractor,
+                1,
+                0.0,
+                &toggles,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render v1");
+        let digest_v1 =
+            tethys_render::blake3_rgba8_digest(&target.readback_rgba8(&device).expect("readback"));
+        assert_ne!(digest_v1, baseline_digest);
+
+        // 2. Failed hot-reload with invalid WGSL rolls back cleanly and preserves v1 pixels!
+        let mut bad_art = art_v1.clone();
+        bad_art.content_hash = "invalid_wgsl".to_owned();
+        bad_art.wgsl = "not valid wgsl syntax !!!".to_owned();
+        assert!(
+            bridge
+                .hot_reload_shader_artifact(&device, &bad_art)
+                .is_err()
+        );
+        assert_eq!(
+            bridge.custom_shader_generation("shaders/custom.slang"),
+            Some(1)
+        );
+        assert_eq!(bridge.custom_pipeline_cache_len(), 1);
+
+        let _ = bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &scene_ctx,
+                &mut extractor,
+                2,
+                0.0,
+                &toggles,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render after rollback");
+        let digest_rollback =
+            tethys_render::blake3_rgba8_digest(&target.readback_rgba8(&device).expect("readback"));
+        assert_eq!(digest_rollback, digest_v1);
+
+        // 3. Hot-reload precompiled WGSL v2 (bright green) visibly changes rendered digest and
+        //    5+ repeated reloads keep `custom_pipeline_cache_len() == 1`.
+        let art_v2 = make_artifact([0.05, 0.95, 0.05]);
+        let (_handle2, gen2) = bridge
+            .hot_reload_shader_artifact(&device, &art_v2)
+            .expect("hot_reload v2");
+        assert_eq!(gen2, 2);
+        assert_eq!(bridge.custom_pipeline_cache_len(), 1);
+
+        let _ = bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &scene_ctx,
+                &mut extractor,
+                3,
+                0.0,
+                &toggles,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render v2");
+        let digest_v2 =
+            tethys_render::blake3_rgba8_digest(&target.readback_rgba8(&device).expect("readback"));
+        assert_ne!(digest_v2, digest_v1);
+
+        for rev in 3..=7u32 {
+            let art = make_artifact([0.1, (rev as f32) * 0.1, 0.8]);
+            let (_, g) = bridge
+                .hot_reload_shader_artifact(&device, &art)
+                .expect("repeated hot_reload");
+            assert_eq!(g, rev);
+            assert_eq!(bridge.custom_pipeline_cache_len(), 1);
+        }
+
+        // 4. Syncing an empty compiled-shader map unloads the removed custom shader and reverts
+        //    rendering bit-identically back to the built-in Forward+ pipeline!
+        bridge
+            .sync_compiled_shaders(&device, &BTreeMap::new())
+            .expect("sync empty compiled shaders");
+        assert!(bridge.custom_shader_handles().is_empty());
+        assert_eq!(
+            bridge.custom_shader_generation("shaders/custom.slang"),
+            None
+        );
+
+        let _ = bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &scene_ctx,
+                &mut extractor,
+                4,
+                0.0,
+                &toggles,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render after shader removal");
+        let digest_reverted =
+            tethys_render::blake3_rgba8_digest(&target.readback_rgba8(&device).expect("readback"));
+        assert_eq!(
+            digest_reverted, baseline_digest,
+            "syncing empty compiled_shaders must revert rendered frame bit-identically to baseline Forward+"
+        );
+        assert_eq!(bridge.custom_pipeline_cache_len(), 0);
     }
 }

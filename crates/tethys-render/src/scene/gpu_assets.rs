@@ -3,6 +3,7 @@
 //! fallback textures and deterministic VRAM accounting.
 
 use core::ops::Range;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use tethys_assets::{
@@ -13,10 +14,17 @@ use tethys_core::Handle;
 use tethys_core::math::canonicalize_zero_f32;
 
 use crate::error::{RenderError, RenderResult};
+use crate::pipeline::forward::{FORWARD_DEPTH_FORMAT, FORWARD_HDR_COLOR_FORMAT};
+use crate::pipeline::uniforms::SharedPipelineLayouts;
 use crate::presentation::{
-    AtlasTag, FlipbookTag, MaterialTag, MeshTag, RenderMaterial, SkeletonTag, TextureTag,
+    AlphaMode, AtlasTag, FlipbookTag, MaterialTag, MeshTag, RenderMaterial, ShaderTag, SkeletonTag,
+    TextureTag,
 };
 use crate::resource::{estimate_texture_bytes, max_mip_levels};
+use crate::shader::{
+    CompiledShaderArtifact, ShaderDiagnosticSeverity, ShaderPipelineProfile, ShaderReflection,
+    validate_reflection_against_pipeline,
+};
 
 /// Minimum byte capacity allocated for a [`GrowableGpuBuffer`] (`256` bytes).
 pub const MIN_GROWABLE_BUFFER_CAPACITY: u64 = 256;
@@ -567,6 +575,26 @@ pub struct RegisteredFlipbook {
     pub atlas_handle: Handle<AtlasTag>,
 }
 
+/// Runtime GPU-validated custom shader record stored in [`GpuResourceRegistry`].
+///
+/// Retains strictly validated WGSL source and deterministic reflection metadata (zero SPIR-V bytes
+/// are retained in GPU runtime state).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegisteredCustomShader {
+    /// Canonical project-relative shader path (e.g. `"shaders/water.slang"`).
+    pub path: String,
+    /// Deterministic BLAKE3 content hash of the compiled shader source.
+    pub content_hash: String,
+    /// Target pipeline profile (`ForwardMesh`, `Compute`, or `PostProcess`).
+    pub profile: ShaderPipelineProfile,
+    /// Validated WGSL source fed to `wgpu::ShaderSource::Wgsl` across all targets.
+    pub wgsl: String,
+    /// Deterministic reflected entry points, bindings, and vertex inputs.
+    pub reflection: ShaderReflection,
+    /// Monotonic hot-reload generation counter (`>= 1`).
+    pub generation: u32,
+}
+
 /// Resolved atlas sprite metadata and UV rectangle `[u_min, v_min, u_max, v_max]`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedFlipbookFrame {
@@ -616,6 +644,8 @@ pub struct GpuResourceRegistry {
     skeletons: BTreeMap<Handle<SkeletonTag>, CookedSkeleton>,
     atlases: BTreeMap<Handle<AtlasTag>, CookedAtlas>,
     flipbooks: BTreeMap<Handle<FlipbookTag>, RegisteredFlipbook>,
+    custom_shaders: BTreeMap<Handle<ShaderTag>, RegisteredCustomShader>,
+    shader_paths: BTreeMap<String, Handle<ShaderTag>>,
 
     mesh_alloc: GenerationalHandleAllocator,
     texture_alloc: GenerationalHandleAllocator,
@@ -623,6 +653,7 @@ pub struct GpuResourceRegistry {
     skeleton_alloc: GenerationalHandleAllocator,
     atlas_alloc: GenerationalHandleAllocator,
     flipbook_alloc: GenerationalHandleAllocator,
+    shader_alloc: GenerationalHandleAllocator,
 
     white_srgb: GpuTexture,
     white_unorm: GpuTexture,
@@ -879,12 +910,15 @@ impl GpuResourceRegistry {
             skeletons: BTreeMap::new(),
             atlases: BTreeMap::new(),
             flipbooks: BTreeMap::new(),
+            custom_shaders: BTreeMap::new(),
+            shader_paths: BTreeMap::new(),
             mesh_alloc: GenerationalHandleAllocator::default(),
             texture_alloc: GenerationalHandleAllocator::default(),
             material_alloc: GenerationalHandleAllocator::default(),
             skeleton_alloc: GenerationalHandleAllocator::default(),
             atlas_alloc: GenerationalHandleAllocator::default(),
             flipbook_alloc: GenerationalHandleAllocator::default(),
+            shader_alloc: GenerationalHandleAllocator::default(),
             white_srgb,
             white_unorm,
             flat_normal,
@@ -1737,6 +1771,286 @@ impl GpuResourceRegistry {
     /// Unloads a registered [`CookedFlipbook`], returning `true` if present.
     pub fn unload_flipbook(&mut self, handle: Handle<FlipbookTag>) -> bool {
         self.flipbooks.remove(&handle).is_some()
+    }
+
+    /// Looks up a registered [`RegisteredCustomShader`] by handle.
+    #[inline]
+    pub fn custom_shader(&self, handle: Handle<ShaderTag>) -> Option<&RegisteredCustomShader> {
+        self.custom_shaders.get(&handle)
+    }
+
+    /// Resolves a canonical shader path to its registered [`Handle<ShaderTag>`].
+    #[inline]
+    pub fn custom_shader_handle(&self, path: &str) -> Option<Handle<ShaderTag>> {
+        self.shader_paths.get(path).copied()
+    }
+
+    /// Returns the active hot-reload generation counter (`>= 1`) for a registered custom shader path.
+    #[inline]
+    pub fn custom_shader_generation(&self, path: &str) -> Option<u32> {
+        let handle = self.shader_paths.get(path)?;
+        self.custom_shaders.get(handle).map(|s| s.generation)
+    }
+
+    /// Returns the deterministic path-to-handle map of all registered custom shaders.
+    #[inline]
+    pub fn custom_shader_paths(&self) -> &BTreeMap<String, Handle<ShaderTag>> {
+        &self.shader_paths
+    }
+
+    /// Unloads a registered custom shader by handle, returning `true` if present.
+    pub fn unload_custom_shader(&mut self, handle: Handle<ShaderTag>) -> bool {
+        if let Some(removed) = self.custom_shaders.remove(&handle) {
+            if self.shader_paths.get(&removed.path) == Some(&handle) {
+                self.shader_paths.remove(&removed.path);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Unloads a registered custom shader by canonical path, returning `true` if present.
+    pub fn unload_custom_shader_by_path(&mut self, path: &str) -> bool {
+        if let Some(handle) = self.shader_paths.remove(path) {
+            self.custom_shaders.remove(&handle);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Transactionally validates `artifact` against `SharedPipelineLayouts` and a `wgpu`
+    /// `ErrorFilter::Validation` error scope using `wgpu::ShaderSource::Wgsl`, returning the
+    /// committed `(Handle<ShaderTag>, generation, staged_opaque_pipeline)` only on zero validation
+    /// errors.
+    ///
+    /// If reflection validation or `wgpu` shader/pipeline validation fails, existing custom shader
+    /// registrations and generation counters remain 100% untouched.
+    pub(crate) async fn stage_and_commit_custom_shader_with_formats_async(
+        &mut self,
+        device: &wgpu::Device,
+        layouts: &SharedPipelineLayouts,
+        artifact: &CompiledShaderArtifact,
+        color_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+    ) -> RenderResult<(Handle<ShaderTag>, u32, wgpu::RenderPipeline)> {
+        if artifact.profile != ShaderPipelineProfile::ForwardMesh {
+            return Err(RenderError::shader_compile(format!(
+                "custom render shader '{}' has profile '{}' (expected 'forward_mesh')",
+                artifact.path,
+                artifact.profile.as_str()
+            )));
+        }
+
+        let refl_diags = validate_reflection_against_pipeline(
+            &artifact.path,
+            &artifact.reflection,
+            artifact.profile,
+            None,
+        );
+        if let Some(first_err) = refl_diags
+            .iter()
+            .find(|d| d.severity == ShaderDiagnosticSeverity::Error)
+        {
+            return Err(RenderError::shader_compile(format!(
+                "[{}] {}: {}",
+                first_err.code, first_err.file, first_err.message
+            )));
+        }
+
+        let vs_entry = artifact
+            .reflection
+            .resolve_forward_vertex_entry()
+            .ok_or_else(|| {
+                RenderError::shader_compile(format!(
+                    "custom shader '{}' reflection has no Vertex entry point",
+                    artifact.path
+                ))
+            })?;
+        let fs_opaque = artifact
+            .reflection
+            .resolve_forward_fragment_entry(AlphaMode::Opaque)
+            .ok_or_else(|| {
+                RenderError::shader_compile(format!(
+                    "custom shader '{}' reflection has no Fragment entry point",
+                    artifact.path
+                ))
+            })?;
+
+        let mod_label = format!("tethys-custom-shader:{}", artifact.path);
+        let pipe_label = format!("tethys-custom-pipe-opaque:{}", artifact.path);
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("tethys-pl-custom-forward-mesh"),
+            bind_group_layouts: &[
+                &layouts.frame_lighting_layout,
+                &layouts.material_layout,
+                &layouts.mesh_instance_layout,
+            ],
+            push_constant_ranges: &[],
+        });
+
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(&mod_label),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(&artifact.wgsl)),
+        });
+        let staged_opaque = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(&pipe_label),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader_module,
+                entry_point: Some(vs_entry),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[GpuVertex::desc()],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: Some(wgpu::Face::Back),
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: depth_format,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader_module,
+                entry_point: Some(fs_opaque),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        });
+
+        // Also validate any additional distinct fragment entry points (mask/blend) inside the
+        // same transactional error scope so lazy variant builds cannot fail later.
+        for fs_extra in artifact.reflection.distinct_forward_fragment_entries() {
+            if fs_extra == fs_opaque {
+                continue;
+            }
+            let extra_label = format!("tethys-custom-pipe-stage-{fs_extra}:{}", artifact.path);
+            let _ = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(&extra_label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader_module,
+                    entry_point: Some(vs_entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[GpuVertex::desc()],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: Some(wgpu::Face::Back),
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_format,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader_module,
+                    entry_point: Some(fs_extra),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview: None,
+                cache: None,
+            });
+        }
+
+        if let Some(validation_err) = device.pop_error_scope().await {
+            return Err(RenderError::shader_compile(format!(
+                "wgpu validation failed while staging custom shader '{}': {validation_err}",
+                artifact.path
+            )));
+        }
+
+        // Zero validation errors: commit atomically into registry state.
+        let (handle, generation) = if let Some(&existing) = self.shader_paths.get(&artifact.path) {
+            let next_gen = self
+                .custom_shaders
+                .get(&existing)
+                .map_or(1, |prev| prev.generation.saturating_add(1));
+            (existing, next_gen)
+        } else {
+            let fresh = self.shader_alloc.allocate()?;
+            (fresh, 1)
+        };
+
+        self.custom_shaders.insert(
+            handle,
+            RegisteredCustomShader {
+                path: artifact.path.clone(),
+                content_hash: artifact.content_hash.clone(),
+                profile: artifact.profile,
+                wgsl: artifact.wgsl.clone(),
+                reflection: artifact.reflection.clone(),
+                generation,
+            },
+        );
+        self.shader_paths.insert(artifact.path.clone(), handle);
+
+        Ok((handle, generation, staged_opaque))
+    }
+
+    /// Asynchronously validates and transactionally registers or hot-reloads a custom `ForwardMesh`
+    /// shader against `SharedPipelineLayouts` and `FORWARD_HDR_COLOR_FORMAT` / `FORWARD_DEPTH_FORMAT`.
+    ///
+    /// On any reflection or `wgpu` validation error, returns `Err(RenderError::ShaderCompile)` and
+    /// leaves existing registered shaders and generation counters completely unchanged.
+    pub async fn stage_and_hot_reload_custom_shader_async(
+        &mut self,
+        device: &wgpu::Device,
+        layouts: &SharedPipelineLayouts,
+        artifact: &CompiledShaderArtifact,
+    ) -> RenderResult<(Handle<ShaderTag>, u32)> {
+        let (handle, generation, _staged_pipe) = self
+            .stage_and_commit_custom_shader_with_formats_async(
+                device,
+                layouts,
+                artifact,
+                FORWARD_HDR_COLOR_FORMAT,
+                FORWARD_DEPTH_FORMAT,
+            )
+            .await?;
+        Ok((handle, generation))
+    }
+
+    /// Synchronously validates and transactionally registers or hot-reloads a custom `ForwardMesh`
+    /// shader using `pollster::block_on` (native targets only).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stage_and_hot_reload_custom_shader(
+        &mut self,
+        device: &wgpu::Device,
+        layouts: &SharedPipelineLayouts,
+        artifact: &CompiledShaderArtifact,
+    ) -> RenderResult<(Handle<ShaderTag>, u32)> {
+        pollster::block_on(self.stage_and_hot_reload_custom_shader_async(device, layouts, artifact))
     }
 
     /// Computes `[u_min, v_min, u_max, v_max]` for `sprite_index` inside `atlas_handle`,

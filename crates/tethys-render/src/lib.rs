@@ -21,6 +21,19 @@ pub mod resource;
 pub mod rhi;
 pub mod scene;
 pub mod screenshot;
+pub mod shader;
+
+/// Returns `true` when the optional dev/build `slang-compiler` feature is enabled.
+#[inline]
+pub const fn slang_compiler_enabled() -> bool {
+    cfg!(feature = "slang-compiler")
+}
+
+/// Returns `true` when the runtime-only `standalone-runtime` feature is enabled.
+#[inline]
+pub const fn standalone_runtime_enabled() -> bool {
+    cfg!(feature = "standalone-runtime")
+}
 
 pub use counters::{FrameBudget, FrameCounters};
 pub use error::{RenderError, RenderErrorCode, RenderResult};
@@ -81,10 +94,10 @@ pub use presentation::{
     DirectionalLight, ExtractedEntity, FlipbookRenderState, FlipbookSelectError, FlipbookTag,
     MaterialTag, MeshTag, NineSliceInsets, PresentationAuxInputs, PresentationExtractor,
     PresentationFrame, PunctualLight, PunctualLightKind, RenderEnvironment, RenderMaterial,
-    ResolvedSpriteUv, ShadingModel, SkeletonTag, SoundTag, SpriteCardInstance, TextureTag,
-    UiRenderPrimitive, UiVisualStyle, decompose_signed_trs, interpolate_global_transform,
-    select_flipbook_frame, sort_punctual_lights, sort_sprite_cards, validate_flipbook_clip_hashes,
-    validate_ui_scale_factor,
+    ResolvedSpriteUv, ShaderTag, ShadingModel, SkeletonTag, SoundTag, SpriteCardInstance,
+    TextureTag, UiRenderPrimitive, UiVisualStyle, decompose_signed_trs,
+    interpolate_global_transform, select_flipbook_frame, sort_punctual_lights, sort_sprite_cards,
+    validate_flipbook_clip_hashes, validate_ui_scale_factor,
 };
 pub use resource::{
     BufferDesc, RenderProfile, ResourceId, ResourceLifetimeKind, TextureDesc, TextureFootprint,
@@ -101,12 +114,14 @@ pub use scene::{
     DEFAULT_MAX_CACHED_VRAM_BYTES, DEFAULT_UI_FONT_BYTES, DynamicSlicePacker, Entity3DBindingInput,
     GpuMesh, GpuMeshLod, GpuResourceRegistry, GpuSubmesh, GpuTexture, GpuVertex, GrowableGpuBuffer,
     Ktx2ZstdDecoder, MAX_SKIN_JOINTS, MIN_GROWABLE_BUFFER_CAPACITY,
-    MIN_WEBGPU_UNIFORM_OFFSET_ALIGNMENT, RegisteredFlipbook, RenderCamera, ResolvedCamera3D,
-    ResolvedFlipbookFrame, ResolvedMaterialBindingSpec, SKIN_UNIFORM_SCALE_TOLERANCE,
-    SampledSkeletalPose, Shared3DAssetCache, World3DAssetResolver, WorldCameraPolicy,
-    append_entity_skeletal_pose, build_entity_render_material, compute_skinning_matrices,
+    MIN_WEBGPU_UNIFORM_OFFSET_ALIGNMENT, RegisteredCustomShader, RegisteredFlipbook, RenderCamera,
+    ResolvedCamera3D, ResolvedFlipbookFrame, ResolvedMaterialBindingSpec,
+    SKIN_UNIFORM_SCALE_TOLERANCE, SampledSkeletalPose, Shared3DAssetCache, World3DAssetResolver,
+    WorldCameraPolicy, append_entity_skeletal_pose, build_entity_render_material,
+    build_entity_render_material_with_shader, compute_skinning_matrices,
     effective_uniform_offset_alignment, extract_active_point_lights, populate_3d_world_aux,
-    resolve_active_camera_3d, resolve_material_binding_spec, resolve_world_fixed_dt_s,
+    populate_3d_world_aux_with_shaders, resolve_active_camera_3d, resolve_material_binding_spec,
+    resolve_material_binding_spec_with_shader, resolve_world_fixed_dt_s,
     safe_orthonormal_look_basis, sample_skeletal_pose, snap_sprite_origin_to_pixel_grid,
     snap_world_origin_to_pixel_grid, touch_lru, validate_skeletal_clip_hashes,
 };
@@ -116,3 +131,25 @@ pub use screenshot::{
     DebugView, MAX_WEBP_DIMENSION, ScreenshotFormat, encode_png_rgba8, encode_rgba8,
     encode_webp_lossless_rgba8,
 };
+#[cfg(feature = "slang-compiler")]
+pub use shader::{
+    CachedCompileOutcome, NagaAuditReport, RawSlangCompileOutput, SLANG_CACHE_SCHEMA_VERSION,
+    SPIRV_MAGIC, SlangCompilerBackend, SlangShaderCache, SlangShaderCompiler,
+    TETHYS_COMPUTE_SLANG_PRELUDE, TETHYS_CORE_SLANG_PRELUDE, TETHYS_POST_PROCESS_SLANG_PRELUDE,
+    audit_and_validate_naga_module, audit_naga_module, compose_slang_core_source,
+    compute_slang_cache_key, normalize_shader_line_endings, parse_and_audit_spirv,
+    parse_and_audit_wgsl, parse_slang_reflection_json, parse_slangc_stderr, prelude_for_profile,
+    reconcile_reflections, scan_slang_core_portability,
+};
+pub use shader::{
+    CompiledShaderArtifact, ERR_SHADER_BINDING_INCOMPATIBLE, ERR_SLANG_COMPILE,
+    ERR_SLANG_INCLUDE_FORBIDDEN, ERR_SLANG_NON_PORTABLE_WEBGPU, ERR_SLANG_SYNTAX,
+    ERR_SLANG_UNSUPPORTED_PROFILE, FORWARD_MESH_MAX_VERTEX_LOCATION, ReflectedBinding,
+    ReflectedBindingKind, ReflectedEntryPoint, ReflectedVertexInput, ShaderDiagnostic,
+    ShaderDiagnosticSeverity, ShaderPipelineProfile, ShaderReflection, ShaderStageKind,
+    WEBGPU_CORE_MAX_BIND_GROUPS, WEBGPU_CORE_MAX_WORKGROUP_INVOCATIONS,
+    WEBGPU_CORE_MAX_WORKGROUP_SIZE_X, WEBGPU_CORE_MAX_WORKGROUP_SIZE_Y,
+    WEBGPU_CORE_MAX_WORKGROUP_SIZE_Z, validate_reflection_against_pipeline,
+};
+#[cfg(all(feature = "slang-compiler", not(target_arch = "wasm32")))]
+pub use shader::{LibSlangCliBackend, discover_slangc_binary};

@@ -27,7 +27,8 @@ pub use bootstrap::{
 };
 pub use check::{
     CheckDiagnostic, CheckOptions, CheckReport, CheckSeverity, DEFAULT_RESTING_CONTACT_SLOP_M,
-    DEFAULT_THIN_WALL_THRESHOLD_M, critic_check, critic_check_with_assets,
+    DEFAULT_THIN_WALL_THRESHOLD_M, ShaderMaterialBindingUsage, ShaderPreFlightValidator,
+    critic_check, critic_check_with_assets, critic_check_with_assets_and_shaders,
 };
 pub use decode::{
     decode_component_field, decode_component_row, decode_entity_components, decode_pod_field,

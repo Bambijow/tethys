@@ -20,14 +20,16 @@ use tethys_ecs::{EntityId, World};
 use tethys_render::{
     AdapterPreference, AlphaMode, ArgusOverlayInput, ArgusOverlayKind, BillboardMode,
     CachedGpuTexture, CameraProjectionMode, ColliderOverlayCategory, ColliderOverlayItem,
-    ColliderOverlayShape, DEFAULT_MAX_CACHED_MATERIALS, DebugView, DirectionalLight,
-    Entity3DBindingInput, ForwardPlusPipeline, FrameCounters, GpuResourceRegistry, MaterialTag,
-    MeshTag, OffscreenTarget, PresentationAuxInputs, PresentationExtractor, RenderCamera,
-    RenderDevice, RenderDeviceConfig, RenderEnvironment, RenderMaterial, ScreenshotFormat,
-    SetOfMarkTable, SetOfMarkTarget, Shared3DAssetCache, Shared3DAssetResolver, SpriteCardInstance,
-    TextureTag, VelocityOverlayItem, WorldCameraPolicy, blake3_rgba8_digest,
-    build_collider_proxy_cooked_mesh, decompose_signed_trs, encode_rgba8, populate_3d_world_aux,
-    resolve_active_camera_3d, resolve_safe_cooked_path, touch_lru,
+    ColliderOverlayShape, CompiledShaderArtifact, DEFAULT_MAX_CACHED_MATERIALS, DebugView,
+    DirectionalLight, Entity3DBindingInput, ForwardPlusPipeline, FrameCounters,
+    GpuResourceRegistry, MaterialTag, MeshTag, OffscreenTarget, PresentationAuxInputs,
+    PresentationExtractor, RenderCamera, RenderDevice, RenderDeviceConfig, RenderEnvironment,
+    RenderMaterial, ScreenshotFormat, SetOfMarkTable, SetOfMarkTarget, ShaderDiagnostic,
+    ShaderPipelineProfile, ShaderTag, Shared3DAssetCache, Shared3DAssetResolver,
+    SpriteCardInstance, TextureTag, VelocityOverlayItem, WorldCameraPolicy, blake3_rgba8_digest,
+    build_collider_proxy_cooked_mesh, decompose_signed_trs, encode_rgba8,
+    populate_3d_world_aux_with_shaders, resolve_active_camera_3d, resolve_safe_cooked_path,
+    touch_lru,
 };
 use tethys_scene::{CameraProjection, CameraSpec, EntityAssetBindings};
 use tethys_sim::{
@@ -620,11 +622,107 @@ impl OffscreenScreenshotEngine {
         Ok(())
     }
 
+    /// Returns the number of cached custom shader render pipelines currently retained by the
+    /// underlying [`ForwardPlusPipeline`].
+    #[inline]
+    pub fn custom_pipeline_cache_len(&self) -> usize {
+        self.pipeline.custom_pipeline_cache_len()
+    }
+
+    /// Returns the active GPU hot-reload generation counter (`>= 1`) for a registered custom
+    /// shader path, if present.
+    #[inline]
+    pub fn custom_shader_generation(&self, path: &str) -> Option<u32> {
+        self.registry.custom_shader_generation(path)
+    }
+
+    /// Transactionally validates and stages a precompiled [`CompiledShaderArtifact`] inside a
+    /// `wgpu::ErrorFilter::Validation` error scope, swapping the active custom pipeline in-place
+    /// (`O(1)`) only on zero validation errors.
+    ///
+    /// On failure, returns a structured [`McpError::ShaderCompile`] while leaving both
+    /// `GpuResourceRegistry` and the active GPU render pipeline 100% untouched.
+    pub fn stage_and_hot_reload_custom_shader(
+        &mut self,
+        artifact: &CompiledShaderArtifact,
+    ) -> McpResult<(Handle<ShaderTag>, u32)> {
+        self.pipeline
+            .stage_and_hot_reload_custom_shader(&self.device, &mut self.registry, artifact)
+            .map_err(|err| {
+                let code = err.error_code().as_str().to_owned();
+                let msg = err.to_string();
+                McpError::from_shader_diagnostics(
+                    artifact.path.clone(),
+                    vec![ShaderDiagnostic::error(
+                        code,
+                        artifact.path.clone(),
+                        None,
+                        msg,
+                        Some(
+                            "Ensure the compiled WGSL shader satisfies WebGPU Core and SharedPipelineLayouts validation."
+                                .to_owned(),
+                        ),
+                    )],
+                )
+            })
+    }
+
+    /// Synchronizes a session's committed `ForwardMesh` [`CompiledShaderArtifact`] overlay into
+    /// this engine's GPU registry and pipeline cache, returning a session-scoped map of
+    /// `canonical_path -> Handle<ShaderTag>`.
+    ///
+    /// Shaders whose active `content_hash` already matches the registered GPU artifact are reused
+    /// with zero GPU work. Shaders omitted from `compiled_shaders` are excluded from the returned
+    /// map so concurrent sessions remain strictly isolated.
+    pub fn sync_session_shaders(
+        &mut self,
+        compiled_shaders: &BTreeMap<String, Arc<CompiledShaderArtifact>>,
+    ) -> McpResult<BTreeMap<String, Handle<ShaderTag>>> {
+        let mut handles = BTreeMap::new();
+        for (path, artifact) in compiled_shaders {
+            if artifact.profile != ShaderPipelineProfile::ForwardMesh {
+                continue;
+            }
+            if let Some(existing_handle) = self.registry.custom_shader_handle(path)
+                && self
+                    .registry
+                    .custom_shader(existing_handle)
+                    .is_some_and(|reg| reg.content_hash == artifact.content_hash)
+            {
+                handles.insert(path.clone(), existing_handle);
+                continue;
+            }
+            let (handle, _gen) = self.stage_and_hot_reload_custom_shader(artifact)?;
+            handles.insert(path.clone(), handle);
+        }
+        Ok(handles)
+    }
+
     /// Renders a single frame from reconstructed ECS state + play-time presentation metadata and
     /// encodes the resulting RGBA8 pixels into PNG or lossless WebP.
     pub fn capture_screenshot(
         &mut self,
         req: &ScreenshotRequestData,
+    ) -> McpResult<ScreenshotCapture> {
+        let registered = self.registry.custom_shader_paths().clone();
+        self.capture_screenshot_inner(req, &registered)
+    }
+
+    /// Synchronizes `compiled_shaders` for the calling session and renders a single frame from
+    /// reconstructed ECS state + play-time presentation metadata.
+    pub fn capture_screenshot_with_shaders(
+        &mut self,
+        req: &ScreenshotRequestData,
+        compiled_shaders: &BTreeMap<String, Arc<CompiledShaderArtifact>>,
+    ) -> McpResult<ScreenshotCapture> {
+        let session_handles = self.sync_session_shaders(compiled_shaders)?;
+        self.capture_screenshot_inner(req, &session_handles)
+    }
+
+    fn capture_screenshot_inner(
+        &mut self,
+        req: &ScreenshotRequestData,
+        shader_handles: &BTreeMap<String, Handle<ShaderTag>>,
     ) -> McpResult<ScreenshotCapture> {
         self.ensure_resolution(req.width, req.height)?;
 
@@ -692,6 +790,7 @@ impl OffscreenScreenshotEngine {
         let mut ecs_collider_names: BTreeSet<String> = BTreeSet::new();
         let mut sprite_sort_counter: u64 = 1;
         let mut mesh_3d_bindings: Vec<Entity3DBindingInput<'_>> = Vec::new();
+        let mut entity_shader_paths: BTreeMap<EntityId, String> = BTreeMap::new();
 
         let static_by_name: BTreeMap<&str, &SceneColliderSummary> = req
             .geometry
@@ -725,6 +824,9 @@ impl OffscreenScreenshotEngine {
             let mut bound_sprite_bounds: Option<([f32; 3], [f32; 3])> = None;
 
             if let Some(asset_bindings) = req.scene_snapshot.entity_assets.get(&label) {
+                if let Some(ref shader_path) = asset_bindings.shader {
+                    entity_shader_paths.insert(entity, shader_path.clone());
+                }
                 if let Some(ref mesh_id) = asset_bindings.mesh
                     && let Some(cached) =
                         self.try_load_bound_mesh(&req.catalog, mesh_id, &mut protected_meshes)
@@ -823,6 +925,20 @@ impl OffscreenScreenshotEngine {
                     if col.offset != [0.0, 0.0, 0.0] {
                         proxy_local_offsets.insert(entity, col.offset);
                     }
+                    if let Some(asset_bindings) = req.scene_snapshot.entity_assets.get(&label)
+                        && asset_bindings
+                            .shader
+                            .as_deref()
+                            .is_some_and(|p| shader_handles.contains_key(p))
+                    {
+                        mesh_3d_bindings.push(Entity3DBindingInput {
+                            entity,
+                            mesh_asset_id: "",
+                            materials: &asset_bindings.materials,
+                            shading: asset_bindings.shading.as_deref(),
+                            fallback_clip_name: None,
+                        });
+                    }
                 }
             } else if let Some(summary) = static_by_name.get(label.as_str()) {
                 // Entity has no valid ECS `Collider` component but has a cooked `.tcol` static
@@ -899,11 +1015,13 @@ impl OffscreenScreenshotEngine {
                 world_profile,
                 Some(decode_ktx2_zstd_to_uncompressed),
             );
-            let _ = populate_3d_world_aux(
+            let _ = populate_3d_world_aux_with_shaders(
                 &req.world,
                 req.tick,
                 WorldCameraPolicy::Explicit(req.camera),
                 &mesh_3d_bindings,
+                Some(&entity_shader_paths),
+                Some(shader_handles),
                 &mut resolver,
                 &mut aux,
             );

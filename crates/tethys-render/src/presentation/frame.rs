@@ -81,6 +81,10 @@ pub struct SkeletonTag;
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct AtlasTag;
 
+/// Phantom marker tag for typed custom shader handles (`Handle<ShaderTag>`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct ShaderTag;
+
 /// Per-entity flipbook sprite animation state extracted for presentation rendering.
 ///
 /// Feeds the RFC-006 §1 Reactive Mask so temporal upscalers can disocclude pixels whose
@@ -535,6 +539,8 @@ pub struct RenderMaterial {
     pub receive_shadows: bool,
     /// Whether back-face triangle culling is disabled (`cull_mode: None`).
     pub double_sided: bool,
+    /// Optional registered custom Forward+ shader handle (`None` renders with built-in Forward+ pipeline).
+    pub custom_shader: Option<Handle<ShaderTag>>,
 }
 
 impl Default for RenderMaterial {
@@ -552,6 +558,7 @@ impl Default for RenderMaterial {
             cast_shadows: true,
             receive_shadows: true,
             double_sided: false,
+            custom_shader: None,
         }
     }
 }

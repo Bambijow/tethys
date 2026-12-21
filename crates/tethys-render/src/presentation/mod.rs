@@ -12,7 +12,7 @@ pub use frame::{
     AlphaMode, AnimationPoseRef, AnimationPoseTag, AtlasTag, AudioCmd, BillboardMode,
     DirectionalLight, ExtractedEntity, FlipbookRenderState, FlipbookTag, MaterialTag, MeshTag,
     NineSliceInsets, PresentationAuxInputs, PresentationFrame, PunctualLight, PunctualLightKind,
-    RenderEnvironment, RenderMaterial, ShadingModel, SkeletonTag, SoundTag, SpriteCardInstance,
-    TextureTag, UiRenderPrimitive, UiVisualStyle, sort_punctual_lights, sort_sprite_cards,
-    validate_ui_scale_factor,
+    RenderEnvironment, RenderMaterial, ShaderTag, ShadingModel, SkeletonTag, SoundTag,
+    SpriteCardInstance, TextureTag, UiRenderPrimitive, UiVisualStyle, sort_punctual_lights,
+    sort_sprite_cards, validate_ui_scale_factor,
 };

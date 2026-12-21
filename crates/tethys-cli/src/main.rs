@@ -15,7 +15,7 @@ use std::thread;
 
 use tethys_argus::{
     CheckOptions, CheckSeverity, PlayBudgets, PlayRequest, PlayScenario, RecordedRun,
-    critic_check_with_assets, critic_play_with_assets,
+    critic_check_with_assets_and_shaders, critic_play_with_assets,
 };
 use tethys_assets::{AssetCatalog, atomic_write_bytes};
 use tethys_mcp::screenshot::{ScreenshotRequestData, build_and_validate_render_camera_for_world};
@@ -23,13 +23,16 @@ use tethys_mcp::{
     DEFAULT_HTTP_BIND, DEFAULT_HTTP_MAX_CONNECTIONS, DEFAULT_HTTP_READ_TIMEOUT_MS,
     DEFAULT_HTTP_SESSION_IDLE_TIMEOUT_MS, DEFAULT_HTTP_WRITE_TIMEOUT_MS,
     DEFAULT_MAX_RUNS_PER_SESSION, DEFAULT_MAX_SESSIONS, HttpServerConfig, McpResult,
-    OffscreenScreenshotEngine, SessionPool, SharedProjectBase, serve_http, serve_stdio,
+    OffscreenScreenshotEngine, SessionPool, SharedProjectBase, SlangPreFlightValidator,
+    collect_project_slang_shaders, serve_http, serve_stdio,
 };
 use tethys_player::{
     DEFAULT_PLAYER_HEIGHT, DEFAULT_PLAYER_WIDTH, MonotonicTimer, PlayerLaunchConfig,
     load_project_scripts, run_headless, run_windowed,
 };
-use tethys_render::{AdapterPreference, ArgusOverlayKind, DebugView, ScreenshotFormat};
+use tethys_render::{
+    AdapterPreference, ArgusOverlayKind, DebugView, ScreenshotFormat, SlangShaderCache,
+};
 use tethys_scene::ProjectWorkspace;
 
 /// Environment variable read as a fallback when `--auth-token` is omitted.
@@ -756,13 +759,21 @@ fn dispatch_non_server_command<WOut: Write>(cmd: &CliCommand, out: &mut WOut) ->
 fn run_check<WOut: Write>(args: &CheckCliArgs, out: &mut WOut) -> Result<bool, String> {
     let workspace = ProjectWorkspace::load_from_dir(&args.project).map_err(|e| e.to_string())?;
     let scripts = load_project_scripts(&args.project).map_err(|e| e.to_string())?;
+    let shaders = collect_project_slang_shaders(&args.project).map_err(|e| e.to_string())?;
     let catalog = AssetCatalog::load_from_project_root(&args.project).map_err(|e| e.to_string())?;
 
-    let report = critic_check_with_assets(
+    let shader_cache_dir = args.project.join(".tethys").join("cache").join("shaders");
+    let shader_validator = SlangPreFlightValidator::discover_with_cache(
+        SlangShaderCache::with_disk_dir(shader_cache_dir),
+    );
+
+    let report = critic_check_with_assets_and_shaders(
         &workspace,
         &scripts,
+        &shaders,
         &CheckOptions::default(),
         Some(&catalog),
+        Some(&shader_validator),
     );
     let error_count = report
         .diagnostics
@@ -783,9 +794,10 @@ fn run_check<WOut: Write>(args: &CheckCliArgs, out: &mut WOut) -> Result<bool, S
         let status = if passed { "PASS" } else { "FAIL" };
         let _ = writeln!(
             out,
-            "tethys check: {status} (scenes={}, scripts={}, entities={}, errors={error_count}, warnings={warning_count})",
+            "tethys check: {status} (scenes={}, scripts={}, shaders={}, entities={}, errors={error_count}, warnings={warning_count})",
             report.checked_scenes.len(),
             report.checked_scripts,
+            report.checked_shaders,
             report.checked_entities,
         );
         for diag in &report.diagnostics {
@@ -2512,6 +2524,95 @@ return M
             distinct_colors.len() >= 4,
             "expected non-blank shaded 3D render, got only {} distinct colors",
             distinct_colors.len()
+        );
+    }
+
+    #[test]
+    fn tethys_check_validates_shaders_missing_and_non_portable_with_exact_file_line() {
+        let tmp = TempCliProject::new("check_shaders");
+        let valid_script = "--!strict\nlocal M = {}\nfunction M.on_pre_physics(_w: World, _c: CommandBuffer): () end\nreturn M\n";
+        write_cli_test_project(tmp.path(), valid_script);
+
+        // Bind a missing shader on `hero` in `scenes/arena/layers/actors.layer.json` AND place a
+        // non-portable `#include` + `RayQuery` shader inside `shaders/bad_rt.slang`.
+        let actors_layer = r#"{
+            "schema_version": 1,
+            "name": "actors",
+            "entities": [
+                {
+                    "id": "hero",
+                    "assets": {
+                        "shader": "shaders/missing.slang"
+                    },
+                    "components": {
+                        "Transform3D": { "pos": [0.0, 2.0, 0.0] }
+                    }
+                }
+            ]
+        }"#;
+        std::fs::write(
+            tmp.path().join("scenes/arena/layers/actors.layer.json"),
+            actors_layer,
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(tmp.path().join("shaders")).unwrap();
+        std::fs::write(
+            tmp.path().join("shaders/bad_rt.slang"),
+            "// line 1 ok\n#include \"forbidden.slang\"\nRayQuery<0> q;\n",
+        )
+        .unwrap();
+
+        let mut json_out = Vec::new();
+        let mut json_err = Vec::new();
+        let code = execute_cli(
+            ["check", "--project", tmp.path().to_str().unwrap(), "--json"],
+            None,
+            &mut json_out,
+            &mut json_err,
+        );
+        assert_eq!(code, EXIT_RUNTIME_ERROR);
+        assert!(json_err.is_empty());
+
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&json_out).expect("valid JSON CheckReport");
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["checked_shaders"], 1);
+
+        let diags = parsed["diagnostics"].as_array().expect("diagnostics array");
+        assert!(
+            diags.iter().any(|d| d["code"] == "ERR_SHADER_NOT_FOUND"),
+            "expected ERR_SHADER_NOT_FOUND in {diags:?}"
+        );
+
+        let inc_diag = diags
+            .iter()
+            .find(|d| d["code"] == tethys_render::ERR_SLANG_INCLUDE_FORBIDDEN)
+            .expect("expected ERR_SLANG_INCLUDE_FORBIDDEN");
+        assert_eq!(inc_diag["file"], "shaders/bad_rt.slang");
+        assert_eq!(inc_diag["line"], 2);
+
+        let rt_diag = diags
+            .iter()
+            .find(|d| d["code"] == tethys_render::ERR_SLANG_UNSUPPORTED_PROFILE)
+            .expect("expected ERR_SLANG_UNSUPPORTED_PROFILE");
+        assert_eq!(rt_diag["file"], "shaders/bad_rt.slang");
+        assert_eq!(rt_diag["line"], 3);
+
+        // Also verify text summary includes `shaders=1`.
+        let mut text_out = Vec::new();
+        let mut text_err = Vec::new();
+        let text_code = execute_cli(
+            ["check", "--project", tmp.path().to_str().unwrap()],
+            None,
+            &mut text_out,
+            &mut text_err,
+        );
+        assert_eq!(text_code, EXIT_RUNTIME_ERROR);
+        let text = String::from_utf8(text_out).unwrap();
+        assert!(
+            text.contains("shaders=1"),
+            "expected 'shaders=1' in check text summary: {text}"
         );
     }
 }
