@@ -27,6 +27,7 @@ use crate::pipeline::uniforms::{
     SharedPipelineLayouts, SkinningPaletteUniform, SpriteCardGpuInstance,
     TOTAL_CLUSTER_LIGHT_INDICES, TOTAL_CLUSTERS, TonemapUniform,
 };
+use crate::postprocess::TonemapOperator;
 use crate::presentation::{
     AlphaMode, BillboardMode, MaterialTag, MeshTag, PresentationFrame, RenderMaterial, ShaderTag,
     SpriteCardInstance, TextureTag,
@@ -63,6 +64,9 @@ pub const TRANSPARENT_SORT_KIND_SPRITE: u8 = 1;
 const FORWARD_PLUS_BODY_WGSL: &str = include_str!("../shaders/forward_plus.wgsl");
 const SPRITE_CARD_BODY_WGSL: &str = include_str!("../shaders/sprite_card.wgsl");
 const TONEMAP_BODY_WGSL: &str = include_str!("../shaders/tonemap.wgsl");
+
+/// Embedded `slangc`-compiled WebGPU Core WGSL source for `post_tonemap.slang`.
+pub const POST_TONEMAP_WGSL: &str = include_str!("../shaders/generated/post_tonemap.wgsl");
 
 /// Returns the complete assembled WGSL source for the 3D Mesh Clustered Forward+ shader
 /// (`SHARED_ABI_WGSL` + `@group(0..=2)` headers + `shaders/forward_plus.wgsl`).
@@ -2052,7 +2056,71 @@ pub fn compute_sprite_model_and_world_center(
     (model, world_center)
 }
 
-/// Format-aware HDR-to-display ACES Filmic tonemapping and `Pure2D` exact-palette resolve pass.
+/// Internal 32-byte post-process tonemapping & Bloom composite uniform (`post_tonemap.slang`
+/// `@group(0) @binding(0)`).
+///
+/// Separate from the frozen 16-byte [`TonemapUniform`] so custom `ShaderPipelineProfile::PostProcess`
+/// Slang shaders retain full ABI compatibility with [`SharedPipelineLayouts::tonemap_layout`].
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct PostTonemapUniform {
+    /// `1` under [`WorldProfile::Pure2D`] (bypasses filmic tonemapping and Bloom), else `0`.
+    pub is_pure_2d: u32,
+    /// `1` when `!target_format.is_srgb()` (applies exact piecewise IEC 61966-2-1 sRGB encode), else `0`.
+    pub output_needs_srgb_encode: u32,
+    /// Linear scene exposure multiplier prior to filmic tonemapping (`1.0` default).
+    pub exposure: f32,
+    /// Active [`DebugView`] ABI discriminant (`0..=5`).
+    pub debug_view: u32,
+    /// Active [`TonemapOperator`] ABI discriminant (`0 = AgX`, `1 = AcesFilmic`, `2 = Neutral`).
+    pub tonemap_operator: u32,
+    /// Additive Bloom composite intensity (`>= 0.0`).
+    pub bloom_intensity: f32,
+    /// `1` when a Bloom mip-0 texture is bound and active, else `0`.
+    pub bloom_enabled: u32,
+    /// 16-byte alignment padding (`0`).
+    pub _pad: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<PostTonemapUniform>() == 32);
+    assert!(core::mem::size_of::<PostTonemapUniform>() % 16 == 0);
+};
+
+impl PostTonemapUniform {
+    /// Builds a canonicalized [`PostTonemapUniform`] from resolved profile, output format,
+    /// exposure, debug view, selectable [`TonemapOperator`], and Bloom composite parameters.
+    pub fn new(
+        world_profile: WorldProfile,
+        target_format: wgpu::TextureFormat,
+        exposure: f32,
+        debug_view: DebugView,
+        tonemap_operator: TonemapOperator,
+        bloom_enabled: bool,
+        bloom_intensity: f32,
+    ) -> Self {
+        let base =
+            TonemapUniform::new(world_profile, target_format, exposure).with_debug_view(debug_view);
+        let safe_intensity = if bloom_enabled && bloom_intensity.is_finite() {
+            canonicalize_zero_f32(bloom_intensity.max(0.0))
+        } else {
+            0.0
+        };
+        Self {
+            is_pure_2d: base.is_pure_2d,
+            output_needs_srgb_encode: base.output_needs_srgb_encode,
+            exposure: base.exposure,
+            debug_view: base.debug_view,
+            tonemap_operator: tonemap_operator.as_u32(),
+            bloom_intensity: safe_intensity,
+            bloom_enabled: u32::from(bloom_enabled && safe_intensity > 0.0),
+            _pad: 0,
+        }
+    }
+}
+
+/// Format-aware HDR-to-display filmic tonemapping (`AgX`, `AcesFilmic`, `Neutral`), additive
+/// Bloom composite, and `Pure2D` exact-palette resolve pass (`post_tonemap.slang`).
 ///
 /// Automatically caches compiled `wgpu::RenderPipeline`s per output `wgpu::TextureFormat`
 /// (`Rgba8Unorm`, `Rgba8UnormSrgb`, `Bgra8Unorm`, `Bgra8UnormSrgb`, etc.) so a single pipeline
@@ -2060,27 +2128,76 @@ pub fn compute_sprite_model_and_world_center(
 #[derive(Debug)]
 pub struct TonemapPass {
     shader_module: wgpu::ShaderModule,
+    post_tonemap_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     uniform_buffer: GrowableGpuBuffer,
+    fallback_bloom_texture: wgpu::Texture,
+    fallback_bloom_view: wgpu::TextureView,
 }
 
 impl TonemapPass {
-    /// Compiles `tonemap.wgsl`, creates the initial render pipeline for `initial_target_format`,
-    /// and allocates the persistent [`TonemapUniform`] GPU buffer.
+    /// Compiles `post_tonemap.wgsl`, creates the internal post-tonemap bind group layout and
+    /// initial render pipeline for `initial_target_format`, allocates the persistent
+    /// [`PostTonemapUniform`] GPU buffer, and creates the persistent 1x1 black `Rgba16Float`
+    /// fallback Bloom texture.
     pub fn new(
         device: &wgpu::Device,
-        layouts: &SharedPipelineLayouts,
+        _layouts: &SharedPipelineLayouts,
         initial_target_format: wgpu::TextureFormat,
     ) -> Self {
-        let wgsl = tonemap_shader_source();
         let shader_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("tethys-shader-tonemap"),
-            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            label: Some("tethys-shader-post-tonemap-slang"),
+            source: wgpu::ShaderSource::Wgsl(POST_TONEMAP_WGSL.into()),
         });
+        let frag = wgpu::ShaderStages::FRAGMENT;
+        let post_tonemap_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("tethys-bgl-post-tonemap-group0"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: frag,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: NonZeroU64::new(
+                                core::mem::size_of::<PostTonemapUniform>() as u64,
+                            ),
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: frag,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: frag,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: frag,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                ],
+            });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("tethys-pl-tonemap"),
-            bind_group_layouts: &[&layouts.tonemap_layout],
+            label: Some("tethys-pl-post-tonemap"),
+            bind_group_layouts: &[&post_tonemap_layout],
             push_constant_ranges: &[],
         });
         let initial_pipe = build_tonemap_pipeline(
@@ -2092,15 +2209,35 @@ impl TonemapPass {
         let uniform_buffer = GrowableGpuBuffer::new(
             device,
             "tethys-tonemap-uniform-ub",
-            core::mem::size_of::<TonemapUniform>() as u64,
+            core::mem::size_of::<PostTonemapUniform>() as u64,
             wgpu::BufferUsages::UNIFORM,
         );
+        // Zero-initialized 1x1 Rgba16Float dummy texture bound whenever Bloom is disabled.
+        let fallback_bloom_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("tethys-tonemap-fallback-bloom-1x1"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORWARD_HDR_COLOR_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let fallback_bloom_view =
+            fallback_bloom_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
         Self {
             shader_module,
+            post_tonemap_layout,
             pipeline_layout,
             pipelines: vec![(initial_target_format, initial_pipe)],
             uniform_buffer,
+            fallback_bloom_texture,
+            fallback_bloom_view,
         }
     }
 
@@ -2124,13 +2261,15 @@ impl TonemapPass {
         self.uniform_buffer.capacity()
     }
 
-    /// Explicitly destroys the persistent tonemap uniform buffer.
+    /// Explicitly destroys the persistent tonemap uniform buffer and fallback bloom texture.
     pub fn destroy(&self) {
         self.uniform_buffer.destroy();
+        self.fallback_bloom_texture.destroy();
     }
 
     /// Executes `tonemap_pass` inside a [`PassExecutionContext`] callback, reading
-    /// `hdr_color_resource` and resolving into `target_resource` in [`DebugView::Final`] mode.
+    /// `hdr_color_resource` and resolving into `target_resource` in [`DebugView::Final`] mode
+    /// using default [`TonemapOperator::AgX`] with no Bloom composite.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_pass(
         &mut self,
@@ -2143,22 +2282,25 @@ impl TonemapPass {
         world_profile: WorldProfile,
         exposure: f32,
     ) -> RenderResult<()> {
-        self.execute_pass_with_debug_view(
+        self.execute_pass_postprocess(
             ctx,
             layouts,
             registry,
             hdr_color_resource,
+            None,
             target_resource,
             target_format,
             world_profile,
             exposure,
             DebugView::Final,
+            TonemapOperator::AgX,
+            0.0,
         )
     }
 
     /// Executes `tonemap_pass` inside a [`PassExecutionContext`] callback with an explicit
     /// [`DebugView`] visualization mode, reading `hdr_color_resource` and resolving into
-    /// `target_resource`.
+    /// `target_resource` using default [`TonemapOperator::AgX`] with no Bloom composite.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_pass_with_debug_view(
         &mut self,
@@ -2172,12 +2314,50 @@ impl TonemapPass {
         exposure: f32,
         debug_view: DebugView,
     ) -> RenderResult<()> {
+        self.execute_pass_postprocess(
+            ctx,
+            layouts,
+            registry,
+            hdr_color_resource,
+            None,
+            target_resource,
+            target_format,
+            world_profile,
+            exposure,
+            debug_view,
+            TonemapOperator::AgX,
+            0.0,
+        )
+    }
+
+    /// Executes `tonemap_pass` inside a [`PassExecutionContext`] callback with selectable
+    /// [`TonemapOperator`] and optional additive Bloom mip-0 resource composite.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_pass_postprocess(
+        &mut self,
+        ctx: &mut PassExecutionContext<'_, '_>,
+        layouts: &SharedPipelineLayouts,
+        registry: &GpuResourceRegistry,
+        hdr_color_resource: ResourceId,
+        bloom_resource: Option<ResourceId>,
+        target_resource: ResourceId,
+        target_format: wgpu::TextureFormat,
+        world_profile: WorldProfile,
+        exposure: f32,
+        debug_view: DebugView,
+        tonemap_operator: TonemapOperator,
+        bloom_intensity: f32,
+    ) -> RenderResult<()> {
         let hdr_view = ctx.texture_view(hdr_color_resource)?;
+        let bloom_view = match bloom_resource {
+            Some(res_id) => Some(ctx.texture_view(res_id)?),
+            None => None,
+        };
         let target_view = ctx.texture_view(target_resource)?;
         let device = ctx.device();
         let queue = ctx.queue();
         let mut local_counters = FrameCounters::default();
-        self.render_with_debug_view(
+        self.render_postprocess(
             device,
             queue,
             ctx.encoder(),
@@ -2190,6 +2370,9 @@ impl TonemapPass {
             world_profile,
             exposure,
             debug_view,
+            tonemap_operator,
+            bloom_view,
+            bloom_intensity,
         );
         ctx.counters.draw_calls = ctx
             .counters
@@ -2202,15 +2385,15 @@ impl TonemapPass {
         Ok(())
     }
 
-    /// Uploads [`TonemapUniform`] for `(world_profile, target_format, exposure)` in
-    /// [`DebugView::Final`] mode and records the full-screen triangle resolve pass from
-    /// `hdr_color_view` (`Rgba16Float`) to `target_view`.
+    /// Uploads [`PostTonemapUniform`] for `(world_profile, target_format, exposure)` in
+    /// [`DebugView::Final`] mode using default [`TonemapOperator::AgX`] and records the
+    /// full-screen triangle resolve pass from `hdr_color_view` (`Rgba16Float`) to `target_view`.
     ///
     /// # Submission Contract
-    /// The persistent [`TonemapUniform`] buffer is staged via `queue.write_buffer` at byte offset
-    /// `0`. Call `render()` at most once per `queue.submit(...)` (submit `encoder` before
-    /// recording another `TonemapPass::render` on the same instance so later staging writes do not
-    /// overwrite uniforms referenced by earlier unsubmitted commands).
+    /// The persistent uniform buffer is staged via `queue.write_buffer` at byte offset `0`. Call
+    /// `render()` at most once per `queue.submit(...)` (submit `encoder` before recording another
+    /// `TonemapPass::render` on the same instance so later staging writes do not overwrite
+    /// uniforms referenced by earlier unsubmitted commands).
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -2226,7 +2409,7 @@ impl TonemapPass {
         world_profile: WorldProfile,
         exposure: f32,
     ) {
-        self.render_with_debug_view(
+        self.render_postprocess(
             device,
             queue,
             encoder,
@@ -2239,12 +2422,15 @@ impl TonemapPass {
             world_profile,
             exposure,
             DebugView::Final,
+            TonemapOperator::AgX,
+            None,
+            0.0,
         );
     }
 
-    /// Uploads [`TonemapUniform`] for `(world_profile, target_format, exposure, debug_view)` and
-    /// records the full-screen triangle resolve pass from `hdr_color_view` (`Rgba16Float`) to
-    /// `target_view`.
+    /// Uploads [`PostTonemapUniform`] for `(world_profile, target_format, exposure, debug_view)`
+    /// using default [`TonemapOperator::AgX`] with no Bloom composite and records the full-screen
+    /// triangle resolve pass from `hdr_color_view` (`Rgba16Float`) to `target_view`.
     #[allow(clippy::too_many_arguments)]
     pub fn render_with_debug_view(
         &mut self,
@@ -2261,22 +2447,71 @@ impl TonemapPass {
         exposure: f32,
         debug_view: DebugView,
     ) {
+        self.render_postprocess(
+            device,
+            queue,
+            encoder,
+            counters,
+            layouts,
+            registry,
+            hdr_color_view,
+            target_view,
+            target_format,
+            world_profile,
+            exposure,
+            debug_view,
+            TonemapOperator::AgX,
+            None,
+            0.0,
+        );
+    }
+
+    /// Uploads [`PostTonemapUniform`] with selectable [`TonemapOperator`] and optional additive
+    /// Bloom mip-0 texture view, then records the full-screen triangle resolve pass from
+    /// `hdr_color_view` to `target_view`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_postprocess(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        counters: &mut FrameCounters,
+        _layouts: &SharedPipelineLayouts,
+        registry: &GpuResourceRegistry,
+        hdr_color_view: &wgpu::TextureView,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        world_profile: WorldProfile,
+        exposure: f32,
+        debug_view: DebugView,
+        tonemap_operator: TonemapOperator,
+        bloom_view: Option<&wgpu::TextureView>,
+        bloom_intensity: f32,
+    ) {
         self.ensure_format(device, target_format);
-        let uniform =
-            TonemapUniform::new(world_profile, target_format, exposure).with_debug_view(debug_view);
+        let uniform = PostTonemapUniform::new(
+            world_profile,
+            target_format,
+            exposure,
+            debug_view,
+            tonemap_operator,
+            bloom_view.is_some(),
+            bloom_intensity,
+        );
         self.uniform_buffer
             .write_contiguous(device, queue, bytemuck::bytes_of(&uniform));
 
+        let active_bloom_view = bloom_view.unwrap_or(&self.fallback_bloom_view);
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("tethys-bg-tonemap-group0"),
-            layout: &layouts.tonemap_layout,
+            label: Some("tethys-bg-post-tonemap-group0"),
+            layout: &self.post_tonemap_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: self.uniform_buffer.buffer(),
                         offset: 0,
-                        size: NonZeroU64::new(core::mem::size_of::<TonemapUniform>() as u64),
+                        size: NonZeroU64::new(core::mem::size_of::<PostTonemapUniform>() as u64),
                     }),
                 },
                 wgpu::BindGroupEntry {
@@ -2285,7 +2520,11 @@ impl TonemapPass {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(registry.nearest_clamp_sampler()),
+                    resource: wgpu::BindingResource::Sampler(registry.linear_clamp_sampler()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(active_bloom_view),
                 },
             ],
         });
@@ -4045,6 +4284,319 @@ mod tests {
         assert!(
             validation_err.is_none(),
             "unexpected wgpu validation error in negative-scale BillboardMode::None sprite test: {validation_err:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn f32_to_f16_bits_test(val: f32) -> u16 {
+        let bits = val.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let exp = ((bits >> 23) & 0xFF) as i32;
+        let mant = bits & 0x007F_FFFF;
+
+        if exp == 0xFF {
+            return if mant == 0 {
+                sign | 0x7C00
+            } else {
+                sign | 0x7E00
+            };
+        }
+        let new_exp = exp - 127 + 15;
+        if new_exp >= 31 {
+            return sign | 0x7C00;
+        }
+        if new_exp <= 0 {
+            if new_exp < -10 {
+                return sign;
+            }
+            let mant_full = mant | 0x0080_0000;
+            let shift = 14 - new_exp;
+            let half_mant = (mant_full + (1 << (shift - 1))) >> shift;
+            return sign | (half_mant as u16);
+        }
+        let rounded = mant + 0x1000;
+        if rounded >= 0x0080_0000 {
+            let inc_exp = new_exp + 1;
+            if inc_exp >= 31 {
+                return sign | 0x7C00;
+            }
+            return sign | ((inc_exp as u16) << 10);
+        }
+        sign | ((new_exp as u16) << 10) | ((rounded >> 13) as u16)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn upload_rgba16f_test_tex(
+        dev: &RenderDevice,
+        label: &str,
+        width: u32,
+        height: u32,
+        pixels: &[[f32; 4]],
+    ) -> (wgpu::Texture, wgpu::TextureView) {
+        let mut raw = Vec::with_capacity(pixels.len() * 8);
+        for p in pixels {
+            for &c in p {
+                raw.extend_from_slice(&f32_to_f16_bits_test(c).to_le_bytes());
+            }
+        }
+        let tex = dev.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORWARD_HDR_COLOR_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        dev.queue().write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &raw,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 8),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        (tex, view)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lavapipe_tonemap_operators_match_cpu_reference_and_are_distinct_monotonic() {
+        use crate::postprocess::apply_tonemap_operator;
+
+        let Some((_lavapipe_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device()
+        else {
+            return;
+        };
+        dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let layouts = SharedPipelineLayouts::new(dev.device()).expect("SharedPipelineLayouts");
+        let registry = GpuResourceRegistry::new(dev.device(), dev.queue());
+        let mut tonemap_pass =
+            TonemapPass::new(dev.device(), &layouts, wgpu::TextureFormat::Rgba8Unorm);
+
+        // 8 monotonic grayscale HDR steps + 1 chromatic HDR sample `[4.0, 1.0, 0.2]`.
+        let samples: [[f32; 3]; 9] = [
+            [0.0, 0.0, 0.0],
+            [0.05, 0.05, 0.05],
+            [0.18, 0.18, 0.18],
+            [0.5, 0.5, 0.5],
+            [1.0, 1.0, 1.0],
+            [2.5, 2.5, 2.5],
+            [4.0, 4.0, 4.0],
+            [10.0, 10.0, 10.0],
+            [4.0, 1.0, 0.2],
+        ];
+        let width = samples.len() as u32;
+        let hdr_pixels: Vec<[f32; 4]> = samples.iter().map(|s| [s[0], s[1], s[2], 1.0]).collect();
+        let (_hdr_tex, hdr_view) =
+            upload_rgba16f_test_tex(&dev, "tonemap-op-strip", width, 1, &hdr_pixels);
+
+        for target_format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ] {
+            let target =
+                OffscreenTarget::new(&dev, width, 1, target_format).expect("create target");
+            let mut chromatic_outputs = Vec::new();
+
+            for op in [
+                TonemapOperator::AgX,
+                TonemapOperator::AcesFilmic,
+                TonemapOperator::Neutral,
+            ] {
+                let mut enc =
+                    dev.device()
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("tonemap-op-enc"),
+                        });
+                let mut counters = FrameCounters::default();
+                tonemap_pass.render_postprocess(
+                    dev.device(),
+                    dev.queue(),
+                    &mut enc,
+                    &mut counters,
+                    &layouts,
+                    &registry,
+                    &hdr_view,
+                    target.view(),
+                    target_format,
+                    WorldProfile::Hd2D,
+                    DEFAULT_SCENE_EXPOSURE,
+                    DebugView::Final,
+                    op,
+                    None,
+                    0.0,
+                );
+                dev.queue().submit(core::iter::once(enc.finish()));
+                let rgba = target.readback_rgba8(&dev).expect("readback");
+
+                // Monotonicity on grayscale ramp `0..8` and <= 2/255 parity with CPU reference!
+                let mut prev_r = 0_u8;
+                for (x, &hdr_rgb) in samples.iter().enumerate() {
+                    let px = sample_pixel(&rgba, width, x as u32, 0);
+                    let expected_linear = apply_tonemap_operator(hdr_rgb, op);
+                    let expected_u8 = [
+                        linear_to_srgb_u8_iec61966(expected_linear[0]),
+                        linear_to_srgb_u8_iec61966(expected_linear[1]),
+                        linear_to_srgb_u8_iec61966(expected_linear[2]),
+                    ];
+                    for ch in 0..3 {
+                        assert!(
+                            px[ch].abs_diff(expected_u8[ch]) <= 2,
+                            "operator {op} on {target_format:?} pixel {x} ch {ch}: gpu={}, cpu_ref={}",
+                            px[ch],
+                            expected_u8[ch]
+                        );
+                    }
+                    if x < 8 {
+                        assert!(
+                            px[0] >= prev_r,
+                            "operator {op} not monotonic at step {x}: {} < {prev_r}",
+                            px[0]
+                        );
+                        prev_r = px[0];
+                    }
+                }
+                chromatic_outputs.push(sample_pixel(&rgba, width, 8, 0));
+            }
+
+            assert_ne!(
+                chromatic_outputs[0], chromatic_outputs[1],
+                "AgX and AcesFilmic must produce distinct outputs on chromatic HDR"
+            );
+            assert_ne!(
+                chromatic_outputs[0], chromatic_outputs[2],
+                "AgX and Neutral must produce distinct outputs on chromatic HDR"
+            );
+            assert_ne!(
+                chromatic_outputs[1], chromatic_outputs[2],
+                "AcesFilmic and Neutral must produce distinct outputs on chromatic HDR"
+            );
+        }
+
+        tonemap_pass.destroy();
+        let validation_err = pollster::block_on(dev.device().pop_error_scope());
+        assert!(
+            validation_err.is_none(),
+            "unexpected wgpu validation error in tonemap operator test: {validation_err:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lavapipe_tonemap_bloom_composite_active_in_final_and_bypassed_in_pure2d_and_debug_views() {
+        let Some((_lavapipe_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device()
+        else {
+            return;
+        };
+        dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let layouts = SharedPipelineLayouts::new(dev.device()).expect("SharedPipelineLayouts");
+        let registry = GpuResourceRegistry::new(dev.device(), dev.queue());
+        let mut tonemap_pass =
+            TonemapPass::new(dev.device(), &layouts, wgpu::TextureFormat::Rgba8Unorm);
+
+        let width = 8_u32;
+        let height = 8_u32;
+        let mut hdr_pixels = vec![[0.0_f32, 0.0, 0.0, 1.0]; (width * height) as usize];
+        hdr_pixels[0] = [0.25, 0.5, 0.75, 1.0];
+        let (_hdr_tex, hdr_view) =
+            upload_rgba16f_test_tex(&dev, "tonemap-bloom-hdr", width, height, &hdr_pixels);
+
+        let bloom_pixels = vec![[4.0_f32, 2.0, 0.5, 1.0]; 4 * 4];
+        let (_bloom_tex, bloom_view) =
+            upload_rgba16f_test_tex(&dev, "tonemap-bloom-mip0", 4, 4, &bloom_pixels);
+
+        let target = OffscreenTarget::new(&dev, width, height, wgpu::TextureFormat::Rgba8Unorm)
+            .expect("create target");
+
+        let mut run_pass =
+            |profile: WorldProfile, debug_view: DebugView, with_bloom: bool| -> Vec<u8> {
+                let mut enc =
+                    dev.device()
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("tonemap-bloom-enc"),
+                        });
+                let mut counters = FrameCounters::default();
+                tonemap_pass.render_postprocess(
+                    dev.device(),
+                    dev.queue(),
+                    &mut enc,
+                    &mut counters,
+                    &layouts,
+                    &registry,
+                    &hdr_view,
+                    target.view(),
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    profile,
+                    DEFAULT_SCENE_EXPOSURE,
+                    debug_view,
+                    TonemapOperator::AgX,
+                    with_bloom.then_some(&bloom_view),
+                    if with_bloom { 0.5 } else { 0.0 },
+                );
+                dev.queue().submit(core::iter::once(enc.finish()));
+                target.readback_rgba8(&dev).expect("readback")
+            };
+
+        // 1. Hd2D + Final: Bloom composite brightens black pixels measurably!
+        let final_no_bloom = run_pass(WorldProfile::Hd2D, DebugView::Final, false);
+        let final_with_bloom = run_pass(WorldProfile::Hd2D, DebugView::Final, true);
+        let black_no_bloom = sample_pixel(&final_no_bloom, width, 4, 4);
+        let black_with_bloom = sample_pixel(&final_with_bloom, width, 4, 4);
+        assert_eq!(black_no_bloom, [0, 0, 0, 255]);
+        assert!(
+            black_with_bloom[0] > 120 && black_with_bloom[0] > black_with_bloom[1],
+            "additive Bloom composite must brighten surrounding pixels in Final mode: {black_with_bloom:?}"
+        );
+
+        // 2. Pure2D + Final: 100% bypassed (exact zero delta even when bloom_view is supplied).
+        let pure2d_no_bloom = run_pass(WorldProfile::Pure2D, DebugView::Final, false);
+        let pure2d_with_bloom = run_pass(WorldProfile::Pure2D, DebugView::Final, true);
+        assert_eq!(
+            pure2d_no_bloom, pure2d_with_bloom,
+            "Pure2D must 100% bypass Bloom composite"
+        );
+
+        // 3. All non-Final DebugViews: 100% bypassed (exact zero delta even when bloom_view is supplied).
+        for debug_view in [
+            DebugView::Albedo,
+            DebugView::Normals,
+            DebugView::Depth,
+            DebugView::MotionVectors,
+            DebugView::ReactiveMask,
+        ] {
+            let dbg_no_bloom = run_pass(WorldProfile::Hd2D, debug_view, false);
+            let dbg_with_bloom = run_pass(WorldProfile::Hd2D, debug_view, true);
+            assert_eq!(
+                dbg_no_bloom, dbg_with_bloom,
+                "DebugView::{debug_view:?} must 100% bypass Bloom composite"
+            );
+        }
+
+        tonemap_pass.destroy();
+        let validation_err = pollster::block_on(dev.device().pop_error_scope());
+        assert!(
+            validation_err.is_none(),
+            "unexpected wgpu validation error in tonemap bloom composite test: {validation_err:?}"
         );
     }
 }
