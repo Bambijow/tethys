@@ -37,7 +37,7 @@ use tethys_render::{
     CompiledShaderArtifact, ERR_SHADER_BINDING_INCOMPATIBLE, ERR_SLANG_INCLUDE_FORBIDDEN,
     LibSlangCliBackend, OffscreenTarget, PresentationExtractor, RenderDevice, RenderDeviceConfig,
     SPIRV_MAGIC, ShaderPipelineProfile, blake3_rgba8_digest, parse_and_audit_spirv,
-    parse_and_audit_wgsl,
+    parse_and_audit_wgsl, scan_slang_core_portability,
 };
 use tethys_scene::{
     CameraProjection, CameraSpec, EntityAssetBindings, EnvironmentSpec, ProjectWorkspace,
@@ -972,6 +972,33 @@ float4 fs_forward_opaque(VsOut input) : SV_Target {
         bad_macro_wave.to_owned(),
     );
 
+    // Token-pasting macro bypass: lexical scanner sees no literal forbidden token; only `slangc`
+    // preprocessing + lowered-IR `naga` audit catches it.
+    let bad_macro_paste = r#"#define CAT(a, b) a##b
+struct VsOut {
+    float4 clip_pos : SV_Position;
+};
+[shader("vertex")]
+VsOut vs_forward_mesh(TethysVertexInput v) {
+    VsOut o;
+    o.clip_pos = mul(frame.view_proj, mul(instance.model, float4(v.pos, 1.0)));
+    return o;
+}
+[shader("fragment")]
+float4 fs_forward_opaque(VsOut input) : SV_Target {
+    float s = CAT(Wave, ActiveSum)(material.albedo_color.r);
+    return float4(s, 0.0, 0.0, 1.0);
+}
+"#;
+    assert!(
+        scan_slang_core_portability("shaders/bad_macro_paste.slang", bad_macro_paste).is_empty(),
+        "token-pasting macro bypass must slip past lexical pre-scanner so lowered-IR audit is proven"
+    );
+    files.insert(
+        "shaders/bad_macro_paste.slang".to_owned(),
+        bad_macro_paste.to_owned(),
+    );
+
     // 5. Incompatible binding layout (`@group(1) @binding(9)` is outside the frozen Forward+
     //    material bind group layout `@binding(0..=4)`).
     let bad_binding = r#"struct ExtraParams {
@@ -1045,10 +1072,12 @@ float4 fs_forward_opaque(VsOut input) : SV_Target {
             );
         }
 
-        // 4. Macro-obfuscated forbidden constructs (`#define D double`, `#define W WaveActiveSum`).
+        // 4. Macro-obfuscated forbidden constructs (`#define D double`, `#define W WaveActiveSum`,
+        //    and token-pasting `#define CAT(a, b) a##b` + `CAT(Wave, ActiveSum)`).
         for macro_file in [
             "shaders/bad_macro_double.slang",
             "shaders/bad_macro_wave.slang",
+            "shaders/bad_macro_paste.slang",
         ] {
             assert!(
                 diags.iter().any(|d| d["file"].as_str() == Some(macro_file)),
@@ -1329,7 +1358,7 @@ fn ac3_standalone_runtime_and_sim_boundary_exclude_libslang_and_slang_compiler()
                 "standalone-runtime",
                 "--locked",
                 "--edges",
-                "normal",
+                "normal,build",
                 "--prefix",
                 "none",
             ])
@@ -1371,7 +1400,7 @@ fn ac3_standalone_runtime_and_sim_boundary_exclude_libslang_and_slang_compiler()
             "--depth",
             "1",
             "--edges",
-            "normal",
+            "normal,build",
             "--prefix",
             "none",
             "--format",

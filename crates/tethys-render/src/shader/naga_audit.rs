@@ -389,29 +389,32 @@ fn collect_vertex_inputs(
     reflection: &mut ShaderReflection,
     diagnostics: &mut Vec<ShaderDiagnostic>,
 ) {
+    let mut record_location = |location: u32, name: String| {
+        if profile == ShaderPipelineProfile::ForwardMesh
+            && location > FORWARD_MESH_MAX_VERTEX_LOCATION
+        {
+            diagnostics.push(ShaderDiagnostic::error(
+                ERR_SHADER_BINDING_INCOMPATIBLE,
+                path,
+                None,
+                format!(
+                    "vertex input '{name}' uses @location({location}) outside frozen GpuVertex::desc() range 0..={FORWARD_MESH_MAX_VERTEX_LOCATION}"
+                ),
+                Some(
+                    "Use only GpuVertex locations 0=pos, 1=normal, 2=tangent, 3=uv0, 4=joints, 5=weights."
+                        .to_owned(),
+                ),
+            ));
+        }
+        reflection
+            .vertex_inputs
+            .push(ReflectedVertexInput { location, name });
+    };
+
     for (arg_idx, arg) in func.arguments.iter().enumerate() {
         let arg_name = arg.name.clone().unwrap_or_else(|| format!("arg_{arg_idx}"));
         if let Some(naga::Binding::Location { location, .. }) = arg.binding {
-            if profile == ShaderPipelineProfile::ForwardMesh
-                && location > FORWARD_MESH_MAX_VERTEX_LOCATION
-            {
-                diagnostics.push(ShaderDiagnostic::error(
-                    ERR_SHADER_BINDING_INCOMPATIBLE,
-                    path,
-                    None,
-                    format!(
-                        "vertex input '{arg_name}' uses @location({location}) outside frozen GpuVertex::desc() range 0..={FORWARD_MESH_MAX_VERTEX_LOCATION}"
-                    ),
-                    Some(
-                        "Use only GpuVertex locations 0=pos, 1=normal, 2=tangent, 3=uv0, 4=joints, 5=weights."
-                            .to_owned(),
-                    ),
-                ));
-            }
-            reflection.vertex_inputs.push(ReflectedVertexInput {
-                location,
-                name: arg_name,
-            });
+            record_location(location, arg_name);
             continue;
         }
         if let naga::TypeInner::Struct { members, .. } = &module.types[arg.ty].inner {
@@ -421,26 +424,7 @@ fn collect_vertex_inputs(
                         .name
                         .clone()
                         .unwrap_or_else(|| format!("field_{member_idx}"));
-                    if profile == ShaderPipelineProfile::ForwardMesh
-                        && location > FORWARD_MESH_MAX_VERTEX_LOCATION
-                    {
-                        diagnostics.push(ShaderDiagnostic::error(
-                            ERR_SHADER_BINDING_INCOMPATIBLE,
-                            path,
-                            None,
-                            format!(
-                                "vertex input '{member_name}' uses @location({location}) outside frozen GpuVertex::desc() range 0..={FORWARD_MESH_MAX_VERTEX_LOCATION}"
-                            ),
-                            Some(
-                                "Use only GpuVertex locations 0=pos, 1=normal, 2=tangent, 3=uv0, 4=joints, 5=weights."
-                                    .to_owned(),
-                            ),
-                        ));
-                    }
-                    reflection.vertex_inputs.push(ReflectedVertexInput {
-                        location,
-                        name: member_name,
-                    });
+                    record_location(location, member_name);
                 }
             }
         }

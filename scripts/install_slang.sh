@@ -7,9 +7,10 @@ SLANG_URL="https://github.com/shader-slang/slang/releases/download/v${SLANG_VERS
 SLANG_SHA256="043e3a4e6ad9a22354e4eb7f4ee4738557f65c49bf6174d22b5369d45707c633"
 
 INSTALL_DIR="${1:-${SLANG_INSTALL_DIR:-${HOME}/.local/share/tethys/slang/${SLANG_VERSION}}}"
+INSTALL_DIR="${INSTALL_DIR%/}"
 
 # Idempotent fast-path: skip download if a working pinned slangc is already installed.
-if [[ -x "${INSTALL_DIR}/bin/slangc" ]] && "${INSTALL_DIR}/bin/slangc" -v >/dev/null 2>&1; then
+if [[ -x "${INSTALL_DIR}/bin/slangc" ]] && "${INSTALL_DIR}/bin/slangc" -v 2>&1 | grep -Fq "${SLANG_VERSION}"; then
   printf '%s\n' "${INSTALL_DIR}"
   exit 0
 fi

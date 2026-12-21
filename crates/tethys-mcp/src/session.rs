@@ -831,25 +831,38 @@ fn compute_scripts_hash(scripts: &BTreeMap<String, String>) -> String {
     format!("srev_{}", &hex[..16])
 }
 
-fn collect_luau_scripts_recursive(
+struct WorkspaceTextFileSpec {
+    root_subdir: &'static str,
+    extension: &'static str,
+    kind_label: &'static str,
+    validate_path: fn(&str) -> McpResult<()>,
+}
+
+fn validate_shader_path_unit(path: &str) -> McpResult<()> {
+    validate_shader_path(path).map(|_| ())
+}
+
+fn collect_workspace_text_files_recursive(
     dir: &Path,
     rel_dir: &str,
     canonical_root: &Path,
+    spec: &WorkspaceTextFileSpec,
     out: &mut BTreeMap<String, String>,
 ) -> McpResult<()> {
+    let root_subdir = spec.root_subdir;
     let dir_meta = std::fs::symlink_metadata(dir).map_err(|err| McpError::Io {
         reason: format!("failed to inspect directory '{rel_dir}': {err}"),
     })?;
     if dir_meta.file_type().is_symlink() {
         return Err(McpError::InvalidPath {
             path: rel_dir.to_owned(),
-            reason: "symlink directories are forbidden inside workspace 'scripts/'".to_owned(),
+            reason: format!("symlink directories are forbidden inside workspace '{root_subdir}/'"),
         });
     }
     if !dir_meta.is_dir() {
         return Err(McpError::InvalidPath {
             path: rel_dir.to_owned(),
-            reason: "expected directory inside workspace 'scripts/'".to_owned(),
+            reason: format!("expected directory inside workspace '{root_subdir}/'"),
         });
     }
     let canonical_dir = std::fs::canonicalize(dir).map_err(|err| McpError::Io {
@@ -875,7 +888,7 @@ fn collect_luau_scripts_recursive(
         let Some(name_str) = file_name.to_str() else {
             return Err(McpError::InvalidPath {
                 path: rel_dir.to_owned(),
-                reason: "non-UTF-8 filename inside 'scripts/' is forbidden".to_owned(),
+                reason: format!("non-UTF-8 filename inside '{root_subdir}/' is forbidden"),
             });
         };
         sorted_entries.insert(name_str.to_owned(), entry.path());
@@ -889,13 +902,19 @@ fn collect_luau_scripts_recursive(
         if meta.file_type().is_symlink() {
             return Err(McpError::InvalidPath {
                 path: rel_path,
-                reason: "symlink files are forbidden inside workspace 'scripts/'".to_owned(),
+                reason: format!("symlink files are forbidden inside workspace '{root_subdir}/'"),
             });
         }
         if meta.is_dir() {
-            collect_luau_scripts_recursive(&entry_path, &rel_path, canonical_root, out)?;
-        } else if meta.is_file() && rel_path.ends_with(".luau") {
-            validate_script_path(&rel_path)?;
+            collect_workspace_text_files_recursive(
+                &entry_path,
+                &rel_path,
+                canonical_root,
+                spec,
+                out,
+            )?;
+        } else if meta.is_file() && rel_path.ends_with(spec.extension) {
+            (spec.validate_path)(&rel_path)?;
             let canonical_file =
                 std::fs::canonicalize(&entry_path).map_err(|err| McpError::Io {
                     reason: format!("failed to canonicalize '{rel_path}': {err}"),
@@ -903,7 +922,7 @@ fn collect_luau_scripts_recursive(
             if !canonical_file.starts_with(canonical_root) {
                 return Err(McpError::InvalidPath {
                     path: rel_path,
-                    reason: "script file escapes workspace root".to_owned(),
+                    reason: format!("{} file escapes workspace root", spec.kind_label),
                 });
             }
             let content = std::fs::read_to_string(&entry_path).map_err(|err| McpError::Io {
@@ -914,6 +933,21 @@ fn collect_luau_scripts_recursive(
     }
 
     Ok(())
+}
+
+fn collect_luau_scripts_recursive(
+    dir: &Path,
+    rel_dir: &str,
+    canonical_root: &Path,
+    out: &mut BTreeMap<String, String>,
+) -> McpResult<()> {
+    const SPEC: WorkspaceTextFileSpec = WorkspaceTextFileSpec {
+        root_subdir: "scripts",
+        extension: ".luau",
+        kind_label: "script",
+        validate_path: validate_script_path,
+    };
+    collect_workspace_text_files_recursive(dir, rel_dir, canonical_root, &SPEC, out)
 }
 
 /// Safely discovers all `shaders/**/*.slang` files under `project_root/shaders`, rejecting
@@ -942,83 +976,13 @@ pub fn collect_slang_shaders_recursive(
     canonical_root: &Path,
     out: &mut BTreeMap<String, String>,
 ) -> McpResult<()> {
-    let dir_meta = std::fs::symlink_metadata(dir).map_err(|err| McpError::Io {
-        reason: format!("failed to inspect directory '{rel_dir}': {err}"),
-    })?;
-    if dir_meta.file_type().is_symlink() {
-        return Err(McpError::InvalidPath {
-            path: rel_dir.to_owned(),
-            reason: "symlink directories are forbidden inside workspace 'shaders/'".to_owned(),
-        });
-    }
-    if !dir_meta.is_dir() {
-        return Err(McpError::InvalidPath {
-            path: rel_dir.to_owned(),
-            reason: "expected directory inside workspace 'shaders/'".to_owned(),
-        });
-    }
-    let canonical_dir = std::fs::canonicalize(dir).map_err(|err| McpError::Io {
-        reason: format!("failed to canonicalize directory '{rel_dir}': {err}"),
-    })?;
-    if !canonical_dir.starts_with(canonical_root) {
-        return Err(McpError::InvalidPath {
-            path: rel_dir.to_owned(),
-            reason: "directory escapes workspace root".to_owned(),
-        });
-    }
-
-    let read_dir = std::fs::read_dir(dir).map_err(|err| McpError::Io {
-        reason: format!("failed to read directory '{rel_dir}': {err}"),
-    })?;
-
-    let mut sorted_entries = BTreeMap::new();
-    for entry_res in read_dir {
-        let entry = entry_res.map_err(|err| McpError::Io {
-            reason: format!("failed reading directory entry in '{rel_dir}': {err}"),
-        })?;
-        let file_name = entry.file_name();
-        let Some(name_str) = file_name.to_str() else {
-            return Err(McpError::InvalidPath {
-                path: rel_dir.to_owned(),
-                reason: "non-UTF-8 filename inside 'shaders/' is forbidden".to_owned(),
-            });
-        };
-        sorted_entries.insert(name_str.to_owned(), entry.path());
-    }
-
-    for (name, entry_path) in sorted_entries {
-        let rel_path = format!("{rel_dir}/{name}");
-        let meta = std::fs::symlink_metadata(&entry_path).map_err(|err| McpError::Io {
-            reason: format!("failed to stat '{rel_path}': {err}"),
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(McpError::InvalidPath {
-                path: rel_path,
-                reason: "symlink files are forbidden inside workspace 'shaders/'".to_owned(),
-            });
-        }
-        if meta.is_dir() {
-            collect_slang_shaders_recursive(&entry_path, &rel_path, canonical_root, out)?;
-        } else if meta.is_file() && rel_path.ends_with(".slang") {
-            let _ = validate_shader_path(&rel_path)?;
-            let canonical_file =
-                std::fs::canonicalize(&entry_path).map_err(|err| McpError::Io {
-                    reason: format!("failed to canonicalize '{rel_path}': {err}"),
-                })?;
-            if !canonical_file.starts_with(canonical_root) {
-                return Err(McpError::InvalidPath {
-                    path: rel_path,
-                    reason: "shader file escapes workspace root".to_owned(),
-                });
-            }
-            let content = std::fs::read_to_string(&entry_path).map_err(|err| McpError::Io {
-                reason: format!("failed to read '{rel_path}': {err}"),
-            })?;
-            out.insert(rel_path, content);
-        }
-    }
-
-    Ok(())
+    const SPEC: WorkspaceTextFileSpec = WorkspaceTextFileSpec {
+        root_subdir: "shaders",
+        extension: ".slang",
+        kind_label: "shader",
+        validate_path: validate_shader_path_unit,
+    };
+    collect_workspace_text_files_recursive(dir, rel_dir, canonical_root, &SPEC, out)
 }
 
 /// Output summary of a [`SimSession::put_script`] RAM update and hot-reload.

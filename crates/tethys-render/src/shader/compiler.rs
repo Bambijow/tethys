@@ -450,11 +450,17 @@ fn parse_structured_slangc_stderr(default_file: &str, stderr: &str) -> Vec<Shade
 
         if let Some((file, line)) = parse_rust_location_line(trimmed) {
             if let Some(diag) = active_rust.as_mut() {
+                let matches_default = paths_match(&file, default_file);
+                let normalized_file = if matches_default {
+                    default_file.to_owned()
+                } else {
+                    file
+                };
                 if !diag.in_note && diag.primary_loc.is_none() {
-                    diag.primary_loc = Some((file.clone(), line));
+                    diag.primary_loc = Some((normalized_file.clone(), line));
                 }
-                if diag.user_loc.is_none() && paths_match(&file, default_file) {
-                    diag.user_loc = Some((file, line));
+                if diag.user_loc.is_none() && matches_default {
+                    diag.user_loc = Some((normalized_file, line));
                 }
             }
             continue;
@@ -549,7 +555,7 @@ fn parse_single_slangc_diagnostic_line(
         if let Ok(line_num) = line_num_str.parse::<u32>() {
             let rest = line_text[close_paren + 2..].trim();
             if let Some((severity, msg)) = split_severity_and_message(rest) {
-                let file = if file_part.is_empty() {
+                let file = if file_part.is_empty() || paths_match(file_part, default_file) {
                     default_file.to_owned()
                 } else {
                     file_part.to_owned()
@@ -596,7 +602,7 @@ fn parse_single_slangc_diagnostic_line(
                 ),
                 _ => (default_file.to_owned(), None),
             };
-            let file = if file.is_empty() {
+            let file = if file.is_empty() || paths_match(&file, default_file) {
                 default_file.to_owned()
             } else {
                 file
@@ -786,6 +792,37 @@ impl LibSlangCliBackend {
     pub fn slangc_path(&self) -> &Path {
         &self.slangc_path
     }
+
+    fn classify_slangc_failure(
+        canonical_path: &str,
+        target_label: &str,
+        output: &std::process::Output,
+    ) -> SlangBackendError {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let diags = parse_structured_slangc_stderr(canonical_path, &stderr);
+        if !diags.is_empty() {
+            return SlangBackendError::Diagnostics(diags);
+        }
+        let detail = if stderr.trim().is_empty() {
+            format!(
+                "slangc {target_label} compilation exited with {}",
+                output.status
+            )
+        } else {
+            format!(
+                "slangc {target_label} compilation exited with {} without structured diagnostics: {}",
+                output.status,
+                stderr.trim()
+            )
+        };
+        SlangBackendError::Infra(ShaderDiagnostic::error(
+            ERR_SLANG_COMPILE,
+            canonical_path,
+            None,
+            detail,
+            None,
+        ))
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -844,27 +881,11 @@ impl SlangCompilerBackend for LibSlangCliBackend {
                 ))
             })?;
         if !spv_out.status.success() {
-            let stderr = String::from_utf8_lossy(&spv_out.stderr);
-            let diags = parse_structured_slangc_stderr(canonical_path, &stderr);
-            if !diags.is_empty() {
-                return Err(SlangBackendError::Diagnostics(diags));
-            }
-            let detail = if stderr.trim().is_empty() {
-                format!("slangc SPIR-V compilation exited with {}", spv_out.status)
-            } else {
-                format!(
-                    "slangc SPIR-V compilation exited with {} without structured diagnostics: {}",
-                    spv_out.status,
-                    stderr.trim()
-                )
-            };
-            return Err(SlangBackendError::Infra(ShaderDiagnostic::error(
-                ERR_SLANG_COMPILE,
+            return Err(Self::classify_slangc_failure(
                 canonical_path,
-                None,
-                detail,
-                None,
-            )));
+                "SPIR-V",
+                &spv_out,
+            ));
         }
 
         // 2. Emit WebGPU Core WGSL with pinned column-major matrix layout.
@@ -884,27 +905,11 @@ impl SlangCompilerBackend for LibSlangCliBackend {
                 ))
             })?;
         if !wgsl_out.status.success() {
-            let stderr = String::from_utf8_lossy(&wgsl_out.stderr);
-            let diags = parse_structured_slangc_stderr(canonical_path, &stderr);
-            if !diags.is_empty() {
-                return Err(SlangBackendError::Diagnostics(diags));
-            }
-            let detail = if stderr.trim().is_empty() {
-                format!("slangc WGSL compilation exited with {}", wgsl_out.status)
-            } else {
-                format!(
-                    "slangc WGSL compilation exited with {} without structured diagnostics: {}",
-                    wgsl_out.status,
-                    stderr.trim()
-                )
-            };
-            return Err(SlangBackendError::Infra(ShaderDiagnostic::error(
-                ERR_SLANG_COMPILE,
+            return Err(Self::classify_slangc_failure(
                 canonical_path,
-                None,
-                detail,
-                None,
-            )));
+                "WGSL",
+                &wgsl_out,
+            ));
         }
 
         let spv_bytes = std::fs::read(&spv_path).map_err(|err| {
