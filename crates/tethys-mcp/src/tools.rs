@@ -2954,6 +2954,7 @@ den = 60
 
         // 6. Background `fast_preview` upgrade atomically bumps `catalog_rev` in `AssetStore` so
         //    subsequent `asset.manifest` reflects `cook_quality: "final"`!
+        let rev_before_preview = pool.asset_store().catalog_rev();
         let preview_ing = call_tool(
             &pool,
             None,
@@ -2970,13 +2971,21 @@ den = 60
             true
         );
         let rev_during_preview = preview_ing["catalog_rev"].as_u64().unwrap();
+        assert!(
+            rev_during_preview > rev_before_preview,
+            "fast_preview ingest must bump catalog_rev ({rev_before_preview} -> {rev_during_preview})"
+        );
 
         pool.asset_store().wait_background_jobs();
 
         let rev_after_upgrade = pool.asset_store().catalog_rev();
         assert!(
-            rev_after_upgrade > rev_during_preview,
-            "background fast_preview upgrade must bump catalog_rev ({rev_during_preview} -> {rev_after_upgrade})"
+            rev_after_upgrade >= rev_during_preview,
+            "catalog_rev must not regress after background upgrade ({rev_during_preview} -> {rev_after_upgrade})"
+        );
+        assert!(
+            rev_after_upgrade >= rev_before_preview + 2,
+            "preview + background fast_preview upgrade must bump catalog_rev by at least 2 ({rev_before_preview} -> {rev_after_upgrade})"
         );
         let upgraded_manifest = call_tool(
             &pool,
