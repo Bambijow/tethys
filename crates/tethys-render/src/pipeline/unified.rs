@@ -10,15 +10,20 @@
 //!    for static meshes, GPU-skinned meshes, and two-sided alpha-tested Sprite-Cards
 //!    (automatically dead-pass culled under [`WorldProfile::Pure2D`], when
 //!    `frame.directional_light.is_none()`, or when `!light.cast_shadows`).
-//! 3. `forward_plus_pass` ([`ForwardPass`]): unified PBR/Toon 3D meshes, 2D/HD-2D Sprite-Cards,
+//! 3. `rc2d_scene_map_pass`, `rc2d_jfa_distance_pass`, `rc2d_cascade_merge_pass`
+//!    ([`RadianceCascades2DPass`]): 2D Radiance Cascades global illumination (scene-map
+//!    rasterization, Jump Flood Algorithm distance field, and top-down spatial-angular cascade
+//!    merging) short-circuited prior to graph registration whenever bypassed or disabled.
+//! 4. `forward_plus_pass` ([`ForwardPass`]): unified PBR/Toon 3D meshes, 2D/HD-2D Sprite-Cards,
 //!    and depth-sorted back-to-front transparent queue writing transient `Rgba16Float` HDR color
-//!    and `Depth32Float` depth.
-//! 4. `tonemap_resolve_pass` ([`TonemapPass`]): format-aware ACES Filmic tonemapping (or exact
-//!    `Pure2D` 256-value IEC 61966-2-1 bypass) resolving HDR color to the external output target.
-//! 5. `ui_overlay_pass` ([`UiPassRenderer`]): final Z-interleaved `taffy` UI quads, 9-slice
+//!    and `Depth32Float` depth (sampling Cascade 0 GI via `@group(3)` when RC2D is active).
+//! 5. `tonemap_resolve_pass` ([`TonemapPass`]): format-aware ACES Filmic/AgX/Neutral tonemapping
+//!    (or exact `Pure2D` 256-value IEC 61966-2-1 bypass) resolving HDR color to the external output
+//!    target.
+//! 6. `ui_overlay_pass` ([`UiPassRenderer`]): final Z-interleaved `taffy` UI quads, 9-slice
 //!    panels, and bundled-font `glyphon` text composited with `LoadOp::Load` when
 //!    `frame.debug_view == DebugView::Final && !frame.ui_primitives.is_empty()`.
-//! 6. `argus_overlay_pass` ([`ArgusOverlayPass`]): portable `TriangleList` collider wireframes,
+//! 7. `argus_overlay_pass` ([`ArgusOverlayPass`]): portable `TriangleList` collider wireframes,
 //!    velocity vectors, and Set-of-Mark bounding boxes/badges composited with `LoadOp::Load` after
 //!    `ui_overlay_pass` (or `tonemap_resolve_pass` when UI is inactive).
 //!
@@ -63,6 +68,11 @@ use crate::pipeline::prepass::{
     PASS_PREPASS, PREPASS_DEPTH_FORMAT, PREPASS_MOTION_VECTORS_FORMAT, PREPASS_NORMALS_FORMAT,
     PREPASS_REACTIVE_MASK_FORMAT, PrepassGraphParams, PrepassPass,
 };
+use crate::pipeline::rc2d::{
+    PASS_RC2D_CASCADE_MERGE, PASS_RC2D_JFA_DISTANCE, PASS_RC2D_SCENE_MAP, RC2D_CASCADE_FORMAT,
+    RC2D_DISTANCE_FORMAT, RC2D_JFA_SEED_FORMAT, RC2D_SCENE_DEPTH_FORMAT, RC2D_SCENE_MAP_FORMAT,
+    RadianceCascades2DPass, Rc2dPrepareParams,
+};
 use crate::pipeline::sdsm::{
     DepthPrepassGraphParams, DepthPrepassPass, PASS_DEPTH_PREPASS, PASS_SDSM_BUILD_CASCADES,
     PASS_SDSM_DEPTH_REDUCE, SdsmBuildInputUniform, SdsmPass,
@@ -82,7 +92,10 @@ use crate::pipeline::uniforms::{
 };
 use crate::postprocess::{PostProcessConfig, SdsmConfig, ShadowBiasMode};
 use crate::presentation::{PresentationFrame, RenderEnvironment, RenderMaterial, ShaderTag};
-use crate::resource::{BufferDesc, TextureDesc};
+use crate::radiance_cascades::{
+    RadianceCascades2DConfig, RadianceCascades2DMode, has_active_emissive_sources,
+};
+use crate::resource::{BufferDesc, ResourceId, TextureDesc};
 use crate::rhi::{OffscreenTarget, RenderDevice};
 use crate::scene::{CameraMatrices, GpuResourceRegistry, GrowableGpuBuffer};
 use crate::screenshot::DebugView;
@@ -115,10 +128,34 @@ struct CachedDummyGroup0 {
     bind_group: wgpu::BindGroup,
 }
 
+struct ImportedRc2dHandles {
+    scene_map_res: ResourceId,
+    scene_depth_res: ResourceId,
+    jfa_seed0_res: ResourceId,
+    jfa_seed1_res: ResourceId,
+    distance_res: ResourceId,
+    cascade0_res: ResourceId,
+    cascade1_res: ResourceId,
+    scene_map_tex: wgpu::Texture,
+    scene_map_view: wgpu::TextureView,
+    scene_depth_tex: wgpu::Texture,
+    scene_depth_view: wgpu::TextureView,
+    jfa_seed0_tex: wgpu::Texture,
+    jfa_seed0_view: wgpu::TextureView,
+    jfa_seed1_tex: wgpu::Texture,
+    jfa_seed1_view: wgpu::TextureView,
+    distance_tex: wgpu::Texture,
+    distance_view: wgpu::TextureView,
+    cascade0_tex: wgpu::Texture,
+    cascade0_view: wgpu::TextureView,
+    cascade1_tex: wgpu::Texture,
+    cascade1_view: wgpu::TextureView,
+}
+
 /// Unified Clustered Forward+ v1 rendering pipeline orchestrating clustered light culling,
-/// directional Cascaded Shadow Maps, PBR/Toon 3D meshes, 2D/HD-2D Sprite-Cards, format-aware
-/// tonemapping/`Pure2D` resolve, and Z-interleaved `taffy` + `glyphon` UI through T-10's
-/// declarative render graph.
+/// directional Cascaded Shadow Maps, 2D Radiance Cascades global illumination, PBR/Toon 3D meshes,
+/// 2D/HD-2D Sprite-Cards, format-aware tonemapping/`Pure2D` resolve, and Z-interleaved `taffy` +
+/// `glyphon` UI through T-10's declarative render graph.
 #[derive(Debug)]
 pub struct ForwardPlusPipeline {
     layouts: SharedPipelineLayouts,
@@ -127,6 +164,7 @@ pub struct ForwardPlusPipeline {
     prepass_pass: PrepassPass,
     depth_prepass_pass: DepthPrepassPass,
     sdsm_pass: SdsmPass,
+    rc2d_pass: RadianceCascades2DPass,
     forward_pass: ForwardPass,
     tsr_pass: TsrComputePass,
     dof_pass: TiltShiftDofPass,
@@ -140,6 +178,7 @@ pub struct ForwardPlusPipeline {
     mit_tsr_upscaler: MitTsrUpscaler,
     sdsm_config: SdsmConfig,
     post_process_config: PostProcessConfig,
+    rc2d_config: RadianceCascades2DConfig,
 
     frame_uniform_buffer: GrowableGpuBuffer,
     shadow_uniform_buffer: GrowableGpuBuffer,
@@ -180,6 +219,7 @@ impl ForwardPlusPipeline {
         let prepass_pass = PrepassPass::new(raw_device, &layouts);
         let depth_prepass_pass = DepthPrepassPass::new(raw_device, &layouts);
         let sdsm_pass = SdsmPass::new(raw_device);
+        let rc2d_pass = RadianceCascades2DPass::new(raw_device, raw_queue, &layouts);
         let forward_pass = ForwardPass::new(raw_device, &layouts);
         let tsr_pass = TsrComputePass::new(raw_device);
         let dof_pass = TiltShiftDofPass::new(raw_device);
@@ -216,6 +256,7 @@ impl ForwardPlusPipeline {
             prepass_pass,
             depth_prepass_pass,
             sdsm_pass,
+            rc2d_pass,
             forward_pass,
             tsr_pass,
             dof_pass,
@@ -228,6 +269,7 @@ impl ForwardPlusPipeline {
             mit_tsr_upscaler,
             sdsm_config: SdsmConfig::default(),
             post_process_config: PostProcessConfig::default(),
+            rc2d_config: RadianceCascades2DConfig::default(),
             frame_uniform_buffer,
             shadow_uniform_buffer,
             frame_uniform_gen: 1,
@@ -298,6 +340,36 @@ impl ForwardPlusPipeline {
         Ok(())
     }
 
+    /// Returns the active [`RadianceCascades2DConfig`] controlling 2D Radiance Cascades global
+    /// illumination.
+    #[inline]
+    pub const fn radiance_cascades_2d_config(&self) -> RadianceCascades2DConfig {
+        self.rc2d_config
+    }
+
+    /// Canonicalizes, validates, and updates the active [`RadianceCascades2DConfig`].
+    ///
+    /// When `mode` is [`RadianceCascades2DMode::Disabled`], cached RC2D render/storage targets are
+    /// immediately released to reclaim VRAM.
+    pub fn set_radiance_cascades_2d_config(
+        &mut self,
+        config: RadianceCascades2DConfig,
+    ) -> RenderResult<()> {
+        let canon = config.canonicalized();
+        canon.validate()?;
+        self.rc2d_config = canon;
+        if canon.mode == RadianceCascades2DMode::Disabled {
+            self.rc2d_pass.on_surface_resize();
+        }
+        Ok(())
+    }
+
+    /// Returns a read-only reference to the owned [`RadianceCascades2DPass`].
+    #[inline]
+    pub fn radiance_cascades_2d_pass(&self) -> &RadianceCascades2DPass {
+        &self.rc2d_pass
+    }
+
     /// Configures the active [`TemporalUpscalerMode`], validating [`crate::hooks::TsrConfig`] and
     /// resetting temporal history whenever the upscaler mode changes.
     pub fn set_temporal_upscaler_mode(&mut self, mode: TemporalUpscalerMode) -> RenderResult<()> {
@@ -330,6 +402,7 @@ impl ForwardPlusPipeline {
     pub fn on_surface_resize(&mut self) {
         self.cached_dummy_group0 = None;
         self.prepass_pass.on_surface_resize();
+        self.rc2d_pass.on_surface_resize();
         self.tsr_pass.on_surface_resize();
         self.mit_tsr_upscaler.reset_history();
         self.executor.on_surface_resize();
@@ -551,6 +624,11 @@ impl ForwardPlusPipeline {
                 .post_process_config
                 .bloom
                 .is_active(frame.profile, frame.debug_view);
+        let rc2d_has_emitters = has_active_emissive_sources(frame, registry);
+        let rc2d_active_for_frame = forward_active
+            && self
+                .rc2d_config
+                .is_active(frame.profile, frame.debug_view, rc2d_has_emitters);
 
         let raw_device = device.device();
         let raw_queue = device.queue();
@@ -694,6 +772,26 @@ impl ForwardPlusPipeline {
             self.mit_tsr_upscaler.reset_history();
         }
 
+        // Pre-pass preparation of 2D Radiance Cascades strictly when active (short-circuiting
+        // completely when bypassed or disabled so zero RC2D targets or passes are allocated).
+        let prepared_rc2d = if rc2d_active_for_frame {
+            let rc2d_params = self.rc2d_config.effective_params(frame.render_profile);
+            Some(self.rc2d_pass.prepare_frame(
+                raw_device,
+                raw_queue,
+                &Rc2dPrepareParams {
+                    frame,
+                    camera_matrices: &camera_matrices,
+                    render_size,
+                    params: rc2d_params,
+                    registry,
+                    layouts: &self.layouts,
+                },
+            )?)
+        } else {
+            None
+        };
+
         // Pre-pass preparation of BOTH `PASS_UI_OVERLAY` (strictly gated on `DebugView::Final`)
         // and `PASS_ARGUS_OVERLAY` (dedicated `glyphon::TextRenderer` sharing `ui_pass`'s bundled
         // Noto Mono font/atlas) BEFORE opening any `RenderPass` and WITHOUT calling `trim()` until
@@ -741,6 +839,7 @@ impl ForwardPlusPipeline {
 
         let mut imported_prepass_vram = 0_u64;
         let mut imported_tsr_vram = 0_u64;
+        let mut imported_rc2d_vram = 0_u64;
 
         // Wrap render-graph construction, compilation, and execution in a fallible closure so
         // `self.ui_pass.trim_text_atlas()` ALWAYS runs on both success and every early-return
@@ -974,6 +1073,98 @@ impl ForwardPlusPipeline {
 
             let prepass_reset_history = frame.reset_history;
 
+            // Optionally snapshot persistent RC2D cached targets when `rc2d_active_for_frame`.
+            let rc2d_handles = if rc2d_active_for_frame {
+                let targets = self
+                    .rc2d_pass
+                    .targets()
+                    .ok_or_else(|| RenderError::pipeline("RC2D targets were not initialized"))?;
+                imported_rc2d_vram = targets.estimated_vram_bytes();
+                let [atlas_w, atlas_h] = targets.atlas_size();
+                let scene_map_usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC;
+                let compute_usage = wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC;
+
+                let scene_map_res = builder.import_external_texture(TextureDesc::new_2d(
+                    "tethys-rc2d-scene-map",
+                    atlas_w,
+                    atlas_h,
+                    RC2D_SCENE_MAP_FORMAT,
+                    scene_map_usage,
+                ))?;
+                let scene_depth_res = builder.import_external_texture(TextureDesc::new_2d(
+                    "tethys-rc2d-scene-depth",
+                    atlas_w,
+                    atlas_h,
+                    RC2D_SCENE_DEPTH_FORMAT,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT,
+                ))?;
+                let jfa_seed0_res = builder.import_external_texture(TextureDesc::new_2d(
+                    "tethys-rc2d-jfa-seed-0",
+                    atlas_w,
+                    atlas_h,
+                    RC2D_JFA_SEED_FORMAT,
+                    compute_usage,
+                ))?;
+                let jfa_seed1_res = builder.import_external_texture(TextureDesc::new_2d(
+                    "tethys-rc2d-jfa-seed-1",
+                    atlas_w,
+                    atlas_h,
+                    RC2D_JFA_SEED_FORMAT,
+                    compute_usage,
+                ))?;
+                let distance_res = builder.import_external_texture(TextureDesc::new_2d(
+                    "tethys-rc2d-distance-field",
+                    atlas_w,
+                    atlas_h,
+                    RC2D_DISTANCE_FORMAT,
+                    compute_usage,
+                ))?;
+                let cascade0_res = builder.import_external_texture(TextureDesc::new_2d(
+                    "tethys-rc2d-cascade-0",
+                    atlas_w,
+                    atlas_h,
+                    RC2D_CASCADE_FORMAT,
+                    compute_usage,
+                ))?;
+                let cascade1_res = builder.import_external_texture(TextureDesc::new_2d(
+                    "tethys-rc2d-cascade-1",
+                    atlas_w,
+                    atlas_h,
+                    RC2D_CASCADE_FORMAT,
+                    compute_usage,
+                ))?;
+
+                Some(ImportedRc2dHandles {
+                    scene_map_res,
+                    scene_depth_res,
+                    jfa_seed0_res,
+                    jfa_seed1_res,
+                    distance_res,
+                    cascade0_res,
+                    cascade1_res,
+                    scene_map_tex: targets.scene_map_texture().clone(),
+                    scene_map_view: targets.scene_map_view().clone(),
+                    scene_depth_tex: targets.scene_depth_texture().clone(),
+                    scene_depth_view: targets.scene_depth_view().clone(),
+                    jfa_seed0_tex: targets.jfa_seed_textures()[0].clone(),
+                    jfa_seed0_view: targets.jfa_seed_views()[0].clone(),
+                    jfa_seed1_tex: targets.jfa_seed_textures()[1].clone(),
+                    jfa_seed1_view: targets.jfa_seed_views()[1].clone(),
+                    distance_tex: targets.distance_texture().clone(),
+                    distance_view: targets.distance_view().clone(),
+                    cascade0_tex: targets.cascade_textures()[0].clone(),
+                    cascade0_view: targets.cascade_views()[0].clone(),
+                    cascade1_tex: targets.cascade_textures()[1].clone(),
+                    cascade1_view: targets.cascade_views()[1].clone(),
+                })
+            } else {
+                None
+            };
+
             // Transient Tilt-Shift DoF and Bloom resources (allocated strictly when active).
             let dof_resources = if dof_active {
                 let coc_res = builder.create_transient_texture(dof_transient_texture_desc(
@@ -1059,6 +1250,31 @@ impl ForwardPlusPipeline {
                 }
             })?;
 
+            // 4b. 2D Radiance Cascades (registered strictly before Forward+ only when active).
+            let (rc2d_scene_map_pass_id, rc2d_jfa_pass_id, rc2d_cascade_pass_id) =
+                if let Some(rc2d) = rc2d_handles.as_ref() {
+                    let scene_id = builder.add_pass(PASS_RC2D_SCENE_MAP, |p| {
+                        p.write(rc2d.scene_map_res).write(rc2d.scene_depth_res);
+                    })?;
+                    let jfa_id = builder.add_pass(PASS_RC2D_JFA_DISTANCE, |p| {
+                        p.read(rc2d.scene_map_res)
+                            .write(rc2d.jfa_seed0_res)
+                            .write(rc2d.jfa_seed1_res)
+                            .write(rc2d.distance_res)
+                            .after(scene_id);
+                    })?;
+                    let cascade_id = builder.add_pass(PASS_RC2D_CASCADE_MERGE, |p| {
+                        p.read(rc2d.scene_map_res)
+                            .read(rc2d.distance_res)
+                            .write(rc2d.cascade0_res)
+                            .write(rc2d.cascade1_res)
+                            .after(jfa_id);
+                    })?;
+                    (Some(scene_id), Some(jfa_id), Some(cascade_id))
+                } else {
+                    (None, None, None)
+                };
+
             // 5. Unified Forward+ HDR scene pass (reuses prepass/depth-prepass depth with LoadOp::Load).
             let forward_pass_id = if forward_active {
                 Some(builder.add_pass(PASS_FORWARD_PLUS, |p| {
@@ -1073,6 +1289,11 @@ impl ForwardPlusPipeline {
                     }
                     if shadows_active {
                         p.read(shadow_map_res);
+                    }
+                    if let (Some(rc2d), Some(cascade_id)) =
+                        (rc2d_handles.as_ref(), rc2d_cascade_pass_id)
+                    {
+                        p.read(rc2d.cascade0_res).after(cascade_id);
                     }
                 })?)
             } else {
@@ -1259,6 +1480,32 @@ impl ForwardPlusPipeline {
                 externals.bind_texture(resolved_out_res, out_tex, out_view);
             }
 
+            if let Some(ref rc2d) = rc2d_handles {
+                externals.bind_texture(
+                    rc2d.scene_map_res,
+                    &rc2d.scene_map_tex,
+                    &rc2d.scene_map_view,
+                );
+                externals.bind_texture(
+                    rc2d.scene_depth_res,
+                    &rc2d.scene_depth_tex,
+                    &rc2d.scene_depth_view,
+                );
+                externals.bind_texture(
+                    rc2d.jfa_seed0_res,
+                    &rc2d.jfa_seed0_tex,
+                    &rc2d.jfa_seed0_view,
+                );
+                externals.bind_texture(
+                    rc2d.jfa_seed1_res,
+                    &rc2d.jfa_seed1_tex,
+                    &rc2d.jfa_seed1_view,
+                );
+                externals.bind_texture(rc2d.distance_res, &rc2d.distance_tex, &rc2d.distance_view);
+                externals.bind_texture(rc2d.cascade0_res, &rc2d.cascade0_tex, &rc2d.cascade0_view);
+                externals.bind_texture(rc2d.cascade1_res, &rc2d.cascade1_tex, &rc2d.cascade1_view);
+            }
+
             let exposure = self.exposure;
             let cascade_count = cascades.cascade_count;
             let depth_load_op = if depth_producer_id.is_some() {
@@ -1287,6 +1534,7 @@ impl ForwardPlusPipeline {
                 let prepass_pass = &mut self.prepass_pass;
                 let depth_prepass_pass = &mut self.depth_prepass_pass;
                 let sdsm_pass_cell = RefCell::new(&mut self.sdsm_pass);
+                let rc2d_pass = &self.rc2d_pass;
                 let forward_pass = &mut self.forward_pass;
                 let tsr_pass = &self.tsr_pass;
                 let dof_pass_cell = RefCell::new(&mut self.dof_pass);
@@ -1294,6 +1542,7 @@ impl ForwardPlusPipeline {
                 let tonemap_pass = &mut self.tonemap_pass;
                 let ui_pass = &self.ui_pass;
                 let argus_overlay_pass = &self.argus_overlay_pass;
+                let prepared_rc2d_ref = prepared_rc2d.as_ref();
                 let prepared_ui_ref = prepared_ui.as_ref();
                 let prev_cam_ref = prev_camera_matrices.as_ref();
                 let sdsm_build_input_ref = sdsm_build_input.as_ref();
@@ -1406,7 +1655,34 @@ impl ForwardPlusPipeline {
                     );
                 }
 
+                if let (Some(scene_id), Some(jfa_id), Some(cascade_id), Some(prepared)) = (
+                    rc2d_scene_map_pass_id,
+                    rc2d_jfa_pass_id,
+                    rc2d_cascade_pass_id,
+                    prepared_rc2d_ref,
+                ) {
+                    callbacks.insert(
+                        scene_id,
+                        Box::new(move |ctx| {
+                            rc2d_pass.execute_scene_map_in_graph(ctx, registry, prepared)
+                        }),
+                    );
+                    callbacks.insert(
+                        jfa_id,
+                        Box::new(move |ctx| rc2d_pass.execute_jfa_in_graph(ctx, prepared)),
+                    );
+                    callbacks.insert(
+                        cascade_id,
+                        Box::new(move |ctx| rc2d_pass.execute_cascades_in_graph(ctx, prepared)),
+                    );
+                }
+
                 if let Some(fwd_id) = forward_pass_id {
+                    let rc2d_sample_bg = if rc2d_active_for_frame {
+                        Some(rc2d_pass.active_sample_bind_group())
+                    } else {
+                        None
+                    };
                     callbacks.insert(
                         fwd_id,
                         Box::new(move |ctx| {
@@ -1447,7 +1723,12 @@ impl ForwardPlusPipeline {
                                 hdr_color_resource: hdr_color_res,
                                 scene_depth_resource: scene_depth_res,
                             };
-                            forward_pass.execute_pass_with_depth_load(ctx, &params, depth_load_op)
+                            forward_pass.execute_pass_with_depth_load_and_rc2d(
+                                ctx,
+                                &params,
+                                depth_load_op,
+                                rc2d_sample_bg,
+                            )
                         }),
                     );
                 }
@@ -1649,8 +1930,12 @@ impl ForwardPlusPipeline {
         // Account for persistent pipeline + registry VRAM after pass execution (capturing any
         // first-frame `GrowableGpuBuffer` growth inside sub-passes) without double-counting
         // external graph buffers or textures.
-        let extra_persistent_vram =
-            self.extra_persistent_vram_bytes(registry, imported_prepass_vram, imported_tsr_vram);
+        let extra_persistent_vram = self.extra_persistent_vram_bytes(
+            registry,
+            imported_prepass_vram,
+            imported_tsr_vram,
+            imported_rc2d_vram,
+        );
         counters.persistent_vram_bytes = counters
             .persistent_vram_bytes
             .saturating_add(extra_persistent_vram);
@@ -1869,6 +2154,8 @@ impl ForwardPlusPipeline {
             .saturating_add(self.prepass_pass.persistent_target_vram_bytes())
             .saturating_add(self.depth_prepass_pass.persistent_buffer_vram_bytes())
             .saturating_add(self.sdsm_pass.persistent_buffer_vram_bytes())
+            .saturating_add(self.rc2d_pass.persistent_buffer_vram_bytes())
+            .saturating_add(self.rc2d_pass.persistent_target_vram_bytes())
             .saturating_add(self.forward_pass.persistent_buffer_vram_bytes())
             .saturating_add(self.tsr_pass.persistent_buffer_vram_bytes())
             .saturating_add(self.tsr_pass.persistent_target_vram_bytes())
@@ -1883,13 +2170,15 @@ impl ForwardPlusPipeline {
         registry: &GpuResourceRegistry,
         imported_prepass_vram: u64,
         imported_tsr_vram: u64,
+        imported_rc2d_vram: u64,
     ) -> u64 {
-        // External cluster buffers and imported persistent prepass/TSR textures are already
+        // External cluster buffers and imported persistent prepass/TSR/RC2D textures are already
         // accounted for in `CompiledRenderGraph::persistent_vram_bytes`.
         let external_already_counted = CLUSTER_META_BUFFER_BYTES
             .saturating_add(CLUSTER_LIGHT_INDICES_BUFFER_BYTES)
             .saturating_add(imported_prepass_vram)
-            .saturating_add(imported_tsr_vram);
+            .saturating_add(imported_tsr_vram)
+            .saturating_add(imported_rc2d_vram);
         self.persistent_vram_bytes()
             .saturating_sub(external_already_counted)
             .saturating_add(registry.estimated_vram_bytes())
