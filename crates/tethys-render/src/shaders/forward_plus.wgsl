@@ -5,6 +5,7 @@
 //   - `GROUP0_FRAME_LIGHTING_WGSL` (`@group(0)` frame, shadows, punctual lights, clusters, D2Array CSM)
 //   - `GROUP1_MATERIAL_WGSL` (`@group(1)` MaterialUniform + albedo/normal/emissive textures + sampler)
 //   - `GROUP2_MESH_INSTANCE_WGSL` (`@group(2)` dynamic MeshInstanceUniform + SkinningPaletteUniform)
+//   - `GROUP3_RC2D_SAMPLE_WGSL` (`@group(3)` internal Radiance Cascades 2D Cascade-0 GI sampler)
 
 const PI: f32 = 3.141592653589793;
 const INV_PI: f32 = 0.3183098861837907;
@@ -222,6 +223,51 @@ fn evaluate_punctual_light_radiance(
     return vec4<f32>(light.color_intensity.rgb * lum, 1.0);
 }
 
+fn sample_rc2d_gi(clip_xy: vec2<f32>, shading_n_ws: vec3<f32>) -> vec3<f32> {
+    if (rc2d.flags.x == 0u || rc2d.gi_params.x <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let n_view = safe_normalize_or(
+        (frame.view * vec4<f32>(shading_n_ws, 0.0)).xyz,
+        vec3<f32>(0.0, 0.0, 1.0),
+    );
+    let active_dims = vec2<f32>(f32(max(rc2d.flags.y, 1u)), f32(max(rc2d.flags.z, 1u)));
+    let atlas_dims = vec2<f32>(f32(max(rc2d.flags.w, 1u)), max(rc2d.atlas_params.x, 1.0));
+    let inv_atlas = rc2d.atlas_params.yz;
+    let screen_uv = clamp(clip_xy * frame.viewport.zw, vec2<f32>(0.0), vec2<f32>(1.0));
+    let bias_texels = clamp(rc2d.gi_params.z, 0.0, 0.35);
+    // Explicit Y-flip: +n_view.y points UP in view space, which is -V in WebGPU UV space.
+    let active_px = screen_uv * active_dims + vec2<f32>(n_view.x, -n_view.y) * bias_texels;
+    let max_active = max(active_dims - vec2<f32>(0.5), vec2<f32>(0.5));
+    let clamped_active_px = clamp(active_px, vec2<f32>(0.5), max_active);
+
+    let probe_dims = atlas_dims * 0.5;
+    let max_local = max(probe_dims - vec2<f32>(0.5), vec2<f32>(0.5));
+    let local_px = clamp(clamped_active_px * 0.5, vec2<f32>(0.5), max_local);
+    let z_bias = clamp(rc2d.gi_params.y, 0.1, 2.0);
+    let inv_flat_gain = sqrt(1.0 + z_bias * z_bias) / z_bias;
+
+    var gi_acc = vec3<f32>(0.0);
+    for (var dir_idx: u32 = 0u; dir_idx < 4u; dir_idx = dir_idx + 1u) {
+        let bx = f32(dir_idx & 1u);
+        let by = f32(dir_idx >> 1u);
+        let uv_i = (vec2<f32>(bx, by) * probe_dims + local_px) * inv_atlas;
+        let rad_i = max(
+            textureSampleLevel(rc2d_cascade0_tex, rc2d_linear_sampler, uv_i, 0.0).rgb,
+            vec3<f32>(0.0),
+        );
+        let theta = (f32(dir_idx) + 0.5) * 1.5707963267948966;
+        // Explicit Y-flip: screen UV (+V down) -> view space (+Y up).
+        let dir_view = safe_normalize_or(
+            vec3<f32>(cos(theta), -sin(theta), z_bias),
+            vec3<f32>(0.0, 0.0, 1.0),
+        );
+        let w_i = max(dot(n_view, dir_view), 0.0) * inv_flat_gain * 0.25;
+        gi_acc = gi_acc + rad_i * w_i;
+    }
+    return gi_acc * rc2d.gi_params.x;
+}
+
 @vertex
 fn vs_forward_mesh(v: GpuVertexInput) -> MeshVaryings {
     var model_pos = vec4<f32>(v.pos, 1.0);
@@ -433,6 +479,10 @@ fn shade_mesh_surface(
         let rim_factor = smoothstep(0.35, 0.5, fresnel_rim);
         total_lighting = total_lighting + rim_color * (rim_strength * rim_factor);
     }
+
+    let rc2d_gi = sample_rc2d_gi(in.clip_pos.xy, shading_n);
+    let gi_diffuse = albedo.rgb * (1.0 - metallic);
+    total_lighting = total_lighting + gi_diffuse * rc2d_gi;
 
     let emissive = material.emissive_color_pad.rgb * emissive_sample;
     return vec4<f32>(total_lighting + emissive, clamp(albedo.a, 0.0, 1.0));
