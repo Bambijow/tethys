@@ -409,7 +409,7 @@ fn disable_post_for_gi_measurement(pipeline: &mut ForwardPlusPipeline) {
         .expect("configure clean postprocess for GI measurement");
 }
 
-fn readback_timestamps_4(device: &RenderDevice, staging: &wgpu::Buffer) -> [u64; 4] {
+fn readback_timestamps_6(device: &RenderDevice, staging: &wgpu::Buffer) -> [u64; 6] {
     let slice = staging.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |res| {
@@ -423,7 +423,7 @@ fn readback_timestamps_4(device: &RenderDevice, staging: &wgpu::Buffer) -> [u64;
         .expect("receive timestamp readback callback")
         .expect("map_async timestamp staging buffer");
     let mapped = slice.get_mapped_range();
-    let mut out = [0_u64; 4];
+    let mut out = [0_u64; 6];
     for (dst, chunk) in out.iter_mut().zip(mapped.chunks_exact(8)) {
         *dst = u64::from_le_bytes([
             chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
@@ -781,6 +781,7 @@ fn ac1_soft_penumbra_zero_thin_wall_leak_and_isotropic_tiny_viewports() {
             lit: false,
             cast_shadows: true,
             receive_shadows: false,
+            occludes_gi: true,
             ..SpriteCardInstance::default()
         },
     ];
@@ -1032,7 +1033,8 @@ fn ac2_normal_mapped_sprite_horizontal_vertical_flip_and_alpha_mask_occluder() {
     let mut render_normal_case = |emitter_pos: [f32; 3],
                                   normal_tex: Handle<tethys_render::TextureTag>,
                                   flip_x: bool,
-                                  flip_y: bool|
+                                  flip_y: bool,
+                                  cast_shadows: bool|
      -> Vec<u8> {
         let mut frame = base_frame(w, h, WorldProfile::Hd2D, RenderProfile::IndieStandard, cam);
         frame.entities = vec![make_entity(
@@ -1043,7 +1045,7 @@ fn ac2_normal_mapped_sprite_horizontal_vertical_flip_and_alpha_mask_occluder() {
             [1.0, 1.0, 1.0],
             true,
         )];
-        frame.sprite_cards = vec![SpriteCardInstance {
+        let card = SpriteCardInstance {
             sort_id: 1,
             world_transform: GlobalTransform3D::IDENTITY,
             prev_world_transform: GlobalTransform3D::IDENTITY,
@@ -1055,10 +1057,15 @@ fn ac2_normal_mapped_sprite_horizontal_vertical_flip_and_alpha_mask_occluder() {
             flip_x,
             flip_y,
             lit: true,
-            cast_shadows: false,
+            cast_shadows,
             receive_shadows: false,
             ..SpriteCardInstance::default()
-        }];
+        };
+        assert!(
+            !card.occludes_gi,
+            "SpriteCardInstance::default().occludes_gi must be false so lit sprites never self-occlude"
+        );
+        frame.sprite_cards = vec![card];
         dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
         pipeline
             .render_offscreen(&dev, &registry, &frame, &target)
@@ -1069,7 +1076,7 @@ fn ac2_normal_mapped_sprite_horizontal_vertical_flip_and_alpha_mask_occluder() {
 
     // Sprite spans x in [66..126], y in [66..126] (center = 96, 96).
     // Horizontal bevel: left emitter -> left half > right half; right emitter -> right half > left half.
-    let h_left_emit = render_normal_case([-3.0, 0.0, 0.0], h_bevel_tex, false, false);
+    let h_left_emit = render_normal_case([-3.0, 0.0, 0.0], h_bevel_tex, false, false, false);
     let hl_left = mean_luma_region(&h_left_emit, w, h, 72, 92, 76, 116);
     let hl_right = mean_luma_region(&h_left_emit, w, h, 100, 120, 76, 116);
     assert!(
@@ -1077,7 +1084,7 @@ fn ac2_normal_mapped_sprite_horizontal_vertical_flip_and_alpha_mask_occluder() {
         "horizontal bevel with left emitter: left half ({hl_left:.2}) must be brighter than right half ({hl_right:.2})"
     );
 
-    let h_right_emit = render_normal_case([3.0, 0.0, 0.0], h_bevel_tex, false, false);
+    let h_right_emit = render_normal_case([3.0, 0.0, 0.0], h_bevel_tex, false, false, false);
     let hr_left = mean_luma_region(&h_right_emit, w, h, 72, 92, 76, 116);
     let hr_right = mean_luma_region(&h_right_emit, w, h, 100, 120, 76, 116);
     assert!(
@@ -1086,7 +1093,7 @@ fn ac2_normal_mapped_sprite_horizontal_vertical_flip_and_alpha_mask_occluder() {
     );
 
     // `flip_x: true` preserves convex bevel orientation AND inverts uniform -X normal response!
-    let h_bevel_flipped = render_normal_case([-3.0, 0.0, 0.0], h_bevel_tex, true, false);
+    let h_bevel_flipped = render_normal_case([-3.0, 0.0, 0.0], h_bevel_tex, true, false, false);
     let hbf_left = mean_luma_region(&h_bevel_flipped, w, h, 72, 92, 76, 116);
     let hbf_right = mean_luma_region(&h_bevel_flipped, w, h, 100, 120, 76, 116);
     assert!(
@@ -1094,10 +1101,14 @@ fn ac2_normal_mapped_sprite_horizontal_vertical_flip_and_alpha_mask_occluder() {
         "flip_x on symmetric convex bevel must preserve left-facing normal on screen-left (left={hbf_left:.2}, right={hbf_right:.2})"
     );
 
-    let ux_left_normal = render_normal_case([-3.0, 0.0, 0.0], uniform_neg_x_tex, false, false);
-    let ux_left_flipped = render_normal_case([-3.0, 0.0, 0.0], uniform_neg_x_tex, true, false);
-    let ux_right_normal = render_normal_case([3.0, 0.0, 0.0], uniform_neg_x_tex, false, false);
-    let ux_right_flipped = render_normal_case([3.0, 0.0, 0.0], uniform_neg_x_tex, true, false);
+    let ux_left_normal =
+        render_normal_case([-3.0, 0.0, 0.0], uniform_neg_x_tex, false, false, false);
+    let ux_left_flipped =
+        render_normal_case([-3.0, 0.0, 0.0], uniform_neg_x_tex, true, false, false);
+    let ux_right_normal =
+        render_normal_case([3.0, 0.0, 0.0], uniform_neg_x_tex, false, false, false);
+    let ux_right_flipped =
+        render_normal_case([3.0, 0.0, 0.0], uniform_neg_x_tex, true, false, false);
     let luma_ux_ln = mean_luma_region(&ux_left_normal, w, h, 76, 116, 76, 116);
     let luma_ux_lf = mean_luma_region(&ux_left_flipped, w, h, 76, 116, 76, 116);
     let luma_ux_rn = mean_luma_region(&ux_right_normal, w, h, 76, 116, 76, 116);
@@ -1109,7 +1120,7 @@ fn ac2_normal_mapped_sprite_horizontal_vertical_flip_and_alpha_mask_occluder() {
 
     // Vertical bevel: top emitter -> top half > bottom half; bottom emitter -> bottom half > top half.
     // Explicitly proves view-space (+Y up) vs WebGPU UV (+V down) Y-flip!
-    let v_top_emit = render_normal_case([0.0, 3.0, 0.0], v_bevel_tex, false, false);
+    let v_top_emit = render_normal_case([0.0, 3.0, 0.0], v_bevel_tex, false, false, false);
     let vt_top = mean_luma_region(&v_top_emit, w, h, 76, 116, 72, 92);
     let vt_bot = mean_luma_region(&v_top_emit, w, h, 76, 116, 100, 120);
     assert!(
@@ -1117,7 +1128,7 @@ fn ac2_normal_mapped_sprite_horizontal_vertical_flip_and_alpha_mask_occluder() {
         "vertical bevel with top emitter: top half ({vt_top:.2}) must be brighter than bottom half ({vt_bot:.2})"
     );
 
-    let v_bot_emit = render_normal_case([0.0, -3.0, 0.0], v_bevel_tex, false, false);
+    let v_bot_emit = render_normal_case([0.0, -3.0, 0.0], v_bevel_tex, false, false, false);
     let vb_top = mean_luma_region(&v_bot_emit, w, h, 76, 116, 72, 92);
     let vb_bot = mean_luma_region(&v_bot_emit, w, h, 76, 116, 100, 120);
     assert!(
@@ -1126,7 +1137,7 @@ fn ac2_normal_mapped_sprite_horizontal_vertical_flip_and_alpha_mask_occluder() {
     );
 
     // `flip_y: true` preserves convex bevel orientation AND inverts uniform +Y normal response!
-    let v_bevel_flipped = render_normal_case([0.0, 3.0, 0.0], v_bevel_tex, false, true);
+    let v_bevel_flipped = render_normal_case([0.0, 3.0, 0.0], v_bevel_tex, false, true, false);
     let vbf_top = mean_luma_region(&v_bevel_flipped, w, h, 76, 116, 72, 92);
     let vbf_bot = mean_luma_region(&v_bevel_flipped, w, h, 76, 116, 100, 120);
     assert!(
@@ -1134,10 +1145,12 @@ fn ac2_normal_mapped_sprite_horizontal_vertical_flip_and_alpha_mask_occluder() {
         "flip_y on symmetric convex bevel must preserve up-facing normal on screen-top (top={vbf_top:.2}, bot={vbf_bot:.2})"
     );
 
-    let uy_top_normal = render_normal_case([0.0, 3.0, 0.0], uniform_pos_y_tex, false, false);
-    let uy_top_flipped = render_normal_case([0.0, 3.0, 0.0], uniform_pos_y_tex, false, true);
-    let uy_bot_normal = render_normal_case([0.0, -3.0, 0.0], uniform_pos_y_tex, false, false);
-    let uy_bot_flipped = render_normal_case([0.0, -3.0, 0.0], uniform_pos_y_tex, false, true);
+    let uy_top_normal = render_normal_case([0.0, 3.0, 0.0], uniform_pos_y_tex, false, false, false);
+    let uy_top_flipped = render_normal_case([0.0, 3.0, 0.0], uniform_pos_y_tex, false, true, false);
+    let uy_bot_normal =
+        render_normal_case([0.0, -3.0, 0.0], uniform_pos_y_tex, false, false, false);
+    let uy_bot_flipped =
+        render_normal_case([0.0, -3.0, 0.0], uniform_pos_y_tex, false, true, false);
     let luma_uy_tn = mean_luma_region(&uy_top_normal, w, h, 76, 116, 76, 116);
     let luma_uy_tf = mean_luma_region(&uy_top_flipped, w, h, 76, 116, 76, 116);
     let luma_uy_bn = mean_luma_region(&uy_bot_normal, w, h, 76, 116, 76, 116);
@@ -1145,6 +1158,28 @@ fn ac2_normal_mapped_sprite_horizontal_vertical_flip_and_alpha_mask_occluder() {
     assert!(
         luma_uy_tn > luma_uy_tf + 12.0 && luma_uy_bf > luma_uy_bn + 12.0,
         "flip_y: true must invert vertical normal lighting response (top: {luma_uy_tn:.2} -> {luma_uy_tf:.2}; bottom: {luma_uy_bn:.2} -> {luma_uy_bf:.2})"
+    );
+
+    // 2b. Decoupled `occludes_gi`: a normal-mapped character/prop sprite with `cast_shadows: true`
+    //     and default `occludes_gi: false` receives full directional normal-mapped GI across its
+    //     interior (both horizontal and vertical bevel contrast) without self-occluding!
+    let h_shadow_caster_left =
+        render_normal_case([-3.0, 0.0, 0.0], h_bevel_tex, false, false, true);
+    let hscl_left = mean_luma_region(&h_shadow_caster_left, w, h, 72, 92, 76, 116);
+    let hscl_right = mean_luma_region(&h_shadow_caster_left, w, h, 100, 120, 76, 116);
+    let hscl_interior = mean_luma_region(&h_shadow_caster_left, w, h, 86, 106, 86, 106);
+    assert!(
+        hscl_left > hscl_right + 12.0 && hscl_interior > 40.0,
+        "cast_shadows: true sprite with default occludes_gi: false must receive full horizontal normal-mapped GI across its interior without self-occluding (left={hscl_left:.2}, right={hscl_right:.2}, interior={hscl_interior:.2})"
+    );
+
+    let v_shadow_caster_top = render_normal_case([0.0, 3.0, 0.0], v_bevel_tex, false, false, true);
+    let vsct_top = mean_luma_region(&v_shadow_caster_top, w, h, 76, 116, 72, 92);
+    let vsct_bot = mean_luma_region(&v_shadow_caster_top, w, h, 76, 116, 100, 120);
+    let vsct_interior = mean_luma_region(&v_shadow_caster_top, w, h, 86, 106, 86, 106);
+    assert!(
+        vsct_top > vsct_bot + 12.0 && vsct_interior > 40.0,
+        "cast_shadows: true sprite with default occludes_gi: false must receive full vertical normal-mapped GI across its interior without self-occluding (top={vsct_top:.2}, bot={vsct_bot:.2}, interior={vsct_interior:.2})"
     );
 
     // 3. `AlphaMode::Mask` cutout sprite occluder: opaque upper & lower flanks block GI while
@@ -1197,6 +1232,7 @@ fn ac2_normal_mapped_sprite_horizontal_vertical_flip_and_alpha_mask_occluder() {
         lit: false,
         cast_shadows: true,
         receive_shadows: false,
+        occludes_gi: true,
         ..SpriteCardInstance::default()
     }];
 
@@ -1393,12 +1429,61 @@ fn ac3_profiles_zero_churn_slice_hd2d_and_bypass_contracts() {
         "expected all 14 active passes (including PASS_RC2D_SCENE_MAP, PASS_RC2D_JFA_DISTANCE, and PASS_RC2D_CASCADE_MERGE) on examples/slice-hd2d, got {}",
         slice_counters.executed_passes
     );
-    let slice_rgba = slice_target
+    assert_eq!(
+        bridge.radiance_cascades_2d_config().mode,
+        RadianceCascades2DMode::Auto2D
+    );
+    let slice_on_rgba = slice_target
         .readback_rgba8(&dev)
-        .expect("readback slice-hd2d");
+        .expect("readback slice-hd2d (RC2D enabled)");
     assert!(
-        count_distinct_rgba_colors(&slice_rgba) >= 16,
+        count_distinct_rgba_colors(&slice_on_rgba) >= 16,
         "examples/slice-hd2d must render colorful non-blank output"
+    );
+
+    // Disable RC2D on SceneRenderBridge and render the exact same frame to prove propagated RC2D
+    // GI produces a real, measurable brightness increase across `examples/slice-hd2d`!
+    bridge
+        .set_radiance_cascades_2d_config(RadianceCascades2DConfig {
+            mode: RadianceCascades2DMode::Disabled,
+            ..RadianceCascades2DConfig::default()
+        })
+        .expect("disable RC2D on SceneRenderBridge");
+    dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
+    let (slice_off_counters, _som_off) = session
+        .render_to_target(
+            &mut bridge,
+            &dev,
+            slice_target.texture(),
+            slice_target.view(),
+            320,
+            180,
+            slice_format,
+            1.0,
+        )
+        .expect("render examples/slice-hd2d (RC2D disabled)");
+    assert_zero_validation_errors(
+        &dev,
+        "AC-3 examples/slice-hd2d vertical slice (RC2D disabled)",
+    );
+    assert_eq!(
+        slice_off_counters.executed_passes, 11,
+        "disabling RC2D on examples/slice-hd2d must omit the 3 RC2D passes (14 - 3 = 11), got {}",
+        slice_off_counters.executed_passes
+    );
+    let slice_off_rgba = slice_target
+        .readback_rgba8(&dev)
+        .expect("readback slice-hd2d (RC2D disabled)");
+    let changed_pixels = slice_on_rgba
+        .chunks_exact(4)
+        .zip(slice_off_rgba.chunks_exact(4))
+        .filter(|(a, b)| a[0] != b[0] || a[1] != b[1] || a[2] != b[2])
+        .count();
+    let mean_luma_on = mean_luma_region(&slice_on_rgba, 320, 180, 0, 320, 0, 180);
+    let mean_luma_off = mean_luma_region(&slice_off_rgba, 320, 180, 0, 320, 0, 180);
+    assert!(
+        changed_pixels > 100 && mean_luma_on > mean_luma_off + 0.5,
+        "RC2D must produce a real, measurable GI brightness increase on examples/slice-hd2d (changed_pixels={changed_pixels}, mean_luma_on={mean_luma_on:.3}, mean_luma_off={mean_luma_off:.3})"
     );
 
     // Also verify full combined Hd2D pass graph directly on `ForwardPlusPipeline` with RC2D +
@@ -1838,35 +1923,35 @@ fn ac4_1080p_profile_dispatch_vram_and_timestamp_budget() {
             let qs = raw_device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("ac4-1080p-timestamps"),
                 ty: wgpu::QueryType::Timestamp,
-                count: 4,
+                count: 6,
             });
             let resolve_buf = raw_device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ac4-1080p-ts-resolve"),
-                size: 32,
+                size: 48,
                 usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
             let staging_buf = raw_device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ac4-1080p-ts-staging"),
-                size: 32,
+                size: 48,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let ts_writes = [
-                wgpu::ComputePassTimestampWrites {
-                    query_set: &qs,
-                    beginning_of_pass_write_index: Some(0),
-                    end_of_pass_write_index: Some(1),
-                },
+            let compute_ts_writes = [
                 wgpu::ComputePassTimestampWrites {
                     query_set: &qs,
                     beginning_of_pass_write_index: Some(2),
                     end_of_pass_write_index: Some(3),
                 },
+                wgpu::ComputePassTimestampWrites {
+                    query_set: &qs,
+                    beginning_of_pass_write_index: Some(4),
+                    end_of_pass_write_index: Some(5),
+                },
             ];
 
             // 1 warm-up dispatch (discarded) followed by 3 measured dispatches; take median
-            // `total_ms`.
+            // `total_ms` across Scene Map + JFA + Cascades.
             const WARMUP_ITERS: usize = 1;
             const MEASURED_ITERS: usize = 3;
             let mut total_samples_ms = Vec::with_capacity(MEASURED_ITERS);
@@ -1879,24 +1964,31 @@ fn ac4_1080p_profile_dispatch_vram_and_timestamp_budget() {
                         label: Some("ac4-1080p-rc2d-encoder"),
                     });
                 let mut counters = FrameCounters::default();
+                let scene_map_ts = wgpu::RenderPassTimestampWrites {
+                    query_set: &qs,
+                    beginning_of_pass_write_index: Some(0),
+                    end_of_pass_write_index: Some(1),
+                };
                 pass.encode_all_passes_with_timestamps(
                     &mut encoder,
                     &registry,
                     &iter_prepared,
-                    Some(&ts_writes),
+                    Some(scene_map_ts),
+                    Some(&compute_ts_writes),
                     Some(&mut counters),
                 )
                 .expect("encode 1080p RC2D with timestamps");
-                encoder.resolve_query_set(&qs, 0..4, &resolve_buf, 0);
-                encoder.copy_buffer_to_buffer(&resolve_buf, 0, &staging_buf, 0, 32);
+                encoder.resolve_query_set(&qs, 0..6, &resolve_buf, 0);
+                encoder.copy_buffer_to_buffer(&resolve_buf, 0, &staging_buf, 0, 48);
                 raw_queue.submit(core::iter::once(encoder.finish()));
 
-                let ts = readback_timestamps_4(&dev, &staging_buf);
+                let ts = readback_timestamps_6(&dev, &staging_buf);
                 if iter >= WARMUP_ITERS {
                     let period_ns = f64::from(raw_queue.get_timestamp_period());
-                    let jfa_ms = (ts[1].saturating_sub(ts[0]) as f64) * period_ns * 1e-6;
-                    let cas_ms = (ts[3].saturating_sub(ts[2]) as f64) * period_ns * 1e-6;
-                    total_samples_ms.push(jfa_ms + cas_ms);
+                    let scene_ms = (ts[1].saturating_sub(ts[0]) as f64) * period_ns * 1e-6;
+                    let jfa_ms = (ts[3].saturating_sub(ts[2]) as f64) * period_ns * 1e-6;
+                    let cas_ms = (ts[5].saturating_sub(ts[4]) as f64) * period_ns * 1e-6;
+                    total_samples_ms.push(scene_ms + jfa_ms + cas_ms);
                 }
             }
             total_samples_ms.sort_by(f64::total_cmp);
@@ -1904,7 +1996,7 @@ fn ac4_1080p_profile_dispatch_vram_and_timestamp_budget() {
             if !is_software || require_gpu_bench {
                 assert!(
                     total_ms <= 1.0,
-                    "1080p {profile:?} RC2D median compute time {total_ms:.4} ms exceeded 1.0 ms hardware budget (samples={total_samples_ms:?})"
+                    "1080p {profile:?} RC2D median total time (Scene Map + JFA + Cascades) {total_ms:.4} ms exceeded 1.0 ms hardware budget (samples={total_samples_ms:?})"
                 );
             }
         } else {
@@ -1920,6 +2012,7 @@ fn ac4_1080p_profile_dispatch_vram_and_timestamp_budget() {
                 &mut encoder,
                 &registry,
                 &prepared,
+                None,
                 None,
                 Some(&mut counters),
             )

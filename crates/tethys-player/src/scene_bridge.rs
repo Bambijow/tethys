@@ -18,12 +18,13 @@ use tethys_render::{
     CameraProjectionMode, ColliderOverlayCategory, ColliderOverlayItem, ColliderOverlayShape,
     CompiledShaderArtifact, DEFAULT_MAX_CACHED_MATERIALS, DebugView, DirectionalLight,
     Entity3DBindingInput, ForwardPlusPipeline, FrameCounters, GpuResourceRegistry, MaterialTag,
-    MeshTag, PresentationAuxInputs, PresentationExtractor, RenderCamera, RenderDevice,
-    RenderEnvironment, RenderMaterial, SetOfMarkTable, SetOfMarkTarget, ShaderPipelineProfile,
-    ShaderTag, Shared3DAssetCache, Shared3DAssetResolver, SpriteCardInstance, TemporalUpscalerMode,
-    TextureTag, TsrConfig, VelocityOverlayItem, WorldCameraPolicy,
-    build_collider_proxy_cooked_mesh, decompose_signed_trs, populate_3d_world_aux_with_shaders,
-    resolve_active_camera_3d, resolve_safe_cooked_path, touch_lru,
+    MeshTag, PresentationAuxInputs, PresentationExtractor, RadianceCascades2DConfig, RenderCamera,
+    RenderDevice, RenderEnvironment, RenderMaterial, SetOfMarkTable, SetOfMarkTarget,
+    ShaderPipelineProfile, ShaderTag, Shared3DAssetCache, Shared3DAssetResolver,
+    SpriteCardInstance, TemporalUpscalerMode, TextureTag, TsrConfig, VelocityOverlayItem,
+    WorldCameraPolicy, build_collider_proxy_cooked_mesh, decompose_signed_trs,
+    populate_3d_world_aux_with_shaders, resolve_active_camera_3d, resolve_safe_cooked_path,
+    touch_lru,
 };
 use tethys_scene::{CameraProjection, CameraSpec, EntityAssetBindings, EnvironmentSpec};
 use tethys_sim::{
@@ -477,6 +478,23 @@ impl SceneRenderBridge {
         Ok(())
     }
 
+    /// Returns the active [`RadianceCascades2DConfig`] currently configured on the underlying
+    /// [`ForwardPlusPipeline`].
+    #[must_use]
+    pub const fn radiance_cascades_2d_config(&self) -> RadianceCascades2DConfig {
+        self.pipeline.radiance_cascades_2d_config()
+    }
+
+    /// Updates the validated [`RadianceCascades2DConfig`] on the underlying
+    /// [`ForwardPlusPipeline`].
+    pub fn set_radiance_cascades_2d_config(
+        &mut self,
+        config: RadianceCascades2DConfig,
+    ) -> PlayerResult<()> {
+        self.pipeline.set_radiance_cascades_2d_config(config)?;
+        Ok(())
+    }
+
     /// Evicts pooled transient render-graph targets on swapchain or viewport resize.
     #[inline]
     pub fn on_surface_resize(&mut self) {
@@ -859,6 +877,10 @@ impl SceneRenderBridge {
                         let aspect =
                             (sprite.frame_width as f32) / (sprite.frame_height.max(1) as f32);
                         let card_size = [aspect.max(0.1), 1.0];
+                        let has_collider = world
+                            .get::<Collider>(entity)
+                            .map_err(map_ecs_err)?
+                            .is_some();
                         aux.sprite_cards.push(SpriteCardInstance {
                             sort_id: sprite_sort_counter,
                             entity_id: Some(entity),
@@ -873,7 +895,8 @@ impl SceneRenderBridge {
                             billboard: BillboardMode::None,
                             pixel_perfect: scene_ctx.world_profile == WorldProfile::Pure2D,
                             pixel_art_aa: scene_ctx.world_profile != WorldProfile::Pure2D,
-                            cast_shadows: scene_ctx.world_profile != WorldProfile::Pure2D,
+                            cast_shadows: scene_ctx.world_profile != WorldProfile::Pure2D
+                                && has_collider,
                             receive_shadows: scene_ctx.world_profile != WorldProfile::Pure2D,
                             lit: scene_ctx.world_profile != WorldProfile::Pure2D,
                             ..SpriteCardInstance::default()

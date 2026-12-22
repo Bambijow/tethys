@@ -9,7 +9,7 @@
 //! ```
 //!
 //! Set `TETHYS_REQUIRE_GPU_BENCH=1` to fail hard when no hardware GPU with `TIMESTAMP_QUERY` is
-//! available or if total RC2D compute time exceeds `1.0 ms`.
+//! available or if total RC2D time (Scene Map + JFA + Cascades) exceeds `1.0 ms`.
 
 #[cfg(target_arch = "wasm32")]
 fn main() {}
@@ -321,6 +321,7 @@ mod native {
                 lit: true,
                 cast_shadows: true,
                 receive_shadows: false,
+                occludes_gi: true,
                 ..SpriteCardInstance::default()
             },
             SpriteCardInstance {
@@ -338,6 +339,7 @@ mod native {
                 lit: true,
                 cast_shadows: true,
                 receive_shadows: false,
+                occludes_gi: true,
                 ..SpriteCardInstance::default()
             },
         ];
@@ -369,7 +371,7 @@ mod native {
         }
     }
 
-    fn readback_timestamps_4(device: &RenderDevice, staging: &wgpu::Buffer) -> [u64; 4] {
+    fn readback_timestamps_6(device: &RenderDevice, staging: &wgpu::Buffer) -> [u64; 6] {
         let slice = staging.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
@@ -383,7 +385,7 @@ mod native {
             .expect("receive timestamp readback callback")
             .expect("map_async timestamp staging buffer");
         let mapped = slice.get_mapped_range();
-        let mut out = [0_u64; 4];
+        let mut out = [0_u64; 6];
         for (dst, chunk) in out.iter_mut().zip(mapped.chunks_exact(8)) {
             *dst = u64::from_le_bytes([
                 chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
@@ -452,17 +454,17 @@ mod native {
             let query_set = raw_device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("bench-rc2d-1080p-timestamps"),
                 ty: wgpu::QueryType::Timestamp,
-                count: 4,
+                count: 6,
             });
             let resolve_buffer = raw_device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("bench-rc2d-1080p-ts-resolve"),
-                size: 32,
+                size: 48,
                 usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
             let staging_buffer = raw_device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("bench-rc2d-1080p-ts-staging"),
-                size: 32,
+                size: 48,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -473,6 +475,7 @@ mod native {
 
         let mut last_dims = None;
         let mut last_total_compute_passes = 0_usize;
+        let mut scene_map_samples_ms = Vec::with_capacity(measured_iters);
         let mut jfa_samples_ms = Vec::with_capacity(measured_iters);
         let mut cascade_samples_ms = Vec::with_capacity(measured_iters);
 
@@ -489,36 +492,44 @@ mod native {
             let mut counters = FrameCounters::default();
 
             if let Some((ref qs, ref resolve_buf, ref staging_buf)) = query_resources {
-                let ts_writes = [
-                    wgpu::ComputePassTimestampWrites {
-                        query_set: qs,
-                        beginning_of_pass_write_index: Some(0),
-                        end_of_pass_write_index: Some(1),
-                    },
+                let scene_map_ts = wgpu::RenderPassTimestampWrites {
+                    query_set: qs,
+                    beginning_of_pass_write_index: Some(0),
+                    end_of_pass_write_index: Some(1),
+                };
+                let compute_ts_writes = [
                     wgpu::ComputePassTimestampWrites {
                         query_set: qs,
                         beginning_of_pass_write_index: Some(2),
                         end_of_pass_write_index: Some(3),
+                    },
+                    wgpu::ComputePassTimestampWrites {
+                        query_set: qs,
+                        beginning_of_pass_write_index: Some(4),
+                        end_of_pass_write_index: Some(5),
                     },
                 ];
                 pass.encode_all_passes_with_timestamps(
                     &mut encoder,
                     &registry,
                     &prepared,
-                    Some(&ts_writes),
+                    Some(scene_map_ts),
+                    Some(&compute_ts_writes),
                     Some(&mut counters),
                 )
                 .expect("encode RC2D passes with timestamps");
 
-                encoder.resolve_query_set(qs, 0..4, resolve_buf, 0);
-                encoder.copy_buffer_to_buffer(resolve_buf, 0, staging_buf, 0, 32);
+                encoder.resolve_query_set(qs, 0..6, resolve_buf, 0);
+                encoder.copy_buffer_to_buffer(resolve_buf, 0, staging_buf, 0, 48);
                 raw_queue.submit(core::iter::once(encoder.finish()));
 
-                let ts = readback_timestamps_4(device, staging_buf);
+                let ts = readback_timestamps_6(device, staging_buf);
                 if iter >= warmup_iters {
                     let period_ns = f64::from(raw_queue.get_timestamp_period());
-                    let jfa_ms = (ts[1].saturating_sub(ts[0]) as f64) * period_ns * 1e-6;
-                    let cas_ms = (ts[3].saturating_sub(ts[2]) as f64) * period_ns * 1e-6;
+                    let scene_ms = (ts[1].saturating_sub(ts[0]) as f64) * period_ns * 1e-6;
+                    let jfa_ms = (ts[3].saturating_sub(ts[2]) as f64) * period_ns * 1e-6;
+                    let cas_ms = (ts[5].saturating_sub(ts[4]) as f64) * period_ns * 1e-6;
+                    scene_map_samples_ms.push(scene_ms);
                     jfa_samples_ms.push(jfa_ms);
                     cascade_samples_ms.push(cas_ms);
                 }
@@ -527,6 +538,7 @@ mod native {
                     &mut encoder,
                     &registry,
                     &prepared,
+                    None,
                     None,
                     Some(&mut counters),
                 )
@@ -559,15 +571,17 @@ mod native {
         let dispatch_y = dims.atlas_size[1].div_ceil(RC2D_WORKGROUP_SIZE);
 
         if !jfa_samples_ms.is_empty() {
+            scene_map_samples_ms.sort_by(f64::total_cmp);
             jfa_samples_ms.sort_by(f64::total_cmp);
             cascade_samples_ms.sort_by(f64::total_cmp);
             let mid = jfa_samples_ms.len() / 2;
+            let scene_map_ms = scene_map_samples_ms[mid];
             let jfa_ms = jfa_samples_ms[mid];
             let cascade_ms = cascade_samples_ms[mid];
-            let total_ms = jfa_ms + cascade_ms;
+            let total_ms = scene_map_ms + jfa_ms + cascade_ms;
 
             println!(
-                "profile={profile:?} render={}x{} active={}x{} atlas={}x{} cascades={} ray_steps={} workgroups={}x{} compute_passes={} cached_vram_bytes={} jfa_ms={jfa_ms:.4} cascade_ms={cascade_ms:.4} total_compute_ms={total_ms:.4}",
+                "profile={profile:?} render={}x{} active={}x{} atlas={}x{} cascades={} ray_steps={} workgroups={}x{} compute_passes={} cached_vram_bytes={} scene_map_ms={scene_map_ms:.4} jfa_ms={jfa_ms:.4} cascade_ms={cascade_ms:.4} total_ms={total_ms:.4}",
                 TARGET_SIZE_1080P[0],
                 TARGET_SIZE_1080P[1],
                 dims.active_size[0],
@@ -585,7 +599,7 @@ mod native {
             if !is_software || require_gpu_bench {
                 assert!(
                     total_ms <= BUDGET_MS,
-                    "{profile:?} 1080p RC2D total compute time {total_ms:.4} ms exceeded {BUDGET_MS:.2} ms budget on hardware adapter '{}'",
+                    "{profile:?} 1080p RC2D total time {total_ms:.4} ms (scene_map={scene_map_ms:.4}, jfa={jfa_ms:.4}, cascade={cascade_ms:.4}) exceeded {BUDGET_MS:.2} ms budget on hardware adapter '{}'",
                     info.name
                 );
             } else {

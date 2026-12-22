@@ -1972,7 +1972,7 @@ impl RadianceCascades2DPass {
             };
 
             let is_occluder = entity.cast_shadows
-                && resolved_mat.cast_shadows
+                && resolved_mat.occludes_gi
                 && !matches!(resolved_mat.alpha_mode, AlphaMode::Blend);
             let is_emissive = resolved_mat
                 .emissive_color
@@ -2102,7 +2102,7 @@ impl RadianceCascades2DPass {
             {
                 continue;
             }
-            let is_occluder = card.cast_shadows && !matches!(card.alpha_mode, AlphaMode::Blend);
+            let is_occluder = card.occludes_gi && !matches!(card.alpha_mode, AlphaMode::Blend);
             let is_emissive = card.emissive_texture.is_valid()
                 && card
                     .emissive_factor
@@ -2457,6 +2457,21 @@ impl RadianceCascades2DPass {
         encoder: &mut wgpu::CommandEncoder,
         registry: &GpuResourceRegistry,
         prepared: &Rc2dPreparedFrame,
+        counters: Option<&mut FrameCounters>,
+    ) -> RenderResult<()> {
+        self.encode_scene_map_pass_with_timestamps(encoder, registry, prepared, None, counters)
+    }
+
+    /// Encodes `PASS_RC2D_SCENE_MAP` onto `encoder` with optional GPU render-pass timestamp
+    /// writes, clearing the entire `atlas_size` scene map to `(0, 0, 0, 0)` and depth to `1.0`,
+    /// then setting an isotropic `active_size` viewport and scissor rect so padded margins remain
+    /// strictly zero.
+    pub fn encode_scene_map_pass_with_timestamps(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        registry: &GpuResourceRegistry,
+        prepared: &Rc2dPreparedFrame,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
         mut counters: Option<&mut FrameCounters>,
     ) -> RenderResult<()> {
         let targets = self.targets.as_ref().ok_or_else(|| {
@@ -2489,7 +2504,7 @@ impl RadianceCascades2DPass {
                 }),
                 stencil_ops: None,
             }),
-            timestamp_writes: None,
+            timestamp_writes,
             occlusion_query_set: None,
         });
 
@@ -2745,17 +2760,25 @@ impl RadianceCascades2DPass {
     }
 
     /// Encodes all three RC2D stages (`PASS_RC2D_SCENE_MAP`, `PASS_RC2D_JFA_DISTANCE`, and
-    /// `PASS_RC2D_CASCADE_MERGE`) directly onto `encoder` with optional GPU compute timestamp
-    /// writes (supports 1 total bracket, 2 JFA/Cascade brackets, or per-compute-pass writes).
+    /// `PASS_RC2D_CASCADE_MERGE`) directly onto `encoder` with optional GPU scene-map render-pass
+    /// and compute timestamp writes (compute timestamps support 1 total bracket, 2 JFA/Cascade
+    /// brackets, or per-compute-pass writes).
     pub fn encode_all_passes_with_timestamps(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         registry: &GpuResourceRegistry,
         prepared: &Rc2dPreparedFrame,
+        scene_map_timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
         compute_timestamp_writes: Option<&[wgpu::ComputePassTimestampWrites<'_>]>,
         counters: Option<&mut FrameCounters>,
     ) -> RenderResult<()> {
-        self.encode_scene_map_pass(encoder, registry, prepared, counters)?;
+        self.encode_scene_map_pass_with_timestamps(
+            encoder,
+            registry,
+            prepared,
+            scene_map_timestamp_writes,
+            counters,
+        )?;
         self.encode_jfa_passes(encoder, prepared, compute_timestamp_writes)?;
         self.encode_cascade_passes(encoder, prepared, compute_timestamp_writes)?;
         Ok(())
@@ -3398,6 +3421,7 @@ mod tests {
                     &registry,
                     &prepared,
                     None,
+                    None,
                     Some(&mut counters),
                 )
                 .expect("encode rc2d passes");
@@ -3591,6 +3615,7 @@ mod tests {
                             lit: true,
                             cast_shadows: false,
                             receive_shadows: true,
+                            occludes_gi: false,
                             alpha_mode: AlphaMode::Blend,
                             pixel_perfect: true,
                             pixel_art_aa: true,
@@ -3619,6 +3644,7 @@ mod tests {
                             lit: true,
                             cast_shadows: true,
                             receive_shadows: true,
+                            occludes_gi: true,
                             alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
                             pixel_perfect: false,
                             pixel_art_aa: false,
@@ -3659,6 +3685,7 @@ mod tests {
                     &mut encoder,
                     &registry,
                     &prepared,
+                    None,
                     None,
                     None,
                 )
@@ -3812,8 +3839,15 @@ mod tests {
             let mut encoder = raw_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("rc2d-grazing-leak-encoder"),
             });
-            pass.encode_all_passes_with_timestamps(&mut encoder, &registry, &prepared, None, None)
-                .expect("encode rc2d passes");
+            pass.encode_all_passes_with_timestamps(
+                &mut encoder,
+                &registry,
+                &prepared,
+                None,
+                None,
+                None,
+            )
+            .expect("encode rc2d passes");
             dev.queue().submit(core::iter::once(encoder.finish()));
 
             let targets = pass.targets().expect("cached targets");
@@ -3974,6 +4008,7 @@ mod tests {
                     &mut encoder,
                     &registry,
                     &prepared,
+                    None,
                     None,
                     None,
                 )

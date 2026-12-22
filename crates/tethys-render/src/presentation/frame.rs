@@ -547,6 +547,9 @@ pub struct RenderMaterial {
     pub cast_shadows: bool,
     /// Whether meshes using this material sample directional CSM shadow cascades.
     pub receive_shadows: bool,
+    /// Whether opaque or alpha-masked meshes using this material block 2D Radiance Cascades global
+    /// illumination independently of 3D directional CSM [`Self::cast_shadows`] (defaults to `true`).
+    pub occludes_gi: bool,
     /// Whether back-face triangle culling is disabled (`cull_mode: None`).
     pub double_sided: bool,
     /// Optional registered custom Forward+ shader handle (`None` renders with built-in Forward+ pipeline).
@@ -567,6 +570,7 @@ impl Default for RenderMaterial {
             alpha_mode: AlphaMode::Opaque,
             cast_shadows: true,
             receive_shadows: true,
+            occludes_gi: true,
             double_sided: false,
             custom_shader: None,
         }
@@ -648,6 +652,11 @@ pub struct SpriteCardInstance {
     pub cast_shadows: bool,
     /// Whether this Sprite-Card receives directional CSM shadows when `lit == true`.
     pub receive_shadows: bool,
+    /// Whether this Sprite-Card blocks 2D Radiance Cascades global illumination independently of
+    /// 3D directional CSM [`Self::cast_shadows`] (defaults to `false` so lit normal-mapped
+    /// character/prop sprites receive full directional GI across their interiors even when
+    /// `cast_shadows: true`; 2D walls, pillars, and cutout blockers opt in with `true`).
+    pub occludes_gi: bool,
     /// When `true`, evaluates 3D ambient + directional + clustered punctual lighting; when `false`,
     /// emits unlit `albedo * tint + emissive`.
     pub lit: bool,
@@ -681,6 +690,7 @@ impl Default for SpriteCardInstance {
             pixel_perfect: false,
             cast_shadows: true,
             receive_shadows: true,
+            occludes_gi: false,
             lit: true,
             flipbook_changed_this_frame: false,
             reactive_weight: 0.0,
@@ -1062,6 +1072,8 @@ mod tests {
         assert_eq!(aux.scale_factor, 1.0);
         assert_eq!(aux.render_profile, RenderProfile::IndieStandard);
         assert_eq!(aux.debug_view, DebugView::Final);
+        assert!(RenderMaterial::default().occludes_gi);
+        assert!(!SpriteCardInstance::default().occludes_gi);
     }
 
     #[test]
