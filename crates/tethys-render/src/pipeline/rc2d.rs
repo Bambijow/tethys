@@ -1021,7 +1021,6 @@ struct PreparedRc2dSpriteDraw {
 
 #[derive(Copy, Clone, Debug)]
 struct PreparedRc2dCascadeDispatch {
-    cascade_index: u32,
     dst_slot: usize,
     dyn_offset: u32,
 }
@@ -1284,58 +1283,30 @@ fn resolve_compute_timestamp<'a>(
     if slice.len() == total_passes {
         return Some(slice[pass_idx].clone());
     }
-    if slice.len() == 1 {
-        let w = &slice[0];
-        let begin = (pass_idx == 0)
+    let bracket = |w: &wgpu::ComputePassTimestampWrites<'a>, start: usize, end_excl: usize| {
+        let begin = (pass_idx == start)
             .then_some(w.beginning_of_pass_write_index)
             .flatten();
-        let end = (pass_idx + 1 == total_passes)
+        let end = (pass_idx + 1 == end_excl)
             .then_some(w.end_of_pass_write_index)
             .flatten();
-        if begin.is_some() || end.is_some() {
-            return Some(wgpu::ComputePassTimestampWrites {
-                query_set: w.query_set,
-                beginning_of_pass_write_index: begin,
-                end_of_pass_write_index: end,
-            });
-        }
-        return None;
-    }
-    if slice.len() == 2 {
-        if pass_idx < jfa_pass_count {
-            let w = &slice[0];
-            let begin = (pass_idx == 0)
-                .then_some(w.beginning_of_pass_write_index)
-                .flatten();
-            let end = (pass_idx + 1 == jfa_pass_count)
-                .then_some(w.end_of_pass_write_index)
-                .flatten();
-            if begin.is_some() || end.is_some() {
-                return Some(wgpu::ComputePassTimestampWrites {
-                    query_set: w.query_set,
-                    beginning_of_pass_write_index: begin,
-                    end_of_pass_write_index: end,
-                });
+        (begin.is_some() || end.is_some()).then_some(wgpu::ComputePassTimestampWrites {
+            query_set: w.query_set,
+            beginning_of_pass_write_index: begin,
+            end_of_pass_write_index: end,
+        })
+    };
+    match slice {
+        [all] => bracket(all, 0, total_passes),
+        [jfa, cas] => {
+            if pass_idx < jfa_pass_count {
+                bracket(jfa, 0, jfa_pass_count)
+            } else {
+                bracket(cas, jfa_pass_count, total_passes)
             }
-            return None;
         }
-        let w = &slice[1];
-        let begin = (pass_idx == jfa_pass_count)
-            .then_some(w.beginning_of_pass_write_index)
-            .flatten();
-        let end = (pass_idx + 1 == total_passes)
-            .then_some(w.end_of_pass_write_index)
-            .flatten();
-        if begin.is_some() || end.is_some() {
-            return Some(wgpu::ComputePassTimestampWrites {
-                query_set: w.query_set,
-                beginning_of_pass_write_index: begin,
-                end_of_pass_write_index: end,
-            });
-        }
-        return None;
+        _ => slice.get(pass_idx).cloned(),
     }
-    slice.get(pass_idx).cloned()
 }
 
 impl RadianceCascades2DPass {
@@ -2268,7 +2239,6 @@ impl RadianceCascades2DPass {
             // `dst_slot = (c as usize) & 1` guarantees Cascade `c` and `c + 1` are always disjoint
             // ping-pong slots and Cascade `0` always finishes in slot `0`.
             cascades.push(PreparedRc2dCascadeDispatch {
-                cascade_index: c,
                 dst_slot: (c as usize) & 1,
                 dyn_offset,
             });
@@ -2738,7 +2708,6 @@ impl RadianceCascades2DPass {
                 &[cascade.dyn_offset],
             );
             cpass.dispatch_workgroups(dispatch_x, dispatch_y, 1);
-            let _ = cascade.cascade_index;
         }
 
         Ok(())

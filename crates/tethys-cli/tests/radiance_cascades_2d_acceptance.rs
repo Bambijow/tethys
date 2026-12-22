@@ -1866,7 +1866,7 @@ fn ac4_1080p_profile_dispatch_vram_and_timestamp_budget() {
             ];
 
             // 1 warm-up dispatch (discarded) followed by 3 measured dispatches; take median
-            // `total_ms` matching `bench_rc2d_1080p.rs`.
+            // `total_ms`.
             const WARMUP_ITERS: usize = 1;
             const MEASURED_ITERS: usize = 3;
             let mut total_samples_ms = Vec::with_capacity(MEASURED_ITERS);

@@ -71,7 +71,7 @@ use crate::pipeline::prepass::{
 use crate::pipeline::rc2d::{
     PASS_RC2D_CASCADE_MERGE, PASS_RC2D_JFA_DISTANCE, PASS_RC2D_SCENE_MAP, RC2D_CASCADE_FORMAT,
     RC2D_DISTANCE_FORMAT, RC2D_JFA_SEED_FORMAT, RC2D_SCENE_DEPTH_FORMAT, RC2D_SCENE_MAP_FORMAT,
-    RadianceCascades2DPass, Rc2dPrepareParams,
+    RadianceCascades2DPass, Rc2dCachedTargets, Rc2dPrepareParams,
 };
 use crate::pipeline::sdsm::{
     DepthPrepassGraphParams, DepthPrepassPass, PASS_DEPTH_PREPASS, PASS_SDSM_BUILD_CASCADES,
@@ -129,27 +129,97 @@ struct CachedDummyGroup0 {
 }
 
 struct ImportedRc2dHandles {
-    scene_map_res: ResourceId,
-    scene_depth_res: ResourceId,
-    jfa_seed0_res: ResourceId,
-    jfa_seed1_res: ResourceId,
-    distance_res: ResourceId,
-    cascade0_res: ResourceId,
-    cascade1_res: ResourceId,
-    scene_map_tex: wgpu::Texture,
-    scene_map_view: wgpu::TextureView,
-    scene_depth_tex: wgpu::Texture,
-    scene_depth_view: wgpu::TextureView,
-    jfa_seed0_tex: wgpu::Texture,
-    jfa_seed0_view: wgpu::TextureView,
-    jfa_seed1_tex: wgpu::Texture,
-    jfa_seed1_view: wgpu::TextureView,
-    distance_tex: wgpu::Texture,
-    distance_view: wgpu::TextureView,
-    cascade0_tex: wgpu::Texture,
-    cascade0_view: wgpu::TextureView,
-    cascade1_tex: wgpu::Texture,
-    cascade1_view: wgpu::TextureView,
+    scene_map: ResourceId,
+    scene_depth: ResourceId,
+    jfa_seed: [ResourceId; 2],
+    distance: ResourceId,
+    cascade: [ResourceId; 2],
+}
+
+impl ImportedRc2dHandles {
+    fn import(builder: &mut RenderGraphBuilder, targets: &Rc2dCachedTargets) -> RenderResult<Self> {
+        let [atlas_w, atlas_h] = targets.atlas_size();
+        let scene_map_usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC;
+        let compute_usage = wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::COPY_SRC;
+        let mut import_tex = |name, format, usage| {
+            builder
+                .import_external_texture(TextureDesc::new_2d(name, atlas_w, atlas_h, format, usage))
+        };
+
+        Ok(Self {
+            scene_map: import_tex(
+                "tethys-rc2d-scene-map",
+                RC2D_SCENE_MAP_FORMAT,
+                scene_map_usage,
+            )?,
+            scene_depth: import_tex(
+                "tethys-rc2d-scene-depth",
+                RC2D_SCENE_DEPTH_FORMAT,
+                wgpu::TextureUsages::RENDER_ATTACHMENT,
+            )?,
+            jfa_seed: [
+                import_tex(
+                    "tethys-rc2d-jfa-seed-0",
+                    RC2D_JFA_SEED_FORMAT,
+                    compute_usage,
+                )?,
+                import_tex(
+                    "tethys-rc2d-jfa-seed-1",
+                    RC2D_JFA_SEED_FORMAT,
+                    compute_usage,
+                )?,
+            ],
+            distance: import_tex(
+                "tethys-rc2d-distance-field",
+                RC2D_DISTANCE_FORMAT,
+                compute_usage,
+            )?,
+            cascade: [
+                import_tex("tethys-rc2d-cascade-0", RC2D_CASCADE_FORMAT, compute_usage)?,
+                import_tex("tethys-rc2d-cascade-1", RC2D_CASCADE_FORMAT, compute_usage)?,
+            ],
+        })
+    }
+
+    fn bind_externals<'a>(
+        &self,
+        externals: &mut ExternalBindings<'a>,
+        targets: &'a Rc2dCachedTargets,
+    ) {
+        externals.bind_texture(
+            self.scene_map,
+            targets.scene_map_texture(),
+            targets.scene_map_view(),
+        );
+        externals.bind_texture(
+            self.scene_depth,
+            targets.scene_depth_texture(),
+            targets.scene_depth_view(),
+        );
+        for (i, &res) in self.jfa_seed.iter().enumerate() {
+            externals.bind_texture(
+                res,
+                &targets.jfa_seed_textures()[i],
+                &targets.jfa_seed_views()[i],
+            );
+        }
+        externals.bind_texture(
+            self.distance,
+            targets.distance_texture(),
+            targets.distance_view(),
+        );
+        for (i, &res) in self.cascade.iter().enumerate() {
+            externals.bind_texture(
+                res,
+                &targets.cascade_textures()[i],
+                &targets.cascade_views()[i],
+            );
+        }
+    }
 }
 
 /// Unified Clustered Forward+ v1 rendering pipeline orchestrating clustered light culling,
@@ -1073,94 +1143,15 @@ impl ForwardPlusPipeline {
 
             let prepass_reset_history = frame.reset_history;
 
-            // Optionally snapshot persistent RC2D cached targets when `rc2d_active_for_frame`.
-            let rc2d_handles = if rc2d_active_for_frame {
+            // Optionally import persistent RC2D cached targets when `rc2d_active_for_frame`.
+            let rc2d_targets = if rc2d_active_for_frame {
                 let targets = self
                     .rc2d_pass
                     .targets()
                     .ok_or_else(|| RenderError::pipeline("RC2D targets were not initialized"))?;
                 imported_rc2d_vram = targets.estimated_vram_bytes();
-                let [atlas_w, atlas_h] = targets.atlas_size();
-                let scene_map_usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC;
-                let compute_usage = wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC;
-
-                let scene_map_res = builder.import_external_texture(TextureDesc::new_2d(
-                    "tethys-rc2d-scene-map",
-                    atlas_w,
-                    atlas_h,
-                    RC2D_SCENE_MAP_FORMAT,
-                    scene_map_usage,
-                ))?;
-                let scene_depth_res = builder.import_external_texture(TextureDesc::new_2d(
-                    "tethys-rc2d-scene-depth",
-                    atlas_w,
-                    atlas_h,
-                    RC2D_SCENE_DEPTH_FORMAT,
-                    wgpu::TextureUsages::RENDER_ATTACHMENT,
-                ))?;
-                let jfa_seed0_res = builder.import_external_texture(TextureDesc::new_2d(
-                    "tethys-rc2d-jfa-seed-0",
-                    atlas_w,
-                    atlas_h,
-                    RC2D_JFA_SEED_FORMAT,
-                    compute_usage,
-                ))?;
-                let jfa_seed1_res = builder.import_external_texture(TextureDesc::new_2d(
-                    "tethys-rc2d-jfa-seed-1",
-                    atlas_w,
-                    atlas_h,
-                    RC2D_JFA_SEED_FORMAT,
-                    compute_usage,
-                ))?;
-                let distance_res = builder.import_external_texture(TextureDesc::new_2d(
-                    "tethys-rc2d-distance-field",
-                    atlas_w,
-                    atlas_h,
-                    RC2D_DISTANCE_FORMAT,
-                    compute_usage,
-                ))?;
-                let cascade0_res = builder.import_external_texture(TextureDesc::new_2d(
-                    "tethys-rc2d-cascade-0",
-                    atlas_w,
-                    atlas_h,
-                    RC2D_CASCADE_FORMAT,
-                    compute_usage,
-                ))?;
-                let cascade1_res = builder.import_external_texture(TextureDesc::new_2d(
-                    "tethys-rc2d-cascade-1",
-                    atlas_w,
-                    atlas_h,
-                    RC2D_CASCADE_FORMAT,
-                    compute_usage,
-                ))?;
-
-                Some(ImportedRc2dHandles {
-                    scene_map_res,
-                    scene_depth_res,
-                    jfa_seed0_res,
-                    jfa_seed1_res,
-                    distance_res,
-                    cascade0_res,
-                    cascade1_res,
-                    scene_map_tex: targets.scene_map_texture().clone(),
-                    scene_map_view: targets.scene_map_view().clone(),
-                    scene_depth_tex: targets.scene_depth_texture().clone(),
-                    scene_depth_view: targets.scene_depth_view().clone(),
-                    jfa_seed0_tex: targets.jfa_seed_textures()[0].clone(),
-                    jfa_seed0_view: targets.jfa_seed_views()[0].clone(),
-                    jfa_seed1_tex: targets.jfa_seed_textures()[1].clone(),
-                    jfa_seed1_view: targets.jfa_seed_views()[1].clone(),
-                    distance_tex: targets.distance_texture().clone(),
-                    distance_view: targets.distance_view().clone(),
-                    cascade0_tex: targets.cascade_textures()[0].clone(),
-                    cascade0_view: targets.cascade_views()[0].clone(),
-                    cascade1_tex: targets.cascade_textures()[1].clone(),
-                    cascade1_view: targets.cascade_views()[1].clone(),
-                })
+                let handles = ImportedRc2dHandles::import(&mut builder, targets)?;
+                Some((handles, targets))
             } else {
                 None
             };
@@ -1252,22 +1243,22 @@ impl ForwardPlusPipeline {
 
             // 4b. 2D Radiance Cascades (registered strictly before Forward+ only when active).
             let (rc2d_scene_map_pass_id, rc2d_jfa_pass_id, rc2d_cascade_pass_id) =
-                if let Some(rc2d) = rc2d_handles.as_ref() {
+                if let Some((rc2d, _)) = rc2d_targets.as_ref() {
                     let scene_id = builder.add_pass(PASS_RC2D_SCENE_MAP, |p| {
-                        p.write(rc2d.scene_map_res).write(rc2d.scene_depth_res);
+                        p.write(rc2d.scene_map).write(rc2d.scene_depth);
                     })?;
                     let jfa_id = builder.add_pass(PASS_RC2D_JFA_DISTANCE, |p| {
-                        p.read(rc2d.scene_map_res)
-                            .write(rc2d.jfa_seed0_res)
-                            .write(rc2d.jfa_seed1_res)
-                            .write(rc2d.distance_res)
+                        p.read(rc2d.scene_map)
+                            .write(rc2d.jfa_seed[0])
+                            .write(rc2d.jfa_seed[1])
+                            .write(rc2d.distance)
                             .after(scene_id);
                     })?;
                     let cascade_id = builder.add_pass(PASS_RC2D_CASCADE_MERGE, |p| {
-                        p.read(rc2d.scene_map_res)
-                            .read(rc2d.distance_res)
-                            .write(rc2d.cascade0_res)
-                            .write(rc2d.cascade1_res)
+                        p.read(rc2d.scene_map)
+                            .read(rc2d.distance)
+                            .write(rc2d.cascade[0])
+                            .write(rc2d.cascade[1])
                             .after(jfa_id);
                     })?;
                     (Some(scene_id), Some(jfa_id), Some(cascade_id))
@@ -1290,10 +1281,10 @@ impl ForwardPlusPipeline {
                     if shadows_active {
                         p.read(shadow_map_res);
                     }
-                    if let (Some(rc2d), Some(cascade_id)) =
-                        (rc2d_handles.as_ref(), rc2d_cascade_pass_id)
+                    if let (Some((rc2d, _)), Some(cascade_id)) =
+                        (rc2d_targets.as_ref(), rc2d_cascade_pass_id)
                     {
-                        p.read(rc2d.cascade0_res).after(cascade_id);
+                        p.read(rc2d.cascade[0]).after(cascade_id);
                     }
                 })?)
             } else {
@@ -1480,30 +1471,8 @@ impl ForwardPlusPipeline {
                 externals.bind_texture(resolved_out_res, out_tex, out_view);
             }
 
-            if let Some(ref rc2d) = rc2d_handles {
-                externals.bind_texture(
-                    rc2d.scene_map_res,
-                    &rc2d.scene_map_tex,
-                    &rc2d.scene_map_view,
-                );
-                externals.bind_texture(
-                    rc2d.scene_depth_res,
-                    &rc2d.scene_depth_tex,
-                    &rc2d.scene_depth_view,
-                );
-                externals.bind_texture(
-                    rc2d.jfa_seed0_res,
-                    &rc2d.jfa_seed0_tex,
-                    &rc2d.jfa_seed0_view,
-                );
-                externals.bind_texture(
-                    rc2d.jfa_seed1_res,
-                    &rc2d.jfa_seed1_tex,
-                    &rc2d.jfa_seed1_view,
-                );
-                externals.bind_texture(rc2d.distance_res, &rc2d.distance_tex, &rc2d.distance_view);
-                externals.bind_texture(rc2d.cascade0_res, &rc2d.cascade0_tex, &rc2d.cascade0_view);
-                externals.bind_texture(rc2d.cascade1_res, &rc2d.cascade1_tex, &rc2d.cascade1_view);
+            if let Some((ref rc2d, targets)) = rc2d_targets {
+                rc2d.bind_externals(&mut externals, targets);
             }
 
             let exposure = self.exposure;
