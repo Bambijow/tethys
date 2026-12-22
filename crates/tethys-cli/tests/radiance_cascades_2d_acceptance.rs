@@ -2,8 +2,10 @@
 //! (`T-20`: Real-Time 2D Radiance Cascades Global Illumination for 2D / HD-2D Worlds).
 //!
 //! Proves ALL 5 acceptance criteria (AC-1..AC-5) against real offscreen Lavapipe GPU execution
-//! and live Khronos `slangc` (`TETHYS_REQUIRE_LAVAPIPE=1`, `TETHYS_REQUIRE_SLANG=1`,
-//! `TETHYS_REQUIRE_GPU_BENCH=1`):
+//! and live Khronos `slangc`:
+//! - Software CI enforcement: `TETHYS_REQUIRE_LAVAPIPE=1` and `TETHYS_REQUIRE_SLANG=1`.
+//! - Hardware-GPU-only benchmark enforcement: `TETHYS_REQUIRE_GPU_BENCH=1` (requires a hardware
+//!   GPU adapter supporting `TIMESTAMP_QUERY`; do not combine with Lavapipe software runs).
 //! - **AC-1**: HD-2D soft penumbra (`direct > penumbra > umbra`) and zero thin-wall light leak
 //!   across BOTH `IndieStandard` (`0.5x`) and `WebLite` (`0.25x`, `normal_sample_bias_texels <= 0.35`)
 //!   with zero baked lightmaps; automatic lit `Pure2D` GI under `Auto2D`; tiny/odd viewport safety
@@ -12,13 +14,15 @@
 //!   `flip_x`, vertical bevels (`+Y` vs `-Y`) with `flip_y` (explicit `+Y` up vs `+V` down Y-flip),
 //!   and `AlphaMode::Mask` cutout occluders blocking flanks while transmitting GI through windows.
 //! - **AC-3**: Profile parity (`WebLite` `0.25x` / 4 cascades vs `IndieStandard` `0.5x` / 5 cascades)
-//!   with zero steady-state VRAM/bind-group churn; real `examples/slice-hd2d` vertical slice rendered
+//!   with zero steady-state target VRAM and compute/sample bind-group churn; real
+//!   `examples/slice-hd2d` vertical slice rendered
 //!   cleanly with RC2D + SDSM + Tilt-Shift DoF + Bloom + AgX; inactive short-circuit preserving
 //!   `culled_passes == 2` and 0-delta 256-value sRGB round-trip on zero-emitter `Pure2D`, bypass on
 //!   `Full3D`, non-`Final` `DebugView`s, `Disabled` VRAM eviction, and custom `ForwardMesh`
 //!   `@group(0..=2)` coexistence alongside active `@group(3)` RC2D.
 //! - **AC-4**: 1080p (`1920x1080`) `WebLite` (`480x270` -> `480x288`) & `IndieStandard` (`960x540`
-//!   -> `960x576`) dispatch, bounded cached VRAM, zero churn, GPU timestamp budget (`<= 1.0 ms` on
+//!   -> `960x576`) dispatch, bounded cached VRAM, zero steady-state target VRAM and compute/sample
+//!   bind-group churn, GPU timestamp budget (`<= 1.0 ms` on
 //!   hardware GPU / `TETHYS_REQUIRE_GPU_BENCH=1`), non-blocking `render_offscreen` contract, and
 //!   zero-double-count persistent VRAM accounting.
 //! - **AC-5**: All 18 canonical `Slang-Core` shaders pass portability pre-scan, live `slangc`
@@ -1278,7 +1282,8 @@ fn ac3_profiles_zero_churn_slice_hd2d_and_bypass_contracts() {
         ),
     ];
 
-    // 1. Profile parity & zero VRAM/bind-group churn across WebLite -> IndieStandard -> resize.
+    // 1. Profile parity & zero steady-state target VRAM and compute/sample bind-group churn across
+    //    WebLite -> IndieStandard -> resize.
     dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
     for tick in 1..=4_u64 {
         hd2d_frame.tick = tick;
@@ -1366,10 +1371,26 @@ fn ac3_profiles_zero_churn_slice_hd2d_and_bypass_contracts() {
         .expect("render examples/slice-hd2d");
     assert_zero_validation_errors(&dev, "AC-3 examples/slice-hd2d vertical slice");
     assert!(slice_counters.draw_calls > 0);
-    // RC2D (3) + Forward (1) + DoF (2) + Bloom (2) + Tonemap (1) (+ optional SDSM/CSM/UI) >= 9.
-    assert!(
-        slice_counters.executed_passes >= 9,
-        "expected RC2D + DoF + Bloom + Tonemap passes on examples/slice-hd2d, got {}",
+    // Exact active pass count on `examples/slice-hd2d` (`WorldProfile::Hd2D`, default SDSM +
+    // RC2D + Tilt-Shift DoF + Bloom + AgX + `ui/hud.ui.json`, no punctual lights, no TSR, no
+    // Argus debug overlays):
+    //   1. `PASS_DEPTH_PREPASS`
+    //   2. `PASS_SDSM_DEPTH_REDUCE`
+    //   3. `PASS_SDSM_BUILD_CASCADES`
+    //   4. `PASS_CSM_SHADOW`
+    //   5. `PASS_RC2D_SCENE_MAP`
+    //   6. `PASS_RC2D_JFA_DISTANCE`
+    //   7. `PASS_RC2D_CASCADE_MERGE`
+    //   8. `PASS_FORWARD_PLUS`
+    //   9. `PASS_TILT_SHIFT_DOF_COC`
+    //  10. `PASS_TILT_SHIFT_DOF_BOKEH`
+    //  11. `PASS_BLOOM_DOWNSAMPLE`
+    //  12. `PASS_BLOOM_UPSAMPLE`
+    //  13. `PASS_TONEMAP_RESOLVE`
+    //  14. `PASS_UI_OVERLAY`
+    assert_eq!(
+        slice_counters.executed_passes, 14,
+        "expected all 14 active passes (including PASS_RC2D_SCENE_MAP, PASS_RC2D_JFA_DISTANCE, and PASS_RC2D_CASCADE_MERGE) on examples/slice-hd2d, got {}",
         slice_counters.executed_passes
     );
     let slice_rgba = slice_target
@@ -1813,11 +1834,6 @@ fn ac4_1080p_profile_dispatch_vram_and_timestamp_budget() {
             expected_atlas[1] / RC2D_WORKGROUP_SIZE
         );
 
-        let mut encoder = raw_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("ac4-1080p-rc2d-encoder"),
-        });
-        let mut counters = FrameCounters::default();
-
         if has_timestamps {
             let qs = raw_device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("ac4-1080p-timestamps"),
@@ -1848,27 +1864,47 @@ fn ac4_1080p_profile_dispatch_vram_and_timestamp_budget() {
                     end_of_pass_write_index: Some(3),
                 },
             ];
-            pass.encode_all_passes_with_timestamps(
-                &mut encoder,
-                &registry,
-                &prepared,
-                Some(&ts_writes),
-                Some(&mut counters),
-            )
-            .expect("encode 1080p RC2D with timestamps");
-            encoder.resolve_query_set(&qs, 0..4, &resolve_buf, 0);
-            encoder.copy_buffer_to_buffer(&resolve_buf, 0, &staging_buf, 0, 32);
-            raw_queue.submit(core::iter::once(encoder.finish()));
 
-            let ts = readback_timestamps_4(&dev, &staging_buf);
-            let period_ns = f64::from(raw_queue.get_timestamp_period());
-            let jfa_ms = (ts[1].saturating_sub(ts[0]) as f64) * period_ns * 1e-6;
-            let cas_ms = (ts[3].saturating_sub(ts[2]) as f64) * period_ns * 1e-6;
-            let total_ms = jfa_ms + cas_ms;
+            // 1 warm-up dispatch (discarded) followed by 3 measured dispatches; take median
+            // `total_ms` matching `bench_rc2d_1080p.rs`.
+            const WARMUP_ITERS: usize = 1;
+            const MEASURED_ITERS: usize = 3;
+            let mut total_samples_ms = Vec::with_capacity(MEASURED_ITERS);
+            for iter in 0..(WARMUP_ITERS + MEASURED_ITERS) {
+                let iter_prepared = pass
+                    .prepare_frame(raw_device, raw_queue, &prepare_params)
+                    .expect("prepare steady-state 1080p RC2D");
+                let mut encoder =
+                    raw_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("ac4-1080p-rc2d-encoder"),
+                    });
+                let mut counters = FrameCounters::default();
+                pass.encode_all_passes_with_timestamps(
+                    &mut encoder,
+                    &registry,
+                    &iter_prepared,
+                    Some(&ts_writes),
+                    Some(&mut counters),
+                )
+                .expect("encode 1080p RC2D with timestamps");
+                encoder.resolve_query_set(&qs, 0..4, &resolve_buf, 0);
+                encoder.copy_buffer_to_buffer(&resolve_buf, 0, &staging_buf, 0, 32);
+                raw_queue.submit(core::iter::once(encoder.finish()));
+
+                let ts = readback_timestamps_4(&dev, &staging_buf);
+                if iter >= WARMUP_ITERS {
+                    let period_ns = f64::from(raw_queue.get_timestamp_period());
+                    let jfa_ms = (ts[1].saturating_sub(ts[0]) as f64) * period_ns * 1e-6;
+                    let cas_ms = (ts[3].saturating_sub(ts[2]) as f64) * period_ns * 1e-6;
+                    total_samples_ms.push(jfa_ms + cas_ms);
+                }
+            }
+            total_samples_ms.sort_by(f64::total_cmp);
+            let total_ms = total_samples_ms[total_samples_ms.len() / 2];
             if !is_software || require_gpu_bench {
                 assert!(
                     total_ms <= 1.0,
-                    "1080p {profile:?} RC2D compute time {total_ms:.4} ms exceeded 1.0 ms hardware budget"
+                    "1080p {profile:?} RC2D median compute time {total_ms:.4} ms exceeded 1.0 ms hardware budget (samples={total_samples_ms:?})"
                 );
             }
         } else {
@@ -1876,6 +1912,10 @@ fn ac4_1080p_profile_dispatch_vram_and_timestamp_budget() {
                 !require_gpu_bench,
                 "TETHYS_REQUIRE_GPU_BENCH=1 requires TIMESTAMP_QUERY"
             );
+            let mut encoder = raw_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("ac4-1080p-rc2d-encoder"),
+            });
+            let mut counters = FrameCounters::default();
             pass.encode_all_passes_with_timestamps(
                 &mut encoder,
                 &registry,
@@ -1928,6 +1968,36 @@ fn ac4_1080p_profile_dispatch_vram_and_timestamp_budget() {
         "ForwardPlusPipeline::render_offscreen must remain strictly non-blocking"
     );
 
+    // Static source guard: production RC2D code (`rc2d.rs` before `#[cfg(test)]`) and the body of
+    // `ForwardPlusPipeline::render_to_target_with_overlays` (`unified.rs`) must never introduce
+    // blocking GPU readbacks (`map_async` or `.poll(`).
+    let root = repo_root();
+    let rc2d_src = std::fs::read_to_string(root.join("crates/tethys-render/src/pipeline/rc2d.rs"))
+        .expect("read crates/tethys-render/src/pipeline/rc2d.rs");
+    let (rc2d_prod, _rc2d_tests) = rc2d_src
+        .split_once("#[cfg(test)]")
+        .expect("rc2d.rs should contain #[cfg(test)]");
+    assert!(
+        !rc2d_prod.contains("map_async") && !rc2d_prod.contains(".poll("),
+        "production crates/tethys-render/src/pipeline/rc2d.rs must never call map_async or .poll("
+    );
+
+    let unified_src =
+        std::fs::read_to_string(root.join("crates/tethys-render/src/pipeline/unified.rs"))
+            .expect("read crates/tethys-render/src/pipeline/unified.rs");
+    let render_fn_start = unified_src
+        .find("pub fn render_to_target_with_overlays(")
+        .expect("find ForwardPlusPipeline::render_to_target_with_overlays in unified.rs");
+    let render_fn_tail = &unified_src[render_fn_start..];
+    let render_fn_end = render_fn_tail
+        .find("pub async fn read_cluster_overflow_count_async(")
+        .expect("find end of render_to_target_with_overlays in unified.rs");
+    let render_fn_body = &render_fn_tail[..render_fn_end];
+    assert!(
+        !render_fn_body.contains("map_async") && !render_fn_body.contains(".poll("),
+        "ForwardPlusPipeline::render_to_target_with_overlays must never call map_async or .poll("
+    );
+
     let rc2d_targets_vram = pipeline
         .radiance_cascades_2d_pass()
         .targets()
@@ -1942,6 +2012,33 @@ fn ac4_1080p_profile_dispatch_vram_and_timestamp_budget() {
         counters_active.persistent_vram_bytes, expected_persistent,
         "counters.persistent_vram_bytes ({}) must match pipeline + registry + external output ({expected_persistent}) with zero double-counting of RC2D targets ({rc2d_targets_vram})",
         counters_active.persistent_vram_bytes
+    );
+
+    // Also render an inactive frame (`WorldProfile::Full3D`) on the same pipeline while its cached
+    // RC2D targets remain allocated, proving zero double-counting or under-counting on inactive
+    // frames with resident cached targets.
+    let mut inactive_frame = frame.clone();
+    inactive_frame.profile = WorldProfile::Full3D;
+    inactive_frame.tick = 2;
+    let counters_inactive = pipeline
+        .render_offscreen(&dev, &registry, &inactive_frame, &target)
+        .expect("render inactive Full3D frame with cached RC2D targets resident");
+    assert_eq!(
+        counters_inactive.cluster_light_overflows, None,
+        "inactive ForwardPlusPipeline::render_offscreen must remain strictly non-blocking"
+    );
+    assert!(
+        pipeline.radiance_cascades_2d_pass().targets().is_some(),
+        "cached RC2D targets must remain resident across an inactive Full3D frame"
+    );
+    let expected_inactive_persistent = pipeline
+        .persistent_vram_bytes()
+        .saturating_add(registry.estimated_vram_bytes())
+        .saturating_add(final_output_vram);
+    assert_eq!(
+        counters_inactive.persistent_vram_bytes, expected_inactive_persistent,
+        "inactive-frame counters.persistent_vram_bytes ({}) must match pipeline + registry + external output ({expected_inactive_persistent}) while cached RC2D targets ({rc2d_targets_vram}) remain resident",
+        counters_inactive.persistent_vram_bytes
     );
 }
 
