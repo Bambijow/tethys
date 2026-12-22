@@ -1650,13 +1650,20 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {{
         assert_eq!(
             slang_files,
             vec![
+                "bloom_downsample".to_owned(),
+                "bloom_upsample".to_owned(),
+                "dof_bokeh".to_owned(),
+                "dof_coc".to_owned(),
                 "pixel_art_aa".to_owned(),
+                "post_tonemap".to_owned(),
                 "prepass_mesh".to_owned(),
                 "prepass_sprite".to_owned(),
+                "sdsm_build_cascades".to_owned(),
+                "sdsm_depth_reduce".to_owned(),
                 "tsr_resolve".to_owned(),
                 "tsr_sharpen".to_owned(),
             ],
-            "all five canonical T-18 Slang-Core shaders must be present"
+            "all twelve canonical T-18 + T-19 Slang-Core shaders must be present"
         );
 
         let temp_dir = crate::shader::compiler::ScopedTempDir::create("tethys_t18_slang_parity")

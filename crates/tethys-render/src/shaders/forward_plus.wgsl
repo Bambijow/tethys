@@ -76,8 +76,26 @@ fn sample_directional_csm_shadow(
         cascade_idx = 3u;
     }
 
-    let biased_world = world_pos + geo_normal * shadows.shadow_params.x;
-    let light_clip = select_cascade_view_proj(cascade_idx) * vec4<f32>(biased_world, 1.0);
+    let m = select_cascade_view_proj(cascade_idx);
+    // Extract genuine matrix rows across columns of column-major WGSL `mat4x4<f32>` (`m[col][row]`).
+    let row0 = vec3<f32>(m[0].x, m[1].x, m[2].x);
+    let row2 = vec3<f32>(m[0].z, m[1].z, m[2].z);
+    let inv_radius = max(length(row0), 1e-6);
+    let cascade_texel_size_ws = (2.0 / inv_radius) * shadows.shadow_params.z;
+    let inv_z_range = max(length(row2), 1e-6);
+
+    var normal_offset: f32 = shadows.shadow_params.x;
+    var depth_bias: f32 = shadows.shadow_params.y;
+    if (shadows.shadow_params.x < 0.0) {
+        let dir_l = safe_normalize_or(-frame.dir_light_dir_intensity.xyz, vec3<f32>(0.0, 1.0, 0.0));
+        let cos_theta = clamp(dot(geo_normal, dir_l), 0.0, 1.0);
+        let sin_theta = sqrt(max(1.0 - cos_theta * cos_theta, 0.0));
+        normal_offset = cascade_texel_size_ws * (0.65 + 1.5 * sin_theta);
+        depth_bias = clamp(0.5 * cascade_texel_size_ws * inv_z_range, 1e-5, 1.5e-3);
+    }
+
+    let biased_world = world_pos + geo_normal * normal_offset;
+    let light_clip = m * vec4<f32>(biased_world, 1.0);
     if (abs(light_clip.w) <= 1e-7) {
         return 1.0;
     }
@@ -90,7 +108,7 @@ fn sample_directional_csm_shadow(
         return 1.0;
     }
 
-    let depth_ref = max(ndc.z - shadows.shadow_params.y, 0.0);
+    let depth_ref = max(ndc.z - depth_bias, 0.0);
     let texel_step = shadows.shadow_params.z;
     let layer = i32(cascade_idx);
 

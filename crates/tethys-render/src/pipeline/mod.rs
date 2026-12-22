@@ -5,15 +5,23 @@
 //! `shadow` ([`CascadedShadowPass`]), `forward` ([`ForwardPass`], [`TonemapPass`]), `ui`
 //! ([`UiPassRenderer`]), and `unified` ([`ForwardPlusPipeline`]).
 
+pub mod bloom;
 pub mod cluster;
+pub mod dof;
 pub mod forward;
 pub mod prepass;
+pub mod sdsm;
 pub mod shadow;
 pub mod tsr;
 pub mod ui;
 pub mod unified;
 pub mod uniforms;
 
+pub use bloom::{
+    BLOOM_DOWNSAMPLE_WGSL, BLOOM_TEXTURE_FORMAT, BLOOM_UPSAMPLE_WGSL, BLOOM_WORKGROUP_SIZE,
+    BloomDownsampleUniform, BloomPass, BloomUpsampleUniform, PASS_BLOOM_DOWNSAMPLE,
+    PASS_BLOOM_UPSAMPLE, bloom_mip_texture_desc,
+};
 pub use cluster::{
     CLUSTER_CULL_BODY_WGSL, CLUSTER_DISPATCH_X, CLUSTER_DISPATCH_Y, CLUSTER_DISPATCH_Z,
     CLUSTER_LIGHT_INDICES_BUFFER_BYTES, CLUSTER_META_BUFFER_BYTES, CLUSTER_OVERFLOW_BUFFER_BYTES,
@@ -21,20 +29,32 @@ pub use cluster::{
     ClusterLightCullPass, cluster_cull_wgsl_source, compute_cluster_aabb, sphere_intersects_aabb,
     spot_cone_bounding_sphere, spot_intersects_aabb,
 };
+pub use dof::{
+    DOF_BOKEH_WGSL, DOF_COC_WGSL, DOF_COLOR_FORMAT, DOF_WORKGROUP_SIZE, DofUniform,
+    PASS_TILT_SHIFT_DOF_BOKEH, PASS_TILT_SHIFT_DOF_COC, TiltShiftDofPass,
+    dof_transient_texture_desc,
+};
 pub use forward::{
     DEFAULT_SCENE_EXPOSURE, FORWARD_DEPTH_FORMAT, FORWARD_HDR_COLOR_FORMAT,
     ForwardFrameLightingBuffers, ForwardLightingResources, ForwardPass, ForwardPassGraphParams,
-    ForwardPassRenderParams, SPRITE_QUAD_VERTEX_COUNT, TONEMAP_TRIANGLE_VERTEX_COUNT,
-    TRANSPARENT_SORT_KIND_MESH, TRANSPARENT_SORT_KIND_SPRITE, TonemapPass, TransparentDrawItem,
-    compute_sprite_model_and_world_center, forward_plus_shader_source,
-    linear_channel_to_srgb_iec61966, linear_to_srgb_u8_iec61966, sort_transparent_draw_items,
-    sprite_card_shader_source, srgb_channel_to_linear, srgb_u8_to_linear, tonemap_shader_source,
+    ForwardPassRenderParams, POST_TONEMAP_WGSL, PostTonemapUniform, SPRITE_QUAD_VERTEX_COUNT,
+    TONEMAP_TRIANGLE_VERTEX_COUNT, TRANSPARENT_SORT_KIND_MESH, TRANSPARENT_SORT_KIND_SPRITE,
+    TonemapPass, TransparentDrawItem, compute_sprite_model_and_world_center,
+    forward_plus_shader_source, linear_channel_to_srgb_iec61966, linear_to_srgb_u8_iec61966,
+    sort_transparent_draw_items, sprite_card_shader_source, srgb_channel_to_linear,
+    srgb_u8_to_linear, tonemap_shader_source,
 };
 pub use prepass::{
     PASS_PREPASS, PREPASS_DEPTH_FORMAT, PREPASS_MESH_WGSL, PREPASS_MOTION_VECTORS_FORMAT,
     PREPASS_NORMALS_FORMAT, PREPASS_REACTIVE_MASK_FORMAT, PREPASS_SPRITE_WGSL,
     PrepassFrameUniforms, PrepassGraphParams, PrepassMeshInstanceUniform, PrepassPass,
     PrepassSpriteInstanceUniform, PrepassTargets,
+};
+pub use sdsm::{
+    DepthPrepassFrameUniform, DepthPrepassGraphParams, DepthPrepassPass, DepthPrepassRenderParams,
+    PASS_DEPTH_PREPASS, PASS_SDSM_BUILD_CASCADES, PASS_SDSM_DEPTH_REDUCE, SDSM_BOUNDS_BUFFER_BYTES,
+    SDSM_BUILD_CASCADES_WGSL, SDSM_DEPTH_REDUCE_WGSL, SDSM_REDUCE_WORKGROUP_SIZE,
+    SdsmBuildInputUniform, SdsmPass, SdsmReduceUniform, decode_sdsm_bounds,
 };
 pub use shadow::{
     CSM_PSSM_LAMBDA, CascadedShadowPass, MeshShadowDraw, SHADOW_CASTER_BODY_WGSL,

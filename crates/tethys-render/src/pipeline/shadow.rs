@@ -23,6 +23,9 @@ use crate::pipeline::uniforms::{
     SharedPipelineLayouts, SkinningPaletteUniform, SpriteCardGpuInstance, canon4,
     mat4_to_canon_cols,
 };
+use crate::postprocess::{
+    AUTO_SHADOW_BIAS_SENTINEL, SDSM_CASCADE_PASS_STRIDE_BYTES, ShadowBiasMode,
+};
 use crate::presentation::{DirectionalLight, MeshTag, SpriteCardInstance, TextureTag};
 use crate::resource::{RenderProfile, ResourceId, TextureDesc};
 use crate::scene::camera::{CameraMatrices, canonicalize_mat4};
@@ -101,6 +104,34 @@ impl ShadowCascadeData {
                 camera.snapped_position.z,
                 camera.pixels_per_unit,
             ]),
+        }
+    }
+
+    /// Returns a copy of `self` with [`Self::uniforms`] updated for `bias_mode`.
+    #[inline]
+    pub const fn with_bias_mode(mut self, bias_mode: ShadowBiasMode) -> Self {
+        self.uniforms = self.uniforms.with_bias_mode(bias_mode);
+        self
+    }
+}
+
+impl ShadowUniforms {
+    /// Returns a copy of `self` with `shadow_params[0]` set to [`AUTO_SHADOW_BIAS_SENTINEL`]
+    /// (`-1.0`) so `forward_plus.wgsl` and `sprite_card.wgsl` compute analytical normal-offset
+    /// shadow bias scaled by each cascade's world-space texel size and surface grazing angle.
+    #[inline]
+    pub const fn with_analytical_auto_bias(mut self) -> Self {
+        self.shadow_params[0] = AUTO_SHADOW_BIAS_SENTINEL;
+        self
+    }
+
+    /// Returns a copy of `self` configured for `bias_mode` (`Analytical` encodes
+    /// [`AUTO_SHADOW_BIAS_SENTINEL`]; `ManualLegacy` preserves explicit bias parameters).
+    #[inline]
+    pub const fn with_bias_mode(self, bias_mode: ShadowBiasMode) -> Self {
+        match bias_mode {
+            ShadowBiasMode::Analytical => self.with_analytical_auto_bias(),
+            ShadowBiasMode::ManualLegacy => self,
         }
     }
 }
@@ -427,6 +458,7 @@ pub struct CascadedShadowPass {
     sprite_instance_layout: wgpu::BindGroupLayout,
     empty_bind_group: wgpu::BindGroup,
 
+    cascade_pass_stride_bytes: u32,
     cascade_pass_packer: AlignedUniformPacker,
     mesh_instance_packer: AlignedUniformPacker,
     skinning_palette_packer: AlignedUniformPacker,
@@ -559,11 +591,14 @@ impl CascadedShadowPass {
         });
 
         let align = layouts.min_uniform_offset_alignment;
+        let cascade_stride = align.max(SDSM_CASCADE_PASS_STRIDE_BYTES);
         let cascade_pass_buffer = GrowableGpuBuffer::new(
             device,
             "tethys-csm-cascade-pass-uniforms",
-            u64::from(align) * u64::from(MAX_SHADOW_CASCADES),
-            wgpu::BufferUsages::UNIFORM,
+            u64::from(cascade_stride) * u64::from(MAX_SHADOW_CASCADES),
+            wgpu::BufferUsages::UNIFORM
+                | wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST,
         );
         let mesh_instance_buffer = GrowableGpuBuffer::new(
             device,
@@ -592,7 +627,8 @@ impl CascadedShadowPass {
             mesh_instance_layout: layouts.mesh_instance_layout.clone(),
             sprite_instance_layout: layouts.sprite_instance_layout.clone(),
             empty_bind_group,
-            cascade_pass_packer: AlignedUniformPacker::new(align),
+            cascade_pass_stride_bytes: cascade_stride,
+            cascade_pass_packer: AlignedUniformPacker::new(cascade_stride),
             mesh_instance_packer: AlignedUniformPacker::new(align),
             skinning_palette_packer: AlignedUniformPacker::new(align),
             sprite_instance_packer: AlignedUniformPacker::new(align),
@@ -961,6 +997,22 @@ impl CascadedShadowPass {
         self.record_cascades(ctx.encoder(), shadow_texture, registry, &mut pass_counters);
         ctx.counters.merge(&pass_counters);
         Ok(())
+    }
+
+    /// Returns the persistent dynamic uniform + storage buffer holding per-cascade
+    /// [`ShadowCascadePassUniform`] slices (`stride = cascade_pass_stride_bytes()`, capacity
+    /// `>= cascade_pass_stride_bytes() * MAX_SHADOW_CASCADES`) so GPU SDSM can overwrite all
+    /// cascades directly in the same command encoder.
+    #[inline]
+    pub fn cascade_pass_buffer(&self) -> &wgpu::Buffer {
+        self.cascade_pass_buffer.buffer()
+    }
+
+    /// Returns the dynamic uniform byte stride per shadow cascade (`>= 256`, exact `256` under
+    /// WebGPU Core limits; slice offsets `0, stride, 2 * stride, 3 * stride`).
+    #[inline]
+    pub const fn cascade_pass_stride_bytes(&self) -> u32 {
+        self.cascade_pass_stride_bytes
     }
 
     /// Returns the total persistent dynamic uniform buffer VRAM bytes allocated by this pass.
@@ -1745,6 +1797,125 @@ mod tests {
         assert!(
             validation_err.is_none(),
             "unexpected wgpu validation error in CylindricalY parity test: {validation_err:?}"
+        );
+    }
+
+    #[test]
+    fn analytical_auto_bias_helper_preserves_legacy_defaults_and_encodes_sentinel() {
+        assert_eq!(SDSM_CASCADE_PASS_STRIDE_BYTES, 256);
+        assert!(
+            core::mem::size_of::<ShadowCascadePassUniform>()
+                <= SDSM_CASCADE_PASS_STRIDE_BYTES as usize
+        );
+
+        let cam = RenderCamera::default()
+            .compute_camera_matrices([1280, 720], WorldProfile::Full3D)
+            .expect("camera");
+        let light = DirectionalLight {
+            normal_bias: 0.025,
+            constant_bias: 0.0007,
+            ..DirectionalLight::default()
+        };
+
+        let legacy = compute_shadow_cascades(&cam, Some(&light), RenderProfile::IndieStandard, 512);
+        assert_eq!(legacy.uniforms.shadow_params[0], 0.025);
+        assert_eq!(legacy.uniforms.shadow_params[1], 0.0007);
+
+        let analytical = legacy.clone().with_bias_mode(ShadowBiasMode::Analytical);
+        assert_eq!(
+            analytical.uniforms.shadow_params[0],
+            AUTO_SHADOW_BIAS_SENTINEL
+        );
+        assert_eq!(analytical.uniforms.shadow_params[1], 0.0007);
+        assert_eq!(
+            analytical.uniforms.shadow_params[2],
+            legacy.uniforms.shadow_params[2]
+        );
+        assert_eq!(
+            analytical.uniforms.shadow_params[3],
+            legacy.uniforms.shadow_params[3]
+        );
+        assert_eq!(
+            analytical.uniforms.cascade_splits,
+            legacy.uniforms.cascade_splits
+        );
+        assert_eq!(
+            analytical.uniforms.cascade_view_proj,
+            legacy.uniforms.cascade_view_proj
+        );
+
+        let manual = legacy.clone().with_bias_mode(ShadowBiasMode::ManualLegacy);
+        assert_eq!(manual.uniforms, legacy.uniforms);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lavapipe_cascade_pass_buffer_enforces_256b_stride_storage_usage_and_four_slice_offsets() {
+        let Some((_lavapipe_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device()
+        else {
+            return;
+        };
+        let raw_device = dev.device();
+        raw_device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let layouts = SharedPipelineLayouts::new(raw_device).expect("create layouts");
+        let registry = GpuResourceRegistry::new(raw_device, dev.queue());
+        let mut shadow_pass = CascadedShadowPass::new(raw_device, &layouts);
+
+        let stride = shadow_pass.cascade_pass_stride_bytes();
+        assert!(stride >= SDSM_CASCADE_PASS_STRIDE_BYTES);
+        assert_eq!(stride % 256, 0);
+        if layouts.min_uniform_offset_alignment == 256 {
+            assert_eq!(stride, 256);
+        }
+
+        let buf = shadow_pass.cascade_pass_buffer();
+        assert!(
+            buf.size() >= u64::from(stride) * u64::from(MAX_SHADOW_CASCADES),
+            "cascade_pass_buffer size ({}) must hold all 4 cascades at stride {stride}",
+            buf.size()
+        );
+        let usage = buf.usage();
+        assert!(usage.contains(wgpu::BufferUsages::UNIFORM));
+        assert!(usage.contains(wgpu::BufferUsages::STORAGE));
+        assert!(usage.contains(wgpu::BufferUsages::COPY_DST));
+
+        let cam = RenderCamera::default()
+            .compute_camera_matrices([640, 360], WorldProfile::Full3D)
+            .expect("camera");
+        let light = DirectionalLight {
+            cascade_count: Some(4),
+            shadow_map_size: 256,
+            ..DirectionalLight::default()
+        };
+        let cascades =
+            compute_shadow_cascades(&cam, Some(&light), RenderProfile::IndieStandard, 256);
+        shadow_pass
+            .prepare(
+                raw_device,
+                dev.queue(),
+                &cam,
+                &cascades,
+                &[],
+                &[],
+                &[],
+                &registry,
+            )
+            .expect("prepare 4 cascades");
+
+        assert_eq!(shadow_pass.prepared_cascade_count, 4);
+        assert_eq!(
+            shadow_pass.prepared_cascade_offsets,
+            [0, stride, stride * 2, stride * 3]
+        );
+        if stride == 256 {
+            assert_eq!(shadow_pass.prepared_cascade_offsets, [0, 256, 512, 768]);
+        }
+
+        let validation_err = pollster::block_on(raw_device.pop_error_scope());
+        assert!(
+            validation_err.is_none(),
+            "unexpected wgpu validation error in 256B cascade stride test: {validation_err:?}"
         );
     }
 }

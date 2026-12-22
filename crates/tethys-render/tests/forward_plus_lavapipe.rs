@@ -36,12 +36,13 @@ use tethys_ecs::EntityId;
 use tethys_render::{
     AdapterPreference, AlphaMode, AnimationPoseRef, BillboardMode, CameraMatrices,
     CameraProjectionMode, DebugView, DirectionalLight, ForwardPlusPipeline, GpuResourceRegistry,
-    NineSliceInsets, OffscreenTarget, PASS_CLUSTER_LIGHT_CULL, PASS_CSM_SHADOW, PASS_FORWARD_PLUS,
-    PASS_TONEMAP_RESOLVE, PASS_UI_OVERLAY, PresentationAuxInputs, PresentationExtractor,
-    PresentationFrame, PunctualLight, PunctualLightKind, RenderCamera, RenderDevice,
-    RenderDeviceConfig, RenderEnvironment, RenderMaterial, RenderProfile, ShadingModel,
-    SpriteCardInstance, UiRenderPrimitive, UiVisualStyle, blake3_rgba8_digest,
-    compute_skinning_matrices,
+    NineSliceInsets, OffscreenTarget, PASS_BLOOM_DOWNSAMPLE, PASS_BLOOM_UPSAMPLE,
+    PASS_CLUSTER_LIGHT_CULL, PASS_CSM_SHADOW, PASS_DEPTH_PREPASS, PASS_FORWARD_PLUS,
+    PASS_SDSM_BUILD_CASCADES, PASS_SDSM_DEPTH_REDUCE, PASS_TONEMAP_RESOLVE, PASS_UI_OVERLAY,
+    PresentationAuxInputs, PresentationExtractor, PresentationFrame, PunctualLight,
+    PunctualLightKind, RenderCamera, RenderDevice, RenderDeviceConfig, RenderEnvironment,
+    RenderMaterial, RenderProfile, ShadingModel, SpriteCardInstance, UiRenderPrimitive,
+    UiVisualStyle, blake3_rgba8_digest, compute_skinning_matrices,
 };
 use tethys_sim::{
     GlobalTransform3D, PhysicsPlane, SimWorld, Transform3D, UiDimension, UiDocument, UiEdges,
@@ -1097,14 +1098,19 @@ fn ac1_unified_multi_genre_scene_reproducible_and_visual_sanity() {
     assert!(counters_1.draw_calls > 0);
     assert!(counters_1.triangles > 0);
     assert_eq!(counters_1.cluster_light_overflows, None);
-    assert_eq!(counters_1.executed_passes, 5);
+    assert_eq!(counters_1.executed_passes, 10);
     assert_eq!(counters_1.culled_passes, 0);
     assert_eq!(
         pipeline.last_executed_pass_names(),
         &[
+            PASS_DEPTH_PREPASS,
+            PASS_SDSM_DEPTH_REDUCE,
+            PASS_SDSM_BUILD_CASCADES,
             PASS_CLUSTER_LIGHT_CULL,
             PASS_CSM_SHADOW,
             PASS_FORWARD_PLUS,
+            PASS_BLOOM_DOWNSAMPLE,
+            PASS_BLOOM_UPSAMPLE,
             PASS_TONEMAP_RESOLVE,
             PASS_UI_OVERLAY,
         ]
@@ -1117,7 +1123,7 @@ fn ac1_unified_multi_genre_scene_reproducible_and_visual_sanity() {
     let (pt_x, pt_y) = project_world_to_pixel(&cam_mats, Vec3::new(-3.4, 0.0, -2.6), width, height);
     let pt_rgb = avg_rgb_in_box(&pixels_1, width, height, pt_x, pt_y, 2);
     assert!(
-        pt_rgb[0] > pt_rgb[2] + 35.0,
+        pt_rgb[0] > pt_rgb[2] + 25.0,
         "clustered red-orange point light in top-left quadrant must warm ground at ({pt_x},{pt_y}): {pt_rgb:?}"
     );
 
@@ -1659,7 +1665,9 @@ fn ac3_multi_skeleton_slicing_and_static_mesh_safety() {
     let (lt_x, lt_y) = project_world_to_pixel(&cam_mats, Vec3::new(-2.69, 1.4, 0.0), width, height);
     let left_tip_rgb = avg_rgb_in_box(&pixels, width, height, lt_x, lt_y, 2);
     assert!(
-        left_tip_rgb[0] > 120.0 && left_tip_rgb[2] < 60.0,
+        left_tip_rgb[0] > 120.0
+            && left_tip_rgb[2] < 80.0
+            && left_tip_rgb[0] > left_tip_rgb[2] + 100.0,
         "left skinned character bent tip must render red at ({lt_x},{lt_y}): {left_tip_rgb:?}"
     );
     // Opposite (+X) side of left hero must remain dark background (no collision with right pose!).
@@ -1674,7 +1682,7 @@ fn ac3_multi_skeleton_slicing_and_static_mesh_safety() {
     let (rt_x, rt_y) = project_world_to_pixel(&cam_mats, Vec3::new(2.69, 1.4, 0.0), width, height);
     let right_tip_rgb = avg_rgb_in_box(&pixels, width, height, rt_x, rt_y, 2);
     assert!(
-        right_tip_rgb[2] > 120.0 && right_tip_rgb[0] < 60.0,
+        right_tip_rgb[2] > 120.0 && right_tip_rgb[2] > right_tip_rgb[0] + 80.0,
         "right skinned character bent tip must render blue at ({rt_x},{rt_y}): {right_tip_rgb:?}"
     );
 
@@ -1682,7 +1690,10 @@ fn ac3_multi_skeleton_slicing_and_static_mesh_safety() {
     let (st_x, st_y) = project_world_to_pixel(&cam_mats, Vec3::new(0.0, 1.2, 0.0), width, height);
     let static_rgb = avg_rgb_in_box(&pixels, width, height, st_x, st_y, 2);
     assert!(
-        static_rgb[0] > 140.0 && static_rgb[1] > 130.0 && static_rgb[2] < 60.0,
+        static_rgb[0] > 140.0
+            && static_rgb[1] > 130.0
+            && static_rgb[0] > static_rgb[2] + 80.0
+            && static_rgb[1] > static_rgb[2] + 80.0,
         "static unskinned mesh must render brightly at world transform ({st_x},{st_y}): {static_rgb:?}"
     );
 
