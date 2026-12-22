@@ -36,17 +36,22 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::process::Command;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
+use tethys_argus::RecordedSceneSnapshot;
 use tethys_assets::{
     CookedMesh, CookedMeshLod, CookedSubmesh, CookedVertex, TextureColorSpace, TextureFilter,
 };
 use tethys_core::Handle;
 use tethys_core::math::{Mat4, Quat, Vec3};
 use tethys_ecs::EntityId;
-use tethys_player::{PlayerSession, PlayerSessionConfig, SceneRenderBridge};
+use tethys_mcp::OffscreenScreenshotEngine;
+use tethys_mcp::screenshot::{ScreenshotRequestData, build_and_validate_render_camera_for_world};
+use tethys_player::{
+    DebugToggles, PlayerSession, PlayerSessionConfig, RenderSceneContext, SceneRenderBridge,
+};
 use tethys_render::pipeline::rc2d::Rc2dPrepareParams;
 use tethys_render::{
     AdapterPreference, AlphaMode, BillboardMode, BloomConfig, CameraProjectionMode,
@@ -56,18 +61,19 @@ use tethys_render::{
     PASS_DEPTH_PREPASS, PASS_FORWARD_PLUS, PASS_RC2D_CASCADE_MERGE, PASS_RC2D_JFA_DISTANCE,
     PASS_RC2D_SCENE_MAP, PASS_SDSM_BUILD_CASCADES, PASS_SDSM_DEPTH_REDUCE,
     PASS_TILT_SHIFT_DOF_BOKEH, PASS_TILT_SHIFT_DOF_COC, PASS_TONEMAP_RESOLVE, PostProcessConfig,
-    PresentationFrame, RC2D_INDIE_STANDARD_CASCADES, RC2D_INDIE_STANDARD_RAY_STEPS,
-    RC2D_MAX_NORMAL_SAMPLE_BIAS_TEXELS, RC2D_WEB_LITE_CASCADES, RC2D_WEB_LITE_RAY_STEPS,
-    RC2D_WORKGROUP_SIZE, RadianceCascades2DConfig, RadianceCascades2DMode, RadianceCascades2DPass,
-    ReflectedBinding, ReflectedBindingKind, ReflectedEntryPoint, ReflectedVertexInput,
-    RenderCamera, RenderDevice, RenderDeviceConfig, RenderEnvironment, RenderMaterial,
-    RenderProfile, SPIRV_MAGIC, SdsmConfig, ShaderPipelineProfile, ShaderReflection,
-    ShaderStageKind, SharedPipelineLayouts, SpriteCardInstance, TiltShiftDofConfig,
-    TiltShiftDofMode, TonemapOperator, blake3_rgba8_digest, estimate_texture_bytes,
-    normalize_shader_line_endings, scan_slang_core_portability, srgb_u8_to_linear,
-    validate_spirv_webgpu_core, validate_wgsl_webgpu_core,
+    PresentationExtractor, PresentationFrame, RC2D_INDIE_STANDARD_CASCADES,
+    RC2D_INDIE_STANDARD_RAY_STEPS, RC2D_MAX_NORMAL_SAMPLE_BIAS_TEXELS, RC2D_WEB_LITE_CASCADES,
+    RC2D_WEB_LITE_RAY_STEPS, RC2D_WORKGROUP_SIZE, RadianceCascades2DConfig, RadianceCascades2DMode,
+    RadianceCascades2DPass, ReflectedBinding, ReflectedBindingKind, ReflectedEntryPoint,
+    ReflectedVertexInput, RenderCamera, RenderDevice, RenderDeviceConfig, RenderEnvironment,
+    RenderMaterial, RenderProfile, SPIRV_MAGIC, ScreenshotFormat, SdsmConfig,
+    ShaderPipelineProfile, ShaderReflection, ShaderStageKind, SharedPipelineLayouts,
+    SpriteCardInstance, TemporalUpscalerMode, TiltShiftDofConfig, TiltShiftDofMode,
+    TonemapOperator, blake3_rgba8_digest, estimate_texture_bytes, normalize_shader_line_endings,
+    scan_slang_core_portability, srgb_u8_to_linear, validate_spirv_webgpu_core,
+    validate_wgsl_webgpu_core,
 };
-use tethys_sim::{GlobalTransform3D, PhysicsPlane, WorldProfile};
+use tethys_sim::{GlobalTransform3D, PhysicsPlane, WorldProfile, WorldProfileConfig};
 
 /// Process-local lock serializing Lavapipe GPU tests so Mesa/Lavapipe driver teardown never races
 /// across parallel `cargo test` threads.
@@ -1439,6 +1445,109 @@ fn ac3_profiles_zero_churn_slice_hd2d_and_bypass_contracts() {
     assert!(
         count_distinct_rgba_colors(&slice_on_rgba) >= 16,
         "examples/slice-hd2d must render colorful non-blank output"
+    );
+
+    // Cross-bridge parity on `examples/slice-hd2d`: verify `SceneRenderBridge` and
+    // `OffscreenScreenshotEngine` produce bit-identical RGBA8 BLAKE3 digests (proving matching
+    // `has_collider` sprite shadow gating and RC2D GI on non-Pure2D scenes with decor sprites).
+    let parity_tick = session.current_display_tick();
+    let mut mcp_world = session
+        .booted()
+        .build_scratch_world(session.active_workspace())
+        .expect("build scratch world for slice-hd2d parity");
+    let parity_kf = session
+        .booted()
+        .sim
+        .world()
+        .capture_keyframe(parity_tick)
+        .expect("capture slice-hd2d keyframe");
+    mcp_world
+        .restore_keyframe(&parity_kf)
+        .expect("restore slice-hd2d keyframe");
+    let parity_scene_ctx = RenderSceneContext {
+        camera_spec: session.scene_camera(),
+        environment: session.scene_environment(),
+        world_profile: session.world_profile(),
+        physics_plane: session.physics_plane(),
+        entity_assets: session.entity_assets(),
+        geometry: session.scene_geometry(),
+        catalog: session.asset_catalog(),
+        ui_tree: None,
+        scale_factor: 1.0,
+    };
+    let mut parity_extractor = PresentationExtractor::new();
+    let parity_toggles = DebugToggles::default();
+    let _ = bridge
+        .render_world_to_target(
+            &dev,
+            &mcp_world,
+            &parity_scene_ctx,
+            &mut parity_extractor,
+            parity_tick,
+            1.0,
+            &parity_toggles,
+            slice_target.texture(),
+            slice_target.view(),
+            320,
+            180,
+            slice_format,
+        )
+        .expect("SceneRenderBridge slice-hd2d parity render");
+    let bridge_parity_rgba = slice_target
+        .readback_rgba8(&dev)
+        .expect("readback SceneRenderBridge slice-hd2d parity RGBA8");
+    let bridge_parity_digest = blake3_rgba8_digest(&bridge_parity_rgba);
+
+    let mcp_camera = build_and_validate_render_camera_for_world(
+        &mcp_world,
+        session.scene_camera(),
+        None,
+        [320, 180],
+        session.world_profile(),
+    )
+    .expect("build_and_validate_render_camera_for_world (slice-hd2d)");
+    let mcp_req = ScreenshotRequestData {
+        tick: parity_tick,
+        scene: session.scene_dir().to_owned(),
+        world: mcp_world,
+        scene_snapshot: RecordedSceneSnapshot {
+            camera: session.scene_camera().clone(),
+            environment: session.scene_environment().clone(),
+            world_profile: WorldProfileConfig::hd_2d(session.physics_plane()),
+            entity_assets: session.entity_assets().clone(),
+            ui_document: None,
+        },
+        geometry: session.scene_geometry().clone(),
+        catalog: Arc::new(session.asset_catalog().clone()),
+        camera: mcp_camera,
+        width: 320,
+        height: 180,
+        overlays: BTreeSet::new(),
+        debug_view: DebugView::Final,
+        format: ScreenshotFormat::Png,
+        temporal_prefix: Vec::new(),
+        upscaler_mode: TemporalUpscalerMode::Passthrough,
+    };
+    let mut screenshot_engine = OffscreenScreenshotEngine::new_with_preference(
+        320,
+        180,
+        AdapterPreference::SoftwareFallback,
+    )
+    .expect("OffscreenScreenshotEngine (slice-hd2d)");
+    let mcp_capture = screenshot_engine
+        .capture_screenshot(&mcp_req)
+        .expect("OffscreenScreenshotEngine slice-hd2d capture");
+    let decoder = png::Decoder::new(mcp_capture.encoded_bytes.as_slice());
+    let mut reader = decoder.read_info().expect("slice-hd2d parity png info");
+    let mut mcp_rgba = vec![0_u8; reader.output_buffer_size()];
+    let info = reader
+        .next_frame(&mut mcp_rgba)
+        .expect("slice-hd2d parity png frame");
+    mcp_rgba.truncate(info.buffer_size());
+    let mcp_parity_digest = blake3_rgba8_digest(&mcp_rgba);
+    assert_eq!(
+        bridge_parity_digest, mcp_parity_digest,
+        "SceneRenderBridge and OffscreenScreenshotEngine must produce bit-identical RGBA8 BLAKE3 digests on examples/slice-hd2d"
     );
 
     // Disable RC2D on SceneRenderBridge and render the exact same frame to prove propagated RC2D

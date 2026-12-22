@@ -853,6 +853,10 @@ impl OffscreenScreenshotEngine {
                         let aspect =
                             (sprite.frame_width as f32) / (sprite.frame_height.max(1) as f32);
                         let card_size = [aspect.max(0.1), 1.0];
+                        let has_collider = world
+                            .get::<Collider>(entity)
+                            .map_err(map_ecs_err)?
+                            .is_some();
                         aux.sprite_cards.push(SpriteCardInstance {
                             sort_id: sprite_sort_counter,
                             entity_id: Some(entity),
@@ -867,7 +871,7 @@ impl OffscreenScreenshotEngine {
                             billboard: BillboardMode::None,
                             pixel_perfect: world_profile == WorldProfile::Pure2D,
                             pixel_art_aa: world_profile != WorldProfile::Pure2D,
-                            cast_shadows: world_profile != WorldProfile::Pure2D,
+                            cast_shadows: world_profile != WorldProfile::Pure2D && has_collider,
                             receive_shadows: world_profile != WorldProfile::Pure2D,
                             lit: world_profile != WorldProfile::Pure2D,
                             ..SpriteCardInstance::default()

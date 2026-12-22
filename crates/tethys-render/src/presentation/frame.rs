@@ -547,8 +547,12 @@ pub struct RenderMaterial {
     pub cast_shadows: bool,
     /// Whether meshes using this material sample directional CSM shadow cascades.
     pub receive_shadows: bool,
-    /// Whether opaque or alpha-masked meshes using this material block 2D Radiance Cascades global
-    /// illumination independently of 3D directional CSM [`Self::cast_shadows`] (defaults to `true`).
+    /// Whether opaque or alpha-masked meshes using this material can occlude 2D Radiance Cascades
+    /// global illumination (defaults to `true`). A mesh occludes 2D GI when
+    /// `entity.cast_shadows && material.occludes_gi && !matches!(material.alpha_mode, AlphaMode::Blend)`:
+    /// setting `occludes_gi: false` disables 2D GI blocking while keeping 3D directional CSM
+    /// [`Self::cast_shadows`] active, and setting `entity.cast_shadows: false` also skips 2D GI
+    /// occlusion.
     pub occludes_gi: bool,
     /// Whether back-face triangle culling is disabled (`cull_mode: None`).
     pub double_sided: bool,
