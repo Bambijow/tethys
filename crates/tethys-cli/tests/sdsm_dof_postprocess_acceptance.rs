@@ -1794,12 +1794,18 @@ fn ac5_all_12_slang_core_shaders_parity_and_standalone_runtime_isolation() {
             "post_tonemap".to_owned(),
             "prepass_mesh".to_owned(),
             "prepass_sprite".to_owned(),
+            "rc2d_cascade".to_owned(),
+            "rc2d_jfa_distance".to_owned(),
+            "rc2d_jfa_seed".to_owned(),
+            "rc2d_jfa_step".to_owned(),
+            "rc2d_scene_mesh".to_owned(),
+            "rc2d_scene_sprite".to_owned(),
             "sdsm_build_cascades".to_owned(),
             "sdsm_depth_reduce".to_owned(),
             "tsr_resolve".to_owned(),
             "tsr_sharpen".to_owned(),
         ],
-        "expected all 12 canonical T-18 + T-19 Slang-Core shaders"
+        "expected all 18 canonical T-18 + T-19 + T-20 Slang-Core shaders"
     );
 
     if let Some(backend) = require_slangc_or_skip() {

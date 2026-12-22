@@ -1658,12 +1658,18 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {{
                 "post_tonemap".to_owned(),
                 "prepass_mesh".to_owned(),
                 "prepass_sprite".to_owned(),
+                "rc2d_cascade".to_owned(),
+                "rc2d_jfa_distance".to_owned(),
+                "rc2d_jfa_seed".to_owned(),
+                "rc2d_jfa_step".to_owned(),
+                "rc2d_scene_mesh".to_owned(),
+                "rc2d_scene_sprite".to_owned(),
                 "sdsm_build_cascades".to_owned(),
                 "sdsm_depth_reduce".to_owned(),
                 "tsr_resolve".to_owned(),
                 "tsr_sharpen".to_owned(),
             ],
-            "all twelve canonical T-18 + T-19 Slang-Core shaders must be present"
+            "all eighteen canonical T-18 + T-19 + T-20 Slang-Core shaders must be present"
         );
 
         let temp_dir = crate::shader::compiler::ScopedTempDir::create("tethys_t18_slang_parity")

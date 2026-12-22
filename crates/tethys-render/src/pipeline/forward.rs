@@ -20,6 +20,9 @@ use tethys_sim::WorldProfile;
 use crate::counters::FrameCounters;
 use crate::error::{RenderError, RenderResult};
 use crate::graph::PassExecutionContext;
+use crate::pipeline::rc2d::{
+    GROUP3_RC2D_SAMPLE_WGSL, Rc2dSampleUniform, create_rc2d_sample_bind_group_layout,
+};
 use crate::pipeline::uniforms::{
     ClusterMeta, FrameUniforms, GROUP0_FRAME_LIGHTING_WGSL, GROUP0_TONEMAP_WGSL,
     GROUP1_MATERIAL_WGSL, GROUP2_MESH_INSTANCE_WGSL, GROUP2_SPRITE_INSTANCE_WGSL, GpuPunctualLight,
@@ -69,18 +72,18 @@ const TONEMAP_BODY_WGSL: &str = include_str!("../shaders/tonemap.wgsl");
 pub const POST_TONEMAP_WGSL: &str = include_str!("../shaders/generated/post_tonemap.wgsl");
 
 /// Returns the complete assembled WGSL source for the 3D Mesh Clustered Forward+ shader
-/// (`SHARED_ABI_WGSL` + `@group(0..=2)` headers + `shaders/forward_plus.wgsl`).
+/// (`SHARED_ABI_WGSL` + `@group(0..=2)` headers + internal `@group(3)` RC2D header + `shaders/forward_plus.wgsl`).
 pub fn forward_plus_shader_source() -> String {
     format!(
-        "{SHARED_ABI_WGSL}\n{GROUP0_FRAME_LIGHTING_WGSL}\n{GROUP1_MATERIAL_WGSL}\n{GROUP2_MESH_INSTANCE_WGSL}\n{FORWARD_PLUS_BODY_WGSL}"
+        "{SHARED_ABI_WGSL}\n{GROUP0_FRAME_LIGHTING_WGSL}\n{GROUP1_MATERIAL_WGSL}\n{GROUP2_MESH_INSTANCE_WGSL}\n{GROUP3_RC2D_SAMPLE_WGSL}\n{FORWARD_PLUS_BODY_WGSL}"
     )
 }
 
 /// Returns the complete assembled WGSL source for the 2D / HD-2D Sprite-Card Forward+ shader
-/// (`SHARED_ABI_WGSL` + `@group(0)` + `@group(2)` headers + `shaders/sprite_card.wgsl`).
+/// (`SHARED_ABI_WGSL` + `@group(0)` + `@group(2)` headers + internal `@group(3)` RC2D header + `shaders/sprite_card.wgsl`).
 pub fn sprite_card_shader_source() -> String {
     format!(
-        "{SHARED_ABI_WGSL}\n{GROUP0_FRAME_LIGHTING_WGSL}\n{GROUP2_SPRITE_INSTANCE_WGSL}\n{SPRITE_CARD_BODY_WGSL}"
+        "{SHARED_ABI_WGSL}\n{GROUP0_FRAME_LIGHTING_WGSL}\n{GROUP2_SPRITE_INSTANCE_WGSL}\n{GROUP3_RC2D_SAMPLE_WGSL}\n{SPRITE_CARD_BODY_WGSL}"
     )
 }
 
@@ -579,9 +582,14 @@ pub struct ForwardPass {
     color_format: wgpu::TextureFormat,
     depth_format: wgpu::TextureFormat,
 
-    mesh_pipeline_layout: wgpu::PipelineLayout,
+    custom_mesh_pipeline_layout: wgpu::PipelineLayout,
     empty_group1_layout: wgpu::BindGroupLayout,
     empty_group1_bind_group: wgpu::BindGroup,
+
+    rc2d_sample_layout: wgpu::BindGroupLayout,
+    rc2d_disabled_uniform_buffer: wgpu::Buffer,
+    rc2d_disabled_texture: wgpu::Texture,
+    rc2d_disabled_bind_group: wgpu::BindGroup,
 
     mesh_opaque_cull_back: wgpu::RenderPipeline,
     mesh_opaque_cull_back_cw: wgpu::RenderPipeline,
@@ -758,15 +766,94 @@ impl ForwardPass {
             source: wgpu::ShaderSource::Wgsl(sprite_wgsl.into()),
         });
 
+        let rc2d_sample_layout = create_rc2d_sample_bind_group_layout(device);
+        let rc2d_disabled_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tethys-forward-rc2d-disabled-uniform"),
+            size: core::mem::size_of::<Rc2dSampleUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: true,
+        });
+        {
+            let disabled = Rc2dSampleUniform::disabled();
+            let mut mapped = rc2d_disabled_uniform_buffer
+                .slice(..)
+                .get_mapped_range_mut();
+            mapped.copy_from_slice(bytemuck::bytes_of(&disabled));
+        }
+        rc2d_disabled_uniform_buffer.unmap();
+
+        let rc2d_disabled_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("tethys-forward-rc2d-disabled-1x1"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let rc2d_disabled_view = rc2d_disabled_texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("tethys-forward-rc2d-disabled-1x1-view"),
+            format: Some(wgpu::TextureFormat::Rgba8Unorm),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            ..Default::default()
+        });
+        let rc2d_disabled_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("tethys-forward-rc2d-linear-clamp-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let rc2d_disabled_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tethys-forward-rc2d-disabled-group3"),
+            layout: &rc2d_sample_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: rc2d_disabled_uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&rc2d_disabled_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&rc2d_disabled_sampler),
+                },
+            ],
+        });
+
         let mesh_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("tethys-pl-forward-plus-mesh"),
             bind_group_layouts: &[
                 &layouts.frame_lighting_layout,
                 &layouts.material_layout,
                 &layouts.mesh_instance_layout,
+                &rc2d_sample_layout,
             ],
             push_constant_ranges: &[],
         });
+
+        // Frozen 3-group layout preserved exclusively for custom `ShaderPipelineProfile::ForwardMesh`
+        // pipelines so custom shaders never depend on internal `@group(3)` RC2D bindings.
+        let custom_mesh_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("tethys-pl-forward-plus-custom-mesh"),
+                bind_group_layouts: &[
+                    &layouts.frame_lighting_layout,
+                    &layouts.material_layout,
+                    &layouts.mesh_instance_layout,
+                ],
+                push_constant_ranges: &[],
+            });
 
         // Empty Group 1 placeholder layout so `sprite_card.wgsl` reuses `GROUP2_SPRITE_INSTANCE_WGSL`
         // verbatim at `@group(2)` while sharing `@group(0)` (`frame_lighting_layout`) with 3D meshes.
@@ -788,6 +875,7 @@ impl ForwardPass {
                     &layouts.frame_lighting_layout,
                     &empty_group1_layout,
                     &layouts.sprite_instance_layout,
+                    &rc2d_sample_layout,
                 ],
                 push_constant_ranges: &[],
             });
@@ -937,9 +1025,13 @@ impl ForwardPass {
         Self {
             color_format,
             depth_format,
-            mesh_pipeline_layout,
+            custom_mesh_pipeline_layout,
             empty_group1_layout,
             empty_group1_bind_group,
+            rc2d_sample_layout,
+            rc2d_disabled_uniform_buffer,
+            rc2d_disabled_texture,
+            rc2d_disabled_bind_group,
             mesh_opaque_cull_back,
             mesh_opaque_cull_back_cw,
             mesh_opaque_double_sided,
@@ -983,6 +1075,20 @@ impl ForwardPass {
     #[inline]
     pub fn sprite_empty_group1_layout(&self) -> &wgpu::BindGroupLayout {
         &self.empty_group1_layout
+    }
+
+    /// Returns the internal `@group(3)` RC2D Cascade-0 sample `wgpu::BindGroupLayout` consumed by
+    /// built-in `forward_plus.wgsl` and `sprite_card.wgsl` pipelines.
+    #[inline]
+    pub fn rc2d_sample_bind_group_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.rc2d_sample_layout
+    }
+
+    /// Returns the internal disabled `@group(3)` fallback `wgpu::BindGroup` bound when no active
+    /// RC2D bind group is provided.
+    #[inline]
+    pub fn rc2d_disabled_bind_group(&self) -> &wgpu::BindGroup {
+        &self.rc2d_disabled_bind_group
     }
 
     /// Returns the number of cached custom shader pipelines currently retained in this [`ForwardPass`].
@@ -1119,7 +1225,7 @@ impl ForwardPass {
                 let pipe = build_mesh_pipeline(
                     device,
                     &pipe_label,
-                    &self.mesh_pipeline_layout,
+                    &self.custom_mesh_pipeline_layout,
                     &module,
                     vs_entry,
                     fs_entry,
@@ -1152,6 +1258,7 @@ impl ForwardPass {
             .saturating_add(self.mesh_instance_buffer.capacity())
             .saturating_add(self.skinning_buffer.capacity())
             .saturating_add(self.sprite_instance_buffer.capacity())
+            .saturating_add(core::mem::size_of::<Rc2dSampleUniform>() as u64)
     }
 
     /// Explicitly destroys all persistent GPU uniform buffers owned by this [`ForwardPass`].
@@ -1160,6 +1267,8 @@ impl ForwardPass {
         self.mesh_instance_buffer.destroy();
         self.skinning_buffer.destroy();
         self.sprite_instance_buffer.destroy();
+        self.rc2d_disabled_uniform_buffer.destroy();
+        self.rc2d_disabled_texture.destroy();
     }
 
     /// Creates a `@group(0)` `wgpu::BindGroup` matching `layouts.frame_lighting_layout` from
@@ -1218,12 +1327,24 @@ impl ForwardPass {
 
     /// Executes `forward_plus_pass` inside a [`PassExecutionContext`] callback with an explicit
     /// `depth_load_op` (`wgpu::LoadOp::Clear(1.0)` when standalone, or `wgpu::LoadOp::Load` when
-    /// reusing depth written by `PASS_PREPASS`).
+    /// reusing depth written by `PASS_PREPASS`), binding the disabled `@group(3)` RC2D fallback.
     pub fn execute_pass_with_depth_load(
         &mut self,
         ctx: &mut PassExecutionContext<'_, '_>,
         params: &ForwardPassGraphParams<'_>,
         depth_load_op: wgpu::LoadOp<f32>,
+    ) -> RenderResult<()> {
+        self.execute_pass_with_depth_load_and_rc2d(ctx, params, depth_load_op, None)
+    }
+
+    /// Executes `forward_plus_pass` inside a [`PassExecutionContext`] callback with an explicit
+    /// `depth_load_op` and optional `@group(3)` Radiance Cascades 2D Cascade-0 sample bind group.
+    pub fn execute_pass_with_depth_load_and_rc2d(
+        &mut self,
+        ctx: &mut PassExecutionContext<'_, '_>,
+        params: &ForwardPassGraphParams<'_>,
+        depth_load_op: wgpu::LoadOp<f32>,
+        rc2d_bind_group: Option<&wgpu::BindGroup>,
     ) -> RenderResult<()> {
         let hdr_view = ctx.texture_view(params.hdr_color_resource)?;
         let depth_view = ctx.texture_view(params.scene_depth_resource)?;
@@ -1241,13 +1362,14 @@ impl ForwardPass {
         };
         // Split encoder & counters borrows cleanly through `PassExecutionContext`.
         let mut local_counters = FrameCounters::default();
-        self.render_with_depth_load(
+        self.render_with_depth_load_and_rc2d(
             device,
             queue,
             ctx.encoder(),
             &mut local_counters,
             &render_params,
             depth_load_op,
+            rc2d_bind_group,
         )?;
         ctx.counters.draw_calls = ctx
             .counters
@@ -1277,18 +1399,20 @@ impl ForwardPass {
         counters: &mut FrameCounters,
         params: &ForwardPassRenderParams<'_>,
     ) -> RenderResult<()> {
-        self.render_with_depth_load(
+        self.render_with_depth_load_and_rc2d(
             device,
             queue,
             encoder,
             counters,
             params,
             wgpu::LoadOp::Clear(1.0),
+            None,
         )
     }
 
     /// Records `forward_plus_pass` onto `encoder` using an explicit `depth_load_op`
-    /// (`wgpu::LoadOp::Load` reuses prepass hardware depth under `CompareFunction::LessEqual`).
+    /// (`wgpu::LoadOp::Load` reuses prepass hardware depth under `CompareFunction::LessEqual`),
+    /// binding the disabled `@group(3)` RC2D fallback.
     pub fn render_with_depth_load(
         &mut self,
         device: &wgpu::Device,
@@ -1297,6 +1421,30 @@ impl ForwardPass {
         counters: &mut FrameCounters,
         params: &ForwardPassRenderParams<'_>,
         depth_load_op: wgpu::LoadOp<f32>,
+    ) -> RenderResult<()> {
+        self.render_with_depth_load_and_rc2d(
+            device,
+            queue,
+            encoder,
+            counters,
+            params,
+            depth_load_op,
+            None,
+        )
+    }
+
+    /// Records `forward_plus_pass` onto `encoder` using an explicit `depth_load_op` and optional
+    /// `@group(3)` Radiance Cascades 2D Cascade-0 sample bind group.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_depth_load_and_rc2d(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        counters: &mut FrameCounters,
+        params: &ForwardPassRenderParams<'_>,
+        depth_load_op: wgpu::LoadOp<f32>,
+        rc2d_bind_group: Option<&wgpu::BindGroup>,
     ) -> RenderResult<()> {
         let frame = params.frame;
         let registry = params.registry;
@@ -1769,9 +1917,12 @@ impl ForwardPass {
         rpass.set_scissor_rect(0, 0, vp_w, vp_h);
         rpass.set_bind_group(0, params.frame_lighting_bind_group, &[]);
 
+        let active_rc2d_bg = rc2d_bind_group.unwrap_or(&self.rc2d_disabled_bind_group);
+
         let mut active_pipe = ActivePipelineState::None;
         let mut active_material_bg: Option<usize> = None;
         let mut sprite_empty_group1_bound = false;
+        let mut rc2d_group3_bound = false;
 
         for draw in &opaque_meshes {
             self.record_mesh_submesh_draw(
@@ -1780,9 +1931,11 @@ impl ForwardPass {
                 registry,
                 &material_bind_groups,
                 mesh_instance_bg.as_ref(),
+                active_rc2d_bg,
                 &mut active_pipe,
                 &mut active_material_bg,
                 &mut sprite_empty_group1_bound,
+                &mut rc2d_group3_bound,
                 draw,
             );
         }
@@ -1793,9 +1946,11 @@ impl ForwardPass {
                 registry,
                 &material_bind_groups,
                 mesh_instance_bg.as_ref(),
+                active_rc2d_bg,
                 &mut active_pipe,
                 &mut active_material_bg,
                 &mut sprite_empty_group1_bound,
+                &mut rc2d_group3_bound,
                 draw,
             );
         }
@@ -1804,9 +1959,11 @@ impl ForwardPass {
                 &mut rpass,
                 counters,
                 &sprite_bind_groups,
+                active_rc2d_bg,
                 &mut active_pipe,
                 &mut active_material_bg,
                 &mut sprite_empty_group1_bound,
+                &mut rc2d_group3_bound,
                 draw,
             );
         }
@@ -1815,9 +1972,11 @@ impl ForwardPass {
                 &mut rpass,
                 counters,
                 &sprite_bind_groups,
+                active_rc2d_bg,
                 &mut active_pipe,
                 &mut active_material_bg,
                 &mut sprite_empty_group1_bound,
+                &mut rc2d_group3_bound,
                 draw,
             );
         }
@@ -1832,9 +1991,11 @@ impl ForwardPass {
                         registry,
                         &material_bind_groups,
                         mesh_instance_bg.as_ref(),
+                        active_rc2d_bg,
                         &mut active_pipe,
                         &mut active_material_bg,
                         &mut sprite_empty_group1_bound,
+                        &mut rc2d_group3_bound,
                         draw,
                     );
                 }
@@ -1843,9 +2004,11 @@ impl ForwardPass {
                         &mut rpass,
                         counters,
                         &sprite_bind_groups,
+                        active_rc2d_bg,
                         &mut active_pipe,
                         &mut active_material_bg,
                         &mut sprite_empty_group1_bound,
+                        &mut rc2d_group3_bound,
                         draw,
                     );
                 }
@@ -1863,9 +2026,11 @@ impl ForwardPass {
         registry: &'rp GpuResourceRegistry,
         material_bind_groups: &'rp [wgpu::BindGroup],
         mesh_instance_bg: Option<&'rp wgpu::BindGroup>,
+        active_rc2d_bg: &'rp wgpu::BindGroup,
         active_pipe: &mut ActivePipelineState,
         active_material_bg: &mut Option<usize>,
         sprite_empty_group1_bound: &mut bool,
+        rc2d_group3_bound: &mut bool,
         draw: &PreparedMeshSubmeshDraw,
     ) {
         let Some(mesh_bg) = mesh_instance_bg else {
@@ -1876,17 +2041,22 @@ impl ForwardPass {
         };
         let lod = &gpu_mesh.lods[draw.lod_index];
 
-        let target_state = ActivePipelineState::Mesh(draw.pipeline, draw.custom_shader);
+        let custom_pipe = draw.custom_shader.and_then(|sh| {
+            self.custom_pipelines
+                .get(&(sh, draw.pipeline))
+                .map(|(_, p)| p)
+        });
+        let is_custom = custom_pipe.is_some();
+        let target_state = ActivePipelineState::Mesh(
+            draw.pipeline,
+            if is_custom { draw.custom_shader } else { None },
+        );
         if *active_pipe != target_state {
-            let resolved_pipe = draw
-                .custom_shader
-                .and_then(|sh| {
-                    self.custom_pipelines
-                        .get(&(sh, draw.pipeline))
-                        .map(|(_, p)| p)
-                })
-                .unwrap_or_else(|| self.mesh_pipeline(draw.pipeline));
+            let resolved_pipe = custom_pipe.unwrap_or_else(|| self.mesh_pipeline(draw.pipeline));
             rpass.set_pipeline(resolved_pipe);
+            if !matches!(*active_pipe, ActivePipelineState::Mesh(_, None)) {
+                *rc2d_group3_bound = false;
+            }
             *active_pipe = target_state;
         }
         if *active_material_bg != Some(draw.material_bg_index) || *sprite_empty_group1_bound {
@@ -1895,6 +2065,10 @@ impl ForwardPass {
             *sprite_empty_group1_bound = false;
         }
         rpass.set_bind_group(2, mesh_bg, &[draw.mesh_dyn_offset, draw.skin_dyn_offset]);
+        if !is_custom && !*rc2d_group3_bound {
+            rpass.set_bind_group(3, active_rc2d_bg, &[]);
+            *rc2d_group3_bound = true;
+        }
         rpass.set_vertex_buffer(0, lod.vertex_buffer.slice(..));
         rpass.set_index_buffer(lod.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         let end_index = draw.first_index.saturating_add(draw.index_count);
@@ -1908,14 +2082,19 @@ impl ForwardPass {
         rpass: &mut wgpu::RenderPass<'rp>,
         counters: &mut FrameCounters,
         sprite_bind_groups: &'rp [wgpu::BindGroup],
+        active_rc2d_bg: &'rp wgpu::BindGroup,
         active_pipe: &mut ActivePipelineState,
         active_material_bg: &mut Option<usize>,
         sprite_empty_group1_bound: &mut bool,
+        rc2d_group3_bound: &mut bool,
         draw: &PreparedSpriteCardDraw,
     ) {
         let target_state = ActivePipelineState::Sprite(draw.pipeline);
         if *active_pipe != target_state {
             rpass.set_pipeline(self.sprite_pipeline(draw.pipeline));
+            if !matches!(*active_pipe, ActivePipelineState::Sprite(_)) {
+                *rc2d_group3_bound = false;
+            }
             *active_pipe = target_state;
         }
         if !*sprite_empty_group1_bound {
@@ -1928,6 +2107,10 @@ impl ForwardPass {
             &sprite_bind_groups[draw.sprite_bg_index],
             &[draw.sprite_dyn_offset],
         );
+        if !*rc2d_group3_bound {
+            rpass.set_bind_group(3, active_rc2d_bg, &[]);
+            *rc2d_group3_bound = true;
+        }
         rpass.draw(0..SPRITE_QUAD_VERTEX_COUNT, 0..1);
         counters.record_draw(SPRITE_QUAD_VERTEX_COUNT, 1);
     }
@@ -3940,6 +4123,15 @@ mod tests {
             frame: &PresentationFrame,
             cam_mats: &CameraMatrices,
         ) -> Vec<u8> {
+            self.render_frame_with_rc2d(frame, cam_mats, None)
+        }
+
+        fn render_frame_with_rc2d(
+            &mut self,
+            frame: &PresentationFrame,
+            cam_mats: &CameraMatrices,
+            rc2d_bind_group: Option<&wgpu::BindGroup>,
+        ) -> Vec<u8> {
             let fu = FrameUniforms::from_scene(
                 cam_mats,
                 self.viewport_phys,
@@ -3950,7 +4142,8 @@ mod tests {
                 frame.directional_light.as_ref(),
                 0,
                 false,
-            );
+            )
+            .with_debug_view(frame.debug_view);
             let _ = self.lighting_buffers.upload_frame_and_shadows(
                 self.dev.device(),
                 self.dev.queue(),
@@ -3971,7 +4164,7 @@ mod tests {
                     });
             let mut counters = FrameCounters::default();
             self.forward_pass
-                .render(
+                .render_with_depth_load_and_rc2d(
                     self.dev.device(),
                     self.dev.queue(),
                     &mut encoder,
@@ -3986,9 +4179,11 @@ mod tests {
                         hdr_color_view: &self.hdr_view,
                         scene_depth_view: &self.depth_view,
                     },
+                    wgpu::LoadOp::Clear(1.0),
+                    rc2d_bind_group,
                 )
-                .expect("forward_pass.render");
-            self.tonemap_pass.render(
+                .expect("forward_pass.render_with_depth_load_and_rc2d");
+            self.tonemap_pass.render_with_debug_view(
                 self.dev.device(),
                 self.dev.queue(),
                 &mut encoder,
@@ -4000,6 +4195,7 @@ mod tests {
                 self.target.format(),
                 frame.profile,
                 DEFAULT_SCENE_EXPOSURE,
+                frame.debug_view,
             );
             self.dev.queue().submit(core::iter::once(encoder.finish()));
             self.target.readback_rgba8(&self.dev).expect("readback")
@@ -4605,6 +4801,562 @@ mod tests {
         assert!(
             validation_err.is_none(),
             "unexpected wgpu validation error in tonemap bloom composite test: {validation_err:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn build_synthetic_rc2d_group3(
+        dev: &RenderDevice,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        dir_colors: [[f32; 3]; 4],
+        z_bias: f32,
+        gi_intensity: f32,
+        normal_bias_texels: f32,
+    ) -> (wgpu::Buffer, wgpu::Texture, wgpu::BindGroup) {
+        use crate::radiance_cascades::{RadianceCascades2DConfig, compute_rc2d_atlas_dims};
+
+        let cfg = RadianceCascades2DConfig {
+            resolution_scale: Some(0.25),
+            cascade_count: Some(2),
+            gi_intensity,
+            normal_z_bias: z_bias,
+            normal_sample_bias_texels: normal_bias_texels,
+            ..RadianceCascades2DConfig::default()
+        };
+        let params = cfg.effective_params(RenderProfile::IndieStandard);
+        let dims = compute_rc2d_atlas_dims([64, 64], params.resolution_scale, params.cascade_count);
+        let atlas_w = dims.atlas_size[0];
+        let atlas_h = dims.atlas_size[1];
+        let probe_w = atlas_w / 2;
+        let probe_h = atlas_h / 2;
+
+        let mut pixels = vec![[0.0_f32; 4]; (atlas_w * atlas_h) as usize];
+        for dir_idx in 0..4_u32 {
+            let bx = dir_idx & 1;
+            let by = dir_idx >> 1;
+            let c = dir_colors[dir_idx as usize];
+            for py in 0..probe_h {
+                for px in 0..probe_w {
+                    let ax = bx * probe_w + px;
+                    let ay = by * probe_h + py;
+                    pixels[(ay * atlas_w + ax) as usize] = [c[0], c[1], c[2], 1.0];
+                }
+            }
+        }
+        let (tex, view) =
+            upload_rgba16f_test_tex(dev, "rc2d-synth-cascade0", atlas_w, atlas_h, &pixels);
+
+        let uniform = Rc2dSampleUniform::from_active(dims, &params);
+        let ub = dev.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rc2d-synth-sample-ub"),
+            size: core::mem::size_of::<Rc2dSampleUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: true,
+        });
+        {
+            let mut mapped = ub.slice(..).get_mapped_range_mut();
+            mapped.copy_from_slice(bytemuck::bytes_of(&uniform));
+        }
+        ub.unmap();
+
+        let bg = dev.device().create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("rc2d-synth-group3"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ub.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        (ub, tex, bg)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lavapipe_rc2d_group3_directional_gi_normal_modulation_y_flip_and_bypass() {
+        use crate::radiance_cascades::evaluate_rc2d_normal_modulation;
+
+        let Some((_lavapipe_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device()
+        else {
+            return;
+        };
+        dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let viewport_phys = [64_u32, 64_u32];
+        let mut harness = OffscreenForwardHarness::new(dev, viewport_phys);
+
+        assert!(
+            harness.forward_pass.persistent_buffer_vram_bytes()
+                >= core::mem::size_of::<Rc2dSampleUniform>() as u64,
+            "persistent_buffer_vram_bytes must account for the disabled RC2D uniform buffer"
+        );
+
+        // Beveled normal maps:
+        // - Horizontal 2x1: left pixel (-0.95, 0, +0.31), right pixel (+0.95, 0, +0.31)
+        let horiz_bevel_normal_tex = harness
+            .registry
+            .upload_rgba8_texture(
+                harness.dev.device(),
+                harness.dev.queue(),
+                "rc2d_horiz_bevel_normal",
+                2,
+                1,
+                &[6, 128, 167, 255, 249, 128, 167, 255],
+                TextureColorSpace::Linear,
+                TextureFilter::Nearest,
+            )
+            .expect("upload horiz bevel normal");
+        // - Uniform 1x1 right-facing bevel (+0.95, 0, +0.31) for flip_x mirror test
+        let right_bevel_normal_tex = harness
+            .registry
+            .upload_rgba8_texture(
+                harness.dev.device(),
+                harness.dev.queue(),
+                "rc2d_right_bevel_normal",
+                1,
+                1,
+                &[249, 128, 167, 255],
+                TextureColorSpace::Linear,
+                TextureFilter::Nearest,
+            )
+            .expect("upload right bevel normal");
+        // - Vertical 1x2: row 0 (top, v=0, +Y view) = (0, +0.95, +0.31);
+        //                 row 1 (bottom, v=1, -Y view) = (0, -0.95, +0.31)
+        let vert_bevel_normal_tex = harness
+            .registry
+            .upload_rgba8_texture(
+                harness.dev.device(),
+                harness.dev.queue(),
+                "rc2d_vert_bevel_normal",
+                1,
+                2,
+                &[128, 249, 167, 255, 128, 6, 167, 255],
+                TextureColorSpace::Linear,
+                TextureFilter::Nearest,
+            )
+            .expect("upload vert bevel normal");
+        // - Pure2D exact palette probe color
+        let palette_rgba = [73_u8, 149, 211, 255];
+        let palette_tex = harness
+            .registry
+            .upload_rgba8_texture(
+                harness.dev.device(),
+                harness.dev.queue(),
+                "rc2d_pure2d_palette_probe",
+                1,
+                1,
+                &palette_rgba,
+                TextureColorSpace::Srgb,
+                TextureFilter::Nearest,
+            )
+            .expect("upload palette probe");
+
+        let cam = RenderCamera {
+            position: [0.0, 0.0, 6.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            near: 0.1,
+            far: 50.0,
+            projection: crate::scene::camera::CameraProjectionMode::Orthographic {
+                ortho_height: 6.0,
+                pixels_per_unit: 10.0,
+                pixel_snap: false,
+            },
+        };
+        let cam_mats_hd2d = cam
+            .compute_camera_matrices(viewport_phys, WorldProfile::Hd2D)
+            .expect("hd2d cam");
+        let cam_mats_pure2d = cam
+            .compute_camera_matrices(viewport_phys, WorldProfile::Pure2D)
+            .expect("pure2d cam");
+
+        let z_bias = 0.25_f32;
+        let gi_intensity = 1.5_f32;
+        let normal_bias = 0.30_f32;
+        let rad = [3.0_f32, 3.0, 3.0];
+        let zero = [0.0_f32; 3];
+
+        // Cascade-0 directional quadrant configs:
+        // dir 0 = 45° (+X, +V down -> view +X, -Y)
+        // dir 1 = 135° (-X, +V down -> view -X, -Y)
+        // dir 2 = 225° (-X, -V up   -> view -X, +Y)
+        // dir 3 = 315° (+X, -V up   -> view +X, +Y)
+        let left_lit_dirs = [zero, rad, rad, zero]; // dir 1 & 2
+        let right_lit_dirs = [rad, zero, zero, rad]; // dir 0 & 3
+        let top_lit_dirs = [zero, zero, rad, rad]; // -V = dir 2 & 3
+        let bottom_lit_dirs = [rad, rad, zero, zero]; // +V = dir 0 & 1
+        let uniform_lit_dirs = [rad, rad, rad, rad];
+
+        // Confirm CPU reference matches the exact directional signs before checking GPU.
+        assert!(
+            evaluate_rc2d_normal_modulation([-0.95, 0.0, 0.31], left_lit_dirs, z_bias)[0] > 1.0
+                && evaluate_rc2d_normal_modulation([0.95, 0.0, 0.31], left_lit_dirs, z_bias)[0]
+                    == 0.0
+        );
+        assert!(
+            evaluate_rc2d_normal_modulation([0.0, 0.95, 0.31], top_lit_dirs, z_bias)[0] > 1.0
+                && evaluate_rc2d_normal_modulation([0.0, -0.95, 0.31], top_lit_dirs, z_bias)[0]
+                    == 0.0
+        );
+        assert!(
+            evaluate_rc2d_normal_modulation([0.0, -0.95, 0.31], bottom_lit_dirs, z_bias)[0] > 1.0
+                && evaluate_rc2d_normal_modulation([0.0, 0.95, 0.31], bottom_lit_dirs, z_bias)[0]
+                    == 0.0
+        );
+
+        let rc2d_layout = harness.forward_pass.rc2d_sample_bind_group_layout();
+        let rc2d_sampler = harness.registry.linear_clamp_sampler();
+        let (_ub_l, _tex_l, bg_left) = build_synthetic_rc2d_group3(
+            &harness.dev,
+            rc2d_layout,
+            rc2d_sampler,
+            left_lit_dirs,
+            z_bias,
+            gi_intensity,
+            normal_bias,
+        );
+        let (_ub_r, _tex_r, bg_right) = build_synthetic_rc2d_group3(
+            &harness.dev,
+            rc2d_layout,
+            rc2d_sampler,
+            right_lit_dirs,
+            z_bias,
+            gi_intensity,
+            normal_bias,
+        );
+        let (_ub_t, _tex_t, bg_top) = build_synthetic_rc2d_group3(
+            &harness.dev,
+            rc2d_layout,
+            rc2d_sampler,
+            top_lit_dirs,
+            z_bias,
+            gi_intensity,
+            normal_bias,
+        );
+        let (_ub_b, _tex_b, bg_bottom) = build_synthetic_rc2d_group3(
+            &harness.dev,
+            rc2d_layout,
+            rc2d_sampler,
+            bottom_lit_dirs,
+            z_bias,
+            gi_intensity,
+            normal_bias,
+        );
+        let (_ub_u, _tex_u, bg_uniform) = build_synthetic_rc2d_group3(
+            &harness.dev,
+            rc2d_layout,
+            rc2d_sampler,
+            uniform_lit_dirs,
+            z_bias,
+            gi_intensity,
+            normal_bias,
+        );
+
+        let build_sprite_frame = |profile: WorldProfile,
+                                  albedo_texture: Handle<TextureTag>,
+                                  normal_texture: Handle<TextureTag>,
+                                  flip_x: bool,
+                                  lit: bool| {
+            let mut frame = make_empty_frame(profile, [64.0, 64.0], cam);
+            frame.environment = RenderEnvironment {
+                ambient_color: [0.0, 0.0, 0.0],
+                ambient_intensity: 0.0,
+                clear_color: [0.0, 0.0, 0.0, 1.0],
+            };
+            frame.sprite_cards.push(SpriteCardInstance {
+                sort_id: 1,
+                world_transform: GlobalTransform3D::from_mat4(Mat4::IDENTITY),
+                size: [4.0, 4.0],
+                albedo_texture,
+                normal_texture,
+                alpha_mode: AlphaMode::Opaque,
+                billboard: BillboardMode::None,
+                flip_x,
+                lit,
+                receive_shadows: false,
+                ..SpriteCardInstance::default()
+            });
+            frame
+        };
+
+        // 1. Horizontal directional modulation (left-lit dir 1&2 vs right-lit dir 0&3).
+        let horiz_frame = build_sprite_frame(
+            WorldProfile::Hd2D,
+            Handle::INVALID,
+            horiz_bevel_normal_tex,
+            false,
+            true,
+        );
+        let horiz_left_px =
+            harness.render_frame_with_rc2d(&horiz_frame, &cam_mats_hd2d, Some(&bg_left));
+        let horiz_right_px =
+            harness.render_frame_with_rc2d(&horiz_frame, &cam_mats_hd2d, Some(&bg_right));
+
+        let left_bevel_under_left_lit = sample_pixel(&horiz_left_px, 64, 22, 32);
+        let right_bevel_under_left_lit = sample_pixel(&horiz_left_px, 64, 42, 32);
+        assert!(
+            left_bevel_under_left_lit[0] > 140 && right_bevel_under_left_lit[0] <= 2,
+            "left-lit Cascade-0 (dir 1&2) must brighten left bevel and keep right bevel dark: left={left_bevel_under_left_lit:?}, right={right_bevel_under_left_lit:?}"
+        );
+
+        let left_bevel_under_right_lit = sample_pixel(&horiz_right_px, 64, 22, 32);
+        let right_bevel_under_right_lit = sample_pixel(&horiz_right_px, 64, 42, 32);
+        assert!(
+            right_bevel_under_right_lit[0] > 140 && left_bevel_under_right_lit[0] <= 2,
+            "right-lit Cascade-0 (dir 0&3) must brighten right bevel and keep left bevel dark: left={left_bevel_under_right_lit:?}, right={right_bevel_under_right_lit:?}"
+        );
+
+        // 1b. flip_x: true mirrors the +X normal map into -X cleanly!
+        let unflipped_right_normal = build_sprite_frame(
+            WorldProfile::Hd2D,
+            Handle::INVALID,
+            right_bevel_normal_tex,
+            false,
+            true,
+        );
+        let flipped_right_normal = build_sprite_frame(
+            WorldProfile::Hd2D,
+            Handle::INVALID,
+            right_bevel_normal_tex,
+            true,
+            true,
+        );
+        let unflipped_r = sample_pixel(
+            &harness.render_frame_with_rc2d(
+                &unflipped_right_normal,
+                &cam_mats_hd2d,
+                Some(&bg_right),
+            ),
+            64,
+            32,
+            32,
+        );
+        let unflipped_l = sample_pixel(
+            &harness.render_frame_with_rc2d(
+                &unflipped_right_normal,
+                &cam_mats_hd2d,
+                Some(&bg_left),
+            ),
+            64,
+            32,
+            32,
+        );
+        let flipped_r = sample_pixel(
+            &harness.render_frame_with_rc2d(&flipped_right_normal, &cam_mats_hd2d, Some(&bg_right)),
+            64,
+            32,
+            32,
+        );
+        let flipped_l = sample_pixel(
+            &harness.render_frame_with_rc2d(&flipped_right_normal, &cam_mats_hd2d, Some(&bg_left)),
+            64,
+            32,
+            32,
+        );
+        assert!(
+            unflipped_r[0] > 140 && unflipped_l[0] <= 2,
+            "unflipped +X normal must respond to right-lit GI: right={unflipped_r:?}, left={unflipped_l:?}"
+        );
+        assert!(
+            flipped_l[0] > 140 && flipped_r[0] <= 2,
+            "flip_x=true must mirror +X normal to respond to left-lit GI: left={flipped_l:?}, right={flipped_r:?}"
+        );
+        assert!(
+            flipped_l[0].abs_diff(unflipped_r[0]) <= 2,
+            "mirrored flip_x=true GI luminance must match unflipped within +/-2: flipped={flipped_l:?}, unflipped={unflipped_r:?}"
+        );
+
+        // 2. Vertical directional modulation (EXPLICIT Y-FLIP: top-lit -V = dir 2&3 vs bottom-lit +V = dir 0&1).
+        let vert_frame = build_sprite_frame(
+            WorldProfile::Hd2D,
+            Handle::INVALID,
+            vert_bevel_normal_tex,
+            false,
+            true,
+        );
+        let vert_top_px =
+            harness.render_frame_with_rc2d(&vert_frame, &cam_mats_hd2d, Some(&bg_top));
+        let vert_bottom_px =
+            harness.render_frame_with_rc2d(&vert_frame, &cam_mats_hd2d, Some(&bg_bottom));
+
+        let top_bevel_under_top_lit = sample_pixel(&vert_top_px, 64, 32, 22);
+        let bottom_bevel_under_top_lit = sample_pixel(&vert_top_px, 64, 32, 42);
+        assert!(
+            top_bevel_under_top_lit[0] > 140 && bottom_bevel_under_top_lit[0] <= 2,
+            "top-lit Cascade-0 (-V = dir 2&3) must brighten +Y top bevel and keep -Y bottom bevel dark: top={top_bevel_under_top_lit:?}, bottom={bottom_bevel_under_top_lit:?}"
+        );
+
+        let top_bevel_under_bottom_lit = sample_pixel(&vert_bottom_px, 64, 32, 22);
+        let bottom_bevel_under_bottom_lit = sample_pixel(&vert_bottom_px, 64, 32, 42);
+        assert!(
+            bottom_bevel_under_bottom_lit[0] > 140 && top_bevel_under_bottom_lit[0] <= 2,
+            "bottom-lit Cascade-0 (+V = dir 0&1) must brighten -Y bottom bevel and keep +Y top bevel dark: top={top_bevel_under_bottom_lit:?}, bottom={bottom_bevel_under_bottom_lit:?}"
+        );
+
+        // 3. Disabled @group(3) bypass: exact zero GI delta when rc2d_bind_group == None, and Pure2D exact palette preserved.
+        let hd2d_none_px = harness.render_frame_with_rc2d(&horiz_frame, &cam_mats_hd2d, None);
+        assert_eq!(
+            sample_pixel(&hd2d_none_px, 64, 22, 32),
+            [0, 0, 0, 255],
+            "disabled @group(3) must contribute exact zero GI on lit Hd2D sprite"
+        );
+        assert_eq!(
+            sample_pixel(&hd2d_none_px, 64, 42, 32),
+            [0, 0, 0, 255],
+            "disabled @group(3) must contribute exact zero GI across sprite"
+        );
+
+        let pure2d_lit_frame = build_sprite_frame(
+            WorldProfile::Pure2D,
+            palette_tex,
+            Handle::INVALID,
+            false,
+            true,
+        );
+        let pure2d_none_px =
+            harness.render_frame_with_rc2d(&pure2d_lit_frame, &cam_mats_pure2d, None);
+        assert_eq!(
+            sample_pixel(&pure2d_none_px, 64, 32, 32),
+            palette_rgba,
+            "Pure2D with rc2d_bind_group == None must preserve exact palette bytes with 0 delta"
+        );
+
+        // Pure2D unlit stays exact even when an active @group(3) is supplied.
+        let pure2d_unlit_frame = build_sprite_frame(
+            WorldProfile::Pure2D,
+            palette_tex,
+            Handle::INVALID,
+            false,
+            false,
+        );
+        let pure2d_unlit_active_px = harness.render_frame_with_rc2d(
+            &pure2d_unlit_frame,
+            &cam_mats_pure2d,
+            Some(&bg_uniform),
+        );
+        assert_eq!(
+            sample_pixel(&pure2d_unlit_active_px, 64, 32, 32),
+            palette_rgba,
+            "Pure2D unlit sprite must remain exact palette even with active RC2D bind group"
+        );
+
+        // Pure2D lit sprite with active @group(3) modulates by RC2D GI (with ambient=0, darkens or brightens cleanly).
+        let pure2d_lit_active_px =
+            harness.render_frame_with_rc2d(&pure2d_lit_frame, &cam_mats_pure2d, Some(&bg_uniform));
+        let pure2d_lit_active_px_center = sample_pixel(&pure2d_lit_active_px, 64, 32, 32);
+        assert!(
+            pure2d_lit_active_px_center[0] > palette_rgba[0],
+            "Pure2D lit sprite with bright active RC2D GI (intensity=1.5, rad=3.0) must receive GI: got={pure2d_lit_active_px_center:?}, palette={palette_rgba:?}"
+        );
+
+        // 4. Built-in 3D Mesh RC2D GI + metallic suppression + DebugView bypass.
+        let quad_mesh = harness
+            .registry
+            .upload_mesh(
+                harness.dev.device(),
+                harness.dev.queue(),
+                "rc2d_mesh_quad",
+                &build_quad_mesh(1.5, false),
+            )
+            .expect("upload rc2d quad mesh");
+        let mat_dielectric = harness
+            .registry
+            .register_material(RenderMaterial {
+                albedo_color: [0.8, 0.8, 0.8, 1.0],
+                metallic: 0.0,
+                roughness: 0.6,
+                ..RenderMaterial::default()
+            })
+            .expect("dielectric mat");
+        let mat_metal = harness
+            .registry
+            .register_material(RenderMaterial {
+                albedo_color: [0.8, 0.8, 0.8, 1.0],
+                metallic: 1.0,
+                roughness: 0.6,
+                ..RenderMaterial::default()
+            })
+            .expect("metal mat");
+
+        let build_mesh_frame = |mat_h: Handle<MaterialTag>, debug_view: DebugView| {
+            let mut frame = make_empty_frame(WorldProfile::Hd2D, [64.0, 64.0], cam);
+            frame.debug_view = debug_view;
+            frame.environment = RenderEnvironment {
+                ambient_color: [0.0, 0.0, 0.0],
+                ambient_intensity: 0.0,
+                clear_color: [0.0, 0.0, 0.0, 1.0],
+            };
+            frame
+                .entities
+                .push(make_entity(1, [0.0, 0.0, 0.0], quad_mesh, mat_h, None));
+            frame
+        };
+
+        let mesh_diel_gi = sample_pixel(
+            &harness.render_frame_with_rc2d(
+                &build_mesh_frame(mat_dielectric, DebugView::Final),
+                &cam_mats_hd2d,
+                Some(&bg_uniform),
+            ),
+            64,
+            32,
+            32,
+        );
+        let mesh_diel_none = sample_pixel(
+            &harness.render_frame_with_rc2d(
+                &build_mesh_frame(mat_dielectric, DebugView::Final),
+                &cam_mats_hd2d,
+                None,
+            ),
+            64,
+            32,
+            32,
+        );
+        let mesh_metal_gi = sample_pixel(
+            &harness.render_frame_with_rc2d(
+                &build_mesh_frame(mat_metal, DebugView::Final),
+                &cam_mats_hd2d,
+                Some(&bg_uniform),
+            ),
+            64,
+            32,
+            32,
+        );
+        assert!(
+            mesh_diel_gi[0] > 140 && mesh_diel_none == [0, 0, 0, 255],
+            "dielectric 3D mesh must receive RC2D GI when active and exact zero when disabled: gi={mesh_diel_gi:?}, none={mesh_diel_none:?}"
+        );
+        assert_eq!(
+            mesh_metal_gi,
+            [0, 0, 0, 255],
+            "pure metallic 3D mesh must suppress diffuse RC2D GI (1 - metallic == 0)"
+        );
+
+        let albedo_dbg_frame = build_mesh_frame(mat_dielectric, DebugView::Albedo);
+        let albedo_dbg_none =
+            harness.render_frame_with_rc2d(&albedo_dbg_frame, &cam_mats_hd2d, None);
+        let albedo_dbg_active =
+            harness.render_frame_with_rc2d(&albedo_dbg_frame, &cam_mats_hd2d, Some(&bg_uniform));
+        assert_eq!(
+            albedo_dbg_none, albedo_dbg_active,
+            "DebugView::Albedo must completely bypass RC2D GI"
+        );
+
+        harness.forward_pass.destroy();
+        let validation_err = pollster::block_on(harness.dev.device().pop_error_scope());
+        assert!(
+            validation_err.is_none(),
+            "unexpected wgpu validation error in RC2D group3 test: {validation_err:?}"
         );
     }
 }

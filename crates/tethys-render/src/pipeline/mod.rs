@@ -10,6 +10,7 @@ pub mod cluster;
 pub mod dof;
 pub mod forward;
 pub mod prepass;
+pub mod rc2d;
 pub mod sdsm;
 pub mod shadow;
 pub mod tsr;
@@ -49,6 +50,13 @@ pub use prepass::{
     PREPASS_NORMALS_FORMAT, PREPASS_REACTIVE_MASK_FORMAT, PREPASS_SPRITE_WGSL,
     PrepassFrameUniforms, PrepassGraphParams, PrepassMeshInstanceUniform, PrepassPass,
     PrepassSpriteInstanceUniform, PrepassTargets,
+};
+pub use rc2d::{
+    GROUP3_RC2D_SAMPLE_WGSL, PASS_RC2D_CASCADE_MERGE, PASS_RC2D_JFA_DISTANCE, PASS_RC2D_SCENE_MAP,
+    RC2D_CASCADE_FORMAT, RC2D_DISTANCE_FORMAT, RC2D_JFA_SEED_FORMAT, RC2D_SCENE_DEPTH_FORMAT,
+    RC2D_SCENE_MAP_FORMAT, RC2D_WORKGROUP_SIZE, RadianceCascades2DPass, Rc2dCascadeUniform,
+    Rc2dDisabledResources, Rc2dJfaUniform, Rc2dSampleUniform, Rc2dSceneFrameUniform,
+    create_rc2d_disabled_resources, create_rc2d_sample_bind_group_layout,
 };
 pub use sdsm::{
     DepthPrepassFrameUniform, DepthPrepassGraphParams, DepthPrepassPass, DepthPrepassRenderParams,
