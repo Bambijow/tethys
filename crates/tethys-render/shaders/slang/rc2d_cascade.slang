@@ -88,13 +88,16 @@ void cs_rc2d_cascade(uint3 gid : SV_DispatchThreadID) {
     float3 rad = float3(0.0, 0.0, 0.0);
     float transmittance = 1.0;
     float t = t_start;
+    bool reached_end = false;
 
     for (uint step = 0u; step < ray_step_limit; step = step + 1u) {
         if (t > t_end) {
+            reached_end = true;
             break;
         }
         float2 p = probe_pos + ray_dir * t;
         if (p.x < 0.0 || p.y < 0.0 || p.x >= active_wf || p.y >= active_hf) {
+            reached_end = true;
             break;
         }
         int2 ip = int2(floor(p));
@@ -112,11 +115,22 @@ void cs_rc2d_cascade(uint3 gid : SV_DispatchThreadID) {
             step_len = max(d - 0.35, 0.75);
         }
 
-        if (t < t_end && (t + step_len) > t_end) {
+        if (t >= t_end) {
+            reached_end = true;
+            break;
+        }
+
+        if ((t + step_len) > t_end) {
             t = t_end;
         } else {
             t = t + step_len;
         }
+    }
+
+    // Grazing-ray thin-wall guard: if step budget was exhausted before completing `[t_start, t_end]`,
+    // block upper-cascade merging so light cannot leak through an untraced thin wall.
+    if (!reached_end) {
+        transmittance = 0.0;
     }
 
     if (has_upper != 0u && transmittance > 0.001) {

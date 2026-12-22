@@ -3704,5 +3704,357 @@ mod tests {
                 "unexpected wgpu validation error across tiny viewports & profiles: {validation_err:?}"
             );
         }
+
+        #[test]
+        fn lavapipe_rc2d_grazing_ray_step_budget_exhaustion_blocks_thin_wall_light_leak() {
+            let Some((_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device() else {
+                return;
+            };
+            let raw_device = dev.device();
+            raw_device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+            let layouts = SharedPipelineLayouts::new(raw_device).expect("SharedPipelineLayouts");
+            let mut registry = GpuResourceRegistry::new(raw_device, dev.queue());
+            let mut pass = RadianceCascades2DPass::new(raw_device, dev.queue(), &layouts);
+
+            let quad = registry
+                .upload_mesh(
+                    raw_device,
+                    dev.queue(),
+                    "rc2d_grazing_quad",
+                    &make_unit_quad_mesh(),
+                )
+                .expect("upload quad");
+            let wall_mat = registry
+                .register_material(RenderMaterial {
+                    albedo_color: [0.0, 0.0, 0.0, 1.0],
+                    emissive_color: [0.0, 0.0, 0.0],
+                    cast_shadows: true,
+                    ..RenderMaterial::default()
+                })
+                .expect("wall mat");
+            let emitter_mat = registry
+                .register_material(RenderMaterial {
+                    albedo_color: [1.0, 1.0, 1.0, 1.0],
+                    emissive_color: [40.0, 10.0, 2.0],
+                    cast_shadows: true,
+                    ..RenderMaterial::default()
+                })
+                .expect("emitter mat");
+
+            // WebLite defaults: resolution_scale = 0.25 -> active_size = [128, 64],
+            // cascade_count = 4, ray_step_limit = 12 (Cascade 2 interval = [7.5, 31.5]).
+            let render_size = [512_u32, 256];
+            let camera = RenderCamera {
+                position: [0.0, 0.0, 10.0],
+                target: [0.0, 0.0, 0.0],
+                up: [0.0, 1.0, 0.0],
+                near: 0.1,
+                far: 50.0,
+                projection: CameraProjectionMode::Orthographic {
+                    ortho_height: 8.0,
+                    pixels_per_unit: 32.0,
+                    pixel_snap: false,
+                },
+            };
+            let cam_matrices = camera
+                .compute_camera_matrices(render_size, WorldProfile::Hd2D)
+                .expect("cam");
+
+            // Helper converting active RC2D texel rect [tx0..tx1) x [ty0..ty1) on 128x64 to
+            // orthographic world center + scale (X in [-8, 8], Y in [-4, 4]).
+            let texel_rect = |tx0: f32, tx1: f32, ty0: f32, ty1: f32| -> ([f32; 3], [f32; 3]) {
+                let wx0 = tx0 / 8.0 - 8.0;
+                let wx1 = tx1 / 8.0 - 8.0;
+                let wy_top = 4.0 - ty0 / 8.0;
+                let wy_bot = 4.0 - ty1 / 8.0;
+                (
+                    [0.5 * (wx0 + wx1), 0.5 * (wy_top + wy_bot), 0.0],
+                    [wx1 - wx0, wy_top - wy_bot, 1.0],
+                )
+            };
+
+            // Dark corridor on the left (`ty in [25..29]`) bounded by ceiling (`ty in [0..25]`)
+            // and grazing floor (`ty in [29..64]`) up to a 2-texel thin full-height wall at
+            // `tx in [50..52]`. Cascade 2 probes on row `y = 28` have `d = 1.0` (`step_len = 0.75`)
+            // along the grazing floor, exhausting WebLite's 12 steps at `t = 7.5 + 12 * 0.75 = 16.5`
+            // (`p.x = 44.5`) well before the thin wall at `tx = 50..52` (`t = 22..24` inside
+            // Cascade 2's `[7.5, 31.5]` interval), while a bright emitter sits behind the wall
+            // at `tx in [60..124]` (inside Cascade 3's `[31.5, ...]` interval).
+            let (ceil_pos, ceil_scale) = texel_rect(0.0, 50.0, 0.0, 25.0);
+            let (floor_pos, floor_scale) = texel_rect(0.0, 50.0, 29.0, 64.0);
+            let (wall_pos, wall_scale) = texel_rect(50.0, 52.0, 0.0, 64.0);
+            let (emit_pos, emit_scale) = texel_rect(60.0, 124.0, 0.0, 64.0);
+
+            let frame = PresentationFrame {
+                tick: 1,
+                prev_tick: 0,
+                alpha: 0.0,
+                reset_history: true,
+                profile: WorldProfile::Hd2D,
+                physics_plane: PhysicsPlane::XY,
+                viewport: [render_size[0] as f32, render_size[1] as f32],
+                render_profile: RenderProfile::WebLite,
+                debug_view: DebugView::Final,
+                scale_factor: 1.0,
+                camera,
+                prev_camera: None,
+                environment: RenderEnvironment::default(),
+                directional_light: None,
+                punctual_lights: Vec::new(),
+                entities: vec![
+                    make_entity(1, quad, wall_mat, ceil_pos, ceil_scale, true),
+                    make_entity(2, quad, wall_mat, floor_pos, floor_scale, true),
+                    make_entity(3, quad, wall_mat, wall_pos, wall_scale, true),
+                    make_entity(4, quad, emitter_mat, emit_pos, emit_scale, true),
+                ],
+                sprite_cards: Vec::new(),
+                joint_palettes: Vec::new(),
+                prev_joint_palettes: Vec::new(),
+                temporal_frame_index: 0,
+                ui_primitives: Vec::new(),
+                ui_visuals: BTreeMap::new(),
+                audio_commands: Vec::new(),
+            };
+
+            let cfg = RadianceCascades2DConfig::default();
+            let resolved = cfg.effective_params(RenderProfile::WebLite);
+            assert_eq!(resolved.cascade_count, 4);
+            assert_eq!(resolved.ray_step_limit, 12);
+
+            let prepared = pass
+                .prepare_frame(
+                    raw_device,
+                    dev.queue(),
+                    &Rc2dPrepareParams {
+                        frame: &frame,
+                        camera_matrices: &cam_matrices,
+                        render_size,
+                        params: resolved,
+                        registry: &registry,
+                        layouts: &layouts,
+                    },
+                )
+                .expect("prepare grazing-ray rc2d frame");
+            let dims = prepared.dims();
+            assert_eq!(dims.active_size, [128, 64]);
+            assert_eq!(dims.atlas_size, [128, 64]);
+
+            let mut encoder = raw_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("rc2d-grazing-leak-encoder"),
+            });
+            pass.encode_all_passes_with_timestamps(&mut encoder, &registry, &prepared, None, None)
+                .expect("encode rc2d passes");
+            dev.queue().submit(core::iter::once(encoder.finish()));
+
+            let targets = pass.targets().expect("cached targets");
+            let [atlas_w, atlas_h] = dims.atlas_size;
+            let cascade0 = readback_rgba16f(&dev, &targets.cascade_textures()[0], atlas_w, atlas_h);
+
+            // Sanity-check that the emitter on the right side of the thin wall is brightly lit.
+            let lit_side = sample_cascade0_probe_irradiance(&cascade0, atlas_w, atlas_h, 28, 14);
+            assert!(
+                lit_side[0] > 5.0,
+                "lit side behind thin wall must receive strong emitter radiance, got {lit_side:?}"
+            );
+
+            // Every probe strictly on the dark left side of the full-height thin wall (including
+            // probes immediately above the grazing floor near (27, 27)) must have zero light leak.
+            let grazing_probe =
+                sample_cascade0_probe_irradiance(&cascade0, atlas_w, atlas_h, 13, 13);
+            assert!(
+                grazing_probe[0] < 1e-4 && grazing_probe[1] < 1e-4 && grazing_probe[2] < 1e-4,
+                "grazing probe must not leak upper-cascade light through thin wall when step budget exhausts, got {grazing_probe:?}"
+            );
+
+            for py in 0..(atlas_h / 2) {
+                for px in 0..24 {
+                    let irr = sample_cascade0_probe_irradiance(&cascade0, atlas_w, atlas_h, px, py);
+                    assert!(
+                        irr[0] < 1e-4 && irr[1] < 1e-4 && irr[2] < 1e-4,
+                        "dark chamber probe ({px}, {py}) leaked light across solid thin wall: {irr:?}"
+                    );
+                }
+            }
+
+            let validation_err = pollster::block_on(raw_device.pop_error_scope());
+            assert!(
+                validation_err.is_none(),
+                "unexpected wgpu validation error in grazing-ray test: {validation_err:?}"
+            );
+        }
+
+        #[test]
+        fn lavapipe_rc2d_blend_emissive_mesh_respects_albedo_alpha_and_discards_at_zero() {
+            let Some((_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device() else {
+                return;
+            };
+            let raw_device = dev.device();
+            raw_device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+            let layouts = SharedPipelineLayouts::new(raw_device).expect("SharedPipelineLayouts");
+            let mut registry = GpuResourceRegistry::new(raw_device, dev.queue());
+            let mut pass = RadianceCascades2DPass::new(raw_device, dev.queue(), &layouts);
+
+            let quad = registry
+                .upload_mesh(
+                    raw_device,
+                    dev.queue(),
+                    "rc2d_blend_quad",
+                    &make_unit_quad_mesh(),
+                )
+                .expect("upload quad");
+
+            let transparent_blend_mat = registry
+                .register_material(RenderMaterial {
+                    albedo_color: [1.0, 1.0, 1.0, 0.0],
+                    emissive_color: [5.0, 2.0, 0.0],
+                    alpha_mode: AlphaMode::Blend,
+                    cast_shadows: true,
+                    ..RenderMaterial::default()
+                })
+                .expect("transparent blend mat");
+            let half_alpha_blend_mat = registry
+                .register_material(RenderMaterial {
+                    albedo_color: [1.0, 1.0, 1.0, 0.5],
+                    emissive_color: [5.0, 2.0, 0.0],
+                    alpha_mode: AlphaMode::Blend,
+                    cast_shadows: true,
+                    ..RenderMaterial::default()
+                })
+                .expect("half alpha blend mat");
+
+            let render_size = [128_u32, 64];
+            let camera = RenderCamera {
+                position: [0.0, 0.0, 10.0],
+                target: [0.0, 0.0, 0.0],
+                up: [0.0, 1.0, 0.0],
+                near: 0.1,
+                far: 50.0,
+                projection: CameraProjectionMode::Orthographic {
+                    ortho_height: 8.0,
+                    pixels_per_unit: 8.0,
+                    pixel_snap: false,
+                },
+            };
+            let cam_matrices = camera
+                .compute_camera_matrices(render_size, WorldProfile::Hd2D)
+                .expect("cam");
+
+            let cfg = RadianceCascades2DConfig {
+                resolution_scale: Some(1.0),
+                cascade_count: Some(4),
+                ..RadianceCascades2DConfig::default()
+            };
+            let resolved = cfg.effective_params(RenderProfile::IndieStandard);
+
+            let run_with_mat = |pass: &mut RadianceCascades2DPass, mat: Handle<MaterialTag>| {
+                let frame = PresentationFrame {
+                    tick: 1,
+                    prev_tick: 0,
+                    alpha: 0.0,
+                    reset_history: true,
+                    profile: WorldProfile::Hd2D,
+                    physics_plane: PhysicsPlane::XY,
+                    viewport: [render_size[0] as f32, render_size[1] as f32],
+                    render_profile: RenderProfile::IndieStandard,
+                    debug_view: DebugView::Final,
+                    scale_factor: 1.0,
+                    camera,
+                    prev_camera: None,
+                    environment: RenderEnvironment::default(),
+                    directional_light: None,
+                    punctual_lights: Vec::new(),
+                    entities: vec![make_entity(
+                        1,
+                        quad,
+                        mat,
+                        [0.0, 0.0, 0.0],
+                        [8.0, 4.0, 1.0],
+                        true,
+                    )],
+                    sprite_cards: Vec::new(),
+                    joint_palettes: Vec::new(),
+                    prev_joint_palettes: Vec::new(),
+                    temporal_frame_index: 0,
+                    ui_primitives: Vec::new(),
+                    ui_visuals: BTreeMap::new(),
+                    audio_commands: Vec::new(),
+                };
+                let prepared = pass
+                    .prepare_frame(
+                        raw_device,
+                        dev.queue(),
+                        &Rc2dPrepareParams {
+                            frame: &frame,
+                            camera_matrices: &cam_matrices,
+                            render_size,
+                            params: resolved,
+                            registry: &registry,
+                            layouts: &layouts,
+                        },
+                    )
+                    .expect("prepare blend mesh rc2d frame");
+                assert_eq!(prepared.scene_map_draw_count(), 1);
+
+                let mut encoder =
+                    raw_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("rc2d-blend-mesh-encoder"),
+                    });
+                pass.encode_all_passes_with_timestamps(
+                    &mut encoder,
+                    &registry,
+                    &prepared,
+                    None,
+                    None,
+                )
+                .expect("encode rc2d blend mesh passes");
+                dev.queue().submit(core::iter::once(encoder.finish()));
+
+                let dims = prepared.dims();
+                let targets = pass.targets().expect("cached targets");
+                let [atlas_w, atlas_h] = dims.atlas_size;
+                let scene_map =
+                    readback_rgba16f(&dev, targets.scene_map_texture(), atlas_w, atlas_h);
+                let cascade0 =
+                    readback_rgba16f(&dev, &targets.cascade_textures()[0], atlas_w, atlas_h);
+                (atlas_w, atlas_h, scene_map, cascade0)
+            };
+
+            // 1. Alpha == 0.0 Blend emissive mesh must discard completely: exact (0, 0, 0, 0) in
+            //    the RC2D scene map (zero emission and zero JFA seed occlusion) and zero Cascade 0 GI.
+            let (atlas_w, atlas_h, scene_map_zero, cascade0_zero) =
+                run_with_mat(&mut pass, transparent_blend_mat);
+            for (idx, px) in scene_map_zero.iter().enumerate() {
+                assert_eq!(
+                    *px,
+                    [0.0, 0.0, 0.0, 0.0],
+                    "transparent Blend emissive mesh wrote non-zero RC2D scene map texel at index {idx}: {px:?}"
+                );
+            }
+            for (idx, px) in cascade0_zero.iter().enumerate() {
+                assert!(
+                    px[0] == 0.0 && px[1] == 0.0 && px[2] == 0.0,
+                    "transparent Blend emissive mesh emitted non-zero Cascade 0 radiance at index {idx}: {px:?}"
+                );
+            }
+
+            // 2. Alpha == 0.5 Blend emissive mesh must modulate emissive radiance by alpha.
+            let (_w, _h, scene_map_half, _c0_half) = run_with_mat(&mut pass, half_alpha_blend_mat);
+            let center = scene_map_half[((atlas_h / 2) * atlas_w + (atlas_w / 2)) as usize];
+            assert!(
+                (center[0] - 2.5).abs() < 0.05
+                    && (center[1] - 1.0).abs() < 0.05
+                    && center[2].abs() < 1e-3
+                    && (center[3] - 1.0).abs() < 1e-3,
+                "half-alpha Blend emissive mesh should emit [2.5, 1.0, 0.0, 1.0], got {center:?}"
+            );
+
+            let validation_err = pollster::block_on(raw_device.pop_error_scope());
+            assert!(
+                validation_err.is_none(),
+                "unexpected wgpu validation error in Blend emissive mesh test: {validation_err:?}"
+            );
+        }
     }
 }

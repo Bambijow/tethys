@@ -168,7 +168,19 @@ fn sanitize_hdr_0( rgb_0 : vec3<f32>) -> vec3<f32>
 fn evaluate_rc2d_mesh_radiance_0( input_0 : Rc2dMeshVaryings_0,  front_facing_0 : bool,  albedo_tex_0 : vec4<f32>,  emissive_tex_0 : vec3<f32>) -> vec4<f32>
 {
     var is_occluder_0 : bool = (instance_0.skin_flags_0.w) != u32(0);
-    var emissive_0 : vec3<f32> = sanitize_hdr_0(material_0.emissive_color_pad_0.xyz * emissive_tex_0);
+    var is_blend_0 : bool = ((material_0.toon_params_0.w) > 1.5f);
+    var alpha_0 : f32 = clamp(albedo_tex_0.w * material_0.albedo_color_0.w, 0.0f, 1.0f);
+    var raw_emissive_0 : vec3<f32> = sanitize_hdr_0(material_0.emissive_color_pad_0.xyz * emissive_tex_0);
+    var bounce_0 : vec3<f32>;
+    if(is_blend_0)
+    {
+        bounce_0 = raw_emissive_0 * vec3<f32>(alpha_0);
+    }
+    else
+    {
+        bounce_0 = raw_emissive_0;
+    }
+    var emissive_0 : vec3<f32> = sanitize_hdr_0(bounce_0);
     var _S14 : f32 = max(emissive_0.x, max(emissive_0.y, emissive_0.z));
     var _S15 : bool;
     if(!is_occluder_0)
@@ -187,6 +199,14 @@ fn evaluate_rc2d_mesh_radiance_0( input_0 : Rc2dMeshVaryings_0,  front_facing_0 
     var bounce_strength_0 : f32 = rc2d_frame_0.dir_light_dir_bounce_0.w;
     if(is_occluder_0)
     {
+        _S15 = !is_blend_0;
+    }
+    else
+    {
+        _S15 = false;
+    }
+    if(_S15)
+    {
         _S15 = (bounce_strength_0 > 9.9999997473787516e-06f);
     }
     else
@@ -201,7 +221,6 @@ fn evaluate_rc2d_mesh_radiance_0( input_0 : Rc2dMeshVaryings_0,  front_facing_0 
     {
         _S15 = false;
     }
-    var bounce_0 : vec3<f32>;
     if(_S15)
     {
         const _S17 : vec3<f32> = vec3<f32>(0.0f, 1.0f, 0.0f);

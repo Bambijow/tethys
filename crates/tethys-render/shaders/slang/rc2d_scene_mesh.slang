@@ -133,7 +133,11 @@ float4 evaluate_rc2d_mesh_radiance(
     float3 emissive_tex
 ) {
     bool is_occluder = instance.skin_flags.w != 0u;
-    float3 emissive = sanitize_hdr(material.emissive_color_pad.rgb * emissive_tex);
+    // `material.toon_params.w` encodes `AlphaMode`: 0.0 = Opaque, 1.0 = Mask, 2.0 = Blend.
+    bool is_blend = material.toon_params.w > 1.5;
+    float alpha = clamp(albedo_tex.a * material.albedo_color.a, 0.0, 1.0);
+    float3 raw_emissive = sanitize_hdr(material.emissive_color_pad.rgb * emissive_tex);
+    float3 emissive = sanitize_hdr(is_blend ? (raw_emissive * alpha) : raw_emissive);
     float max_em = max(emissive.r, max(emissive.g, emissive.b));
 
     if (!is_occluder && max_em <= 1e-4) {
@@ -142,7 +146,7 @@ float4 evaluate_rc2d_mesh_radiance(
 
     float3 bounce = float3(0.0, 0.0, 0.0);
     float bounce_strength = rc2d_frame.dir_light_dir_bounce.w;
-    if (is_occluder && bounce_strength > 1e-5 && rc2d_frame.dir_light_color_enabled.w > 0.5) {
+    if (is_occluder && !is_blend && bounce_strength > 1e-5 && rc2d_frame.dir_light_color_enabled.w > 0.5) {
         float3 n = safe_normalize_or(input.geo_normal_ws, float3(0.0, 1.0, 0.0));
         if (!front_facing) {
             n = -n;
