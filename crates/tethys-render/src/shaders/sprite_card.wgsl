@@ -4,6 +4,7 @@
 //   - `SHARED_ABI_WGSL`
 //   - `GROUP0_FRAME_LIGHTING_WGSL` (`@group(0)` frame, shadows, punctual lights, clusters, D2Array CSM)
 //   - `GROUP2_SPRITE_INSTANCE_WGSL` (`@group(2)` dynamic SpriteCardGpuInstance + albedo/normal/emissive + sampler)
+//   - `GROUP3_RC2D_SAMPLE_WGSL` (`@group(3)` internal Radiance Cascades 2D Cascade-0 GI sampler)
 
 const FLAT_UNORM8_MID: f32 = 0.5019607843137255; // 128.0 / 255.0
 
@@ -159,6 +160,51 @@ fn evaluate_punctual_light_radiance(
     return vec4<f32>(light.color_intensity.rgb * lum, 1.0);
 }
 
+fn sample_rc2d_gi(clip_xy: vec2<f32>, shading_n_ws: vec3<f32>) -> vec3<f32> {
+    if (rc2d.flags.x == 0u || rc2d.gi_params.x <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let n_view = safe_normalize_or(
+        (frame.view * vec4<f32>(shading_n_ws, 0.0)).xyz,
+        vec3<f32>(0.0, 0.0, 1.0),
+    );
+    let active_dims = vec2<f32>(f32(max(rc2d.flags.y, 1u)), f32(max(rc2d.flags.z, 1u)));
+    let atlas_dims = vec2<f32>(f32(max(rc2d.flags.w, 1u)), max(rc2d.atlas_params.x, 1.0));
+    let inv_atlas = rc2d.atlas_params.yz;
+    let screen_uv = clamp(clip_xy * frame.viewport.zw, vec2<f32>(0.0), vec2<f32>(1.0));
+    let bias_texels = clamp(rc2d.gi_params.z, 0.0, 0.35);
+    // Explicit Y-flip: +n_view.y points UP in view space, which is -V in WebGPU UV space.
+    let active_px = screen_uv * active_dims + vec2<f32>(n_view.x, -n_view.y) * bias_texels;
+    let max_active = max(active_dims - vec2<f32>(0.5), vec2<f32>(0.5));
+    let clamped_active_px = clamp(active_px, vec2<f32>(0.5), max_active);
+
+    let probe_dims = atlas_dims * 0.5;
+    let max_local = max(probe_dims - vec2<f32>(0.5), vec2<f32>(0.5));
+    let local_px = clamp(clamped_active_px * 0.5, vec2<f32>(0.5), max_local);
+    let z_bias = clamp(rc2d.gi_params.y, 0.1, 2.0);
+    let inv_flat_gain = sqrt(1.0 + z_bias * z_bias) / z_bias;
+
+    var gi_acc = vec3<f32>(0.0);
+    for (var dir_idx: u32 = 0u; dir_idx < 4u; dir_idx = dir_idx + 1u) {
+        let bx = f32(dir_idx & 1u);
+        let by = f32(dir_idx >> 1u);
+        let uv_i = (vec2<f32>(bx, by) * probe_dims + local_px) * inv_atlas;
+        let rad_i = max(
+            textureSampleLevel(rc2d_cascade0_tex, rc2d_linear_sampler, uv_i, 0.0).rgb,
+            vec3<f32>(0.0),
+        );
+        let theta = (f32(dir_idx) + 0.5) * 1.5707963267948966;
+        // Explicit Y-flip: screen UV (+V down) -> view space (+Y up).
+        let dir_view = safe_normalize_or(
+            vec3<f32>(cos(theta), -sin(theta), z_bias),
+            vec3<f32>(0.0, 0.0, 1.0),
+        );
+        let w_i = max(dot(n_view, dir_view), 0.0) * inv_flat_gain * 0.25;
+        gi_acc = gi_acc + rad_i * w_i;
+    }
+    return gi_acc * rc2d.gi_params.x;
+}
+
 fn quad_corner_from_vertex(vertex_idx: u32) -> vec2<f32> {
     switch vertex_idx {
         case 0u: {
@@ -303,9 +349,23 @@ fn shade_sprite_card_surface(
     let is_pure_2d = frame.camera_up.w > 0.5;
     let is_lit = (sprite.flags.z & SPRITE_LIT_BIT) != 0u;
 
-    // Unlit or Pure2D exact-palette mode: emit `albedo * tint + emissive` with zero distortion.
-    if (is_pure_2d || !is_lit) {
+    // Unlit sprites always emit exact `albedo * tint + emissive`.
+    if (!is_lit) {
         return vec4<f32>(base_color.rgb + emissive, clamp(base_color.a, 0.0, 1.0));
+    }
+
+    // Pure2D exact-palette bypass when RC2D is inactive (`rc2d.flags.x == 0u`);
+    // when RC2D is active on lit Pure2D sprites, apply ambient + directional Cascade-0 GI.
+    if (is_pure_2d) {
+        if (rc2d.flags.x == 0u) {
+            return vec4<f32>(base_color.rgb + emissive, clamp(base_color.a, 0.0, 1.0));
+        }
+        let ambient_rad = frame.ambient_color_intensity.rgb * frame.ambient_color_intensity.w;
+        let rc2d_gi = sample_rc2d_gi(in.clip_pos.xy, shading_n);
+        return vec4<f32>(
+            base_color.rgb * (ambient_rad + rc2d_gi) + emissive,
+            clamp(base_color.a, 0.0, 1.0),
+        );
     }
 
     let is_ortho = frame.camera_right.w > 0.5;
@@ -356,6 +416,8 @@ fn shade_sprite_card_surface(
             }
         }
     }
+
+    total_lighting = total_lighting + base_color.rgb * sample_rc2d_gi(in.clip_pos.xy, shading_n);
 
     return vec4<f32>(total_lighting + emissive, clamp(base_color.a, 0.0, 1.0));
 }
