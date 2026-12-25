@@ -50,7 +50,6 @@ pub const GI3D_DEFAULT_HYSTERESIS_ALPHA: f32 = 0.20;
 
 const MAX_PUSH_ITERATIONS: usize = 6;
 const CLEARANCE_PUSH_MARGIN_M: f32 = 1.0e-3;
-const CLEARANCE_VERIFY_EPS_M: f32 = 1.0e-4;
 const VERTEX_QUANTIZATION_SCALE: f32 = 1.0e4;
 
 /// Activation policy for 3D SDF + irradiance probe global illumination.
@@ -476,23 +475,25 @@ impl Gi3dProbeGridSpec {
     }
 }
 
-/// Transform-aware deterministic cache key combining the static collider topology digest
-/// (hashing every static collider's world position, rotation, shape/scale, AABB, flags, and
-/// entity) with the canonicalized [`Gi3dProbeGridSpec`] digest.
+/// Transform- and geometry-aware deterministic cache key combining the static collider topology
+/// digest and flattened non-sensor child geometry digest (every child shape variant, local-to-world
+/// pose, primitive dimensions/radii, convex/trimesh vertex & index buffers, heightfield heights)
+/// with the canonicalized [`Gi3dProbeGridSpec`] digest.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Gi3dProbeCacheKey {
-    /// 32-byte BLAKE3 topology digest from [`StaticColliderSet3D::topology_hash`].
+    /// 32-byte BLAKE3 digest combining [`StaticColliderSet3D::topology_hash`] and the exact
+    /// flattened non-sensor geometry digest (including `Compound` child shapes and custom shapes).
     pub topology_hash: StateHash,
     /// 32-byte BLAKE3 digest of the canonicalized [`Gi3dProbeGridSpec`].
     pub spec_hash: StateHash,
 }
 
 impl Gi3dProbeCacheKey {
-    /// Computes the transform-aware [`Gi3dProbeCacheKey`] for `(static_set, spec)`.
+    /// Computes the transform- and geometry-aware [`Gi3dProbeCacheKey`] for `(static_set, spec)`.
     #[inline]
     pub fn new(static_set: &StaticColliderSet3D, spec: &Gi3dProbeGridSpec) -> Self {
         Self {
-            topology_hash: static_set.topology_hash(),
+            topology_hash: hash_static_set_geometry(static_set),
             spec_hash: spec.spec_hash(),
         }
     }
@@ -605,6 +606,12 @@ struct PreparedShape {
     kind: PreparedShapeKind,
 }
 
+struct ClosedTriMeshComponent {
+    indices: Vec<[u32; 3]>,
+    local_aabb_min: Vec3,
+    local_aabb_max: Vec3,
+}
+
 enum PreparedShapeKind {
     Cuboid {
         half_extents: Vec3,
@@ -635,6 +642,7 @@ enum PreparedShapeKind {
         a: Vec3,
         b: Vec3,
         c: Vec3,
+        border_radius: f32,
     },
     Segment {
         a: Vec3,
@@ -648,11 +656,10 @@ enum PreparedShapeKind {
     TriMesh {
         vertices: Vec<Vec3>,
         indices: Vec<[u32; 3]>,
-        is_closed_manifold: bool,
-        local_aabb_min: Vec3,
-        local_aabb_max: Vec3,
+        closed_components: Vec<ClosedTriMeshComponent>,
     },
-    AabbFallback {
+    LocalAabbFallback {
+        local_center: Vec3,
         half_extents: Vec3,
     },
 }
@@ -710,11 +717,18 @@ fn quantize_vertex(v: Vec3) -> [i64; 3] {
     ]
 }
 
-/// Deterministically classifies whether a triangle mesh forms a closed 2-manifold (zero boundary
-/// edges and zero non-manifold edges after `0.1 mm` quantized vertex welding).
-fn detect_closed_two_manifold(vertices: &[Vec3], indices: &[[u32; 3]]) -> bool {
+/// Deterministically partitions welded triangles of a `TriMesh` into edge-connected components
+/// (using `0.1 mm` quantized vertex welding, `BTreeMap`, and iterative DFS) and returns every
+/// component that forms a closed oriented shell (every undirected welded edge has even incidence
+/// `>= 2` and balanced opposite directed edges `forward_count == reverse_count`, accepting both
+/// standard 2-manifold closed shells and face/edge-adjacent closed boxes sharing a 4-incident
+/// edge).
+fn partition_closed_trimesh_components(
+    vertices: &[Vec3],
+    indices: &[[u32; 3]],
+) -> Vec<ClosedTriMeshComponent> {
     if vertices.len() < 4 || indices.len() < 4 {
-        return false;
+        return Vec::new();
     }
 
     let mut canonical_map: BTreeMap<[i64; 3], u32> = BTreeMap::new();
@@ -730,8 +744,13 @@ fn detect_closed_two_manifold(vertices: &[Vec3], indices: &[[u32; 3]]) -> bool {
         vertex_to_canonical.push(id);
     }
 
-    let mut edge_counts: BTreeMap<(u32, u32), u32> = BTreeMap::new();
-    let mut valid_triangles = 0_usize;
+    struct ValidTri {
+        raw: [u32; 3],
+        canon: [u32; 3],
+    }
+
+    let mut valid_tris: Vec<ValidTri> = Vec::with_capacity(indices.len());
+    let mut edge_to_tris: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
 
     for &[i0, i1, i2] in indices {
         let (Some(&a), Some(&b), Some(&c)) = (
@@ -750,14 +769,96 @@ fn detect_closed_two_manifold(vertices: &[Vec3], indices: &[[u32; 3]]) -> bool {
         if (b - a).cross(c - a).length_squared() <= 1.0e-14 {
             continue;
         }
-        valid_triangles += 1;
+        let tri_idx = valid_tris.len();
+        valid_tris.push(ValidTri {
+            raw: [i0, i1, i2],
+            canon: [c0, c1, c2],
+        });
         for (u, v) in [(c0, c1), (c1, c2), (c2, c0)] {
             let edge = if u < v { (u, v) } else { (v, u) };
-            *edge_counts.entry(edge).or_insert(0) += 1;
+            edge_to_tris.entry(edge).or_default().push(tri_idx);
         }
     }
 
-    valid_triangles >= 4 && !edge_counts.is_empty() && edge_counts.values().all(|&count| count == 2)
+    if valid_tris.len() < 4 {
+        return Vec::new();
+    }
+
+    let mut visited = vec![false; valid_tris.len()];
+    let mut stack = Vec::new();
+    let mut closed_components = Vec::new();
+
+    for start in 0..valid_tris.len() {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        stack.push(start);
+        let mut comp_tris = Vec::new();
+
+        while let Some(t_idx) = stack.pop() {
+            comp_tris.push(t_idx);
+            let [c0, c1, c2] = valid_tris[t_idx].canon;
+            for (u, v) in [(c0, c1), (c1, c2), (c2, c0)] {
+                let edge = if u < v { (u, v) } else { (v, u) };
+                if let Some(neighbors) = edge_to_tris.get(&edge) {
+                    for &n_idx in neighbors {
+                        if !visited[n_idx] {
+                            visited[n_idx] = true;
+                            stack.push(n_idx);
+                        }
+                    }
+                }
+            }
+        }
+
+        if comp_tris.len() < 4 {
+            continue;
+        }
+
+        // Check balanced directed edge incidence: every undirected edge must have
+        // `forward_count == reverse_count && forward_count >= 1` (even total incidence >= 2).
+        let mut dir_edge_counts: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
+        for &t_idx in &comp_tris {
+            let [c0, c1, c2] = valid_tris[t_idx].canon;
+            for (u, v) in [(c0, c1), (c1, c2), (c2, c0)] {
+                if u < v {
+                    dir_edge_counts.entry((u, v)).or_insert((0, 0)).0 += 1;
+                } else {
+                    dir_edge_counts.entry((v, u)).or_insert((0, 0)).1 += 1;
+                }
+            }
+        }
+
+        let is_closed = !dir_edge_counts.is_empty()
+            && dir_edge_counts
+                .values()
+                .all(|&(fwd, rev)| fwd >= 1 && fwd == rev);
+        if !is_closed {
+            continue;
+        }
+
+        comp_tris.sort_unstable();
+        let mut comp_indices = Vec::with_capacity(comp_tris.len());
+        let mut lmin = Vec3::splat(f32::INFINITY);
+        let mut lmax = Vec3::splat(f32::NEG_INFINITY);
+        for t_idx in comp_tris {
+            let tri = valid_tris[t_idx].raw;
+            comp_indices.push(tri);
+            for &vi in &tri {
+                let v = vertices[vi as usize];
+                lmin = lmin.min(v);
+                lmax = lmax.max(v);
+            }
+        }
+        closed_components.push(ClosedTriMeshComponent {
+            indices: comp_indices,
+            local_aabb_min: lmin,
+            local_aabb_max: lmax,
+        });
+    }
+
+    closed_components
 }
 
 fn prepare_convex_poly_from_trimesh(
@@ -958,9 +1059,42 @@ impl PreparedStaticSet {
                     let b = Vec3::new(tri.b.x, tri.b.y, tri.b.z);
                     let c = Vec3::new(tri.c.x, tri.c.y, tri.c.z);
                     (
-                        PreparedShapeKind::Triangle { a, b, c },
+                        PreparedShapeKind::Triangle {
+                            a,
+                            b,
+                            c,
+                            border_radius: 0.0,
+                        },
                         a.min(b).min(c),
                         a.max(b).max(c),
+                    )
+                } else if let Some(rtri) = shape.as_round_triangle() {
+                    let a = Vec3::new(
+                        rtri.inner_shape.a.x,
+                        rtri.inner_shape.a.y,
+                        rtri.inner_shape.a.z,
+                    );
+                    let b = Vec3::new(
+                        rtri.inner_shape.b.x,
+                        rtri.inner_shape.b.y,
+                        rtri.inner_shape.b.z,
+                    );
+                    let c = Vec3::new(
+                        rtri.inner_shape.c.x,
+                        rtri.inner_shape.c.y,
+                        rtri.inner_shape.c.z,
+                    );
+                    let br = rtri.border_radius.max(0.0);
+                    let pad = Vec3::splat(br);
+                    (
+                        PreparedShapeKind::Triangle {
+                            a,
+                            b,
+                            c,
+                            border_radius: br,
+                        },
+                        a.min(b).min(c) - pad,
+                        a.max(b).max(c) + pad,
                     )
                 } else if let Some(seg) = shape.as_segment() {
                     let a = Vec3::new(seg.a.x, seg.a.y, seg.a.z);
@@ -980,6 +1114,32 @@ impl PreparedStaticSet {
                         .map(|p| Vec3::new(p.x, p.y, p.z))
                         .collect();
                     prepare_convex_poly_from_trimesh(verts, raw_i, rpoly.border_radius)
+                } else if let Some(hf) = shape.as_heightfield() {
+                    let (raw_v, raw_i) = hf.to_trimesh();
+                    let verts: Vec<Vec3> = raw_v
+                        .into_iter()
+                        .map(|p| Vec3::new(p.x, p.y, p.z))
+                        .collect();
+                    let mut lmin = Vec3::splat(f32::INFINITY);
+                    let mut lmax = Vec3::splat(f32::NEG_INFINITY);
+                    for &v in &verts {
+                        lmin = lmin.min(v);
+                        lmax = lmax.max(v);
+                    }
+                    if verts.is_empty() {
+                        lmin = Vec3::ZERO;
+                        lmax = Vec3::ZERO;
+                    }
+                    (
+                        PreparedShapeKind::TriMesh {
+                            vertices: verts,
+                            indices: raw_i,
+                            // HeightField is an open terrain surface (never a solid box).
+                            closed_components: Vec::new(),
+                        },
+                        lmin,
+                        lmax,
+                    )
                 } else if let Some(trimesh) = shape.as_trimesh() {
                     let verts: Vec<Vec3> = trimesh
                         .vertices()
@@ -997,21 +1157,30 @@ impl PreparedStaticSet {
                         lmin = Vec3::ZERO;
                         lmax = Vec3::ZERO;
                     }
-                    let is_closed_manifold = detect_closed_two_manifold(&verts, &indices);
+                    let closed_components = partition_closed_trimesh_components(&verts, &indices);
                     (
                         PreparedShapeKind::TriMesh {
                             vertices: verts,
                             indices,
-                            is_closed_manifold,
-                            local_aabb_min: lmin,
-                            local_aabb_max: lmax,
+                            closed_components,
                         },
                         lmin,
                         lmax,
                     )
                 } else {
-                    let h = Vec3::from_array(entry.half_extents).max(Vec3::splat(1.0e-4));
-                    (PreparedShapeKind::AabbFallback { half_extents: h }, -h, h)
+                    let local_aabb = shape.compute_local_aabb();
+                    let lmin = Vec3::new(local_aabb.mins.x, local_aabb.mins.y, local_aabb.mins.z);
+                    let lmax = Vec3::new(local_aabb.maxs.x, local_aabb.maxs.y, local_aabb.maxs.z);
+                    let local_center = 0.5 * (lmin + lmax);
+                    let half_extents = (0.5 * (lmax - lmin)).max(Vec3::splat(1.0e-4));
+                    (
+                        PreparedShapeKind::LocalAabbFallback {
+                            local_center,
+                            half_extents,
+                        },
+                        local_center - half_extents,
+                        local_center + half_extents,
+                    )
                 };
 
                 let (world_aabb_min, world_aabb_max) = if unbounded_aabb {
@@ -1126,6 +1295,198 @@ impl PreparedStaticSet {
 
         best.map_or(StaticClearanceSample::EMPTY, |(sample, _)| sample)
     }
+}
+
+#[inline]
+fn hash_vec3_canonical(hasher: &mut StateHasher, v: Vec3) {
+    hasher.update_f32_canonical(v.x);
+    hasher.update_f32_canonical(v.y);
+    hasher.update_f32_canonical(v.z);
+}
+
+#[inline]
+fn hash_quat_canonical(hasher: &mut StateHasher, q: Quat) {
+    let mut comps = [
+        canonicalize_zero_f32(q.x),
+        canonicalize_zero_f32(q.y),
+        canonicalize_zero_f32(q.z),
+        canonicalize_zero_f32(q.w),
+    ];
+    // Canonicalize antipodal quaternion sign (q == -q).
+    if let Some(&first_nz) = comps.iter().find(|&&c| c != 0.0)
+        && first_nz < 0.0
+    {
+        for c in &mut comps {
+            *c = canonicalize_zero_f32(-*c);
+        }
+    }
+    for c in comps {
+        hasher.update_f32_canonical(c);
+    }
+}
+
+/// Computes a deterministic BLAKE3 digest combining [`StaticColliderSet3D::topology_hash`] with
+/// every flattened non-sensor child shape's variant, local-to-world pose, primitive dimensions,
+/// convex/trimesh vertex & index buffers, and heightfield heights so re-cooking a `Compound`
+/// collider inside the same outer AABB always invalidates [`Gi3dProbeCacheKey`].
+fn hash_static_set_geometry(static_set: &StaticColliderSet3D) -> StateHash {
+    let mut hasher = StateHasher::new();
+    hasher.update_bytes(b"tethys.render.gi3d_static_geometry.v1");
+    hasher.update_bytes(static_set.topology_hash().as_bytes());
+
+    for (collider_index, entry) in static_set.entries().iter().enumerate() {
+        if entry.is_sensor() {
+            continue;
+        }
+        hasher.update_u64(collider_index as u64);
+        let root_pos = Vec3::from_array(entry.position);
+        let root_rot = normalize_quat_safe(entry.rotation);
+
+        let mut stack = vec![(&entry.shape, root_pos, root_rot)];
+        while let Some((shape, pos, rot)) = stack.pop() {
+            if let Some(compound) = shape.as_compound() {
+                hasher.update_u8(0xC0);
+                hasher.update_u64(compound.shapes().len() as u64);
+                for (sub_iso, sub_shape) in compound.shapes().iter().rev() {
+                    let sub_t = sub_iso.translation.vector;
+                    let sub_q = sub_iso.rotation.coords;
+                    let local_pos = Vec3::new(sub_t.x, sub_t.y, sub_t.z);
+                    let local_rot = normalize_quat_safe([sub_q.x, sub_q.y, sub_q.z, sub_q.w]);
+                    let child_pos = pos + rot * local_pos;
+                    let child_rot = (rot * local_rot).normalize();
+                    stack.push((sub_shape, child_pos, child_rot));
+                }
+                continue;
+            }
+
+            hash_vec3_canonical(&mut hasher, pos);
+            hash_quat_canonical(&mut hasher, rot);
+
+            if let Some(cuboid) = shape.as_cuboid() {
+                hasher.update_u8(1);
+                hasher.update_f32_canonical(cuboid.half_extents.x);
+                hasher.update_f32_canonical(cuboid.half_extents.y);
+                hasher.update_f32_canonical(cuboid.half_extents.z);
+            } else if let Some(rc) = shape.as_round_cuboid() {
+                hasher.update_u8(2);
+                hasher.update_f32_canonical(rc.inner_shape.half_extents.x);
+                hasher.update_f32_canonical(rc.inner_shape.half_extents.y);
+                hasher.update_f32_canonical(rc.inner_shape.half_extents.z);
+                hasher.update_f32_canonical(rc.border_radius);
+            } else if let Some(ball) = shape.as_ball() {
+                hasher.update_u8(3);
+                hasher.update_f32_canonical(ball.radius);
+            } else if let Some(cap) = shape.as_capsule() {
+                hasher.update_u8(4);
+                hasher.update_f32_canonical(cap.segment.a.x);
+                hasher.update_f32_canonical(cap.segment.a.y);
+                hasher.update_f32_canonical(cap.segment.a.z);
+                hasher.update_f32_canonical(cap.segment.b.x);
+                hasher.update_f32_canonical(cap.segment.b.y);
+                hasher.update_f32_canonical(cap.segment.b.z);
+                hasher.update_f32_canonical(cap.radius);
+            } else if let Some(cyl) = shape.as_cylinder() {
+                hasher.update_u8(5);
+                hasher.update_f32_canonical(cyl.half_height);
+                hasher.update_f32_canonical(cyl.radius);
+            } else if let Some(rcyl) = shape.as_round_cylinder() {
+                hasher.update_u8(6);
+                hasher.update_f32_canonical(rcyl.inner_shape.half_height);
+                hasher.update_f32_canonical(rcyl.inner_shape.radius);
+                hasher.update_f32_canonical(rcyl.border_radius);
+            } else if let Some(cone) = shape.as_cone() {
+                hasher.update_u8(7);
+                hasher.update_f32_canonical(cone.half_height);
+                hasher.update_f32_canonical(cone.radius);
+            } else if let Some(rcone) = shape.as_round_cone() {
+                hasher.update_u8(8);
+                hasher.update_f32_canonical(rcone.inner_shape.half_height);
+                hasher.update_f32_canonical(rcone.inner_shape.radius);
+                hasher.update_f32_canonical(rcone.border_radius);
+            } else if let Some(hs) = shape.as_halfspace() {
+                hasher.update_u8(9);
+                hasher.update_f32_canonical(hs.normal.x);
+                hasher.update_f32_canonical(hs.normal.y);
+                hasher.update_f32_canonical(hs.normal.z);
+            } else if let Some(tri) = shape.as_triangle() {
+                hasher.update_u8(10);
+                for pt in [tri.a, tri.b, tri.c] {
+                    hasher.update_f32_canonical(pt.x);
+                    hasher.update_f32_canonical(pt.y);
+                    hasher.update_f32_canonical(pt.z);
+                }
+            } else if let Some(rtri) = shape.as_round_triangle() {
+                hasher.update_u8(11);
+                for pt in [rtri.inner_shape.a, rtri.inner_shape.b, rtri.inner_shape.c] {
+                    hasher.update_f32_canonical(pt.x);
+                    hasher.update_f32_canonical(pt.y);
+                    hasher.update_f32_canonical(pt.z);
+                }
+                hasher.update_f32_canonical(rtri.border_radius);
+            } else if let Some(seg) = shape.as_segment() {
+                hasher.update_u8(12);
+                for pt in [seg.a, seg.b] {
+                    hasher.update_f32_canonical(pt.x);
+                    hasher.update_f32_canonical(pt.y);
+                    hasher.update_f32_canonical(pt.z);
+                }
+            } else if let Some(poly) = shape.as_convex_polyhedron() {
+                hasher.update_u8(13);
+                hasher.update_u64(poly.points().len() as u64);
+                for p in poly.points() {
+                    hasher.update_f32_canonical(p.x);
+                    hasher.update_f32_canonical(p.y);
+                    hasher.update_f32_canonical(p.z);
+                }
+            } else if let Some(rpoly) = shape.as_round_convex_polyhedron() {
+                hasher.update_u8(14);
+                hasher.update_f32_canonical(rpoly.border_radius);
+                hasher.update_u64(rpoly.inner_shape.points().len() as u64);
+                for p in rpoly.inner_shape.points() {
+                    hasher.update_f32_canonical(p.x);
+                    hasher.update_f32_canonical(p.y);
+                    hasher.update_f32_canonical(p.z);
+                }
+            } else if let Some(trimesh) = shape.as_trimesh() {
+                hasher.update_u8(15);
+                hasher.update_u64(trimesh.vertices().len() as u64);
+                for v in trimesh.vertices() {
+                    hasher.update_f32_canonical(v.x);
+                    hasher.update_f32_canonical(v.y);
+                    hasher.update_f32_canonical(v.z);
+                }
+                hasher.update_u64(trimesh.indices().len() as u64);
+                for tri in trimesh.indices() {
+                    hasher.update_u32(tri[0]);
+                    hasher.update_u32(tri[1]);
+                    hasher.update_u32(tri[2]);
+                }
+            } else if let Some(hf) = shape.as_heightfield() {
+                hasher.update_u8(16);
+                hasher.update_u64(hf.nrows() as u64);
+                hasher.update_u64(hf.ncols() as u64);
+                let sc = hf.scale();
+                hasher.update_f32_canonical(sc.x);
+                hasher.update_f32_canonical(sc.y);
+                hasher.update_f32_canonical(sc.z);
+                for &h in hf.heights().iter() {
+                    hasher.update_f32_canonical(h);
+                }
+            } else {
+                hasher.update_u8(255);
+                hasher.update_u32(shape.shape_type() as u32);
+                let local_aabb = shape.compute_local_aabb();
+                hasher.update_f32_canonical(local_aabb.mins.x);
+                hasher.update_f32_canonical(local_aabb.mins.y);
+                hasher.update_f32_canonical(local_aabb.mins.z);
+                hasher.update_f32_canonical(local_aabb.maxs.x);
+                hasher.update_f32_canonical(local_aabb.maxs.y);
+                hasher.update_f32_canonical(local_aabb.maxs.z);
+            }
+        }
+    }
+
+    hasher.finish()
 }
 
 #[inline]
@@ -1403,84 +1764,117 @@ fn closest_point_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
     }
 }
 
-/// Deterministic 3-orthogonal-axis parity raycast (`+X`, `+Y`, `+Z` with slight irrational-like
-/// tilt + `1e-4` hit deduplication) for closed 2-manifold `TriMesh` inside/outside disambiguation.
+/// Deduplicates sorted hit distances of the same crossing sign within `1e-4` so grazing a
+/// shared edge between two co-oriented triangles counts as a single crossing.
+#[inline]
+fn count_unique_hits(hits: &mut [f32]) -> i32 {
+    hits.sort_by(f32::total_cmp);
+    let mut unique = 0_i32;
+    let mut prev_t = f32::NEG_INFINITY;
+    for &t in hits.iter() {
+        if t - prev_t > 1.0e-4 {
+            unique += 1;
+            prev_t = t;
+        }
+    }
+    unique
+}
+
+/// Deterministic 3-orthogonal-axis **signed crossing count** raycast (`+X`, `+Y`, `+Z` with
+/// slight irrational-like tilt and same-sign `1e-4` hit deduplication) over closed `TriMesh`
+/// components for inside/outside disambiguation.
+///
+/// Using signed winding (`+1` on outward exit where `dir.dot(e1.cross(e2)) > 0`, `-1` on inward
+/// entry where `dir.dot(e1.cross(e2)) < 0`) cleanly handles:
+/// - Single outward closed shells (`+1` inside, `0` outside),
+/// - Overlapping outward closed shells (`+2` in overlap -> inside),
+/// - Hollow corridors with outward outer shell + inward inner cavity (`+1 - 1 = 0` in cavity ->
+///   outside, `+1` in solid walls -> inside), and
+/// - Single inward-wound room shells (`-1` inside -> NOT classified solid).
 fn closed_trimesh_is_inside(
     p_local: Vec3,
     vertices: &[Vec3],
-    indices: &[[u32; 3]],
-    local_aabb_min: Vec3,
-    local_aabb_max: Vec3,
+    closed_components: &[ClosedTriMeshComponent],
 ) -> bool {
-    let pad = 1.0e-4;
-    if p_local.x < local_aabb_min.x - pad
-        || p_local.x > local_aabb_max.x + pad
-        || p_local.y < local_aabb_min.y - pad
-        || p_local.y > local_aabb_max.y + pad
-        || p_local.z < local_aabb_min.z - pad
-        || p_local.z > local_aabb_max.z + pad
-    {
+    if closed_components.is_empty() {
         return false;
     }
 
+    let pad = 1.0e-4;
     let dirs = [
         Vec3::new(1.0, 1.37e-4, 2.71e-4).normalize(),
         Vec3::new(2.13e-4, 1.0, 1.59e-4).normalize(),
         Vec3::new(1.73e-4, 2.29e-4, 1.0).normalize(),
     ];
 
-    let mut odd_votes = 0_u32;
-    let mut hits = Vec::new();
+    let mut inside_votes = 0_u32;
+    let mut pos_hits = Vec::new();
+    let mut neg_hits = Vec::new();
 
     for dir in dirs {
-        hits.clear();
-        for &[i0, i1, i2] in indices {
-            let (Some(&v0), Some(&v1), Some(&v2)) = (
-                vertices.get(i0 as usize),
-                vertices.get(i1 as usize),
-                vertices.get(i2 as usize),
-            ) else {
-                continue;
-            };
-            let e1 = v1 - v0;
-            let e2 = v2 - v0;
-            let h = dir.cross(e2);
-            let det = e1.dot(h);
-            if det.abs() < 1.0e-10 {
+        let mut signed_winding = 0_i32;
+
+        for comp in closed_components {
+            if p_local.x < comp.local_aabb_min.x - pad
+                || p_local.x > comp.local_aabb_max.x + pad
+                || p_local.y < comp.local_aabb_min.y - pad
+                || p_local.y > comp.local_aabb_max.y + pad
+                || p_local.z < comp.local_aabb_min.z - pad
+                || p_local.z > comp.local_aabb_max.z + pad
+            {
                 continue;
             }
-            let inv_det = 1.0 / det;
-            let s = p_local - v0;
-            let u = inv_det * s.dot(h);
-            if !(-1.0e-6..=1.0 + 1.0e-6).contains(&u) {
-                continue;
+
+            pos_hits.clear();
+            neg_hits.clear();
+
+            for &[i0, i1, i2] in &comp.indices {
+                let (Some(&v0), Some(&v1), Some(&v2)) = (
+                    vertices.get(i0 as usize),
+                    vertices.get(i1 as usize),
+                    vertices.get(i2 as usize),
+                ) else {
+                    continue;
+                };
+                let e1 = v1 - v0;
+                let e2 = v2 - v0;
+                let h = dir.cross(e2);
+                // Note: `det = e1.dot(dir.cross(e2)) = -dir.dot(e1.cross(e2))`.
+                // Therefore an outward-wound exit (`dir.dot(e1.cross(e2)) > 0`) has `det < 0`.
+                let det = e1.dot(h);
+                if det.abs() < 1.0e-10 {
+                    continue;
+                }
+                let inv_det = 1.0 / det;
+                let s = p_local - v0;
+                let u = inv_det * s.dot(h);
+                if !(-1.0e-6..=1.0 + 1.0e-6).contains(&u) {
+                    continue;
+                }
+                let q = s.cross(e1);
+                let v = inv_det * dir.dot(q);
+                if v < -1.0e-6 || u + v > 1.0 + 1.0e-6 {
+                    continue;
+                }
+                let t = inv_det * e2.dot(q);
+                if t > 1.0e-5 {
+                    if det < 0.0 {
+                        pos_hits.push(t);
+                    } else {
+                        neg_hits.push(t);
+                    }
+                }
             }
-            let q = s.cross(e1);
-            let v = inv_det * dir.dot(q);
-            if v < -1.0e-6 || u + v > 1.0 + 1.0e-6 {
-                continue;
-            }
-            let t = inv_det * e2.dot(q);
-            if t > 1.0e-5 {
-                hits.push(t);
-            }
+
+            signed_winding += count_unique_hits(&mut pos_hits) - count_unique_hits(&mut neg_hits);
         }
 
-        hits.sort_by(f32::total_cmp);
-        let mut unique_hits = 0_usize;
-        let mut prev_t = f32::NEG_INFINITY;
-        for &t in &hits {
-            if t - prev_t > 1.0e-4 {
-                unique_hits += 1;
-                prev_t = t;
-            }
-        }
-        if (unique_hits & 1) == 1 {
-            odd_votes += 1;
+        if signed_winding > 0 {
+            inside_votes += 1;
         }
     }
 
-    odd_votes >= 2
+    inside_votes >= 2
 }
 
 fn query_local_shape(kind: &PreparedShapeKind, p: Vec3) -> LocalShapeQuery {
@@ -1534,9 +1928,14 @@ fn query_local_shape(kind: &PreparedShapeKind, p: Vec3) -> LocalShapeQuery {
                 outward_local: *normal,
             }
         }
-        PreparedShapeKind::Triangle { a, b, c } => {
-            let closest = closest_point_on_triangle(p, *a, *b, *c);
-            let diff = p - closest;
+        PreparedShapeKind::Triangle {
+            a,
+            b,
+            c,
+            border_radius,
+        } => {
+            let closest_inner = closest_point_on_triangle(p, *a, *b, *c);
+            let diff = p - closest_inner;
             let dist = diff.length();
             let outward = if dist > 1.0e-12 {
                 diff / dist
@@ -1548,11 +1947,31 @@ fn query_local_shape(kind: &PreparedShapeKind, p: Vec3) -> LocalShapeQuery {
                     Vec3::Y
                 }
             };
-            LocalShapeQuery {
-                is_inside: false,
-                unsigned_dist: dist,
-                closest_local: closest,
-                outward_local: outward,
+            let br = *border_radius;
+            if br > 0.0 {
+                let closest = closest_inner + outward * br;
+                if dist < br - 1.0e-7 {
+                    LocalShapeQuery {
+                        is_inside: true,
+                        unsigned_dist: (br - dist).max(0.0),
+                        closest_local: closest,
+                        outward_local: outward,
+                    }
+                } else {
+                    LocalShapeQuery {
+                        is_inside: false,
+                        unsigned_dist: (dist - br).max(0.0),
+                        closest_local: closest,
+                        outward_local: outward,
+                    }
+                }
+            } else {
+                LocalShapeQuery {
+                    is_inside: false,
+                    unsigned_dist: dist,
+                    closest_local: closest_inner,
+                    outward_local: outward,
+                }
             }
         }
         PreparedShapeKind::Segment { a, b } => {
@@ -1640,9 +2059,7 @@ fn query_local_shape(kind: &PreparedShapeKind, p: Vec3) -> LocalShapeQuery {
         PreparedShapeKind::TriMesh {
             vertices,
             indices,
-            is_closed_manifold,
-            local_aabb_min,
-            local_aabb_max,
+            closed_components,
         } => {
             if vertices.is_empty() || indices.is_empty() {
                 return LocalShapeQuery {
@@ -1678,8 +2095,8 @@ fn query_local_shape(kind: &PreparedShapeKind, p: Vec3) -> LocalShapeQuery {
             }
 
             let dist = best_dist_sq.sqrt();
-            let is_inside = if *is_closed_manifold {
-                closed_trimesh_is_inside(p, vertices, indices, *local_aabb_min, *local_aabb_max)
+            let is_inside = if !closed_components.is_empty() {
+                closed_trimesh_is_inside(p, vertices, closed_components)
             } else {
                 // Open / single-sided TriMesh never classifies distant volume space as inside.
                 false
@@ -1702,8 +2119,13 @@ fn query_local_shape(kind: &PreparedShapeKind, p: Vec3) -> LocalShapeQuery {
                 outward_local: outward,
             }
         }
-        PreparedShapeKind::AabbFallback { half_extents } => {
-            query_cuboid_local(p, *half_extents, 0.0)
+        PreparedShapeKind::LocalAabbFallback {
+            local_center,
+            half_extents,
+        } => {
+            let mut q = query_cuboid_local(p - *local_center, *half_extents, 0.0);
+            q.closest_local += *local_center;
+            q
         }
     }
 }
@@ -1875,8 +2297,7 @@ pub fn place_gi_probes_from_static_colliders(
                 // Final hard verification gate against EVERY non-sensor static collider.
                 let mut final_sample = prepared.query_clearance(pos);
                 let mut is_valid = !final_sample.is_inside
-                    && final_sample.unsigned_distance_m
-                        >= spec.min_clearance_m - CLEARANCE_VERIFY_EPS_M;
+                    && final_sample.unsigned_distance_m >= spec.min_clearance_m;
 
                 if !is_valid
                     && let Some((escaped_pos, escaped_sample)) = try_escape_probe_search(
@@ -1889,8 +2310,7 @@ pub fn place_gi_probes_from_static_colliders(
                     pos = escaped_pos;
                     final_sample = escaped_sample;
                     is_valid = !final_sample.is_inside
-                        && final_sample.unsigned_distance_m
-                            >= spec.min_clearance_m - CLEARANCE_VERIFY_EPS_M;
+                        && final_sample.unsigned_distance_m >= spec.min_clearance_m;
                 }
 
                 // Double-check against `is_point_inside` so active probes are strictly outside.
@@ -2229,7 +2649,7 @@ mod tests {
             let sample = query_static_signed_clearance(&static_set, pt);
             assert!(!sample.is_inside);
             assert!(
-                sample.unsigned_distance_m >= GI3D_MIN_PROBE_CLEARANCE_M - 1.0e-4,
+                sample.unsigned_distance_m >= GI3D_MIN_PROBE_CLEARANCE_M,
                 "active probe {:?} has clearance {:.5} m < 0.10 m",
                 probe.grid_coord,
                 sample.unsigned_distance_m
@@ -2285,7 +2705,7 @@ mod tests {
                 probe.grid_coord
             );
             let sample = query_static_signed_clearance(&static_set, pt);
-            assert!(sample.unsigned_distance_m >= GI3D_MIN_PROBE_CLEARANCE_M - 1.0e-4);
+            assert!(sample.unsigned_distance_m >= GI3D_MIN_PROBE_CLEARANCE_M);
         }
     }
 
@@ -2359,7 +2779,7 @@ mod tests {
         assert!(near_wall_probe.active);
         assert!(near_wall_probe.was_offset);
         assert!(near_wall_probe.resolved_pos[0] >= -2.90 - 1.0e-3);
-        assert!(near_wall_probe.min_clearance_m >= GI3D_MIN_PROBE_CLEARANCE_M - 1.0e-4);
+        assert!(near_wall_probe.min_clearance_m >= GI3D_MIN_PROBE_CLEARANCE_M);
 
         let room_center = grid.probe_at([1, 0, 0]).expect("room center probe");
         assert!(room_center.active);
@@ -2481,6 +2901,590 @@ mod tests {
         assert_ne!(
             k_base, k_spec_b,
             "grid spec change must invalidate cache key"
+        );
+    }
+
+    #[test]
+    fn crossed_overlapping_closed_trimesh_boxes_classify_overlap_inside() {
+        // Two 0.4 m thick closed outward-wound walls intersecting in a `+` at the origin.
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+        append_closed_box(&mut verts, &mut indices, [-2.0, 0.0, -0.2], [2.0, 3.0, 0.2]);
+        append_closed_box(&mut verts, &mut indices, [-0.2, 0.0, -2.0], [0.2, 3.0, 2.0]);
+        let cooked = CookedCollider {
+            shape: CookedColliderShape::TriMeshStatic {
+                vertices: verts,
+                indices,
+            },
+        };
+        let shape = cooked
+            .to_rapier_shared_shape(Vec3::ONE)
+            .expect("hydrate crossed walls trimesh");
+        let mut b = StaticColliderSet3D::builder();
+        b.add_collider(StaticColliderSpec3D::custom_shape(Vec3::ZERO, shape));
+        let static_set = b.build().expect("build crossed walls static set");
+
+        // Overlap center (0, 1.5, 0) crosses 2 outward faces per ray -> signed winding = +2 -> INSIDE.
+        assert!(
+            is_point_inside_static_colliders(&static_set, Vec3::new(0.0, 1.5, 0.0)),
+            "overlap center of crossed closed boxes must be classified INSIDE"
+        );
+        // Outside open quadrant must be OUTSIDE.
+        assert!(
+            !is_point_inside_static_colliders(&static_set, Vec3::new(1.0, 1.5, 1.0)),
+            "open quadrant outside crossed walls must be OUTSIDE"
+        );
+
+        // With tiny max_offset_m, probe at overlap center cannot escape -> deactivated (0 active inside).
+        let trapped_spec = Gi3dProbeGridSpec {
+            origin: [0.0, 1.5, 0.0],
+            dims: [1, 1, 1],
+            spacing: [1.0, 1.0, 1.0],
+            min_clearance_m: GI3D_MIN_PROBE_CLEARANCE_M,
+            max_offset_m: 0.05,
+        };
+        let trapped_grid = place_gi_probes_from_static_colliders(&static_set, &trapped_spec)
+            .expect("place trapped overlap probe");
+        assert_eq!(trapped_grid.active_count, 0);
+        assert_eq!(trapped_grid.inactive_count, 1);
+
+        // With sufficient max_offset_m, probe pushes out with 0 active probes inside and >= 0.10 m clearance.
+        let escape_spec = Gi3dProbeGridSpec {
+            origin: [0.0, 1.5, 0.0],
+            dims: [1, 1, 1],
+            spacing: [1.0, 1.0, 1.0],
+            min_clearance_m: GI3D_MIN_PROBE_CLEARANCE_M,
+            max_offset_m: 0.75,
+        };
+        let escape_grid = place_gi_probes_from_static_colliders(&static_set, &escape_spec)
+            .expect("place escaping overlap probe");
+        for probe in escape_grid.probes.iter().filter(|p| p.active) {
+            let pt = Vec3::from_array(probe.resolved_pos);
+            assert!(!is_point_inside_static_colliders(&static_set, pt));
+            let sample = query_static_signed_clearance(&static_set, pt);
+            assert!(sample.unsigned_distance_m >= GI3D_MIN_PROBE_CLEARANCE_M);
+        }
+
+        // Verify a single inward-wound room shell (signed winding = -1) is NOT classified solid.
+        let mut rverts = Vec::new();
+        let mut rtris = Vec::new();
+        append_closed_box(&mut rverts, &mut rtris, [-2.0, 0.0, -2.0], [2.0, 3.0, 2.0]);
+        let inward_indices: Vec<[u32; 3]> = rtris.into_iter().map(|[a, b, c]| [a, c, b]).collect();
+        let inward_shape = CookedCollider {
+            shape: CookedColliderShape::TriMeshStatic {
+                vertices: rverts,
+                indices: inward_indices,
+            },
+        }
+        .to_rapier_shared_shape(Vec3::ONE)
+        .expect("hydrate inward room shell");
+        let mut rb = StaticColliderSet3D::builder();
+        rb.add_collider(StaticColliderSpec3D::custom_shape(Vec3::ZERO, inward_shape));
+        let inward_set = rb.build().expect("build inward room shell set");
+        assert!(
+            !is_point_inside_static_colliders(&inward_set, Vec3::new(0.0, 1.5, 0.0)),
+            "single inward-wound room shell must NOT classify room interior as solid"
+        );
+    }
+
+    #[test]
+    fn trimesh_with_closed_wall_and_detached_open_floor_quad_classifies_per_component() {
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+        // Component 1: thick closed wall box [-0.5, 0.0, -2.0] .. [0.5, 3.0, 2.0].
+        append_closed_box(&mut verts, &mut indices, [-0.5, 0.0, -2.0], [0.5, 3.0, 2.0]);
+        // Component 2: detached open single-sided floor quad at y = 0.0 over X in [2.0, 6.0].
+        let qbase = verts.len() as u32;
+        verts.extend_from_slice(&[
+            [2.0, 0.0, -2.0],
+            [6.0, 0.0, -2.0],
+            [6.0, 0.0, 2.0],
+            [2.0, 0.0, 2.0],
+        ]);
+        indices.push([qbase, qbase + 2, qbase + 1]);
+        indices.push([qbase, qbase + 3, qbase + 2]);
+
+        let shape = CookedCollider {
+            shape: CookedColliderShape::TriMeshStatic {
+                vertices: verts,
+                indices,
+            },
+        }
+        .to_rapier_shared_shape(Vec3::ONE)
+        .expect("hydrate mixed closed+open trimesh");
+        let mut b = StaticColliderSet3D::builder();
+        b.add_collider(StaticColliderSpec3D::custom_shape(Vec3::ZERO, shape));
+        let static_set = b.build().expect("build mixed trimesh static set");
+
+        // Probe deep inside the thick wall (0.5 m from surface) MUST still be classified inside.
+        assert!(
+            is_point_inside_static_colliders(&static_set, Vec3::new(0.0, 1.5, 0.0)),
+            "closed wall component must remain classified INSIDE despite detached open quad"
+        );
+        // Probe above the open floor quad must NOT be inside.
+        assert!(
+            !is_point_inside_static_colliders(&static_set, Vec3::new(4.0, 0.5, 0.0)),
+            "probe above open floor quad must be OUTSIDE"
+        );
+
+        // Deeply trapped probe inside wall deactivates when max_offset_m < 0.5 m.
+        let wall_spec = Gi3dProbeGridSpec {
+            origin: [0.0, 1.5, 0.0],
+            dims: [1, 1, 1],
+            spacing: [1.0, 1.0, 1.0],
+            min_clearance_m: GI3D_MIN_PROBE_CLEARANCE_M,
+            max_offset_m: 0.20,
+        };
+        let wall_grid = place_gi_probes_from_static_colliders(&static_set, &wall_spec)
+            .expect("place wall probe");
+        assert_eq!(wall_grid.active_count, 0);
+        assert_eq!(wall_grid.inactive_count, 1);
+
+        // Probe above open floor quad (>= 0.10 m) stays active and un-offset.
+        let floor_spec = Gi3dProbeGridSpec {
+            origin: [4.0, 0.5, 0.0],
+            dims: [1, 1, 1],
+            spacing: [1.0, 1.0, 1.0],
+            min_clearance_m: GI3D_MIN_PROBE_CLEARANCE_M,
+            max_offset_m: 0.50,
+        };
+        let floor_grid = place_gi_probes_from_static_colliders(&static_set, &floor_spec)
+            .expect("place floor probe");
+        assert_eq!(floor_grid.active_count, 1);
+        assert!(!floor_grid.probes[0].was_offset);
+        assert!(floor_grid.probes[0].min_clearance_m >= GI3D_MIN_PROBE_CLEARANCE_M);
+    }
+
+    #[test]
+    fn trimesh_with_face_and_edge_adjacent_closed_boxes_classifies_both_inside() {
+        // 1. Face-adjacent closed boxes sharing the X = 0 face (shared edges have incidence 4,
+        //    balanced 2 forward / 2 reverse).
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+        append_closed_box(&mut verts, &mut indices, [-1.0, 0.0, -1.0], [0.0, 2.0, 1.0]);
+        append_closed_box(&mut verts, &mut indices, [0.0, 0.0, -1.0], [1.0, 2.0, 1.0]);
+        let shape = CookedCollider {
+            shape: CookedColliderShape::TriMeshStatic {
+                vertices: verts,
+                indices,
+            },
+        }
+        .to_rapier_shared_shape(Vec3::ONE)
+        .expect("hydrate face-adjacent boxes trimesh");
+        let mut b = StaticColliderSet3D::builder();
+        b.add_collider(StaticColliderSpec3D::custom_shape(Vec3::ZERO, shape));
+        let face_adj_set = b.build().expect("build face-adjacent boxes static set");
+
+        assert!(
+            is_point_inside_static_colliders(&face_adj_set, Vec3::new(-0.5, 1.0, 0.0)),
+            "probe inside left face-adjacent box must be INSIDE"
+        );
+        assert!(
+            is_point_inside_static_colliders(&face_adj_set, Vec3::new(0.5, 1.0, 0.0)),
+            "probe inside right face-adjacent box must be INSIDE"
+        );
+        assert!(
+            !is_point_inside_static_colliders(&face_adj_set, Vec3::new(0.0, 3.0, 0.0)),
+            "probe above face-adjacent boxes must be OUTSIDE"
+        );
+
+        // 2. Edge-adjacent closed boxes sharing the vertical edge X = 0, Z = 0 (incidence 4,
+        //    balanced 2 forward / 2 reverse).
+        let mut everts = Vec::new();
+        let mut eindices = Vec::new();
+        append_closed_box(
+            &mut everts,
+            &mut eindices,
+            [-1.0, 0.0, -1.0],
+            [0.0, 2.0, 0.0],
+        );
+        append_closed_box(&mut everts, &mut eindices, [0.0, 0.0, 0.0], [1.0, 2.0, 1.0]);
+        let eshape = CookedCollider {
+            shape: CookedColliderShape::TriMeshStatic {
+                vertices: everts,
+                indices: eindices,
+            },
+        }
+        .to_rapier_shared_shape(Vec3::ONE)
+        .expect("hydrate edge-adjacent boxes trimesh");
+        let mut eb = StaticColliderSet3D::builder();
+        eb.add_collider(StaticColliderSpec3D::custom_shape(Vec3::ZERO, eshape));
+        let edge_adj_set = eb.build().expect("build edge-adjacent boxes static set");
+
+        assert!(
+            is_point_inside_static_colliders(&edge_adj_set, Vec3::new(-0.5, 1.0, -0.5)),
+            "probe inside first edge-adjacent box must be INSIDE"
+        );
+        assert!(
+            is_point_inside_static_colliders(&edge_adj_set, Vec3::new(0.5, 1.0, 0.5)),
+            "probe inside second edge-adjacent box must be INSIDE"
+        );
+        assert!(
+            !is_point_inside_static_colliders(&edge_adj_set, Vec3::new(0.5, 1.0, -0.5)),
+            "probe in empty adjacent quadrant must be OUTSIDE"
+        );
+    }
+
+    /// Minimal deterministic `serde::Deserializer` value tree used in unit tests to construct a
+    /// real Rapier `HeightField` `SharedShape` without adding a direct `rapier3d` dependency to
+    /// `tethys-render`.
+    #[derive(Clone, Debug)]
+    enum TestDeVal {
+        F32(f32),
+        U8(u8),
+        Usize(usize),
+        Seq(Vec<TestDeVal>),
+        Map(Vec<(&'static str, TestDeVal)>),
+        EnumVariant(&'static str, Box<TestDeVal>),
+    }
+
+    #[derive(Debug)]
+    struct TestDeErr(String);
+
+    impl core::fmt::Display for TestDeErr {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    impl std::error::Error for TestDeErr {}
+
+    impl serde::de::Error for TestDeErr {
+        fn custom<T: core::fmt::Display>(msg: T) -> Self {
+            Self(msg.to_string())
+        }
+    }
+
+    struct TestSeqAccess(std::vec::IntoIter<TestDeVal>);
+
+    impl<'de> serde::de::SeqAccess<'de> for TestSeqAccess {
+        type Error = TestDeErr;
+        fn next_element_seed<T: serde::de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: T,
+        ) -> Result<Option<T::Value>, Self::Error> {
+            match self.0.next() {
+                Some(v) => seed.deserialize(v).map(Some),
+                None => Ok(None),
+            }
+        }
+    }
+
+    struct TestMapAccess {
+        iter: std::vec::IntoIter<(&'static str, TestDeVal)>,
+        pending_val: Option<TestDeVal>,
+    }
+
+    impl<'de> serde::de::MapAccess<'de> for TestMapAccess {
+        type Error = TestDeErr;
+        fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: K,
+        ) -> Result<Option<K::Value>, Self::Error> {
+            match self.iter.next() {
+                Some((k, v)) => {
+                    self.pending_val = Some(v);
+                    seed.deserialize(serde::de::value::StrDeserializer::<TestDeErr>::new(k))
+                        .map(Some)
+                }
+                None => Ok(None),
+            }
+        }
+        fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+            &mut self,
+            seed: V,
+        ) -> Result<V::Value, Self::Error> {
+            let val = self
+                .pending_val
+                .take()
+                .ok_or_else(|| TestDeErr("missing map value".to_owned()))?;
+            seed.deserialize(val)
+        }
+    }
+
+    struct TestEnumAccess(&'static str, TestDeVal);
+
+    impl<'de> serde::de::EnumAccess<'de> for TestEnumAccess {
+        type Error = TestDeErr;
+        type Variant = TestVariantAccess;
+        fn variant_seed<V: serde::de::DeserializeSeed<'de>>(
+            self,
+            seed: V,
+        ) -> Result<(V::Value, Self::Variant), Self::Error> {
+            let v =
+                seed.deserialize(serde::de::value::StrDeserializer::<TestDeErr>::new(self.0))?;
+            Ok((v, TestVariantAccess(self.1)))
+        }
+    }
+
+    struct TestVariantAccess(TestDeVal);
+
+    impl<'de> serde::de::VariantAccess<'de> for TestVariantAccess {
+        type Error = TestDeErr;
+        fn unit_variant(self) -> Result<(), Self::Error> {
+            Err(TestDeErr("unexpected unit variant".to_owned()))
+        }
+        fn newtype_variant_seed<T: serde::de::DeserializeSeed<'de>>(
+            self,
+            seed: T,
+        ) -> Result<T::Value, Self::Error> {
+            seed.deserialize(self.0)
+        }
+        fn tuple_variant<V: serde::de::Visitor<'de>>(
+            self,
+            _len: usize,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            serde::Deserializer::deserialize_seq(self.0, visitor)
+        }
+        fn struct_variant<V: serde::de::Visitor<'de>>(
+            self,
+            _fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            serde::Deserializer::deserialize_map(self.0, visitor)
+        }
+    }
+
+    impl<'de> serde::Deserializer<'de> for TestDeVal {
+        type Error = TestDeErr;
+
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            match self {
+                Self::F32(v) => visitor.visit_f32(v),
+                Self::U8(v) => visitor.visit_u8(v),
+                Self::Usize(v) => visitor.visit_u64(v as u64),
+                Self::Seq(items) => visitor.visit_seq(TestSeqAccess(items.into_iter())),
+                Self::Map(entries) => visitor.visit_map(TestMapAccess {
+                    iter: entries.into_iter(),
+                    pending_val: None,
+                }),
+                Self::EnumVariant(name, payload) => {
+                    visitor.visit_enum(TestEnumAccess(name, *payload))
+                }
+            }
+        }
+
+        fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(
+            self,
+            _name: &'static str,
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            visitor.visit_newtype_struct(self)
+        }
+
+        fn deserialize_enum<V: serde::de::Visitor<'de>>(
+            self,
+            _name: &'static str,
+            _variants: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            match self {
+                Self::EnumVariant(name, payload) => {
+                    visitor.visit_enum(TestEnumAccess(name, *payload))
+                }
+                other => Err(TestDeErr(format!("expected enum variant, got {other:?}"))),
+            }
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf
+            option unit unit_struct seq tuple tuple_struct map struct identifier ignored_any
+        }
+    }
+
+    #[test]
+    fn heightfield_valley_probe_remains_active_and_not_trapped_in_aabb() {
+        // 3x3 HeightField over X in [-4, 4], Z in [-4, 4] with perimeter ridge at y = 4.0 and
+        // valley floor center at y = 0.0. Its AABB spans y in [0.0, 4.0], so an AABB fallback
+        // would falsely classify the valley probe at (0, 1.5, 0) as deeply trapped inside!
+        let heights_col_major = vec![
+            4.0_f32, 4.0, 4.0, // col 0
+            4.0, 0.0, 4.0, // col 1 (center = 0.0)
+            4.0, 4.0, 4.0, // col 2
+        ];
+        let status_cells = vec![0_u8; 4]; // (nrows - 1) * (ncols - 1) = 2 * 2 = 4
+
+        let hf_val = TestDeVal::EnumVariant(
+            "HeightField",
+            Box::new(TestDeVal::Map(vec![
+                (
+                    "heights",
+                    TestDeVal::Seq(vec![
+                        TestDeVal::Seq(heights_col_major.into_iter().map(TestDeVal::F32).collect()),
+                        TestDeVal::Usize(3),
+                        TestDeVal::Usize(3),
+                    ]),
+                ),
+                (
+                    "status",
+                    TestDeVal::Seq(vec![
+                        TestDeVal::Seq(status_cells.into_iter().map(TestDeVal::U8).collect()),
+                        TestDeVal::Usize(2),
+                        TestDeVal::Usize(2),
+                    ]),
+                ),
+                (
+                    "scale",
+                    TestDeVal::Seq(vec![
+                        TestDeVal::F32(8.0),
+                        TestDeVal::F32(1.0),
+                        TestDeVal::F32(8.0),
+                    ]),
+                ),
+                (
+                    "aabb",
+                    TestDeVal::Map(vec![
+                        (
+                            "mins",
+                            TestDeVal::Seq(vec![
+                                TestDeVal::F32(-4.0),
+                                TestDeVal::F32(0.0),
+                                TestDeVal::F32(-4.0),
+                            ]),
+                        ),
+                        (
+                            "maxs",
+                            TestDeVal::Seq(vec![
+                                TestDeVal::F32(4.0),
+                                TestDeVal::F32(4.0),
+                                TestDeVal::F32(4.0),
+                            ]),
+                        ),
+                    ]),
+                ),
+                ("num_triangles", TestDeVal::Usize(8)),
+                ("flags", TestDeVal::U8(0)),
+            ])),
+        );
+
+        let mut b = StaticColliderSet3D::builder();
+        b.add_collider(StaticColliderSpec3D::custom_shape(
+            Vec3::ZERO,
+            serde::Deserialize::deserialize(hf_val).expect("deserialize HeightField SharedShape"),
+        ));
+        let static_set = b.build().expect("build HeightField static set");
+        assert!(
+            static_set.entries()[0].shape.as_heightfield().is_some(),
+            "test collider must be a real Rapier HeightField"
+        );
+
+        // Valley probe at (0.0, 1.5, 0.0) is inside the HeightField AABB [0..4] in Y, but well
+        // above the terrain surface (>= 0.10 m) -> MUST NOT be inside and MUST stay active!
+        assert!(
+            !is_point_inside_static_colliders(&static_set, Vec3::new(0.0, 1.5, 0.0)),
+            "HeightField valley probe must NOT be classified inside solid AABB"
+        );
+        let valley_spec = Gi3dProbeGridSpec {
+            origin: [0.0, 1.5, 0.0],
+            dims: [1, 1, 1],
+            spacing: [1.0, 1.0, 1.0],
+            min_clearance_m: GI3D_MIN_PROBE_CLEARANCE_M,
+            max_offset_m: 0.5,
+        };
+        let valley_grid = place_gi_probes_from_static_colliders(&static_set, &valley_spec)
+            .expect("place HeightField valley probe");
+        assert_eq!(valley_grid.active_count, 1);
+        assert!(valley_grid.probes[0].active);
+        assert!(!valley_grid.probes[0].was_offset);
+        assert!(valley_grid.probes[0].min_clearance_m >= GI3D_MIN_PROBE_CLEARANCE_M);
+
+        // Probe too close to the valley floor (0.03 m above y = 0) MUST push out to >= 0.10 m.
+        let near_floor_spec = Gi3dProbeGridSpec {
+            origin: [0.0, 0.03, 0.0],
+            dims: [1, 1, 1],
+            spacing: [1.0, 1.0, 1.0],
+            min_clearance_m: GI3D_MIN_PROBE_CLEARANCE_M,
+            max_offset_m: 0.5,
+        };
+        let near_grid = place_gi_probes_from_static_colliders(&static_set, &near_floor_spec)
+            .expect("place near-terrain HeightField probe");
+        assert_eq!(near_grid.active_count, 1);
+        assert!(near_grid.probes[0].was_offset);
+        assert!(near_grid.probes[0].min_clearance_m >= GI3D_MIN_PROBE_CLEARANCE_M);
+    }
+
+    #[test]
+    fn probe_cache_key_invalidates_compound_with_identical_outer_aabb_and_different_inner_doorway()
+    {
+        let box_corners = |min: [f32; 3], max: [f32; 3]| -> Vec<[f32; 3]> {
+            let [x0, y0, z0] = min;
+            let [x1, y1, z1] = max;
+            vec![
+                [x0, y0, z0],
+                [x1, y0, z0],
+                [x1, y1, z0],
+                [x0, y1, z0],
+                [x0, y0, z1],
+                [x1, y0, z1],
+                [x1, y1, z1],
+                [x0, y1, z1],
+            ]
+        };
+
+        // Both compounds share the exact same outer AABB [-2, -2, -2] .. [2, 2, 2] via floor and
+        // ceiling slabs, but differ in their inner doorway partition cuboids.
+        let compound_a = CookedCollider {
+            shape: CookedColliderShape::CompoundVhacd {
+                hulls: vec![
+                    box_corners([-2.0, -2.0, -2.0], [2.0, -1.8, 2.0]),
+                    box_corners([-2.0, 1.8, -2.0], [2.0, 2.0, 2.0]),
+                    // Inner doorway centered at X = 0.0 (gap in [-0.5, 0.5]).
+                    box_corners([-2.0, -1.8, -0.2], [-0.5, 1.8, 0.2]),
+                    box_corners([0.5, -1.8, -0.2], [2.0, 1.8, 0.2]),
+                ],
+                volumetric_error_ratio: 0.0,
+            },
+        }
+        .to_rapier_shared_shape(Vec3::ONE)
+        .expect("hydrate compound A");
+
+        let compound_b = CookedCollider {
+            shape: CookedColliderShape::CompoundVhacd {
+                hulls: vec![
+                    box_corners([-2.0, -2.0, -2.0], [2.0, -1.8, 2.0]),
+                    box_corners([-2.0, 1.8, -2.0], [2.0, 2.0, 2.0]),
+                    // Inner doorway shifted to X in [0.0, 1.0].
+                    box_corners([-2.0, -1.8, -0.2], [0.0, 1.8, 0.2]),
+                    box_corners([1.0, -1.8, -0.2], [2.0, 1.8, 0.2]),
+                ],
+                volumetric_error_ratio: 0.0,
+            },
+        }
+        .to_rapier_shared_shape(Vec3::ONE)
+        .expect("hydrate compound B");
+
+        assert!(compound_a.as_compound().is_some());
+        assert!(compound_b.as_compound().is_some());
+
+        let mut ba = StaticColliderSet3D::builder();
+        ba.add_collider(StaticColliderSpec3D::custom_shape(Vec3::ZERO, compound_a));
+        let set_a = ba.build().expect("build compound set A");
+
+        let mut bb = StaticColliderSet3D::builder();
+        bb.add_collider(StaticColliderSpec3D::custom_shape(Vec3::ZERO, compound_b));
+        let set_b = bb.build().expect("build compound set B");
+
+        // Confirm identical outer AABB on both sets.
+        assert_eq!(set_a.entries()[0].half_extents, [2.0, 2.0, 2.0]);
+        assert_eq!(set_b.entries()[0].half_extents, [2.0, 2.0, 2.0]);
+
+        let spec = Gi3dProbeGridSpec::from_bounds(
+            [-2.0, -2.0, -2.0],
+            [2.0, 2.0, 2.0],
+            1.0,
+            GI3D_MIN_PROBE_CLEARANCE_M,
+        )
+        .expect("valid spec");
+
+        let key_a = Gi3dProbeCacheKey::new(&set_a, &spec);
+        let key_b = Gi3dProbeCacheKey::new(&set_b, &spec);
+        assert_ne!(
+            key_a, key_b,
+            "Compound colliders with identical outer AABB but different inner doorway children MUST produce different Gi3dProbeCacheKeys"
         );
     }
 }
