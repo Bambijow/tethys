@@ -140,15 +140,26 @@ impl GpuSdfInstance {
             Mat4::from_translation(-model.w_axis.truncate())
         };
 
-        let inv_sx = world_to_local_mat.x_axis.truncate().length();
-        let inv_sy = world_to_local_mat.y_axis.truncate().length();
-        let inv_sz = world_to_local_mat.z_axis.truncate().length();
-        let inv_max_col = if inv_sx.is_finite() && inv_sy.is_finite() && inv_sz.is_finite() {
-            inv_sx.max(inv_sy).max(inv_sz)
+        let is_ortho = sx.is_finite()
+            && sy.is_finite()
+            && sz.is_finite()
+            && col_x.dot(col_y).abs() <= 1.0e-4 * sx * sy
+            && col_x.dot(col_z).abs() <= 1.0e-4 * sx * sz
+            && col_y.dot(col_z).abs() <= 1.0e-4 * sy * sz;
+
+        let min_axis_scale = if is_ortho {
+            min_col_len.max(1.0e-4)
         } else {
-            1.0e6
+            let inv_sx = world_to_local_mat.x_axis.truncate().length();
+            let inv_sy = world_to_local_mat.y_axis.truncate().length();
+            let inv_sz = world_to_local_mat.z_axis.truncate().length();
+            let inv_frob = if inv_sx.is_finite() && inv_sy.is_finite() && inv_sz.is_finite() {
+                (inv_sx * inv_sx + inv_sy * inv_sy + inv_sz * inv_sz).sqrt()
+            } else {
+                1.0e6
+            };
+            (1.0 / inv_frob.max(1.0e-6)).min(min_col_len).max(1.0e-4)
         };
-        let min_axis_scale = min_col_len.min(1.0 / inv_max_col.max(1.0e-6)).max(1.0e-4);
 
         let (lmin_arr, lmax_arr, max_dist, sdf_dims_offset, flags) = match sdf_entry {
             Some(sdf) => {
@@ -1639,6 +1650,86 @@ mod tests {
         assert!(
             toward[0] > 2.5 && away[0] >= 0.0 && away[0] < 0.05,
             "Geomerics L1 SH must focus energy toward +X without negative ringing on -X: toward={toward:?}, away={away:?}"
+        );
+    }
+
+    #[test]
+    fn gpu_sdf_instance_min_axis_scale_exact_ortho_and_sheared_frobenius_lower_bound() {
+        use tethys_core::Handle;
+        use tethys_core::math::{Quat, Vec4};
+        use tethys_ecs::EntityId;
+        use tethys_sim::GlobalTransform3D;
+
+        let dummy_mesh = GpuMesh {
+            lods: Vec::new(),
+            materials: Vec::new(),
+            bounds_min: [-0.5, -0.5, -0.5],
+            bounds_max: [0.5, 0.5, 0.5],
+            vram_bytes: 0,
+        };
+        let mat = RenderMaterial::default();
+
+        let make_entity = |model: Mat4| {
+            let tf = GlobalTransform3D::from_mat4(model);
+            ExtractedEntity {
+                entity: EntityId {
+                    index: 1,
+                    generation: 1,
+                },
+                stable_name: None,
+                sim_prev_transform: tf,
+                sim_curr_transform: tf,
+                world_transform: tf,
+                prev_world_transform: tf,
+                visible: true,
+                cast_shadows: true,
+                receive_shadows: true,
+                mesh_handle: Handle::INVALID,
+                sdf_handle: Handle::INVALID,
+                material_handle: Handle::INVALID,
+                flipbook: None,
+                animation_pose: None,
+                prev_animation_pose: None,
+                reactive_weight: 0.0,
+            }
+        };
+
+        // 1. Pure TRS with non-uniform scale `(2.0, 2.5, 0.12)` and arbitrary rotation:
+        // mutually orthogonal columns yield exact smallest singular value `0.12`.
+        let rot = Quat::from_axis_angle(Vec3::new(0.3, 0.7, -0.5).normalize(), 1.15);
+        let trs_model = Mat4::from_scale_rotation_translation(
+            Vec3::new(2.0, 2.5, 0.12),
+            rot,
+            Vec3::new(1.0, -2.0, 3.5),
+        );
+        let trs_inst =
+            GpuSdfInstance::from_entity(&make_entity(trs_model), &dummy_mesh, &mat, None);
+        let trs_scale = trs_inst.world_aabb_min_scale[3];
+        assert!(
+            (trs_scale - 0.12).abs() < 1.0e-5,
+            "pure TRS (2.0, 2.5, 0.12) with rotation must yield exact min_axis_scale ≈ 0.12, got {trs_scale}"
+        );
+
+        // 2. Sheared 3x3 matrix `[[1, 1, 0], [0, 1, 0], [0, 0, 1]]` (column-major columns:
+        // `[1, 0, 0]`, `[1, 1, 0]`, `[0, 0, 1]`) has exact `sigma_min = (sqrt(5) - 1) / 2 ≈ 0.618034`.
+        // The inverse Frobenius lower bound gives `1 / sqrt(1 + 2 + 1) = 0.5 <= 0.618034`.
+        let shear_model = Mat4::from_cols(
+            Vec4::new(1.0, 0.0, 0.0, 0.0),
+            Vec4::new(1.0, 1.0, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, 1.0, 0.0),
+            Vec4::new(0.0, 0.0, 0.0, 1.0),
+        );
+        let shear_inst =
+            GpuSdfInstance::from_entity(&make_entity(shear_model), &dummy_mesh, &mat, None);
+        let shear_scale = shear_inst.world_aabb_min_scale[3];
+        let exact_sigma_min = (5.0_f32.sqrt() - 1.0) * 0.5;
+        assert!(
+            shear_scale <= exact_sigma_min,
+            "sheared matrix min_axis_scale must not exceed exact sigma_min ({exact_sigma_min:.6}), got {shear_scale}"
+        );
+        assert!(
+            (shear_scale - 0.5).abs() < 1.0e-5,
+            "sheared matrix inverse Frobenius lower bound must equal 0.5, got {shear_scale}"
         );
     }
 
