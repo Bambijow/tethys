@@ -12,6 +12,7 @@ use {bytemuck as _, glam as _, glyphon as _, tethys_assets as _};
 
 pub mod counters;
 pub mod error;
+pub mod gi3d;
 pub mod graph;
 pub mod hooks;
 pub mod overlay;
@@ -39,6 +40,14 @@ pub const fn standalone_runtime_enabled() -> bool {
 
 pub use counters::{FrameBudget, FrameCounters};
 pub use error::{RenderError, RenderErrorCode, RenderResult};
+pub use gi3d::{
+    GI3D_DEFAULT_HYSTERESIS_ALPHA, GI3D_DEFAULT_MAX_TRACE_DISTANCE_M, GI3D_DEFAULT_NORMAL_BIAS_M,
+    GI3D_DEFAULT_PROBE_SPACING_M, GI3D_MAX_PROBE_SPACING_M, GI3D_MAX_PROBES_PER_AXIS,
+    GI3D_MAX_TOTAL_PROBES, GI3D_MIN_PROBE_CLEARANCE_M, GI3D_MIN_PROBE_SPACING_M, Gi3dConfig,
+    Gi3dMode, Gi3dProbe, Gi3dProbeCacheKey, Gi3dProbeGrid, Gi3dProbeGridSpec,
+    StaticClearanceSample, is_point_inside_static_colliders, place_gi_probes_from_static_colliders,
+    query_static_signed_clearance,
+};
 pub use graph::{
     CompiledPass, CompiledRenderGraph, DEFAULT_POOL_TTL_FRAMES, ExternalBindings,
     GraphResourceDesc, GraphResourceNode, PassBuilder, PassCallback, PassExecutionContext, PassId,
@@ -61,6 +70,7 @@ pub use overlay::{
     build_collider_proxy_cooked_mesh, build_collider_proxy_mesh, build_set_of_mark_table,
     clip_segment_to_near_plane, project_world_aabb_to_screen, project_world_segment_to_screen,
 };
+pub use pipeline::uniforms::DEBUG_VIEW_GI_PROBES;
 pub use pipeline::{
     ALPHA_MODE_BLEND, ALPHA_MODE_MASK, ALPHA_MODE_OPAQUE, BILLBOARD_MODE_CYLINDRICAL_Y,
     BILLBOARD_MODE_NONE, BILLBOARD_MODE_SPHERICAL, BLOOM_DOWNSAMPLE_WGSL, BLOOM_TEXTURE_FORMAT,
