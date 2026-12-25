@@ -237,6 +237,7 @@ mod native {
     struct CorridorSceneAssets {
         box_mesh: Handle<MeshTag>,
         box_sdf: Handle<SdfTag>,
+        sdf_slab_vram_bytes: u64,
         wall_mat: Handle<MaterialTag>,
         accent_mat: Handle<MaterialTag>,
         floor_mat: Handle<MaterialTag>,
@@ -256,6 +257,7 @@ mod native {
                 &build_unit_box_mesh(),
             )
             .expect("upload box mesh");
+        let vram_before_sdf = registry.uploaded_vram_bytes();
         let box_sdf = registry
             .upload_mesh_sdf(
                 device.device(),
@@ -264,6 +266,8 @@ mod native {
                 &bake_unit_box_sdf(),
             )
             .expect("upload box sdf");
+        let vram_after_sdf = registry.uploaded_vram_bytes();
+        let sdf_slab_vram_bytes = vram_after_sdf.saturating_sub(vram_before_sdf);
 
         let wall_mat = registry
             .register_material(RenderMaterial {
@@ -320,6 +324,7 @@ mod native {
         CorridorSceneAssets {
             box_mesh,
             box_sdf,
+            sdf_slab_vram_bytes,
             wall_mat,
             accent_mat,
             floor_mat,
@@ -595,13 +600,14 @@ mod native {
             .map_or(0, |grid| grid.probes.len());
 
         println!(
-            "profile=IndieStandard render={}x{} active_probes={}/{} gi3d_pass_active={} gi3d_vram_bytes={} sdf_slab_vram_bytes={} placements={} sample_bg_creations={} median_frame_ms={median_ms:.3} fps={fps:.1}",
+            "profile=IndieStandard render={}x{} active_probes={}/{} gi3d_pass_active={} gi3d_vram_bytes={} sdf_slab_vram_bytes={} registry_vram_bytes={} placements={} sample_bg_creations={} median_frame_ms={median_ms:.3} fps={fps:.1}",
             TARGET_SIZE_1080P[0],
             TARGET_SIZE_1080P[1],
             active_probes,
             total_probes,
             last_executed_gi3d,
             gi3d_vram_after_warmup,
+            assets.sdf_slab_vram_bytes,
             registry.uploaded_vram_bytes(),
             placements_after_warmup,
             sample_bgs_after_warmup,

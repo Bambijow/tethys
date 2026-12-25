@@ -23,14 +23,14 @@ use tethys_render::{
     CachedGpuTexture, CameraProjectionMode, ColliderOverlayCategory, ColliderOverlayItem,
     ColliderOverlayShape, CompiledShaderArtifact, DEFAULT_MAX_CACHED_MATERIALS, DebugView,
     DirectionalLight, Entity3DBindingInput, ForwardPlusPipeline, FrameCounters, Gi3dConfig,
-    Gi3dProbeGrid, GpuResourceRegistry, MaterialTag, MeshTag, OffscreenTarget,
+    Gi3dMode, Gi3dProbeGrid, GpuResourceRegistry, MaterialTag, MeshTag, OffscreenTarget,
     PresentationAuxInputs, PresentationExtractor, RenderCamera, RenderDevice, RenderDeviceConfig,
-    RenderEnvironment, RenderMaterial, ScreenshotFormat, SdfTag, SetOfMarkTable, SetOfMarkTarget,
-    ShaderDiagnostic, ShaderPipelineProfile, ShaderTag, Shared3DAssetCache, Shared3DAssetResolver,
-    SpriteCardInstance, TemporalUpscalerMode, TextureTag, VelocityOverlayItem, WorldCameraPolicy,
-    blake3_rgba8_digest, build_collider_proxy_cooked_mesh, decompose_signed_trs, encode_rgba8,
-    populate_3d_world_aux_with_shaders, resolve_active_camera_3d, resolve_safe_cooked_path,
-    touch_lru,
+    RenderEnvironment, RenderMaterial, RenderProfile, ScreenshotFormat, SdfTag, SetOfMarkTable,
+    SetOfMarkTarget, ShaderDiagnostic, ShaderPipelineProfile, ShaderTag, Shared3DAssetCache,
+    Shared3DAssetResolver, SpriteCardInstance, TemporalUpscalerMode, TextureTag,
+    VelocityOverlayItem, WorldCameraPolicy, blake3_rgba8_digest, build_collider_proxy_cooked_mesh,
+    decompose_signed_trs, encode_rgba8, populate_3d_world_aux_with_shaders,
+    resolve_active_camera_3d, resolve_safe_cooked_path, touch_lru,
 };
 use tethys_scene::{CameraProjection, CameraSpec, EntityAssetBindings};
 use tethys_sim::{
@@ -568,6 +568,7 @@ pub struct OffscreenScreenshotEngine {
     cached_sdfs: BTreeMap<String, CachedGpuSdf>,
     sdf_lru: VecDeque<String>,
     sdf_asset_active_key: BTreeMap<String, String>,
+    failed_sdfs: BTreeSet<(String, String, String)>,
     asset_cache: Shared3DAssetCache,
     atlas_cache: BTreeMap<String, CookedAtlas>,
     flipbook_cache: BTreeMap<String, CookedFlipbook>,
@@ -649,6 +650,7 @@ impl OffscreenScreenshotEngine {
             cached_sdfs: BTreeMap::new(),
             sdf_lru: VecDeque::new(),
             sdf_asset_active_key: BTreeMap::new(),
+            failed_sdfs: BTreeSet::new(),
             asset_cache: Shared3DAssetCache::new(
                 MAX_CACHED_GPU_TEXTURES,
                 DEFAULT_MAX_CACHED_MATERIALS,
@@ -833,6 +835,11 @@ impl OffscreenScreenshotEngine {
         active_scene_assets: &BTreeSet<String>,
         sdf: &CookedMeshSdf,
     ) -> McpResult<Option<Handle<SdfTag>>> {
+        if self.device.profile() == RenderProfile::WebLite
+            || self.pipeline.gi3d_config().mode == Gi3dMode::Disabled
+        {
+            return Ok(None);
+        }
         if !active_scene_assets.contains(asset_id) {
             return Ok(None);
         }
@@ -865,6 +872,12 @@ impl OffscreenScreenshotEngine {
             &manifest.asset_id,
             sdf,
         )?;
+        let failed_key = (
+            manifest.asset_id.clone(),
+            manifest.content_hash.clone(),
+            norm_rel.clone(),
+        );
+        self.failed_sdfs.remove(&failed_key);
         self.replace_cached_sdf(
             &manifest.asset_id,
             key.clone(),
@@ -948,6 +961,12 @@ impl OffscreenScreenshotEngine {
         let mut protected_meshes = BTreeSet::new();
         let mut protected_sdfs = BTreeSet::new();
         self.asset_cache.clear_frame_protections();
+        let sdf_gi_enabled = world_profile == WorldProfile::Full3D
+            && aux.render_profile != RenderProfile::WebLite
+            && self.pipeline.gi3d_config().mode != Gi3dMode::Disabled;
+        if !sdf_gi_enabled && !self.cached_sdfs.is_empty() {
+            let _ = self.clear_sdf_cache();
+        }
         let mut collider_items: Vec<ColliderOverlayItem> = Vec::new();
         let mut velocity_items: Vec<VelocityOverlayItem> = Vec::new();
         let mut som_targets: Vec<SetOfMarkTarget> = Vec::new();
@@ -1006,8 +1025,13 @@ impl OffscreenScreenshotEngine {
                 {
                     aux.mesh_handles.insert(entity, cached.handle);
                     aux.material_handles.insert(entity, self.mat_default);
-                    let sdf_handle =
-                        self.try_load_bound_sdf(&req.catalog, mesh_id, &mut protected_sdfs);
+                    let sdf_handle = self.try_load_bound_sdf(
+                        &req.catalog,
+                        mesh_id,
+                        world_profile,
+                        aux.render_profile,
+                        &mut protected_sdfs,
+                    );
                     aux.sdf_handles.insert(entity, sdf_handle);
                     bound_mesh_bounds = Some((cached.bounds_min, cached.bounds_max));
                     mesh_3d_bindings.push(Entity3DBindingInput {
@@ -1734,8 +1758,19 @@ impl OffscreenScreenshotEngine {
         &mut self,
         catalog: &AssetCatalog,
         mesh_id: &str,
+        world_profile: WorldProfile,
+        render_profile: RenderProfile,
         protected_sdfs: &mut BTreeSet<String>,
     ) -> Handle<SdfTag> {
+        if world_profile != WorldProfile::Full3D
+            || render_profile == RenderProfile::WebLite
+            || self.pipeline.gi3d_config().mode == Gi3dMode::Disabled
+        {
+            if !self.cached_sdfs.is_empty() {
+                let _ = self.clear_sdf_cache();
+            }
+            return Handle::INVALID;
+        }
         let Some(manifest) = catalog.get(mesh_id) else {
             let _ = self.unload_mesh_sdf_for_asset(mesh_id);
             return Handle::INVALID;
@@ -1748,8 +1783,18 @@ impl OffscreenScreenshotEngine {
             return Handle::INVALID;
         };
         let Ok(norm_rel) = normalize_and_validate_asset_path(rel_sdf) else {
+            let _ = self.unload_mesh_sdf_for_asset(&manifest.asset_id);
             return Handle::INVALID;
         };
+        let failed_key = (
+            manifest.asset_id.clone(),
+            manifest.content_hash.clone(),
+            norm_rel.clone(),
+        );
+        if self.failed_sdfs.contains(&failed_key) {
+            let _ = self.unload_mesh_sdf_for_asset(&manifest.asset_id);
+            return Handle::INVALID;
+        }
         let key = format!(
             "tsdf:{}:{}:{norm_rel}",
             manifest.asset_id, manifest.content_hash
@@ -1767,6 +1812,8 @@ impl OffscreenScreenshotEngine {
         }
 
         let Ok(cooked_sdf) = catalog.load_cooked_sdf(&manifest.asset_id) else {
+            let _ = self.unload_mesh_sdf_for_asset(&manifest.asset_id);
+            self.failed_sdfs.insert(failed_key);
             return Handle::INVALID;
         };
         let Ok(handle) = self.registry.upload_mesh_sdf(
@@ -1775,9 +1822,12 @@ impl OffscreenScreenshotEngine {
             &manifest.asset_id,
             &cooked_sdf,
         ) else {
+            let _ = self.unload_mesh_sdf_for_asset(&manifest.asset_id);
+            self.failed_sdfs.insert(failed_key);
             return Handle::INVALID;
         };
 
+        self.failed_sdfs.remove(&failed_key);
         self.replace_cached_sdf(
             &manifest.asset_id,
             key.clone(),

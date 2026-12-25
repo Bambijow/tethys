@@ -42,7 +42,7 @@ use tethys_mcp::{SessionPool, SharedProjectBase, call_tool, call_tool_with_attac
 use tethys_player::{DebugToggles, RenderSceneContext, SceneRenderBridge};
 use tethys_render::{
     AdapterPreference, BloomConfig, CameraProjectionMode, DebugView, ExtractedEntity,
-    ForwardPlusPipeline, GI3D_MIN_PROBE_CLEARANCE_M, Gi3dConfig, Gi3dProbeCacheKey,
+    ForwardPlusPipeline, GI3D_MIN_PROBE_CLEARANCE_M, Gi3dConfig, Gi3dMode, Gi3dProbeCacheKey,
     Gi3dProbeGridSpec, GpuResourceRegistry, LibSlangCliBackend, MaterialTag, MeshTag,
     OffscreenTarget, PASS_GI3D_PROBE_DEBUG, PASS_GI3D_PROBE_UPDATE, PostProcessConfig,
     PresentationExtractor, PresentationFrame, PunctualLight, PunctualLightKind, RenderCamera,
@@ -594,7 +594,10 @@ fn ac1_zero_trapped_active_probes_transform_aware_cache_and_debug_view() {
         b.build_arc().expect("build StaticColliderSet3D")
     };
 
-    let static_set_a = build_scene_colliders(-3.8);
+    // Place the closed `0.4 m`-thick `trimesh_static` `.glb` wall centered at `z = -3.5`
+    // (spanning `z in [-3.7, -3.3]`, `x in [-2.0, 2.0]`, `y in [0.0, 3.0]`), directly ON the raw
+    // probe lattice plane `z = -3.5`!
+    let static_set_a = build_scene_colliders(-3.5);
     let spec = Gi3dProbeGridSpec {
         origin: [-3.5, 0.4, -3.5],
         dims: [6, 3, 6],
@@ -602,6 +605,37 @@ fn ac1_zero_trapped_active_probes_transform_aware_cache_and_debug_view() {
         min_clearance_m: GI3D_MIN_PROBE_CLEARANCE_M.max(0.10),
         max_offset_m: 0.75 * 1.35,
     };
+
+    let in_trimesh_wall_aabb = |p: Vec3| -> bool {
+        p.x > -2.0 && p.x < 2.0 && p.y > 0.0 && p.y < 3.0 && p.z > -3.7 && p.z < -3.3
+    };
+
+    // BEFORE placement: prove >= 1 raw grid point lies strictly inside BOTH the trimesh wall's
+    // known geometric AABB AND `is_point_inside_static_colliders`.
+    let mut raw_inside_trimesh_indices = Vec::new();
+    for iz in 0..spec.dims[2] {
+        for iy in 0..spec.dims[1] {
+            for ix in 0..spec.dims[0] {
+                let raw_pt = Vec3::new(
+                    spec.origin[0] + (ix as f32) * spec.spacing[0],
+                    spec.origin[1] + (iy as f32) * spec.spacing[1],
+                    spec.origin[2] + (iz as f32) * spec.spacing[2],
+                );
+                if in_trimesh_wall_aabb(raw_pt)
+                    && is_point_inside_static_colliders(&static_set_a, raw_pt)
+                {
+                    let flat_idx =
+                        (iz * spec.dims[1] * spec.dims[0] + iy * spec.dims[0] + ix) as usize;
+                    raw_inside_trimesh_indices.push(flat_idx);
+                }
+            }
+        }
+    }
+    assert!(
+        !raw_inside_trimesh_indices.is_empty(),
+        "AC-1 setup must place >= 1 raw probe lattice point strictly inside the closed trimesh_static wall"
+    );
+
     let grid =
         place_gi_probes_from_static_colliders(&static_set_a, &spec).expect("place GI3D probes");
 
@@ -610,6 +644,7 @@ fn ac1_zero_trapped_active_probes_transform_aware_cache_and_debug_view() {
         "room interiors must contain active GI3D probes"
     );
     let mut trapped_active = 0_usize;
+    let mut trapped_in_trimesh_aabb = 0_usize;
     for probe in &grid.probes {
         if !probe.active {
             continue;
@@ -617,6 +652,9 @@ fn ac1_zero_trapped_active_probes_transform_aware_cache_and_debug_view() {
         let pos = Vec3::from_array(probe.resolved_pos);
         if is_point_inside_static_colliders(&static_set_a, pos) {
             trapped_active += 1;
+        }
+        if in_trimesh_wall_aabb(pos) {
+            trapped_in_trimesh_aabb += 1;
         }
         assert!(
             probe.min_clearance_m >= 0.10 - 1.0e-4,
@@ -628,6 +666,26 @@ fn ac1_zero_trapped_active_probes_transform_aware_cache_and_debug_view() {
     assert_eq!(
         trapped_active, 0,
         "AC-1 requires 0 active probes trapped inside any static wall collider"
+    );
+    assert_eq!(
+        trapped_in_trimesh_aabb, 0,
+        "AC-1 requires 0 active probes inside the closed trimesh_static wall AABB"
+    );
+    let mut resolved_trimesh_trapped_count = 0_usize;
+    for &idx in &raw_inside_trimesh_indices {
+        let probe = &grid.probes[idx];
+        let pushed_cleanly =
+            probe.active && probe.was_offset && probe.min_clearance_m >= 0.10 - 1.0e-4;
+        let deactivated = !probe.active;
+        assert!(
+            pushed_cleanly || deactivated,
+            "raw probe {idx} inside trimesh_static wall must be pushed out (was_offset && clearance >= 0.10 m) or deactivated: {probe:?}"
+        );
+        resolved_trimesh_trapped_count += 1;
+    }
+    assert!(
+        resolved_trimesh_trapped_count >= 1,
+        "at least one raw probe inside the trimesh_static wall must have been pushed out or deactivated"
     );
 
     // Mutating a static wall transform MUST invalidate `Gi3dProbeCacheKey`!
@@ -710,7 +768,7 @@ fn ac1_zero_trapped_active_probes_transform_aware_cache_and_debug_view() {
             box_mesh,
             box_sdf,
             wall_mat,
-            [0.0, 1.5, -3.8],
+            [0.0, 1.5, -3.5],
             Quat::IDENTITY,
             [4.0, 3.0, 0.4],
             true,
@@ -1472,19 +1530,24 @@ fn ac4_fast_preview_deferred_sdf_hollow_bounds_non_blackout_hotswap_and_unload_s
         .insert(room_ent, GlobalTransform3D::IDENTITY)
         .expect("room gt");
 
+    // Place a short-range punctual light near the `-X` side wall (`x = -3.5`) whose `2.8 m` range
+    // does NOT reach the sampled `+Z` back wall (`z = +3.5`, distance > 5.0 m). The `+Z` wall's
+    // inward normal `(0, 0, -1)` also faces away from the bridge's synthesized directional key
+    // light (`-key_dir = (+0.4, +0.8, +0.45)`), and ambient is `[0, 0, 0]`, so the sampled back
+    // wall receives ZERO direct light and can only be illuminated by indirect GI!
     let light_ent = world
         .spawn_named("interior_light")
         .expect("spawn interior_light");
     world
         .insert(
             light_ent,
-            Transform3D::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+            Transform3D::from_translation(Vec3::new(-2.6, 0.5, -1.0)),
         )
         .expect("light tf");
     world
         .insert(
             light_ent,
-            GlobalTransform3D::from_mat4(Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0))),
+            GlobalTransform3D::from_mat4(Mat4::from_translation(Vec3::new(-2.6, 0.5, -1.0))),
         )
         .expect("light gt");
     world
@@ -1492,8 +1555,8 @@ fn ac4_fast_preview_deferred_sdf_hollow_bounds_non_blackout_hotswap_and_unload_s
             light_ent,
             PointLight {
                 color: [1.0, 0.90, 0.72],
-                intensity: 35.0,
-                range: 10.0,
+                intensity: 55.0,
+                range: 2.8,
                 flags: 0,
             },
         )
@@ -1501,8 +1564,8 @@ fn ac4_fast_preview_deferred_sdf_hollow_bounds_non_blackout_hotswap_and_unload_s
 
     let camera_spec = CameraSpec {
         projection: CameraProjection::Perspective,
-        pos: [0.0, 0.5, 2.2],
-        target: [0.0, 0.5, -3.5],
+        pos: [0.0, 0.5, -2.2],
+        target: [0.0, 0.5, 3.5],
         up: [0.0, 1.0, 0.0],
         fov_deg: Some(65.0),
         ortho_height: None,
@@ -1544,8 +1607,9 @@ fn ac4_fast_preview_deferred_sdf_hollow_bounds_non_blackout_hotswap_and_unload_s
     let mut extractor = PresentationExtractor::new();
     let toggles = DebugToggles::default();
 
-    // 2. Render BEFORE `.tsdf` finishes -> `cached_sdf_count() == 0`, hollow-bounds AABB guard
-    //    prevents single-mesh room interior blackout!
+    // 2a. Reference frame with `Gi3dMode::Disabled` on the EXACT same scene proves the sampled
+    //     back wall receives zero direct light (ambient=0, short-range light out of range, back
+    //     wall facing away from directional key light).
     let preview_ctx = RenderSceneContext {
         camera_spec: &camera_spec,
         environment: &environment,
@@ -1557,6 +1621,14 @@ fn ac4_fast_preview_deferred_sdf_hollow_bounds_non_blackout_hotswap_and_unload_s
         ui_tree: None,
         scale_factor: 1.0,
     };
+    bridge
+        .set_gi3d_config(Gi3dConfig {
+            mode: Gi3dMode::Disabled,
+            temporal_hysteresis: 1.0,
+            gi_intensity: 1.8,
+            ..Gi3dConfig::default()
+        })
+        .expect("disable GI3D for reference frame");
     bridge
         .render_world_to_target(
             &dev,
@@ -1572,14 +1644,50 @@ fn ac4_fast_preview_deferred_sdf_hollow_bounds_non_blackout_hotswap_and_unload_s
             height,
             format,
         )
+        .expect("render hollow room with Gi3dMode::Disabled");
+    let disabled_rgba = target
+        .readback_rgba8(&dev)
+        .expect("readback Gi3dMode::Disabled room");
+    let disabled_luma = mean_box_luma(&disabled_rgba, width, height, width / 2, height / 2, 16);
+    assert!(
+        disabled_luma < 2.0,
+        "sampled back wall must receive zero direct light when GI3D is Disabled (got luma {disabled_luma:.2})"
+    );
+
+    // 2b. Re-enable GI3D and render BEFORE `.tsdf` finishes -> `cached_sdf_count() == 0`,
+    //     hollow-bounds AABB guard prevents single-mesh room interior blackout so indirect GI
+    //     visibly illuminates the zero-direct-light back wall!
+    bridge
+        .set_gi3d_config(Gi3dConfig {
+            mode: Gi3dMode::Enabled,
+            temporal_hysteresis: 1.0,
+            gi_intensity: 2.2,
+            ..Gi3dConfig::default()
+        })
+        .expect("re-enable GI3D for Preview frame");
+    bridge
+        .render_world_to_target(
+            &dev,
+            &world,
+            &preview_ctx,
+            &mut extractor,
+            1,
+            1.0,
+            &toggles,
+            target.texture(),
+            target.view(),
+            width,
+            height,
+            format,
+        )
         .expect("render hollow room during Preview");
     assert_eq!(bridge.cached_sdf_count(), 0);
     assert_eq!(bridge.cached_sdf_handle(glb_rel), None);
     let preview_rgba = target.readback_rgba8(&dev).expect("readback Preview room");
     let preview_luma = mean_box_luma(&preview_rgba, width, height, width / 2, height / 2, 16);
     assert!(
-        preview_luma > 15.0,
-        "hollow-bounds AABB guard must prevent interior blackout before .tsdf finishes (got luma {preview_luma:.2})"
+        preview_luma > disabled_luma + 10.0,
+        "hollow-bounds AABB guard must keep indirect GI active before .tsdf finishes (disabled={disabled_luma:.2}, preview={preview_luma:.2})"
     );
     let vram_before_sdf = bridge.uploaded_vram_bytes();
 
@@ -1616,7 +1724,7 @@ fn ac4_fast_preview_deferred_sdf_hollow_bounds_non_blackout_hotswap_and_unload_s
             &world,
             &final_ctx,
             &mut extractor,
-            1,
+            2,
             1.0,
             &toggles,
             target.texture(),
@@ -1636,6 +1744,14 @@ fn ac4_fast_preview_deferred_sdf_hollow_bounds_non_blackout_hotswap_and_unload_s
     assert!(
         vram_with_sdf > vram_before_sdf,
         "uploading sdf.tsdf must increase uploaded_vram_bytes ({vram_with_sdf} > {vram_before_sdf})"
+    );
+    let final_rgba = target
+        .readback_rgba8(&dev)
+        .expect("readback Final SDF hot-swapped room");
+    let final_luma = mean_box_luma(&final_rgba, width, height, width / 2, height / 2, 16);
+    assert!(
+        final_luma > disabled_luma + 10.0,
+        "upgraded Final SDF room must remain cleanly lit by indirect GI with no blackout (disabled={disabled_luma:.2}, final={final_luma:.2})"
     );
 
     // 4. Unload/eviction symmetry returns `uploaded_vram_bytes()` to exact baseline and stale
@@ -1906,6 +2022,145 @@ fn ac5_weblite_strict_bypass_20_shader_slang_core_parity_and_mcp_gi_probes() {
         0,
         "RenderProfile::WebLite must allocate 0 GI3D VRAM bytes on Full3D"
     );
+
+    // Bridge-level WebLite 0-SDF-VRAM bypass check even when a bound mesh has a cooked `sdf.tsdf`.
+    let wl_tmp = TempDirGuard::new("ac5_weblite_bridge");
+    let wl_root = wl_tmp.path();
+    std::fs::create_dir_all(wl_root.join("meshes")).expect("create wl meshes dir");
+    let wl_glb = "meshes/box.glb";
+    std::fs::write(wl_root.join(wl_glb), build_box_glb(2.0, 2.0, 2.0)).expect("write wl box.glb");
+    let wl_pipe = AssetPipeline::open(wl_root).expect("open wl AssetPipeline");
+    let wl_manifest = wl_pipe
+        .ingest_asset(
+            wl_glb,
+            &IngestOptions {
+                collider_mode: Some(ColliderMode::None),
+                fast_preview: false,
+                ..IngestOptions::default()
+            },
+        )
+        .expect("ingest wl box.glb");
+    assert!(
+        wl_manifest.cooked_artifacts.contains_key("sdf"),
+        "expected cooked sdf.tsdf for WebLite bypass verification"
+    );
+    let wl_final_catalog = AssetCatalog::load_from_project_root(wl_root).expect("load wl catalog");
+    let mut wl_no_sdf_manifest = wl_manifest.clone();
+    wl_no_sdf_manifest.cooked_artifacts.remove("sdf");
+    let mut wl_no_sdf_catalog = AssetCatalog::new(Some(wl_root.to_path_buf()));
+    wl_no_sdf_catalog
+        .upsert(wl_no_sdf_manifest)
+        .expect("upsert no-sdf manifest");
+
+    let wl_dev = RenderDevice::new_offscreen(
+        RenderDeviceConfig::default()
+            .with_profile(RenderProfile::WebLite)
+            .with_preference(AdapterPreference::SoftwareFallback),
+    )
+    .expect("WebLite Lavapipe device");
+    let wl_target = OffscreenTarget::new(&wl_dev, width, height, format).expect("wl target");
+    let mut wl_bridge = SceneRenderBridge::new(&wl_dev, format).expect("wl SceneRenderBridge");
+    let mut wl_extractor = PresentationExtractor::new();
+    let mut wl_world = World::with_seed(5);
+    register_sim_defaults(
+        &mut wl_world,
+        SimClock::default(),
+        WorldProfileConfig::full_3d(),
+    )
+    .expect("register defaults");
+    wl_world.seal().expect("seal wl_world");
+    let wl_ent = wl_world.spawn_named("wl_box").expect("spawn wl_box");
+    wl_world
+        .insert(wl_ent, Transform3D::IDENTITY)
+        .expect("wl tf");
+    wl_world
+        .insert(wl_ent, GlobalTransform3D::IDENTITY)
+        .expect("wl gt");
+    let wl_camera = CameraSpec {
+        projection: CameraProjection::Perspective,
+        pos: [0.0, 1.5, 4.0],
+        target: [0.0, 0.5, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: Some(60.0),
+        ortho_height: None,
+        near: 0.1,
+        far: 40.0,
+    };
+    let wl_env = EnvironmentSpec::default();
+    let wl_assets = BTreeMap::from([(
+        "wl_box".to_owned(),
+        EntityAssetBindings {
+            mesh: Some(wl_glb.to_owned()),
+            ..EntityAssetBindings::default()
+        },
+    )]);
+    let wl_geom = SceneGeometrySummary {
+        scene_dir: "scenes/wl".to_owned(),
+        scene_id: "wl".to_owned(),
+        static_colliders: Vec::new(),
+        dynamic_colliders: Vec::new(),
+    };
+    let wl_toggles = DebugToggles::default();
+    let wl_no_sdf_ctx = RenderSceneContext {
+        camera_spec: &wl_camera,
+        environment: &wl_env,
+        world_profile: WorldProfile::Full3D,
+        physics_plane: PhysicsPlane::XZ,
+        entity_assets: &wl_assets,
+        geometry: &wl_geom,
+        catalog: &wl_no_sdf_catalog,
+        ui_tree: None,
+        scale_factor: 1.0,
+    };
+    wl_bridge
+        .render_world_to_target(
+            &wl_dev,
+            &wl_world,
+            &wl_no_sdf_ctx,
+            &mut wl_extractor,
+            0,
+            1.0,
+            &wl_toggles,
+            wl_target.texture(),
+            wl_target.view(),
+            width,
+            height,
+            format,
+        )
+        .expect("render WebLite bridge without sdf");
+    let wl_baseline_vram = wl_bridge.uploaded_vram_bytes();
+    let wl_final_ctx = RenderSceneContext {
+        catalog: &wl_final_catalog,
+        ..wl_no_sdf_ctx
+    };
+    wl_bridge
+        .render_world_to_target(
+            &wl_dev,
+            &wl_world,
+            &wl_final_ctx,
+            &mut wl_extractor,
+            1,
+            1.0,
+            &wl_toggles,
+            wl_target.texture(),
+            wl_target.view(),
+            width,
+            height,
+            format,
+        )
+        .expect("render WebLite bridge with cooked sdf");
+    assert_eq!(
+        wl_bridge.cached_sdf_count(),
+        0,
+        "SceneRenderBridge on WebLite must cache 0 GPU SDFs"
+    );
+    assert_eq!(wl_bridge.cached_sdf_handle(wl_glb), None);
+    assert_eq!(
+        wl_bridge.uploaded_vram_bytes(),
+        wl_baseline_vram,
+        "SceneRenderBridge on WebLite must allocate 0 SDF slab VRAM bytes"
+    );
+    assert_eq!(wl_bridge.gi3d_pass().persistent_vram_bytes(), 0);
 
     // Part C: End-to-end `argus.screenshot` MCP tool with `debug_view: "gi_probes"` on Lavapipe.
     let mcp_tmp = TempDirGuard::new("ac5_mcp");

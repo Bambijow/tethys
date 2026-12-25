@@ -19,14 +19,14 @@ use tethys_render::{
     AlphaMode, ArgusOverlayInput, ArgusOverlayKind, BillboardMode, CachedGpuTexture,
     CameraProjectionMode, ColliderOverlayCategory, ColliderOverlayItem, ColliderOverlayShape,
     CompiledShaderArtifact, DEFAULT_MAX_CACHED_MATERIALS, DebugView, DirectionalLight,
-    Entity3DBindingInput, ForwardPlusPipeline, FrameCounters, Gi3dConfig, Gi3dPass, Gi3dProbeGrid,
-    GpuResourceRegistry, MaterialTag, MeshTag, PresentationAuxInputs, PresentationExtractor,
-    RadianceCascades2DConfig, RenderCamera, RenderDevice, RenderEnvironment, RenderMaterial,
-    SdfTag, SetOfMarkTable, SetOfMarkTarget, ShaderPipelineProfile, ShaderTag, Shared3DAssetCache,
-    Shared3DAssetResolver, SpriteCardInstance, TemporalUpscalerMode, TextureTag, TsrConfig,
-    VelocityOverlayItem, WorldCameraPolicy, build_collider_proxy_cooked_mesh, decompose_signed_trs,
-    populate_3d_world_aux_with_shaders, resolve_active_camera_3d, resolve_safe_cooked_path,
-    touch_lru,
+    Entity3DBindingInput, ForwardPlusPipeline, FrameCounters, Gi3dConfig, Gi3dMode, Gi3dPass,
+    Gi3dProbeGrid, GpuResourceRegistry, MaterialTag, MeshTag, PresentationAuxInputs,
+    PresentationExtractor, RadianceCascades2DConfig, RenderCamera, RenderDevice, RenderEnvironment,
+    RenderMaterial, RenderProfile, SdfTag, SetOfMarkTable, SetOfMarkTarget, ShaderPipelineProfile,
+    ShaderTag, Shared3DAssetCache, Shared3DAssetResolver, SpriteCardInstance, TemporalUpscalerMode,
+    TextureTag, TsrConfig, VelocityOverlayItem, WorldCameraPolicy,
+    build_collider_proxy_cooked_mesh, decompose_signed_trs, populate_3d_world_aux_with_shaders,
+    resolve_active_camera_3d, resolve_safe_cooked_path, touch_lru,
 };
 use tethys_scene::{CameraProjection, CameraSpec, EntityAssetBindings, EnvironmentSpec};
 use tethys_sim::{
@@ -374,6 +374,7 @@ pub struct SceneRenderBridge {
     cached_sdfs: BTreeMap<String, CachedGpuSdf>,
     sdf_lru: VecDeque<String>,
     sdf_asset_active_key: BTreeMap<String, String>,
+    failed_sdfs: BTreeSet<(String, String, String)>,
     asset_cache: Shared3DAssetCache,
     atlas_cache: BTreeMap<String, CookedAtlas>,
     flipbook_cache: BTreeMap<String, CookedFlipbook>,
@@ -449,6 +450,7 @@ impl SceneRenderBridge {
             cached_sdfs: BTreeMap::new(),
             sdf_lru: VecDeque::new(),
             sdf_asset_active_key: BTreeMap::new(),
+            failed_sdfs: BTreeSet::new(),
             asset_cache: Shared3DAssetCache::new(
                 MAX_CACHED_GPU_TEXTURES,
                 DEFAULT_MAX_CACHED_MATERIALS,
@@ -626,6 +628,11 @@ impl SceneRenderBridge {
         active_scene_assets: &BTreeSet<String>,
         sdf: &CookedMeshSdf,
     ) -> PlayerResult<Option<Handle<SdfTag>>> {
+        if device.profile() == RenderProfile::WebLite
+            || self.pipeline.gi3d_config().mode == Gi3dMode::Disabled
+        {
+            return Ok(None);
+        }
         if !active_scene_assets.contains(asset_id) {
             return Ok(None);
         }
@@ -658,6 +665,12 @@ impl SceneRenderBridge {
             &manifest.asset_id,
             sdf,
         )?;
+        let failed_key = (
+            manifest.asset_id.clone(),
+            manifest.content_hash.clone(),
+            norm_rel.clone(),
+        );
+        self.failed_sdfs.remove(&failed_key);
         self.replace_cached_sdf(
             &manifest.asset_id,
             key.clone(),
@@ -993,6 +1006,12 @@ impl SceneRenderBridge {
         self.scratch_protected_meshes.clear();
         self.scratch_protected_sdfs.clear();
         self.asset_cache.clear_frame_protections();
+        let sdf_gi_enabled = scene_ctx.world_profile == WorldProfile::Full3D
+            && aux.render_profile != RenderProfile::WebLite
+            && self.pipeline.gi3d_config().mode != Gi3dMode::Disabled;
+        if !sdf_gi_enabled && !self.cached_sdfs.is_empty() {
+            let _ = self.clear_cached_sdfs();
+        }
         self.scratch_collider_items.clear();
         self.scratch_velocity_items.clear();
         self.scratch_som_targets.clear();
@@ -1050,7 +1069,13 @@ impl SceneRenderBridge {
                 {
                     aux.mesh_handles.insert(entity, cached.handle);
                     aux.material_handles.insert(entity, self.mat_default);
-                    let sdf_handle = self.try_load_bound_sdf(device, scene_ctx.catalog, mesh_id);
+                    let sdf_handle = self.try_load_bound_sdf(
+                        device,
+                        scene_ctx.catalog,
+                        mesh_id,
+                        scene_ctx.world_profile,
+                        aux.render_profile,
+                    );
                     aux.sdf_handles.insert(entity, sdf_handle);
                     bound_mesh_bounds = Some((cached.bounds_min, cached.bounds_max));
                     mesh_3d_bindings.push(Entity3DBindingInput {
@@ -1653,7 +1678,18 @@ impl SceneRenderBridge {
         device: &RenderDevice,
         catalog: &AssetCatalog,
         mesh_id: &str,
+        world_profile: WorldProfile,
+        render_profile: RenderProfile,
     ) -> Handle<SdfTag> {
+        if world_profile != WorldProfile::Full3D
+            || render_profile == RenderProfile::WebLite
+            || self.pipeline.gi3d_config().mode == Gi3dMode::Disabled
+        {
+            if !self.cached_sdfs.is_empty() {
+                let _ = self.clear_cached_sdfs();
+            }
+            return Handle::INVALID;
+        }
         let Some(manifest) = catalog.get(mesh_id) else {
             let _ = self.unload_mesh_sdf_for_asset(mesh_id);
             return Handle::INVALID;
@@ -1666,8 +1702,18 @@ impl SceneRenderBridge {
             return Handle::INVALID;
         };
         let Ok(norm_rel) = normalize_and_validate_asset_path(rel_sdf) else {
+            let _ = self.unload_mesh_sdf_for_asset(&manifest.asset_id);
             return Handle::INVALID;
         };
+        let failed_key = (
+            manifest.asset_id.clone(),
+            manifest.content_hash.clone(),
+            norm_rel.clone(),
+        );
+        if self.failed_sdfs.contains(&failed_key) {
+            let _ = self.unload_mesh_sdf_for_asset(&manifest.asset_id);
+            return Handle::INVALID;
+        }
         let key = format!(
             "tsdf:{}:{}:{norm_rel}",
             manifest.asset_id, manifest.content_hash
@@ -1685,6 +1731,8 @@ impl SceneRenderBridge {
         }
 
         let Ok(cooked_sdf) = catalog.load_cooked_sdf(&manifest.asset_id) else {
+            let _ = self.unload_mesh_sdf_for_asset(&manifest.asset_id);
+            self.failed_sdfs.insert(failed_key);
             return Handle::INVALID;
         };
         let Ok(handle) = self.registry.upload_mesh_sdf(
@@ -1693,9 +1741,12 @@ impl SceneRenderBridge {
             &manifest.asset_id,
             &cooked_sdf,
         ) else {
+            let _ = self.unload_mesh_sdf_for_asset(&manifest.asset_id);
+            self.failed_sdfs.insert(failed_key);
             return Handle::INVALID;
         };
 
+        self.failed_sdfs.remove(&failed_key);
         self.replace_cached_sdf(
             &manifest.asset_id,
             key.clone(),
@@ -3600,6 +3651,359 @@ fn fs_forward_opaque() -> @location(0) vec4<f32> {{
             bridge.uploaded_vram_bytes(),
             vram_without_sdf,
             "unloading scene SDFs must reclaim 100% of SDF slab VRAM back to baseline"
+        );
+
+        // 6. Corrupt `.tsdf` load failure unloads any prior SDF and negative-caches the failed
+        //    `(asset_id, content_hash, sdf_rel_path)` key until the manifest key changes.
+        let mut corrupt_manifest = final_manifest.clone();
+        corrupt_manifest.content_hash =
+            "b3_3333333333333333333333333333333333333333333333333333333333333333".to_owned();
+        let corrupt_sdf_rel = ".tethys/cooked/cube/corrupt.tsdf";
+        std::fs::write(root.join(corrupt_sdf_rel), b"not-a-valid-tsdf").expect("write corrupt sdf");
+        corrupt_manifest
+            .cooked_artifacts
+            .insert("sdf".to_owned(), corrupt_sdf_rel.to_owned());
+        catalog
+            .upsert(corrupt_manifest)
+            .expect("upsert corrupt sdf manifest");
+        let corrupt_ctx = RenderSceneContext {
+            camera_spec: &camera_spec,
+            environment: &environment,
+            world_profile: WorldProfile::Full3D,
+            physics_plane: PhysicsPlane::XZ,
+            entity_assets: &entity_assets,
+            geometry: &geometry,
+            catalog: &catalog,
+            ui_tree: None,
+            scale_factor: 1.0,
+        };
+        bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &corrupt_ctx,
+                &mut extractor,
+                3,
+                1.0,
+                &toggles,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render frame with corrupt .tsdf gracefully falls back");
+        assert_eq!(bridge.cached_sdf_count(), 0);
+        assert_eq!(bridge.uploaded_vram_bytes(), vram_without_sdf);
+        assert!(
+            bridge.failed_sdfs.contains(&(
+                asset_id.to_owned(),
+                "b3_3333333333333333333333333333333333333333333333333333333333333333".to_owned(),
+                corrupt_sdf_rel.to_owned(),
+            )),
+            "corrupt .tsdf key must be negative-cached"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scene_bridge_weblite_and_non_full3d_bypass_upload_zero_sdf_vram() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tethys_assets::{AssetKind, CookedMeshLod, CookedSubmesh, CookedVertex};
+
+        let _lavapipe_guard = crate::LAVAPIPE_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let weblite_device = match RenderDevice::new_offscreen(
+            RenderDeviceConfig::default()
+                .with_profile(RenderProfile::WebLite)
+                .with_preference(tethys_render::AdapterPreference::SoftwareFallback),
+        ) {
+            Ok(d) => d,
+            Err(err) => {
+                if std::env::var("TETHYS_REQUIRE_LAVAPIPE").ok().as_deref() == Some("1") {
+                    panic!("Lavapipe unavailable with TETHYS_REQUIRE_LAVAPIPE=1: {err}");
+                }
+                return;
+            }
+        };
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let n = NONCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("tethys_player_weblite_sdf_{pid}_{n}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let cooked_dir = root.join(".tethys/cooked/cube");
+        std::fs::create_dir_all(&cooked_dir).expect("create cooked dir");
+
+        let cooked_mesh = CookedMesh {
+            lods: vec![CookedMeshLod {
+                level: 0,
+                vertices: vec![
+                    CookedVertex {
+                        pos: [-0.5, -0.5, 0.0],
+                        normal: [0.0, 0.0, 1.0],
+                        tangent: [1.0, 0.0, 0.0, 1.0],
+                        uv0: [0.0, 0.0],
+                        joints: None,
+                        weights: None,
+                    },
+                    CookedVertex {
+                        pos: [0.5, -0.5, 0.0],
+                        normal: [0.0, 0.0, 1.0],
+                        tangent: [1.0, 0.0, 0.0, 1.0],
+                        uv0: [1.0, 0.0],
+                        joints: None,
+                        weights: None,
+                    },
+                    CookedVertex {
+                        pos: [0.0, 0.5, 0.0],
+                        normal: [0.0, 0.0, 1.0],
+                        tangent: [1.0, 0.0, 0.0, 1.0],
+                        uv0: [0.5, 1.0],
+                        joints: None,
+                        weights: None,
+                    },
+                ],
+                indices: vec![0, 1, 2],
+                submeshes: vec![CookedSubmesh {
+                    material: "default".to_owned(),
+                    first_index: 0,
+                    index_count: 3,
+                }],
+            }],
+            materials: vec!["default".to_owned()],
+            bounds_min: [-0.5, -0.5, -0.5],
+            bounds_max: [0.5, 0.5, 0.5],
+        };
+        let mesh_rel = ".tethys/cooked/cube/mesh.tmesh";
+        cooked_mesh
+            .write_to_file(&root.join(mesh_rel))
+            .expect("write mesh.tmesh");
+
+        let cooked_sdf = CookedMeshSdf {
+            dims: [8, 8, 8],
+            bounds_min: [-0.75, -0.75, -0.75],
+            bounds_max: [0.75, 0.75, 0.75],
+            max_distance_m: 1.0,
+            is_closed_manifold: true,
+            voxels_i16: vec![1000; 8 * 8 * 8],
+        };
+        let sdf_rel = ".tethys/cooked/cube/sdf.tsdf";
+        cooked_sdf
+            .write_to_file(&root.join(sdf_rel))
+            .expect("write sdf.tsdf");
+
+        let asset_id = "meshes/weblite_cube.glb";
+        let hash = "b3_4444444444444444444444444444444444444444444444444444444444444444";
+
+        let preview_manifest = AssetManifest {
+            asset_id: asset_id.to_owned(),
+            content_hash: hash.to_owned(),
+            kind: AssetKind::MeshStatic,
+            cook_quality: CookQuality::Preview,
+            bounds_m: None,
+            pivot: None,
+            lods: Vec::new(),
+            collider: None,
+            materials: vec!["default".to_owned()],
+            skeleton: None,
+            animations: Vec::new(),
+            sprite: None,
+            texture: None,
+            audio: None,
+            cooked_artifacts: BTreeMap::from([("mesh".to_owned(), mesh_rel.to_owned())]),
+            warnings: Vec::new(),
+        };
+        let mut final_manifest = preview_manifest.clone();
+        final_manifest.cook_quality = CookQuality::Final;
+        final_manifest
+            .cooked_artifacts
+            .insert("sdf".to_owned(), sdf_rel.to_owned());
+
+        let mut preview_catalog = AssetCatalog::new(Some(root.clone()));
+        preview_catalog
+            .upsert(preview_manifest)
+            .expect("upsert preview manifest");
+        let mut final_catalog = AssetCatalog::new(Some(root.clone()));
+        final_catalog
+            .upsert(final_manifest)
+            .expect("upsert final manifest");
+
+        let mut world = World::with_seed(11);
+        register_sim_defaults(
+            &mut world,
+            SimClock::default(),
+            WorldProfileConfig::full_3d(),
+        )
+        .expect("register defaults");
+        world.seal().expect("seal");
+        let ent = world.spawn_named("wall").expect("spawn wall");
+        world.insert(ent, Transform3D::IDENTITY).unwrap();
+        world.insert(ent, GlobalTransform3D::IDENTITY).unwrap();
+
+        let camera_spec = CameraSpec {
+            projection: CameraProjection::Perspective,
+            pos: [0.0, 1.0, 4.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_deg: Some(60.0),
+            ortho_height: None,
+            near: 0.1,
+            far: 50.0,
+        };
+        let environment = EnvironmentSpec::default();
+        let entity_assets = BTreeMap::from([(
+            "wall".to_owned(),
+            EntityAssetBindings {
+                mesh: Some(asset_id.to_owned()),
+                ..EntityAssetBindings::default()
+            },
+        )]);
+        let geometry = SceneGeometrySummary {
+            scene_dir: "scenes/weblite_sdf".to_owned(),
+            scene_id: "weblite_sdf".to_owned(),
+            static_colliders: Vec::new(),
+            dynamic_colliders: Vec::new(),
+        };
+
+        let width = 64u32;
+        let height = 64u32;
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let target =
+            OffscreenTarget::new(&weblite_device, width, height, format).expect("OffscreenTarget");
+        let mut bridge =
+            SceneRenderBridge::new(&weblite_device, format).expect("SceneRenderBridge");
+        let mut extractor = PresentationExtractor::new();
+        let toggles = DebugToggles::default();
+
+        // Render without SDF artifact to establish baseline mesh-only VRAM.
+        let preview_ctx = RenderSceneContext {
+            camera_spec: &camera_spec,
+            environment: &environment,
+            world_profile: WorldProfile::Full3D,
+            physics_plane: PhysicsPlane::XZ,
+            entity_assets: &entity_assets,
+            geometry: &geometry,
+            catalog: &preview_catalog,
+            ui_tree: None,
+            scale_factor: 1.0,
+        };
+        bridge
+            .render_world_to_target(
+                &weblite_device,
+                &world,
+                &preview_ctx,
+                &mut extractor,
+                0,
+                1.0,
+                &toggles,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render WebLite preview");
+        let vram_without_sdf = bridge.uploaded_vram_bytes();
+        assert_eq!(bridge.cached_sdf_count(), 0);
+
+        // Render with Final catalog containing cooked `sdf.tsdf` under `RenderProfile::WebLite`:
+        // MUST upload 0 SDFs and allocate 0 SDF slab VRAM bytes!
+        let final_ctx = RenderSceneContext {
+            catalog: &final_catalog,
+            ..preview_ctx
+        };
+        bridge
+            .render_world_to_target(
+                &weblite_device,
+                &world,
+                &final_ctx,
+                &mut extractor,
+                1,
+                1.0,
+                &toggles,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render WebLite final");
+        assert_eq!(
+            bridge.cached_sdf_count(),
+            0,
+            "WebLite must upload 0 GPU SDFs even when bound meshes have cooked sdf.tsdf"
+        );
+        assert_eq!(bridge.cached_sdf_handle(asset_id), None);
+        assert_eq!(
+            bridge.uploaded_vram_bytes(),
+            vram_without_sdf,
+            "WebLite must allocate 0 SDF slab VRAM bytes"
+        );
+        assert_eq!(bridge.gi3d_pass().persistent_vram_bytes(), 0);
+
+        // Verify switching an IndieStandard bridge from Full3D -> Pure2D immediately frees cached
+        // SDF slab VRAM!
+        let standard_device = RenderDevice::new_offscreen(
+            RenderDeviceConfig::default()
+                .with_profile(RenderProfile::IndieStandard)
+                .with_preference(tethys_render::AdapterPreference::SoftwareFallback),
+        )
+        .expect("IndieStandard Lavapipe device");
+        let std_target =
+            OffscreenTarget::new(&standard_device, width, height, format).expect("OffscreenTarget");
+        let mut std_bridge =
+            SceneRenderBridge::new(&standard_device, format).expect("SceneRenderBridge");
+        let mut std_extractor = PresentationExtractor::new();
+        std_bridge
+            .render_world_to_target(
+                &standard_device,
+                &world,
+                &final_ctx,
+                &mut std_extractor,
+                0,
+                1.0,
+                &toggles,
+                std_target.texture(),
+                std_target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render IndieStandard Full3D with SDF");
+        assert_eq!(std_bridge.cached_sdf_count(), 1);
+        let vram_with_sdf = std_bridge.uploaded_vram_bytes();
+        assert!(vram_with_sdf > vram_without_sdf);
+
+        let pure2d_ctx = RenderSceneContext {
+            world_profile: WorldProfile::Pure2D,
+            physics_plane: PhysicsPlane::XY,
+            ..final_ctx
+        };
+        std_bridge
+            .render_world_to_target(
+                &standard_device,
+                &world,
+                &pure2d_ctx,
+                &mut std_extractor,
+                1,
+                1.0,
+                &toggles,
+                std_target.texture(),
+                std_target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render IndieStandard Pure2D frees SDF VRAM");
+        assert_eq!(std_bridge.cached_sdf_count(), 0);
+        assert_eq!(std_bridge.cached_sdf_handle(asset_id), None);
+        assert_eq!(
+            std_bridge.uploaded_vram_bytes(),
+            vram_without_sdf,
+            "switching to Pure2D must immediately release 100% of SDF slab VRAM"
         );
 
         let _ = std::fs::remove_dir_all(&root);
