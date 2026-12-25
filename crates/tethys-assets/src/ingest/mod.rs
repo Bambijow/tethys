@@ -6,6 +6,7 @@ pub mod audio;
 pub mod collider;
 pub mod gltf;
 pub mod mesh_opt;
+pub mod sdf;
 pub mod texture;
 
 use std::collections::BTreeMap;
@@ -13,7 +14,7 @@ use std::path::PathBuf;
 
 use crate::cooked::{
     CookedAnimSet, CookedAtlas, CookedAudio, CookedCollider, CookedFlipbook, CookedMesh,
-    CookedSkeleton,
+    CookedMeshSdf, CookedSkeleton,
 };
 use crate::error::{AssetError, AssetResult};
 use crate::manifest::{AssetManifest, CookQuality};
@@ -135,6 +136,8 @@ pub struct CookedAssetArtifacts {
     pub animations: Option<CookedAnimSet>,
     /// Optional cooked Rapier 3D collider (`*.tcol`).
     pub collider: Option<CookedCollider>,
+    /// Optional cooked local-space 3D signed distance field (`*.tsdf`).
+    pub sdf: Option<CookedMeshSdf>,
     /// Optional cooked 2D/HD-2D sprite atlas layout (`*.tatlas`).
     pub atlas: Option<CookedAtlas>,
     /// Optional cooked sprite animation flipbook (`*.tflipbook`).

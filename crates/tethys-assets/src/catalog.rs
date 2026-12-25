@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use glam::Vec3;
 use rapier3d::geometry::SharedShape;
 
-use crate::cooked::{CookedCollider, MIN_COLLIDER_AXIS_SCALE, UNIFORM_COLLIDER_SCALE_TOLERANCE};
+use crate::cooked::{
+    CookedCollider, CookedMeshSdf, MIN_COLLIDER_AXIS_SCALE, UNIFORM_COLLIDER_SCALE_TOLERANCE,
+};
 use crate::error::{AssetError, AssetResult};
 use crate::manifest::{AssetKind, AssetManifest};
 use crate::options::normalize_and_validate_asset_path;
@@ -143,6 +145,7 @@ pub struct AssetCatalog {
     assets: BTreeMap<String, CatalogEntry>,
     by_hash: BTreeMap<String, BTreeSet<String>>,
     in_memory_colliders: BTreeMap<String, CookedCollider>,
+    in_memory_sdfs: BTreeMap<String, CookedMeshSdf>,
     shape_cache: Arc<Mutex<BTreeMap<ShapeCacheKey, CachedColliderShape>>>,
 }
 
@@ -161,6 +164,7 @@ impl AssetCatalog {
             assets: BTreeMap::new(),
             by_hash: BTreeMap::new(),
             in_memory_colliders: BTreeMap::new(),
+            in_memory_sdfs: BTreeMap::new(),
             shape_cache: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
@@ -275,6 +279,59 @@ impl AssetCatalog {
     ) {
         self.in_memory_colliders
             .insert(content_hash.into(), collider);
+    }
+
+    /// Registers an in-memory [`CookedMeshSdf`] keyed by `content_hash` (useful for pure
+    /// in-memory headless tests when `project_root` is `None`).
+    pub fn insert_in_memory_sdf(&mut self, content_hash: impl Into<String>, sdf: CookedMeshSdf) {
+        self.in_memory_sdfs.insert(content_hash.into(), sdf);
+    }
+
+    /// Loads a [`CookedMeshSdf`] (`*.tsdf`) by asset ID, `"b3_..."` content hash, or direct
+    /// relative `.tsdf` path under `project_root`.
+    ///
+    /// Checks in-memory overrides registered via [`Self::insert_in_memory_sdf`] first, then
+    /// resolves `manifest.cooked_artifacts["sdf"]` (or a direct `.tsdf` relative path) against
+    /// `project_root`.
+    pub fn load_cooked_sdf(&self, handle_or_path: &str) -> AssetResult<CookedMeshSdf> {
+        if let Some(entry) = self.get_entry(handle_or_path) {
+            if let Some(mem_sdf) = self.in_memory_sdfs.get(&entry.manifest.content_hash) {
+                return Ok(mem_sdf.clone());
+            }
+            let rel_tsdf = entry.manifest.cooked_artifacts.get("sdf").ok_or_else(|| {
+                AssetError::not_found(format!(
+                    "asset '{}' manifest has no 'sdf' entry in cooked_artifacts",
+                    entry.manifest.asset_id
+                ))
+            })?;
+            let norm_tsdf = normalize_and_validate_asset_path(rel_tsdf)?;
+            let root = self.project_root.as_ref().ok_or_else(|| {
+                AssetError::not_found(format!(
+                    "cannot load '{norm_tsdf}' because AssetCatalog has no project_root"
+                ))
+            })?;
+            return CookedMeshSdf::read_from_file(&root.join(norm_tsdf));
+        }
+
+        if let Some(mem_sdf) = self.in_memory_sdfs.get(handle_or_path) {
+            return Ok(mem_sdf.clone());
+        }
+
+        if handle_or_path.ends_with(".tsdf") {
+            let norm_tsdf = normalize_and_validate_asset_path(handle_or_path)?;
+            let root = self.project_root.as_ref().ok_or_else(|| {
+                AssetError::not_found(format!(
+                    "cannot load '{norm_tsdf}' because AssetCatalog has no project_root"
+                ))
+            })?;
+            let full = root.join(&norm_tsdf);
+            if !full.is_file() {
+                return Err(AssetError::not_found(handle_or_path));
+            }
+            return CookedMeshSdf::read_from_file(&full);
+        }
+
+        Err(AssetError::not_found(handle_or_path))
     }
 
     /// Removes an asset by path or `"b3_..."` hash, incrementing `catalog_rev`.

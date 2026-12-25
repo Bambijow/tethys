@@ -10,7 +10,7 @@ use tethys_core::math::canonicalize_zero_f32;
 use crate::error::{AssetError, AssetResult};
 
 /// Version tag mixed into every composite BLAKE3 asset cache lookup key.
-pub const INGEST_PIPELINE_VERSION: &str = "tethys-assets-v1";
+pub const INGEST_PIPELINE_VERSION: &str = "tethys-assets-v2";
 
 /// Maximum UTF-8 byte length permitted for symbol/slot identifiers (bones, sockets, clips, tags,
 /// and material slot names).
