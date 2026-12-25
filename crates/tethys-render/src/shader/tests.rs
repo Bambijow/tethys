@@ -1884,6 +1884,7 @@ mod lavapipe_gpu_tests {
                 prev_world_transform: GlobalTransform3D::IDENTITY,
                 mesh_handle: mesh,
                 material_handle: material,
+                sdf_handle: Handle::INVALID,
                 visible: true,
                 cast_shadows: false,
                 receive_shadows: false,
@@ -1899,6 +1900,7 @@ mod lavapipe_gpu_tests {
             ui_primitives: Vec::new(),
             ui_visuals: BTreeMap::new(),
             audio_commands: Vec::new(),
+            static_colliders_3d: None,
         }
     }
 

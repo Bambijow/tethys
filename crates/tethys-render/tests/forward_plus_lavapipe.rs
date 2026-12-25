@@ -38,11 +38,11 @@ use tethys_render::{
     CameraProjectionMode, DebugView, DirectionalLight, ForwardPlusPipeline, GpuResourceRegistry,
     NineSliceInsets, OffscreenTarget, PASS_BLOOM_DOWNSAMPLE, PASS_BLOOM_UPSAMPLE,
     PASS_CLUSTER_LIGHT_CULL, PASS_CSM_SHADOW, PASS_DEPTH_PREPASS, PASS_FORWARD_PLUS,
-    PASS_SDSM_BUILD_CASCADES, PASS_SDSM_DEPTH_REDUCE, PASS_TONEMAP_RESOLVE, PASS_UI_OVERLAY,
-    PresentationAuxInputs, PresentationExtractor, PresentationFrame, PunctualLight,
-    PunctualLightKind, RenderCamera, RenderDevice, RenderDeviceConfig, RenderEnvironment,
-    RenderMaterial, RenderProfile, ShadingModel, SpriteCardInstance, UiRenderPrimitive,
-    UiVisualStyle, blake3_rgba8_digest, compute_skinning_matrices,
+    PASS_GI3D_PROBE_UPDATE, PASS_SDSM_BUILD_CASCADES, PASS_SDSM_DEPTH_REDUCE, PASS_TONEMAP_RESOLVE,
+    PASS_UI_OVERLAY, PresentationAuxInputs, PresentationExtractor, PresentationFrame,
+    PunctualLight, PunctualLightKind, RenderCamera, RenderDevice, RenderDeviceConfig,
+    RenderEnvironment, RenderMaterial, RenderProfile, ShadingModel, SpriteCardInstance,
+    UiRenderPrimitive, UiVisualStyle, blake3_rgba8_digest, compute_skinning_matrices,
 };
 use tethys_sim::{
     GlobalTransform3D, PhysicsPlane, SimWorld, Transform3D, UiDimension, UiDocument, UiEdges,
@@ -485,6 +485,7 @@ fn make_empty_frame(
         debug_view: DebugView::Final,
         scale_factor: 1.0,
         render_profile: RenderProfile::IndieStandard,
+        static_colliders_3d: None,
     }
 }
 
@@ -1098,7 +1099,7 @@ fn ac1_unified_multi_genre_scene_reproducible_and_visual_sanity() {
     assert!(counters_1.draw_calls > 0);
     assert!(counters_1.triangles > 0);
     assert_eq!(counters_1.cluster_light_overflows, None);
-    assert_eq!(counters_1.executed_passes, 10);
+    assert_eq!(counters_1.executed_passes, 11);
     assert_eq!(counters_1.culled_passes, 0);
     assert_eq!(
         pipeline.last_executed_pass_names(),
@@ -1108,6 +1109,7 @@ fn ac1_unified_multi_genre_scene_reproducible_and_visual_sanity() {
             PASS_SDSM_BUILD_CASCADES,
             PASS_CLUSTER_LIGHT_CULL,
             PASS_CSM_SHADOW,
+            PASS_GI3D_PROBE_UPDATE,
             PASS_FORWARD_PLUS,
             PASS_BLOOM_DOWNSAMPLE,
             PASS_BLOOM_UPSAMPLE,

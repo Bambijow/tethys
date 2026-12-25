@@ -5,12 +5,16 @@
 //! use [`BTreeMap`] to preserve strict cross-platform determinism.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tethys_core::Handle;
 use tethys_core::math::{Mat4, Vec3, canonicalize_zero_f32};
 use tethys_ecs::EntityId;
-use tethys_sim::{GlobalTransform3D, PhysicsPlane, UiNodeIndex, UiRect, UiTextSpec, WorldProfile};
+use tethys_sim::{
+    GlobalTransform3D, PhysicsPlane, StaticColliderSet3D, UiNodeIndex, UiRect, UiTextSpec,
+    WorldProfile,
+};
 
 use crate::error::{RenderError, RenderResult};
 use crate::resource::RenderProfile;
@@ -94,6 +98,10 @@ pub struct AtlasTag;
 /// Phantom marker tag for typed custom shader handles (`Handle<ShaderTag>`).
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ShaderTag;
+
+/// Phantom marker tag for typed 3D mesh SDF handles (`Handle<SdfTag>`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct SdfTag;
 
 /// Per-entity flipbook sprite animation state extracted for presentation rendering.
 ///
@@ -868,6 +876,8 @@ pub struct ExtractedEntity {
     pub mesh_handle: Handle<MeshTag>,
     /// Typed material asset handle (`Handle::INVALID` if unspecified).
     pub material_handle: Handle<MaterialTag>,
+    /// Typed 3D mesh SDF asset handle (`Handle::INVALID` during `fast_preview` or when unspecified).
+    pub sdf_handle: Handle<SdfTag>,
     /// Optional flipbook sprite animation state.
     pub flipbook: Option<FlipbookRenderState>,
     /// Optional skeletal/skinning animation pose reference (`joint_palette_offset`, `joint_count`).
@@ -880,12 +890,51 @@ pub struct ExtractedEntity {
     pub reactive_weight: f32,
 }
 
+impl Default for ExtractedEntity {
+    fn default() -> Self {
+        Self {
+            entity: EntityId {
+                index: 0,
+                generation: 1,
+            },
+            stable_name: None,
+            sim_prev_transform: GlobalTransform3D::IDENTITY,
+            sim_curr_transform: GlobalTransform3D::IDENTITY,
+            world_transform: GlobalTransform3D::IDENTITY,
+            prev_world_transform: GlobalTransform3D::IDENTITY,
+            visible: true,
+            cast_shadows: true,
+            receive_shadows: true,
+            mesh_handle: Handle::INVALID,
+            material_handle: Handle::INVALID,
+            sdf_handle: Handle::INVALID,
+            flipbook: None,
+            animation_pose: None,
+            prev_animation_pose: None,
+            reactive_weight: 0.0,
+        }
+    }
+}
+
+#[inline]
+fn static_colliders_3d_eq(
+    lhs: &Option<Arc<StaticColliderSet3D>>,
+    rhs: &Option<Arc<StaticColliderSet3D>>,
+) -> bool {
+    match (lhs, rhs) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.topology_hash() == b.topology_hash(),
+        _ => false,
+    }
+}
+
 /// Optional read-only per-tick metadata supplied alongside `&SimWorld` during extraction.
 ///
 /// Allows callers to attach camera/lighting/environment parameters, Sprite-Cards, skeletal joint
 /// palettes, UI visual styles, HiDPI `scale_factor`, flipbook states, one-shot audio commands,
-/// and per-entity overrides without mutating the simulation world.
-#[derive(Clone, Debug, PartialEq)]
+/// 3D mesh SDF handles, read-only 3D static colliders, and per-entity overrides without mutating
+/// the simulation world.
+#[derive(Clone, Debug)]
 pub struct PresentationAuxInputs {
     /// Per-entity visibility overrides (entities absent from this map default to `true`).
     pub visibility: BTreeMap<EntityId, bool>,
@@ -897,6 +946,11 @@ pub struct PresentationAuxInputs {
     pub mesh_handles: BTreeMap<EntityId, Handle<MeshTag>>,
     /// Per-entity material handle overrides (entities absent default to [`Handle::INVALID`]).
     pub material_handles: BTreeMap<EntityId, Handle<MaterialTag>>,
+    /// Per-entity 3D mesh SDF handle overrides (entities absent default to [`Handle::INVALID`]).
+    pub sdf_handles: BTreeMap<EntityId, Handle<SdfTag>>,
+    /// Optional explicit read-only 3D static collider set (`None` auto-populates from
+    /// [`tethys_sim::SimWorld::backend_3d`] inside [`super::PresentationExtractor::extract_with_aux`]).
+    pub static_colliders_3d: Option<Arc<StaticColliderSet3D>>,
     /// Per-entity flipbook render states for the current simulation tick.
     pub flipbooks: BTreeMap<EntityId, FlipbookRenderState>,
     /// Per-entity animation pose references for the current simulation tick.
@@ -924,8 +978,34 @@ pub struct PresentationAuxInputs {
     pub scale_factor: f32,
     /// Active rendering quality profile (`WebLite` or `IndieStandard`).
     pub render_profile: RenderProfile,
-    /// Visual inspection render mode (`Final`, `Albedo`, `Normals`, `Depth`, `MotionVectors`, or `ReactiveMask`).
+    /// Visual inspection render mode (`Final`, `Albedo`, `Normals`, `Depth`, `MotionVectors`, `ReactiveMask`, or `GiProbes`).
     pub debug_view: DebugView,
+}
+
+impl PartialEq for PresentationAuxInputs {
+    fn eq(&self, other: &Self) -> bool {
+        self.visibility == other.visibility
+            && self.cast_shadows == other.cast_shadows
+            && self.receive_shadows == other.receive_shadows
+            && self.mesh_handles == other.mesh_handles
+            && self.material_handles == other.material_handles
+            && self.sdf_handles == other.sdf_handles
+            && static_colliders_3d_eq(&self.static_colliders_3d, &other.static_colliders_3d)
+            && self.flipbooks == other.flipbooks
+            && self.animation_poses == other.animation_poses
+            && self.reactive_weights == other.reactive_weights
+            && self.audio_commands == other.audio_commands
+            && self.camera == other.camera
+            && self.environment == other.environment
+            && self.directional_light == other.directional_light
+            && self.punctual_lights == other.punctual_lights
+            && self.sprite_cards == other.sprite_cards
+            && self.joint_palettes == other.joint_palettes
+            && self.ui_visuals == other.ui_visuals
+            && self.scale_factor == other.scale_factor
+            && self.render_profile == other.render_profile
+            && self.debug_view == other.debug_view
+    }
 }
 
 impl Default for PresentationAuxInputs {
@@ -936,6 +1016,8 @@ impl Default for PresentationAuxInputs {
             receive_shadows: BTreeMap::new(),
             mesh_handles: BTreeMap::new(),
             material_handles: BTreeMap::new(),
+            sdf_handles: BTreeMap::new(),
+            static_colliders_3d: None,
             flipbooks: BTreeMap::new(),
             animation_poses: BTreeMap::new(),
             reactive_weights: BTreeMap::new(),
@@ -955,7 +1037,7 @@ impl Default for PresentationAuxInputs {
 }
 
 /// Immutable, self-contained presentation snapshot produced by [`super::PresentationExtractor`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct PresentationFrame {
     /// Current simulation tick (`T`).
     pub tick: u64,
@@ -1007,8 +1089,71 @@ pub struct PresentationFrame {
     pub scale_factor: f32,
     /// Active rendering quality profile (`WebLite` or `IndieStandard`).
     pub render_profile: RenderProfile,
-    /// Visual inspection render mode (`Final`, `Albedo`, `Normals`, `Depth`, `MotionVectors`, or `ReactiveMask`).
+    /// Visual inspection render mode (`Final`, `Albedo`, `Normals`, `Depth`, `MotionVectors`, `ReactiveMask`, or `GiProbes`).
     pub debug_view: DebugView,
+    /// Optional read-only 3D static collider set used for deterministic Rapier-guided 3D GI probe
+    /// placement.
+    pub static_colliders_3d: Option<Arc<StaticColliderSet3D>>,
+}
+
+impl PartialEq for PresentationFrame {
+    fn eq(&self, other: &Self) -> bool {
+        self.tick == other.tick
+            && self.prev_tick == other.prev_tick
+            && self.alpha == other.alpha
+            && self.reset_history == other.reset_history
+            && self.profile == other.profile
+            && self.physics_plane == other.physics_plane
+            && self.viewport == other.viewport
+            && self.entities == other.entities
+            && self.ui_primitives == other.ui_primitives
+            && self.audio_commands == other.audio_commands
+            && self.camera == other.camera
+            && self.prev_camera == other.prev_camera
+            && self.environment == other.environment
+            && self.directional_light == other.directional_light
+            && self.punctual_lights == other.punctual_lights
+            && self.sprite_cards == other.sprite_cards
+            && self.joint_palettes == other.joint_palettes
+            && self.prev_joint_palettes == other.prev_joint_palettes
+            && self.temporal_frame_index == other.temporal_frame_index
+            && self.ui_visuals == other.ui_visuals
+            && self.scale_factor == other.scale_factor
+            && self.render_profile == other.render_profile
+            && self.debug_view == other.debug_view
+            && static_colliders_3d_eq(&self.static_colliders_3d, &other.static_colliders_3d)
+    }
+}
+
+impl Default for PresentationFrame {
+    fn default() -> Self {
+        Self {
+            tick: 0,
+            prev_tick: 0,
+            alpha: 0.0,
+            reset_history: true,
+            profile: WorldProfile::Full3D,
+            physics_plane: PhysicsPlane::XY,
+            viewport: [1280.0, 720.0],
+            entities: Vec::new(),
+            ui_primitives: Vec::new(),
+            audio_commands: Vec::new(),
+            camera: RenderCamera::default(),
+            prev_camera: None,
+            environment: RenderEnvironment::default(),
+            directional_light: None,
+            punctual_lights: Vec::new(),
+            sprite_cards: Vec::new(),
+            joint_palettes: Vec::new(),
+            prev_joint_palettes: Vec::new(),
+            temporal_frame_index: 0,
+            ui_visuals: BTreeMap::new(),
+            scale_factor: 1.0,
+            render_profile: RenderProfile::IndieStandard,
+            debug_view: DebugView::Final,
+            static_colliders_3d: None,
+        }
+    }
 }
 
 impl PresentationFrame {
@@ -1065,6 +1210,8 @@ mod tests {
         assert!(aux.receive_shadows.is_empty());
         assert!(aux.mesh_handles.is_empty());
         assert!(aux.material_handles.is_empty());
+        assert!(aux.sdf_handles.is_empty());
+        assert!(aux.static_colliders_3d.is_none());
         assert!(aux.flipbooks.is_empty());
         assert!(aux.animation_poses.is_empty());
         assert!(aux.audio_commands.is_empty());

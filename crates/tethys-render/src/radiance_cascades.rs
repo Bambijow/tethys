@@ -1224,6 +1224,7 @@ mod tests {
             scale_factor: 1.0,
             render_profile: RenderProfile::IndieStandard,
             debug_view: DebugView::Final,
+            static_colliders_3d: None,
         };
 
         // 1. Empty frame -> false.
@@ -1269,6 +1270,7 @@ mod tests {
             receive_shadows: true,
             mesh_handle: Handle::INVALID,
             material_handle: mat,
+            sdf_handle: Handle::INVALID,
             flipbook: None,
             animation_pose: None,
             prev_animation_pose: None,
