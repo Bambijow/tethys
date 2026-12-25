@@ -63,11 +63,10 @@ pub const GI3D_DEBUG_SPHERE_VERTEX_COUNT: u32 =
 
 /// Embedded WebGPU Core WGSL source matching `crates/tethys-render/shaders/slang/gi3d_probe_update.slang`.
 pub const GI3D_PROBE_UPDATE_WGSL: &str =
-    include_str!("../../shaders/generated/gi3d_probe_update.wgsl");
+    include_str!("../shaders/generated/gi3d_probe_update.wgsl");
 
 /// Embedded WebGPU Core WGSL source matching `crates/tethys-render/shaders/slang/gi3d_probe_debug.slang`.
-pub const GI3D_PROBE_DEBUG_WGSL: &str =
-    include_str!("../../shaders/generated/gi3d_probe_debug.wgsl");
+pub const GI3D_PROBE_DEBUG_WGSL: &str = include_str!("../shaders/generated/gi3d_probe_debug.wgsl");
 
 /// `GpuSdfInstance::world_aabb_max_flags[3]` value for `fast_preview` AABB fallback (`has_sdf == false`).
 pub const GPU_SDF_FLAG_NONE: f32 = 0.0;
@@ -1696,7 +1695,8 @@ mod tests {
 
         fn build_unit_box_mesh() -> CookedMesh {
             // Closed outward-wound unit cube `[-0.5, 0.5]^3` (24 vertices with exact face normals).
-            let faces: [([f32; 3], [f32; 4], [[f32; 3]; 4]); 6] = [
+            type BoxFace = ([f32; 3], [f32; 4], [[f32; 3]; 4]);
+            let faces: [BoxFace; 6] = [
                 // +X
                 (
                     [1.0, 0.0, 0.0],
