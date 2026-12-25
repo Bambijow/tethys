@@ -680,6 +680,8 @@ pub struct GpuResourceRegistry {
     flipbook_alloc: GenerationalHandleAllocator,
     shader_alloc: GenerationalHandleAllocator,
 
+    device: wgpu::Device,
+    queue: wgpu::Queue,
     sdf_slab: GrowableGpuBuffer,
     sdf_slab_cpu: Vec<u32>,
     sdf_free_ranges: Vec<(u32, u32)>,
@@ -960,6 +962,8 @@ impl GpuResourceRegistry {
             atlas_alloc: GenerationalHandleAllocator::default(),
             flipbook_alloc: GenerationalHandleAllocator::default(),
             shader_alloc: GenerationalHandleAllocator::default(),
+            device: device.clone(),
+            queue: queue.clone(),
             sdf_slab,
             sdf_slab_cpu: Vec::new(),
             sdf_free_ranges: Vec::new(),
@@ -1364,6 +1368,23 @@ impl GpuResourceRegistry {
         }
         let vram_bytes = u64::from(slab_len_u32) * 4;
 
+        // Validate projected live slab word count fits `u32::MAX` BEFORE mutating or removing
+        // any existing SDF bound to `handle` so replacement remains transactional.
+        let existing_live_words: u64 = self
+            .mesh_sdfs
+            .iter()
+            .filter(|&(h, _)| *h != handle)
+            .map(|(_, entry)| u64::from(entry.slab_len_u32))
+            .sum();
+        let projected_live_words = existing_live_words
+            .checked_add(u64::from(slab_len_u32))
+            .ok_or_else(|| RenderError::asset_upload("global SDF slab word count overflow"))?;
+        if projected_live_words > u64::from(u32::MAX) {
+            return Err(RenderError::asset_upload(
+                "global SDF slab word count overflowed u32",
+            ));
+        }
+
         let _ = self.unload_mesh_sdf(handle);
         self.sdf_alloc.advance_past(handle.index());
 
@@ -1398,8 +1419,12 @@ impl GpuResourceRegistry {
                 .iter()
                 .map(|&(_, len)| u64::from(len))
                 .sum();
+            let append_would_overflow = (self.sdf_slab_cpu.len() as u64)
+                .saturating_add(u64::from(slab_len_u32))
+                > u64::from(u32::MAX);
             let should_compact = !self.sdf_free_ranges.is_empty()
-                && (total_free_words >= u64::from(slab_len_u32)
+                && (append_would_overflow
+                    || total_free_words >= u64::from(slab_len_u32)
                     || total_free_words * 2 >= self.sdf_slab_cpu.len() as u64);
 
             if should_compact {
@@ -1501,6 +1526,17 @@ impl GpuResourceRegistry {
         if self.mesh_sdfs.is_empty() {
             self.sdf_slab_cpu.clear();
             self.sdf_free_ranges.clear();
+            if self.sdf_slab.capacity() > GrowableGpuBuffer::rounded_capacity(4) {
+                self.sdf_slab.destroy();
+                self.sdf_slab = GrowableGpuBuffer::new(
+                    &self.device,
+                    "tethys-global-sdf-slab",
+                    4,
+                    wgpu::BufferUsages::STORAGE,
+                );
+                self.queue
+                    .write_buffer(self.sdf_slab.buffer(), 0, bytemuck::bytes_of(&0_u32));
+            }
             return true;
         }
 

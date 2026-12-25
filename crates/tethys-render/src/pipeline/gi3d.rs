@@ -127,8 +127,8 @@ impl GpuSdfInstance {
         let sx = col_x.length();
         let sy = col_y.length();
         let sz = col_z.length();
-        let min_axis_scale = if sx.is_finite() && sy.is_finite() && sz.is_finite() {
-            sx.min(sy).min(sz).max(1.0e-4)
+        let min_col_len = if sx.is_finite() && sy.is_finite() && sz.is_finite() {
+            sx.min(sy).min(sz)
         } else {
             1.0e-4
         };
@@ -139,6 +139,16 @@ impl GpuSdfInstance {
         } else {
             Mat4::from_translation(-model.w_axis.truncate())
         };
+
+        let inv_sx = world_to_local_mat.x_axis.truncate().length();
+        let inv_sy = world_to_local_mat.y_axis.truncate().length();
+        let inv_sz = world_to_local_mat.z_axis.truncate().length();
+        let inv_max_col = if inv_sx.is_finite() && inv_sy.is_finite() && inv_sz.is_finite() {
+            inv_sx.max(inv_sy).max(inv_sz)
+        } else {
+            1.0e6
+        };
+        let min_axis_scale = min_col_len.min(1.0 / inv_max_col.max(1.0e-6)).max(1.0e-4);
 
         let (lmin_arr, lmax_arr, max_dist, sdf_dims_offset, flags) = match sdf_entry {
             Some(sdf) => {
@@ -1107,6 +1117,44 @@ impl Gi3dPass {
             ));
         }
 
+        // Deterministically sort instances by ascending squared distance from each world AABB to
+        // `camera_matrices.snapped_position` (stable sort preserves extraction order on ties) so
+        // the 64 closest occluders around the camera always take precedence for Forward+ cone AO.
+        let cam_pos = if params.camera_matrices.snapped_position.is_finite() {
+            params.camera_matrices.snapped_position
+        } else {
+            Vec3::ZERO
+        };
+        self.scratch_instances.sort_by(|a, b| {
+            let da = point_to_aabb_dist_sq(
+                cam_pos,
+                Vec3::new(
+                    a.world_aabb_min_scale[0],
+                    a.world_aabb_min_scale[1],
+                    a.world_aabb_min_scale[2],
+                ),
+                Vec3::new(
+                    a.world_aabb_max_flags[0],
+                    a.world_aabb_max_flags[1],
+                    a.world_aabb_max_flags[2],
+                ),
+            );
+            let db = point_to_aabb_dist_sq(
+                cam_pos,
+                Vec3::new(
+                    b.world_aabb_min_scale[0],
+                    b.world_aabb_min_scale[1],
+                    b.world_aabb_min_scale[2],
+                ),
+                Vec3::new(
+                    b.world_aabb_max_flags[0],
+                    b.world_aabb_max_flags[1],
+                    b.world_aabb_max_flags[2],
+                ),
+            );
+            da.total_cmp(&db)
+        });
+
         let sdf_instance_count = u32::try_from(self.scratch_instances.len()).unwrap_or(u32::MAX);
 
         let use_single_frame_alpha = !self.history_valid
@@ -1421,6 +1469,18 @@ impl Gi3dPass {
         staging.unmap();
         staging.destroy();
         Ok(probes)
+    }
+}
+
+fn point_to_aabb_dist_sq(p: Vec3, bmin: Vec3, bmax: Vec3) -> f32 {
+    let dx = (bmin.x - p.x).max(0.0).max(p.x - bmax.x);
+    let dy = (bmin.y - p.y).max(0.0).max(p.y - bmax.y);
+    let dz = (bmin.z - p.z).max(0.0).max(p.z - bmax.z);
+    let d2 = dx * dx + dy * dy + dz * dz;
+    if d2.is_finite() {
+        canonicalize_zero_f32(d2)
+    } else {
+        f32::MAX
     }
 }
 
@@ -1932,6 +1992,7 @@ mod tests {
             let mut registry = GpuResourceRegistry::new(dev.device(), dev.queue());
             let baseline_uploaded = registry.uploaded_vram_bytes();
             let baseline_estimated = registry.estimated_vram_bytes();
+            let baseline_slab_size = registry.sdf_slab_buffer().size();
             let rev0 = registry.sdf_slab_revision();
             assert_eq!(baseline_uploaded, 0);
 
@@ -1989,6 +2050,11 @@ mod tests {
             assert!(!registry.unload_mesh_sdf(h_c));
             assert_eq!(registry.uploaded_vram_bytes(), baseline_uploaded);
             assert_eq!(registry.estimated_vram_bytes(), baseline_estimated);
+            assert_eq!(
+                registry.sdf_slab_buffer().size(),
+                baseline_slab_size,
+                "unloading all SDFs must shrink physical GPU slab buffer back to minimal baseline"
+            );
 
             let err = pollster::block_on(dev.device().pop_error_scope());
             assert!(err.is_none(), "unexpected wgpu validation error: {err:?}");
@@ -2737,6 +2803,91 @@ mod tests {
             assert!(
                 differing_pixels > 40,
                 "DebugView::GiProbes must render SH-shaded probe spheres visually distinct from DebugView::Final (differing pixels = {differing_pixels})"
+            );
+
+            let err = pollster::block_on(dev.device().pop_error_scope());
+            assert!(err.is_none(), "unexpected wgpu validation error: {err:?}");
+        }
+
+        #[test]
+        fn lavapipe_switching_full3d_to_pure2d_immediately_releases_gi3d_vram() {
+            let Some((_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device() else {
+                return;
+            };
+            dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
+
+            let width = 64_u32;
+            let height = 48_u32;
+            let target = OffscreenTarget::new(&dev, width, height, wgpu::TextureFormat::Rgba8Unorm)
+                .expect("offscreen target");
+            let mut pipeline =
+                ForwardPlusPipeline::new(&dev, wgpu::TextureFormat::Rgba8Unorm).expect("pipeline");
+            let mut registry = GpuResourceRegistry::new(dev.device(), dev.queue());
+            let box_mesh = registry
+                .upload_mesh(
+                    dev.device(),
+                    dev.queue(),
+                    "unit_box",
+                    &build_unit_box_mesh(),
+                )
+                .expect("upload box mesh");
+            let box_mat = registry
+                .register_material(RenderMaterial::default())
+                .expect("register material");
+
+            let mut frame = PresentationFrame {
+                tick: 1,
+                prev_tick: 0,
+                alpha: 1.0,
+                reset_history: true,
+                profile: WorldProfile::Full3D,
+                physics_plane: PhysicsPlane::XZ,
+                viewport: [width as f32, height as f32],
+                render_profile: RenderProfile::IndieStandard,
+                debug_view: DebugView::Final,
+                scale_factor: 1.0,
+                camera: RenderCamera {
+                    position: [0.0, 1.5, 4.0],
+                    target: [0.0, 0.5, 0.0],
+                    up: [0.0, 1.0, 0.0],
+                    near: 0.1,
+                    far: 30.0,
+                    projection: CameraProjectionMode::Perspective {
+                        fov_y_rad: FRAC_PI_3,
+                    },
+                },
+                entities: vec![make_entity_3d(
+                    1,
+                    box_mesh,
+                    Handle::INVALID,
+                    box_mat,
+                    [0.0, 0.5, 0.0],
+                    Quat::IDENTITY,
+                    [1.0, 1.0, 1.0],
+                    true,
+                )],
+                ..PresentationFrame::default()
+            };
+
+            pipeline
+                .render_offscreen(&dev, &registry, &frame, &target)
+                .expect("render Full3D IndieStandard frame");
+            assert!(
+                pipeline.gi3d_pass().persistent_vram_bytes() > 0,
+                "active Full3D IndieStandard frame must allocate GI3D persistent VRAM"
+            );
+
+            // Switch to Pure2D -> GI3D persistent GPU buffers must be freed immediately.
+            frame.tick = 2;
+            frame.profile = WorldProfile::Pure2D;
+            frame.entities.clear();
+            pipeline
+                .render_offscreen(&dev, &registry, &frame, &target)
+                .expect("render Pure2D frame after Full3D");
+            assert_eq!(
+                pipeline.gi3d_pass().persistent_vram_bytes(),
+                0,
+                "switching from Full3D to Pure2D must immediately release all GI3D VRAM"
             );
 
             let err = pollster::block_on(dev.device().pop_error_scope());

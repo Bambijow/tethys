@@ -785,6 +785,7 @@ impl ForwardPlusPipeline {
                 .is_active(frame.profile, frame.render_profile, frame.debug_view);
         if !gi3d_active_for_frame {
             if matches!(frame.render_profile, RenderProfile::WebLite)
+                || frame.profile != WorldProfile::Full3D
                 || self.gi3d_config.mode == Gi3dMode::Disabled
             {
                 self.gi3d_pass.release_resources();

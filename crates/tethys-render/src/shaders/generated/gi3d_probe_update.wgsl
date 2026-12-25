@@ -55,6 +55,7 @@ struct GpuGi3dProbe {
 var<workgroup> wg_probe_pos: array<vec3<f32>, 64>;
 var<workgroup> wg_slot_flag: array<u32, 64>;
 var<workgroup> wg_culled_ids: array<u32, 64>;
+var<workgroup> wg_culled_dist2: array<f32, 64>;
 var<workgroup> wg_culled_count: u32;
 var<workgroup> wg_any_active: u32;
 var<workgroup> wg_cull_bmin: vec3<f32>;
@@ -325,10 +326,33 @@ fn cs_gi3d_probe_update(
         workgroupBarrier();
 
         if (local_idx == 0u) {
+            let wg_center = 0.5 * (wg_cull_bmin + wg_cull_bmax);
             for (var k: u32 = 0u; k < 64u; k = k + 1u) {
-                if (wg_slot_flag[k] != 0u && wg_culled_count < MAX_WG_CULLED_SDFS) {
-                    wg_culled_ids[wg_culled_count] = base + k;
-                    wg_culled_count = wg_culled_count + 1u;
+                if (wg_slot_flag[k] != 0u) {
+                    let idx = base + k;
+                    let cand = sdf_instances[idx];
+                    let imin = cand.world_aabb_min_scale.xyz;
+                    let imax = cand.world_aabb_max_flags.xyz;
+                    let q = max(imin - wg_center, max(wg_center - imax, vec3<f32>(0.0)));
+                    let d2 = dot(q, q);
+                    if (wg_culled_count < MAX_WG_CULLED_SDFS) {
+                        wg_culled_ids[wg_culled_count] = idx;
+                        wg_culled_dist2[wg_culled_count] = d2;
+                        wg_culled_count = wg_culled_count + 1u;
+                    } else {
+                        var worst_slot: u32 = 0u;
+                        var worst_d2: f32 = wg_culled_dist2[0u];
+                        for (var s: u32 = 1u; s < MAX_WG_CULLED_SDFS; s = s + 1u) {
+                            if (wg_culled_dist2[s] > worst_d2) {
+                                worst_d2 = wg_culled_dist2[s];
+                                worst_slot = s;
+                            }
+                        }
+                        if (d2 < worst_d2) {
+                            wg_culled_ids[worst_slot] = idx;
+                            wg_culled_dist2[worst_slot] = d2;
+                        }
+                    }
                 }
             }
         }

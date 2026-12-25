@@ -435,8 +435,7 @@ fn sample_gi3d_lighting(
     roughness: f32,
     f0: vec3<f32>,
 ) -> vec4<f32> {
-    let bias_n = safe_normalize_or(geo_n * 0.7 + shading_n * 0.3, geo_n);
-    let sample_pos = world_pos + bias_n * gi3d.grid_inv_spacing_bias.w;
+    let sample_pos = world_pos + geo_n * gi3d.grid_inv_spacing_bias.w;
 
     let dims = max(gi3d.flags.yzw, vec3<u32>(1u));
     let max_coord_u = dims - vec3<u32>(1u);
@@ -455,11 +454,6 @@ fn sample_gi3d_lighting(
     var probe_ao_sum: f32 = 0.0;
     var weight_sum: f32 = 0.0;
 
-    var fallback_irr_sum = vec3<f32>(0.0);
-    var fallback_refl_sum = vec3<f32>(0.0);
-    var fallback_ao_sum: f32 = 0.0;
-    var fallback_w_sum: f32 = 0.0;
-
     for (var dz: u32 = 0u; dz < 2u; dz = dz + 1u) {
         let iz = select(base_i.z, top_i.z, dz == 1u);
         let wz = select(1.0 - frac.z, frac.z, dz == 1u);
@@ -470,6 +464,9 @@ fn sample_gi3d_lighting(
                 let ix = select(base_i.x, top_i.x, dx == 1u);
                 let wx = select(1.0 - frac.x, frac.x, dx == 1u);
                 let w_tri = wx * wy * wz;
+                if (w_tri <= 0.0) {
+                    continue;
+                }
 
                 let probe_idx = ix + iy * dims.x + iz * dims.x * dims.y;
                 let probe = gi3d_probes[probe_idx];
@@ -480,16 +477,6 @@ fn sample_gi3d_lighting(
                 let p_irr = evaluate_gi3d_l1_sh(probe.sh_r, probe.sh_g, probe.sh_b, shading_n);
                 let p_refl = max(probe.reflection_ao.rgb, vec3<f32>(0.0));
                 let p_ao = clamp(probe.reflection_ao.w, 0.15, 1.0);
-
-                let w_fb = max(w_tri, 1e-3);
-                fallback_irr_sum = fallback_irr_sum + p_irr * w_fb;
-                fallback_refl_sum = fallback_refl_sum + p_refl * w_fb;
-                fallback_ao_sum = fallback_ao_sum + p_ao * w_fb;
-                fallback_w_sum = fallback_w_sum + w_fb;
-
-                if (w_tri <= 0.0) {
-                    continue;
-                }
 
                 let to_probe = probe.pos_active.xyz - world_pos;
                 let dist_sq = dot(to_probe, to_probe);
@@ -516,11 +503,6 @@ fn sample_gi3d_lighting(
         indirect_irradiance = irradiance_sum * inv_w;
         indirect_refl = refl_sum * inv_w;
         probe_ao = probe_ao_sum * inv_w;
-    } else if (fallback_w_sum > 1e-4) {
-        let inv_fb = 1.0 / fallback_w_sum;
-        indirect_irradiance = fallback_irr_sum * inv_fb;
-        indirect_refl = fallback_refl_sum * inv_fb;
-        probe_ao = fallback_ao_sum * inv_fb;
     } else {
         indirect_irradiance = ambient_rad;
         indirect_refl = ambient_rad;
