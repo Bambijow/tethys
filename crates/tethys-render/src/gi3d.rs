@@ -717,12 +717,46 @@ fn quantize_vertex(v: Vec3) -> [i64; 3] {
     ]
 }
 
+/// Computes the exact signed volume (`sum(dot(p0, p1.cross(p2))) / 6.0` in `f64`) of a closed
+/// oriented triangle shell. Positive volume indicates outward winding; negative volume indicates
+/// inward winding.
+fn closed_component_signed_volume(vertices: &[Vec3], indices: &[[u32; 3]]) -> f64 {
+    let mut sum = 0.0_f64;
+    for &[i0, i1, i2] in indices {
+        let (Some(&p0), Some(&p1), Some(&p2)) = (
+            vertices.get(i0 as usize),
+            vertices.get(i1 as usize),
+            vertices.get(i2 as usize),
+        ) else {
+            continue;
+        };
+        let x0 = f64::from(p0.x);
+        let y0 = f64::from(p0.y);
+        let z0 = f64::from(p0.z);
+        let x1 = f64::from(p1.x);
+        let y1 = f64::from(p1.y);
+        let z1 = f64::from(p1.z);
+        let x2 = f64::from(p2.x);
+        let y2 = f64::from(p2.y);
+        let z2 = f64::from(p2.z);
+        let cx = y1 * z2 - z1 * y2;
+        let cy = z1 * x2 - x1 * z2;
+        let cz = x1 * y2 - y1 * x2;
+        sum += x0 * cx + y0 * cy + z0 * cz;
+    }
+    sum / 6.0
+}
+
 /// Deterministically partitions welded triangles of a `TriMesh` into edge-connected components
-/// (using `0.1 mm` quantized vertex welding, `BTreeMap`, and iterative DFS) and returns every
-/// component that forms a closed oriented shell (every undirected welded edge has even incidence
-/// `>= 2` and balanced opposite directed edges `forward_count == reverse_count`, accepting both
-/// standard 2-manifold closed shells and face/edge-adjacent closed boxes sharing a 4-incident
-/// edge).
+/// (using `0.1 mm` quantized vertex welding, `BTreeMap`, and iterative DFS) and returns closed
+/// oriented shells for signed-winding classification:
+/// - Every undirected welded edge must have balanced opposite directed edges
+///   (`forward_count == reverse_count >= 1`).
+/// - All positive-volume (`vol > 0.0`, outward-wound) closed components are kept.
+/// - Negative-volume (`vol < 0.0`, inward-wound) closed components are kept as cavity subtractors
+///   only when enclosed by at least one positive-volume closed component; lone unenclosed
+///   inward-wound room shells are dropped from the winding list (while remaining in the full
+///   triangle list for surface-clearance distance queries).
 fn partition_closed_trimesh_components(
     vertices: &[Vec3],
     indices: &[[u32; 3]],
@@ -786,7 +820,8 @@ fn partition_closed_trimesh_components(
 
     let mut visited = vec![false; valid_tris.len()];
     let mut stack = Vec::new();
-    let mut closed_components = Vec::new();
+    let mut positive_components = Vec::new();
+    let mut negative_components = Vec::new();
 
     for start in 0..valid_tris.len() {
         if visited[start] {
@@ -851,14 +886,41 @@ fn partition_closed_trimesh_components(
                 lmax = lmax.max(v);
             }
         }
-        closed_components.push(ClosedTriMeshComponent {
+        let signed_vol = closed_component_signed_volume(vertices, &comp_indices);
+        let comp = ClosedTriMeshComponent {
             indices: comp_indices,
             local_aabb_min: lmin,
             local_aabb_max: lmax,
-        });
+        };
+        if signed_vol > 0.0 {
+            positive_components.push(comp);
+        } else if signed_vol < 0.0 {
+            negative_components.push(comp);
+        }
     }
 
-    closed_components
+    if positive_components.is_empty() {
+        return Vec::new();
+    }
+
+    // Retain inward-wound (negative-volume) shells ONLY when enclosed by at least one
+    // outward-wound (positive-volume) shell (i.e. true interior cavities inside hollow walls).
+    // Lone unenclosed inward room shells are dropped from winding so interior outward obstacles
+    // (pillars/crates) still evaluate to +1 (INSIDE) instead of +1 - 1 = 0 (OUTSIDE).
+    let mut kept_cavities = Vec::new();
+    for neg in negative_components {
+        let Some(&[i0, i1, i2]) = neg.indices.first() else {
+            continue;
+        };
+        let rep_point =
+            (vertices[i0 as usize] + vertices[i1 as usize] + vertices[i2 as usize]) / 3.0;
+        if closed_trimesh_is_inside(rep_point, vertices, &positive_components) {
+            kept_cavities.push(neg);
+        }
+    }
+
+    positive_components.extend(kept_cavities);
+    positive_components
 }
 
 fn prepare_convex_poly_from_trimesh(
@@ -2134,8 +2196,8 @@ fn query_local_shape(kind: &PreparedShapeKind, p: Vec3) -> LocalShapeQuery {
 /// in `static_set`.
 ///
 /// Sensor colliders are skipped. Closed 2-manifold `TriMesh` colliders are classified using
-/// deterministic 3-orthogonal-axis parity raycasting, whereas open / single-sided `TriMesh`
-/// colliders never classify empty room volume as inside.
+/// deterministic 3-orthogonal-axis signed-winding raycasting (closed outward-wound shells),
+/// whereas open / single-sided `TriMesh` colliders never classify empty room volume as inside.
 pub fn is_point_inside_static_colliders(static_set: &StaticColliderSet3D, point: Vec3) -> bool {
     let prepared = PreparedStaticSet::from_static_set(static_set);
     prepared.is_point_inside(point)
@@ -3485,6 +3547,91 @@ mod tests {
         assert_ne!(
             key_a, key_b,
             "Compound colliders with identical outer AABB but different inner doorway children MUST produce different Gi3dProbeCacheKeys"
+        );
+    }
+
+    #[test]
+    fn inward_room_shell_with_inner_outward_pillar_classifies_pillar_inside_and_room_air_outside() {
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+
+        // Component 1: lone inward-wound room shell [-6, -6, -6] .. [6, 6, 6].
+        let mut room_indices = Vec::new();
+        append_closed_box(
+            &mut verts,
+            &mut room_indices,
+            [-6.0, -6.0, -6.0],
+            [6.0, 6.0, 6.0],
+        );
+        indices.extend(room_indices.into_iter().map(|[a, b, c]| [a, c, b]));
+
+        // Component 2: closed outward-wound pillar [-0.5, -6, -0.5] .. [0.5, 6, 0.5].
+        append_closed_box(
+            &mut verts,
+            &mut indices,
+            [-0.5, -6.0, -0.5],
+            [0.5, 6.0, 0.5],
+        );
+
+        let shape = CookedCollider {
+            shape: CookedColliderShape::TriMeshStatic {
+                vertices: verts,
+                indices,
+            },
+        }
+        .to_rapier_shared_shape(Vec3::ONE)
+        .expect("hydrate inward room shell + outward pillar trimesh");
+        let mut b = StaticColliderSet3D::builder();
+        b.add_collider(StaticColliderSpec3D::custom_shape(Vec3::ZERO, shape));
+        let static_set = b.build().expect("build inward room + pillar static set");
+
+        assert!(
+            is_point_inside_static_colliders(&static_set, Vec3::new(0.0, 0.0, 0.0)),
+            "pillar center [0, 0, 0] must be classified INSIDE"
+        );
+        assert!(
+            !is_point_inside_static_colliders(&static_set, Vec3::new(3.0, 0.0, 0.0)),
+            "open room air [3, 0, 0] must be classified OUTSIDE"
+        );
+
+        let spec = Gi3dProbeGridSpec {
+            origin: [-4.0, -2.0, -4.0],
+            dims: [5, 3, 5],
+            spacing: [2.0, 2.0, 2.0],
+            min_clearance_m: GI3D_MIN_PROBE_CLEARANCE_M,
+            max_offset_m: 0.25,
+        };
+        let grid = place_gi_probes_from_static_colliders(&static_set, &spec)
+            .expect("place probes in inward room with pillar");
+
+        let active_inside_pillar = grid
+            .probes
+            .iter()
+            .filter(|p| p.active)
+            .filter(|p| {
+                let [x, y, z] = p.resolved_pos;
+                x.abs() < 0.5 && y.abs() < 6.0 && z.abs() < 0.5
+            })
+            .count();
+        assert_eq!(
+            active_inside_pillar, 0,
+            "0 active probes may remain inside the outward pillar"
+        );
+        for probe in grid.probes.iter().filter(|p| p.active) {
+            let pt = Vec3::from_array(probe.resolved_pos);
+            assert!(!is_point_inside_static_colliders(&static_set, pt));
+            assert!(probe.min_clearance_m >= GI3D_MIN_PROBE_CLEARANCE_M);
+        }
+        assert!(
+            !grid
+                .probe_at([2, 1, 2])
+                .expect("pillar center probe")
+                .active
+        );
+        assert!(grid.active_count > 0, "room air probes must remain active");
+        assert!(
+            grid.probe_at([3, 1, 2]).expect("room air probe").active,
+            "room air probe at [2, 0, 0] must remain active"
         );
     }
 }
