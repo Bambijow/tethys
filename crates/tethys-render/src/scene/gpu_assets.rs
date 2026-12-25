@@ -7,8 +7,8 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use tethys_assets::{
-    AtlasSpriteEntry, CookedAtlas, CookedFlipbook, CookedMesh, CookedSkeleton, CookedVertex,
-    KTX2_SUPERCOMPRESSION_NONE, Ktx2HeaderSummary, TextureColorSpace, TextureFilter,
+    AtlasSpriteEntry, CookedAtlas, CookedFlipbook, CookedMesh, CookedMeshSdf, CookedSkeleton,
+    CookedVertex, KTX2_SUPERCOMPRESSION_NONE, Ktx2HeaderSummary, TextureColorSpace, TextureFilter,
 };
 use tethys_core::Handle;
 use tethys_core::math::canonicalize_zero_f32;
@@ -16,6 +16,7 @@ use tethys_core::math::canonicalize_zero_f32;
 use crate::error::{RenderError, RenderResult};
 use crate::pipeline::forward::{FORWARD_DEPTH_FORMAT, FORWARD_HDR_COLOR_FORMAT};
 use crate::pipeline::uniforms::SharedPipelineLayouts;
+use crate::presentation::frame::SdfTag;
 use crate::presentation::{
     AlphaMode, AtlasTag, FlipbookTag, MaterialTag, MeshTag, RenderMaterial, ShaderTag, SkeletonTag,
     TextureTag,
@@ -566,6 +567,28 @@ impl GpuTexture {
     }
 }
 
+/// Uploaded 3D mesh SDF metadata and global O(1)-binding slab range stored in
+/// [`GpuResourceRegistry`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct GpuMeshSdfEntry {
+    /// Voxel grid resolution `[nx, ny, nz]`.
+    pub dims: [u32; 3],
+    /// Canonicalized padded local-space AABB minimum `[x, y, z]` in meters.
+    pub bounds_min: [f32; 3],
+    /// Canonicalized padded local-space AABB maximum `[x, y, z]` in meters.
+    pub bounds_max: [f32; 3],
+    /// Positive quantization range in meters (`snorm16` `[-1, 1]` -> `[-max_distance_m, +max_distance_m]`).
+    pub max_distance_m: f32,
+    /// `true` when baked from a closed orientable 2-manifold mesh (signed interior/exterior).
+    pub is_closed_manifold: bool,
+    /// Starting `u32` word offset inside [`GpuResourceRegistry::sdf_slab_buffer`].
+    pub slab_offset_u32: u32,
+    /// Number of packed `u32` words (`ceil(nx * ny * nz / 2)`) inside [`GpuResourceRegistry::sdf_slab_buffer`].
+    pub slab_len_u32: u32,
+    /// Exact byte footprint (`slab_len_u32 * 4`) attributed to [`GpuResourceRegistry::uploaded_vram_bytes`].
+    pub vram_bytes: u64,
+}
+
 /// Registered `.tflipbook` paired with its bound [`CookedAtlas`] handle for UV resolution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegisteredFlipbook {
@@ -639,6 +662,7 @@ impl GenerationalHandleAllocator {
 #[derive(Debug)]
 pub struct GpuResourceRegistry {
     meshes: BTreeMap<Handle<MeshTag>, GpuMesh>,
+    mesh_sdfs: BTreeMap<Handle<SdfTag>, GpuMeshSdfEntry>,
     textures: BTreeMap<Handle<TextureTag>, GpuTexture>,
     materials: BTreeMap<Handle<MaterialTag>, RenderMaterial>,
     skeletons: BTreeMap<Handle<SkeletonTag>, CookedSkeleton>,
@@ -648,12 +672,18 @@ pub struct GpuResourceRegistry {
     shader_paths: BTreeMap<String, Handle<ShaderTag>>,
 
     mesh_alloc: GenerationalHandleAllocator,
+    sdf_alloc: GenerationalHandleAllocator,
     texture_alloc: GenerationalHandleAllocator,
     material_alloc: GenerationalHandleAllocator,
     skeleton_alloc: GenerationalHandleAllocator,
     atlas_alloc: GenerationalHandleAllocator,
     flipbook_alloc: GenerationalHandleAllocator,
     shader_alloc: GenerationalHandleAllocator,
+
+    sdf_slab: GrowableGpuBuffer,
+    sdf_slab_cpu: Vec<u32>,
+    sdf_free_ranges: Vec<(u32, u32)>,
+    sdf_slab_revision: u64,
 
     white_srgb: GpuTexture,
     white_unorm: GpuTexture,
@@ -896,15 +926,25 @@ impl GpuResourceRegistry {
             ..Default::default()
         });
 
+        let sdf_slab = GrowableGpuBuffer::new(
+            device,
+            "tethys-global-sdf-slab",
+            4,
+            wgpu::BufferUsages::STORAGE,
+        );
+        queue.write_buffer(sdf_slab.buffer(), 0, bytemuck::bytes_of(&0_u32));
+
         let builtin_vram_bytes = white_srgb
             .vram_bytes
             .saturating_add(white_unorm.vram_bytes)
             .saturating_add(flat_normal.vram_bytes)
             .saturating_add(black_srgb.vram_bytes)
-            .saturating_add(shadow_vram);
+            .saturating_add(shadow_vram)
+            .saturating_add(sdf_slab.capacity());
 
         Self {
             meshes: BTreeMap::new(),
+            mesh_sdfs: BTreeMap::new(),
             textures: BTreeMap::new(),
             materials: BTreeMap::new(),
             skeletons: BTreeMap::new(),
@@ -913,12 +953,17 @@ impl GpuResourceRegistry {
             custom_shaders: BTreeMap::new(),
             shader_paths: BTreeMap::new(),
             mesh_alloc: GenerationalHandleAllocator::default(),
+            sdf_alloc: GenerationalHandleAllocator::default(),
             texture_alloc: GenerationalHandleAllocator::default(),
             material_alloc: GenerationalHandleAllocator::default(),
             skeleton_alloc: GenerationalHandleAllocator::default(),
             atlas_alloc: GenerationalHandleAllocator::default(),
             flipbook_alloc: GenerationalHandleAllocator::default(),
             shader_alloc: GenerationalHandleAllocator::default(),
+            sdf_slab,
+            sdf_slab_cpu: Vec::new(),
+            sdf_free_ranges: Vec::new(),
+            sdf_slab_revision: 1,
             white_srgb,
             white_unorm,
             flat_normal,
@@ -1258,6 +1303,230 @@ impl GpuResourceRegistry {
         } else {
             false
         }
+    }
+
+    /// Returns the single O(1)-binding global packed `array<u32>` 3D SDF slab storage buffer
+    /// (backed by a 4-byte `[0u32]` dummy fallback when empty).
+    #[inline]
+    pub fn sdf_slab_buffer(&self) -> &wgpu::Buffer {
+        self.sdf_slab.buffer()
+    }
+
+    /// Returns the monotonic revision counter of [`Self::sdf_slab_buffer`], incremented whenever
+    /// an SDF is uploaded, replaced, unloaded, or compacted so GPU passes only rebuild bind groups
+    /// on revision changes.
+    #[inline]
+    pub const fn sdf_slab_revision(&self) -> u64 {
+        self.sdf_slab_revision
+    }
+
+    /// Uploads a validated [`CookedMeshSdf`] (`.tsdf`) into the single global packed `array<u32>`
+    /// SDF slab and returns a newly allocated [`Handle<SdfTag>`].
+    pub fn upload_mesh_sdf(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        sdf: &CookedMeshSdf,
+    ) -> RenderResult<Handle<SdfTag>> {
+        let handle = self.sdf_alloc.allocate()?;
+        self.upload_mesh_sdf_with_handle(handle, device, queue, label, sdf)?;
+        Ok(handle)
+    }
+
+    /// Uploads a validated [`CookedMeshSdf`] (`.tsdf`) into the single global packed `array<u32>`
+    /// SDF slab under an explicit valid `handle`, replacing and reclaiming any prior SDF bound to
+    /// `handle`.
+    pub fn upload_mesh_sdf_with_handle(
+        &mut self,
+        handle: Handle<SdfTag>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        sdf: &CookedMeshSdf,
+    ) -> RenderResult<()> {
+        if !handle.is_valid() {
+            return Err(RenderError::asset_upload(
+                "cannot upload mesh SDF under Handle::INVALID",
+            ));
+        }
+        sdf.validate()
+            .map_err(|err| RenderError::asset_upload(format!("SDF '{label}' invalid: {err}")))?;
+
+        let packed = sdf.to_packed_u32_snorm();
+        let slab_len_u32 = u32::try_from(packed.len()).map_err(|_| {
+            RenderError::asset_upload(format!("SDF '{label}' packed word count overflowed u32"))
+        })?;
+        if slab_len_u32 == 0 {
+            return Err(RenderError::asset_upload(format!(
+                "SDF '{label}' packed word count must be non-zero"
+            )));
+        }
+        let vram_bytes = u64::from(slab_len_u32) * 4;
+
+        let _ = self.unload_mesh_sdf(handle);
+        self.sdf_alloc.advance_past(handle.index());
+
+        // Try reusing an existing coalesced free range first.
+        let reused_offset = self
+            .sdf_free_ranges
+            .iter()
+            .position(|&(_, free_len)| free_len >= slab_len_u32)
+            .map(|slot_idx| {
+                let (off, free_len) = self.sdf_free_ranges[slot_idx];
+                if free_len == slab_len_u32 {
+                    self.sdf_free_ranges.remove(slot_idx);
+                } else {
+                    self.sdf_free_ranges[slot_idx] = (off + slab_len_u32, free_len - slab_len_u32);
+                }
+                off
+            });
+
+        let slab_offset_u32 = if let Some(offset_u32) = reused_offset {
+            let start = offset_u32 as usize;
+            let end = start + (slab_len_u32 as usize);
+            self.sdf_slab_cpu[start..end].copy_from_slice(&packed);
+            queue.write_buffer(
+                self.sdf_slab.buffer(),
+                u64::from(offset_u32) * 4,
+                bytemuck::cast_slice(&packed),
+            );
+            offset_u32
+        } else {
+            let total_free_words: u64 = self
+                .sdf_free_ranges
+                .iter()
+                .map(|&(_, len)| u64::from(len))
+                .sum();
+            let should_compact = !self.sdf_free_ranges.is_empty()
+                && (total_free_words >= u64::from(slab_len_u32)
+                    || total_free_words * 2 >= self.sdf_slab_cpu.len() as u64);
+
+            if should_compact {
+                let mut compacted =
+                    Vec::with_capacity(self.sdf_slab_cpu.len() + (slab_len_u32 as usize));
+                for entry in self.mesh_sdfs.values_mut() {
+                    let old_start = entry.slab_offset_u32 as usize;
+                    let old_end = old_start + (entry.slab_len_u32 as usize);
+                    let new_offset = u32::try_from(compacted.len()).map_err(|_| {
+                        RenderError::asset_upload("SDF slab compaction offset overflowed u32")
+                    })?;
+                    compacted.extend_from_slice(&self.sdf_slab_cpu[old_start..old_end]);
+                    entry.slab_offset_u32 = new_offset;
+                }
+                let new_offset = u32::try_from(compacted.len()).map_err(|_| {
+                    RenderError::asset_upload("SDF slab append offset overflowed u32")
+                })?;
+                compacted.extend_from_slice(&packed);
+                self.sdf_free_ranges.clear();
+                self.sdf_slab_cpu = compacted;
+                self.sdf_slab.write_contiguous(
+                    device,
+                    queue,
+                    bytemuck::cast_slice(&self.sdf_slab_cpu),
+                );
+                new_offset
+            } else {
+                let new_offset = u32::try_from(self.sdf_slab_cpu.len()).map_err(|_| {
+                    RenderError::asset_upload("global SDF slab word offset overflowed u32")
+                })?;
+                let new_total_words = self
+                    .sdf_slab_cpu
+                    .len()
+                    .checked_add(packed.len())
+                    .ok_or_else(|| RenderError::asset_upload("global SDF slab length overflow"))?;
+                let _ = u32::try_from(new_total_words).map_err(|_| {
+                    RenderError::asset_upload("global SDF slab word count overflowed u32")
+                })?;
+                self.sdf_slab_cpu.extend_from_slice(&packed);
+                let required_bytes = (self.sdf_slab_cpu.len() as u64) * 4;
+                if required_bytes > self.sdf_slab.capacity() {
+                    self.sdf_slab.write_contiguous(
+                        device,
+                        queue,
+                        bytemuck::cast_slice(&self.sdf_slab_cpu),
+                    );
+                } else {
+                    queue.write_buffer(
+                        self.sdf_slab.buffer(),
+                        u64::from(new_offset) * 4,
+                        bytemuck::cast_slice(&packed),
+                    );
+                }
+                new_offset
+            }
+        };
+
+        let entry = GpuMeshSdfEntry {
+            dims: sdf.dims,
+            bounds_min: [
+                canonicalize_zero_f32(sdf.bounds_min[0]),
+                canonicalize_zero_f32(sdf.bounds_min[1]),
+                canonicalize_zero_f32(sdf.bounds_min[2]),
+            ],
+            bounds_max: [
+                canonicalize_zero_f32(sdf.bounds_max[0]),
+                canonicalize_zero_f32(sdf.bounds_max[1]),
+                canonicalize_zero_f32(sdf.bounds_max[2]),
+            ],
+            max_distance_m: canonicalize_zero_f32(sdf.max_distance_m),
+            is_closed_manifold: sdf.is_closed_manifold,
+            slab_offset_u32,
+            slab_len_u32,
+            vram_bytes,
+        };
+
+        self.uploaded_vram_bytes = self.uploaded_vram_bytes.saturating_add(vram_bytes);
+        self.mesh_sdfs.insert(handle, entry);
+        self.sdf_slab_revision = self.sdf_slab_revision.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Looks up an uploaded [`GpuMeshSdfEntry`] by handle.
+    #[inline]
+    pub fn mesh_sdf(&self, handle: Handle<SdfTag>) -> Option<&GpuMeshSdfEntry> {
+        self.mesh_sdfs.get(&handle)
+    }
+
+    /// Reclaims the global SDF slab range for `handle`, subtracts its VRAM bytes from
+    /// [`Self::uploaded_vram_bytes`], and bumps [`Self::sdf_slab_revision`], returning `true` if
+    /// `handle` was present.
+    pub fn unload_mesh_sdf(&mut self, handle: Handle<SdfTag>) -> bool {
+        let Some(old) = self.mesh_sdfs.remove(&handle) else {
+            return false;
+        };
+        self.uploaded_vram_bytes = self.uploaded_vram_bytes.saturating_sub(old.vram_bytes);
+        self.sdf_slab_revision = self.sdf_slab_revision.wrapping_add(1);
+
+        if self.mesh_sdfs.is_empty() {
+            self.sdf_slab_cpu.clear();
+            self.sdf_free_ranges.clear();
+            return true;
+        }
+
+        // Insert and coalesce free ranges in ascending offset order, trimming any tail range.
+        self.sdf_free_ranges
+            .push((old.slab_offset_u32, old.slab_len_u32));
+        self.sdf_free_ranges.sort_by_key(|&(off, _)| off);
+
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(self.sdf_free_ranges.len());
+        for (off, len) in self.sdf_free_ranges.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && last.0.saturating_add(last.1) == off
+            {
+                last.1 = last.1.saturating_add(len);
+                continue;
+            }
+            merged.push((off, len));
+        }
+        if let Some(&(last_off, last_len)) = merged.last()
+            && (last_off as usize).saturating_add(last_len as usize) == self.sdf_slab_cpu.len()
+        {
+            self.sdf_slab_cpu.truncate(last_off as usize);
+            merged.pop();
+        }
+        self.sdf_free_ranges = merged;
+        true
     }
 
     /// Uploads a raw base-level RGBA8 2D texture and returns a newly allocated [`Handle<TextureTag>`].

@@ -9,6 +9,7 @@ pub mod bloom;
 pub mod cluster;
 pub mod dof;
 pub mod forward;
+pub mod gi3d;
 pub mod prepass;
 pub mod rc2d;
 pub mod sdsm;
@@ -44,6 +45,13 @@ pub use forward::{
     forward_plus_shader_source, linear_channel_to_srgb_iec61966, linear_to_srgb_u8_iec61966,
     sort_transparent_draw_items, sprite_card_shader_source, srgb_channel_to_linear,
     srgb_u8_to_linear, tonemap_shader_source,
+};
+pub use gi3d::{
+    GI3D_DEBUG_SPHERE_LAT_BANDS, GI3D_DEBUG_SPHERE_LON_SLICES, GI3D_DEBUG_SPHERE_VERTEX_COUNT,
+    GI3D_PROBE_DEBUG_WGSL, GI3D_PROBE_UPDATE_WGSL, GI3D_WORKGROUP_SIZE, GPU_SDF_FLAG_CLOSED_SDF,
+    GPU_SDF_FLAG_NONE, GPU_SDF_FLAG_OPEN_SDF, Gi3dDebugUniform, Gi3dPass, Gi3dPrepareParams,
+    Gi3dSampleUniform, Gi3dUpdateUniform, GpuGi3dProbe, GpuSdfInstance, PASS_GI3D_PROBE_DEBUG,
+    PASS_GI3D_PROBE_UPDATE,
 };
 pub use prepass::{
     PASS_PREPASS, PREPASS_DEPTH_FORMAT, PREPASS_MESH_WGSL, PREPASS_MOTION_VECTORS_FORMAT,
