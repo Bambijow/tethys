@@ -335,6 +335,7 @@ fn make_entity(
         prev_world_transform: tf,
         mesh_handle,
         material_handle,
+        sdf_handle: Handle::INVALID,
         visible: true,
         cast_shadows,
         receive_shadows: true,
@@ -396,6 +397,7 @@ fn base_frame(
         ui_primitives: Vec::new(),
         ui_visuals: BTreeMap::new(),
         audio_commands: Vec::new(),
+        static_colliders_3d: None,
     }
 }
 
@@ -2269,6 +2271,8 @@ fn ac5_all_18_slang_core_shaders_parity_and_standalone_runtime_isolation() {
             "bloom_upsample".to_owned(),
             "dof_bokeh".to_owned(),
             "dof_coc".to_owned(),
+            "gi3d_probe_debug".to_owned(),
+            "gi3d_probe_update".to_owned(),
             "pixel_art_aa".to_owned(),
             "post_tonemap".to_owned(),
             "prepass_mesh".to_owned(),
@@ -2284,7 +2288,7 @@ fn ac5_all_18_slang_core_shaders_parity_and_standalone_runtime_isolation() {
             "tsr_resolve".to_owned(),
             "tsr_sharpen".to_owned(),
         ],
-        "expected all 18 canonical T-18 + T-19 + T-20 Slang-Core shaders"
+        "expected all 20 canonical T-18 + T-19 + T-20 + T-21 Slang-Core shaders"
     );
 
     if let Some(backend) = require_slangc_or_skip() {
