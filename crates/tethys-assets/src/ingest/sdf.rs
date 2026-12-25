@@ -130,8 +130,10 @@ impl TriBvh {
 
     /// Classifies whether `p` lies strictly inside a closed orientable 2-manifold mesh.
     ///
-    /// Casts 3 deterministic irrational-direction rays through the BVH. Whenever at least two
-    /// clean (non-grazing) rays agree, returns their consensus parity in `O(log T)` time. For
+    /// Casts 3 deterministic irrational-direction rays through the BVH and accumulates each ray's
+    /// signed crossing count (`+1` when `dot(ray_dir, e1 x e2) > 0`, `-1` when `< 0`, matching
+    /// outward CCW triangle winding). Whenever at least two clean (non-grazing) rays agree on
+    /// nonzero winding (`signed_count != 0`), returns their consensus in `O(log T)` time. For
     /// rare edge/vertex-grazing voxels or ray disagreement, falls back to exact `f64`
     /// Van Oosterom–Strackee generalized solid-angle winding number (`|W(p)| > 0.5`).
     fn is_inside_closed_manifold(
@@ -145,9 +147,9 @@ impl TriBvh {
         let mut clean_outside = 0_u32;
 
         for &dir in ray_dirs {
-            let (odd, clean) = self.cast_ray_parity(p64, dir, stack);
+            let (inside, clean) = self.cast_ray_parity(p64, dir, stack);
             if clean {
-                if odd {
+                if inside {
                     clean_inside += 1;
                 } else {
                     clean_outside += 1;
@@ -173,7 +175,7 @@ impl TriBvh {
         stack.clear();
         stack.push(0);
 
-        let mut hit_count = 0_u32;
+        let mut signed_count = 0_i32;
         let mut clean = true;
 
         while let Some(node_idx) = stack.pop() {
@@ -188,13 +190,11 @@ impl TriBvh {
                     if !ray_intersects_aabb(origin, inv_dir, tri.aabb_min, tri.aabb_max) {
                         continue;
                     }
-                    let (hit, tri_clean) = ray_triangle_hit(origin, dir, tri);
+                    let (crossing, tri_clean) = ray_triangle_hit(origin, dir, tri);
                     if !tri_clean {
                         clean = false;
                     }
-                    if hit {
-                        hit_count += 1;
-                    }
+                    signed_count = signed_count.saturating_add(crossing);
                 }
             } else {
                 stack.push(node.right);
@@ -202,7 +202,7 @@ impl TriBvh {
             }
         }
 
-        (hit_count % 2 == 1, clean)
+        (signed_count != 0, clean)
     }
 
     /// Exact `f64` Van Oosterom–Strackee solid-angle generalized winding number magnitude `|W(p)|`.
@@ -386,13 +386,15 @@ fn ray_intersects_aabb(origin: DVec3, inv_dir: DVec3, min: Vec3, max: Vec3) -> b
     exit >= enter.max(0.0)
 }
 
-/// Möller–Trumbore `f64` ray-triangle intersection returning `(hit, is_clean)`.
+/// Möller–Trumbore `f64` ray-triangle intersection returning `(signed_crossing, is_clean)`.
 ///
-/// Marks `is_clean = false` whenever the ray is nearly parallel to the triangle plane or passes
-/// within a tiny tolerance of an edge, vertex, or the ray origin so callers can fall back to the
-/// exact solid-angle winding number.
+/// `signed_crossing` is `+1` when the ray crosses in the same direction as the outward CCW
+/// triangle normal (`dot(dir, e1 x e2) > 0`, i.e., `det < 0`), `-1` when crossing opposite to the
+/// outward normal (`det > 0`), and `0` on a miss. Marks `is_clean = false` whenever the ray is
+/// nearly parallel to the triangle plane or passes within a tiny tolerance of an edge, vertex, or
+/// the ray origin so callers can fall back to the exact solid-angle winding number.
 #[inline]
-fn ray_triangle_hit(origin: DVec3, dir: DVec3, tri: &SdfTri) -> (bool, bool) {
+fn ray_triangle_hit(origin: DVec3, dir: DVec3, tri: &SdfTri) -> (i32, bool) {
     let v0 = DVec3::new(
         f64::from(tri.v0.x),
         f64::from(tri.v0.y),
@@ -412,6 +414,7 @@ fn ray_triangle_hit(origin: DVec3, dir: DVec3, tri: &SdfTri) -> (bool, bool) {
     let e1 = v1 - v0;
     let e2 = v2 - v0;
     let pvec = dir.cross(e2);
+    // Note: `e1.dot(dir.cross(e2)) == -dir.dot(e1.cross(e2))`.
     let det = e1.dot(pvec);
 
     if det.abs() < RAY_DET_EPS {
@@ -425,25 +428,25 @@ fn ray_triangle_hit(origin: DVec3, dir: DVec3, tri: &SdfTri) -> (bool, bool) {
         } else {
             f64::INFINITY
         };
-        return (false, plane_dist > 1e-6);
+        return (0, plane_dist > 1e-6);
     }
 
     let inv_det = 1.0 / det;
     let tvec = origin - v0;
     let u = tvec.dot(pvec) * inv_det;
     if u < -RAY_BARY_GRAZE_EPS || u > 1.0 + RAY_BARY_GRAZE_EPS {
-        return (false, true);
+        return (0, true);
     }
 
     let qvec = tvec.cross(e1);
     let v = dir.dot(qvec) * inv_det;
     if v < -RAY_BARY_GRAZE_EPS || (u + v) > 1.0 + RAY_BARY_GRAZE_EPS {
-        return (false, true);
+        return (0, true);
     }
 
     let t = e2.dot(qvec) * inv_det;
     if t < -RAY_T_GRAZE_EPS {
-        return (false, true);
+        return (0, true);
     }
 
     let w = 1.0 - u - v;
@@ -453,7 +456,13 @@ fn ray_triangle_hit(origin: DVec3, dir: DVec3, tri: &SdfTri) -> (bool, bool) {
         || t.abs() < RAY_T_GRAZE_EPS;
 
     let hit = t > RAY_T_MIN && u >= 0.0 && v >= 0.0 && (u + v) <= 1.0;
-    (hit, !grazing)
+    let crossing = if hit {
+        // `dot(dir, e1.cross(e2)) == -det`: positive when exiting an outward CCW shell.
+        if det < 0.0 { 1 } else { -1 }
+    } else {
+        0
+    };
+    (crossing, !grazing)
 }
 
 /// Computes adaptive SDF grid dimensions proportional to `extents` within
@@ -875,5 +884,153 @@ mod tests {
         let d_neg = sdf.sample_trilinear([0.0, 1.5, -0.3]);
         assert!(d_pos > 0.2 && d_neg > 0.2);
         assert!((d_pos - d_neg).abs() < 0.05);
+    }
+
+    fn append_box(
+        verts: &mut Vec<[f32; 3]>,
+        tris: &mut Vec<[u32; 3]>,
+        min: [f32; 3],
+        max: [f32; 3],
+        flip_winding: bool,
+    ) {
+        let base = verts.len() as u32;
+        verts.extend_from_slice(&[
+            [min[0], min[1], min[2]], // 0
+            [max[0], min[1], min[2]], // 1
+            [max[0], max[1], min[2]], // 2
+            [min[0], max[1], min[2]], // 3
+            [min[0], min[1], max[2]], // 4
+            [max[0], min[1], max[2]], // 5
+            [max[0], max[1], max[2]], // 6
+            [min[0], max[1], max[2]], // 7
+        ]);
+        let box_tris = [
+            // +Z
+            [4, 5, 6],
+            [4, 6, 7],
+            // -Z
+            [1, 0, 3],
+            [1, 3, 2],
+            // +X
+            [5, 1, 2],
+            [5, 2, 6],
+            // -X
+            [0, 4, 7],
+            [0, 7, 3],
+            // +Y
+            [7, 6, 2],
+            [7, 2, 3],
+            // -Y
+            [0, 1, 5],
+            [0, 5, 4],
+        ];
+        for [a, b, c] in box_tris {
+            if flip_winding {
+                tris.push([base + a, base + c, base + b]);
+            } else {
+                tris.push([base + a, base + b, base + c]);
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_closed_outward_boxes_interior_overlap_is_negative() {
+        let mut verts = Vec::new();
+        let mut tris = Vec::new();
+        // Two overlapping outward-wound closed boxes sharing [-0.25, 0.25] x [-0.5, 0.5]^2.
+        append_box(
+            &mut verts,
+            &mut tris,
+            [-1.0, -0.5, -0.5],
+            [0.25, 0.5, 0.5],
+            false,
+        );
+        append_box(
+            &mut verts,
+            &mut tris,
+            [-0.25, -0.5, -0.5],
+            [1.0, 0.5, 0.5],
+            false,
+        );
+
+        let topo = analyze_mesh_topology(&verts, &tris).unwrap();
+        assert!(topo.is_closed_2_manifold);
+
+        let sdf = bake_mesh_sdf(&verts, &tris, &topo).unwrap();
+        assert!(sdf.is_closed_manifold);
+
+        // Interior overlap region must be strictly negative (winding = +2 != 0).
+        for overlap_pt in [[0.0, 0.0, 0.0], [0.05, 0.1, -0.1], [-0.05, -0.1, 0.1]] {
+            let d = sdf.sample_trilinear(overlap_pt);
+            assert!(
+                d < 0.0,
+                "overlapping closed boxes interior point {overlap_pt:?} must be strictly negative, got {d}"
+            );
+        }
+
+        // Single-box interior regions are also strictly negative.
+        assert!(sdf.sample_trilinear([-0.6, 0.0, 0.0]) < 0.0);
+        assert!(sdf.sample_trilinear([0.6, 0.0, 0.0]) < 0.0);
+
+        // Exterior points must be strictly positive.
+        for ext_pt in [[1.5, 0.0, 0.0], [-1.5, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            let d = sdf.sample_trilinear(ext_pt);
+            assert!(
+                d > 0.0,
+                "overlapping closed boxes exterior point {ext_pt:?} must be strictly positive, got {d}"
+            );
+        }
+    }
+
+    #[test]
+    fn hollow_room_outer_outward_inner_inward_cavity_is_positive_and_wall_is_negative() {
+        let mut verts = Vec::new();
+        let mut tris = Vec::new();
+        // Outer outward-wound box [-1.0, 1.0]^3 + inner inward-wound cavity [-0.5, 0.5]^3.
+        append_box(
+            &mut verts,
+            &mut tris,
+            [-1.0, -1.0, -1.0],
+            [1.0, 1.0, 1.0],
+            false,
+        );
+        append_box(
+            &mut verts,
+            &mut tris,
+            [-0.5, -0.5, -0.5],
+            [0.5, 0.5, 0.5],
+            true,
+        );
+
+        let topo = analyze_mesh_topology(&verts, &tris).unwrap();
+        assert!(topo.is_closed_2_manifold);
+
+        let sdf = bake_mesh_sdf(&verts, &tris, &topo).unwrap();
+        assert!(sdf.is_closed_manifold);
+
+        // Interior cavity point has signed crossing count +1 + (-1) == 0 -> strictly positive.
+        let cavity_d = sdf.sample_trilinear([0.0, 0.0, 0.0]);
+        assert!(
+            cavity_d > 0.25,
+            "hollow room cavity center must be strictly positive, got {cavity_d}"
+        );
+
+        // Wall interior points (between 0.5 and 1.0) have signed crossing count +1 -> strictly negative.
+        for wall_pt in [[0.75, 0.0, 0.0], [-0.75, 0.0, 0.0], [0.0, 0.75, 0.0]] {
+            let d = sdf.sample_trilinear(wall_pt);
+            assert!(
+                d < 0.0,
+                "hollow room wall point {wall_pt:?} must be strictly negative, got {d}"
+            );
+        }
+
+        // Exterior points must be strictly positive.
+        for ext_pt in [[1.5, 0.0, 0.0], [0.0, -1.5, 0.0], [0.0, 0.0, 1.5]] {
+            let d = sdf.sample_trilinear(ext_pt);
+            assert!(
+                d > 0.0,
+                "hollow room exterior point {ext_pt:?} must be strictly positive, got {d}"
+            );
+        }
     }
 }

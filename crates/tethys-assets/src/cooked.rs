@@ -4,7 +4,8 @@
 //!
 //! All types in this module are available in standalone runtime builds (`--no-default-features`).
 
-use std::path::Path;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 
 use bincode as _;
 use bytemuck as _;
@@ -2622,7 +2623,10 @@ impl CookedMeshSdf {
     /// formula.
     ///
     /// Coordinates inside `[bounds_min, bounds_max]` are clamped to voxel cell centers; points
-    /// outside `[bounds_min, bounds_max]` add their exact Euclidean distance to the padded AABB.
+    /// outside `[bounds_min, bounds_max]` combine the Euclidean distance to the padded AABB
+    /// (`outside_dist`) with `max(inside_dist, 0.0)` in quadrature
+    /// (`sqrt(outside_dist^2 + inner^2)`), yielding a Lipschitz-safe conservative lower bound
+    /// that is continuous across every AABB face.
     pub fn sample_trilinear(&self, local_pos: [f32; 3]) -> f32 {
         let nx = self.dims[0] as usize;
         let ny = self.dims[1] as usize;
@@ -2690,7 +2694,12 @@ impl CookedMeshSdf {
         let c1 = c01 + (c11 - c01) * fy;
 
         let inside_dist = c0 + (c1 - c0) * fz;
-        canonicalize_zero_f32(inside_dist + outside_dist)
+        if outside_dist > 0.0 {
+            let inner = inside_dist.max(0.0);
+            canonicalize_zero_f32((outside_dist * outside_dist + inner * inner).sqrt())
+        } else {
+            canonicalize_zero_f32(inside_dist)
+        }
     }
 
     /// Encodes this SDF into deterministic little-endian `.tsdf` bytes.
@@ -2816,14 +2825,77 @@ fn check_finite_slice(
     Ok(())
 }
 
+/// Walks every relative path component of `norm_rel` under `root` using `symlink_metadata`,
+/// rejecting any symlink component with [`AssetError::invalid_path`] and verifying the final
+/// target exists as a regular file (`meta.is_file()`).
+pub(crate) fn verify_no_symlink_under_root(root: &Path, norm_rel: &str) -> AssetResult<PathBuf> {
+    let mut cur = root.to_path_buf();
+    let mut final_meta = None;
+    for segment in norm_rel.split('/') {
+        cur.push(segment);
+        let meta = std::fs::symlink_metadata(&cur).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                AssetError::not_found(norm_rel)
+            } else {
+                AssetError::io(cur.display().to_string(), err)
+            }
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(AssetError::invalid_path(
+                norm_rel,
+                "symlink path component inside project_root is forbidden",
+            ));
+        }
+        final_meta = Some(meta);
+    }
+    let Some(meta) = final_meta else {
+        return Err(AssetError::invalid_path(
+            norm_rel,
+            "relative path must not be empty",
+        ));
+    };
+    if !meta.is_file() {
+        return Err(AssetError::invalid_path(
+            norm_rel,
+            "cooked artifact target must be a regular file",
+        ));
+    }
+    Ok(cur)
+}
+
 fn read_cooked_file_bounded(path: &Path, artifact: &'static str) -> AssetResult<Vec<u8>> {
     let label = path.display().to_string();
-    let meta = std::fs::metadata(path).map_err(|err| AssetError::io(&label, err))?;
+    let meta = std::fs::symlink_metadata(path).map_err(|err| AssetError::io(&label, err))?;
+    if meta.file_type().is_symlink() {
+        return Err(AssetError::invalid_path(
+            &label,
+            "cooked artifact path must not be a symlink",
+        ));
+    }
+    if !meta.is_file() {
+        return Err(AssetError::invalid_path(
+            &label,
+            "cooked artifact path must be a regular file",
+        ));
+    }
     let max_total = (MAX_COOKED_BYTES + COOKED_HEADER_BYTES) as u64;
     if meta.len() > max_total {
         return Err(AssetError::memory_limit(artifact, meta.len(), max_total));
     }
-    std::fs::read(path).map_err(|err| AssetError::io(label, err))
+    let file = std::fs::File::open(path).map_err(|err| AssetError::io(&label, err))?;
+    let mut bounded = file.take(max_total.saturating_add(1));
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+    bounded
+        .read_to_end(&mut bytes)
+        .map_err(|err| AssetError::io(&label, err))?;
+    if (bytes.len() as u64) > max_total {
+        return Err(AssetError::memory_limit(
+            artifact,
+            bytes.len() as u64,
+            max_total,
+        ));
+    }
+    Ok(bytes)
 }
 
 struct ByteWriter {
@@ -3696,10 +3768,11 @@ mod tests {
         let mid_gpu = gpu_decoded_even.iter().sum::<f32>() / 8.0;
         assert!((mid_cpu - mid_gpu).abs() < 1e-6);
 
-        // Verify outside-AABB point adds exact Euclidean distance outside [bounds_min, bounds_max].
+        // Verify outside-AABB point uses conservative quadrature lower bound `sqrt(outside^2 + inner^2)`.
         let corner_boundary = even_sdf.sample_trilinear([1.0, 1.0, 1.0]);
-        let outside_pt = even_sdf.sample_trilinear([4.0, 5.0, 1.0]); // delta = (3, 4, 0) -> dist = 5.0
-        assert!((outside_pt - (corner_boundary + 5.0)).abs() < 1e-5);
+        let outside_pt = even_sdf.sample_trilinear([4.0, 5.0, 1.0]); // delta = (3, 4, 0) -> outside_dist = 5.0
+        let expected_quad = (5.0_f32 * 5.0 + corner_boundary.max(0.0).powi(2)).sqrt();
+        assert!((outside_pt - expected_quad).abs() < 1e-5);
 
         // 2. Odd voxel count (3 x 3 x 1 = 9 voxels -> 5 packed u32 words, high 16 bits of last word == 0).
         let odd_voxels: Vec<i16> = vec![-32_767, -16_384, -1, 0, 1, 8_192, 16_384, 24_576, 32_767];
@@ -3837,6 +3910,71 @@ mod tests {
                 .unwrap_err()
                 .error_code(),
             AssetErrorCode::ErrAssetCorruptCooked
+        );
+    }
+
+    #[test]
+    fn cooked_mesh_sdf_exterior_distance_is_conservative_lower_bound_and_continuous() {
+        // Analytic unit sphere (radius 1.0) inside padded AABB [-1.2, 1.2]^3.
+        let dim = 16_usize;
+        let bounds_min = [-1.2_f32; 3];
+        let bounds_max = [1.2_f32; 3];
+        let extent = bounds_max[0] - bounds_min[0];
+        let voxel_size = extent / (dim as f32);
+        let max_distance_m = (3.0_f32 * extent * extent).sqrt();
+
+        let mut voxels_i16 = Vec::with_capacity(dim * dim * dim);
+        for z in 0..dim {
+            let pz = bounds_min[2] + (z as f32 + 0.5) * voxel_size;
+            for y in 0..dim {
+                let py = bounds_min[1] + (y as f32 + 0.5) * voxel_size;
+                for x in 0..dim {
+                    let px = bounds_min[0] + (x as f32 + 0.5) * voxel_size;
+                    let analytic = (px * px + py * py + pz * pz).sqrt() - 1.0;
+                    voxels_i16.push(quantize_distance_snorm16(analytic, max_distance_m));
+                }
+            }
+        }
+
+        let sdf = CookedMeshSdf {
+            dims: [dim as u32; 3],
+            bounds_min,
+            bounds_max,
+            max_distance_m,
+            is_closed_manifold: true,
+            voxels_i16,
+        };
+
+        // Off-axis exterior queries must never overestimate the true analytic sphere distance.
+        for p in [
+            [3.0_f32, 1.2, 0.0],
+            [2.4, 2.4, 0.0],
+            [2.5, -1.8, 1.9],
+            [-3.5, 0.0, 0.0],
+        ] {
+            let true_analytic = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() - 1.0;
+            let sampled = sdf.sample_trilinear(p);
+            assert!(
+                sampled > 0.0,
+                "exterior point {p:?} must be strictly positive, got {sampled}"
+            );
+            assert!(
+                sampled <= true_analytic + voxel_size,
+                "off-axis exterior sample {sampled} at {p:?} exceeded true_analytic ({true_analytic}) + voxel_tol ({voxel_size})"
+            );
+        }
+
+        // Continuity across the +X AABB face (`x = 1.2`).
+        let on_face = sdf.sample_trilinear([1.2, 0.4, -0.3]);
+        let just_out = sdf.sample_trilinear([1.2 + 1e-4, 0.4, -0.3]);
+        let just_in = sdf.sample_trilinear([1.2 - 1e-4, 0.4, -0.3]);
+        assert!(
+            (just_out - on_face).abs() < 1e-3,
+            "discontinuity across AABB face going outward: on_face={on_face}, just_out={just_out}"
+        );
+        assert!(
+            (on_face - just_in).abs() < 1e-3,
+            "discontinuity across AABB face going inward: on_face={on_face}, just_in={just_in}"
         );
     }
 }
