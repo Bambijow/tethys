@@ -12,10 +12,11 @@ use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
 use tethys_assets::{
-    AssetCatalog, AssetManifest, KTX2_SUPERCOMPRESSION_NONE, KTX2_SUPERCOMPRESSION_ZSTD,
-    Ktx2HeaderSummary, TextureColorSpace, TextureFilter, normalize_and_validate_asset_path,
+    AssetCatalog, AssetManifest, CookedMeshSdf, KTX2_SUPERCOMPRESSION_NONE,
+    KTX2_SUPERCOMPRESSION_ZSTD, Ktx2HeaderSummary, TextureColorSpace, TextureFilter,
+    normalize_and_validate_asset_path,
 };
-use tethys_assets::{AssetResult, CookedAnimSet, CookedSkeleton};
+use tethys_assets::{AssetResult, CookQuality, CookedAnimSet, CookedSkeleton};
 use tethys_core::Handle;
 use tethys_core::math::{Vec3, canonicalize_zero_f32};
 use tethys_ecs::{EntityId, World};
@@ -25,7 +26,12 @@ use tethys_sim::{
     Camera3D, GlobalTransform3D, PointLight, SimClock, SkeletalAnimState, Transform3D,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::RenderProfile;
 use crate::error::{RenderError, RenderResult};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::gi3d::Gi3dMode;
+use crate::presentation::frame::SdfTag;
 use crate::presentation::{
     AnimationPoseRef, MaterialTag, PresentationAuxInputs, PunctualLight, PunctualLightKind,
     RenderMaterial, ShaderTag, ShadingModel, TextureTag,
@@ -47,6 +53,9 @@ pub const DEFAULT_MAX_CACHED_MATERIALS: usize = 256;
 
 /// Default maximum number of cooked skeletal rigs retained in [`Shared3DAssetCache`].
 pub const DEFAULT_MAX_CACHED_RIGS: usize = 128;
+
+/// Default maximum number of content-addressed GPU mesh SDFs retained in [`Shared3DAssetCache`].
+pub const DEFAULT_MAX_CACHED_SDFS: usize = 128;
 
 /// Default maximum estimated uploaded GPU asset VRAM retained before LRU eviction (`128 MiB`).
 pub const DEFAULT_MAX_CACHED_VRAM_BYTES: u64 = 128 * 1024 * 1024;
@@ -442,12 +451,25 @@ struct CachedEntityMaterial {
     custom_shader: Option<Handle<ShaderTag>>,
 }
 
-/// Shared bounded LRU asset cache for GPU textures, stylized/PBR materials, and cooked skeletal
-/// rigs.
+#[derive(Clone, Debug)]
+struct CachedGpuSdf {
+    asset_id: String,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    content_hash: String,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    sdf_rel_path: String,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    cook_quality: CookQuality,
+    handle: Handle<SdfTag>,
+}
+
+/// Shared bounded LRU asset cache for GPU textures, stylized/PBR materials, cooked skeletal rigs,
+/// and GPU mesh SDFs.
 ///
 /// Consumed by both `tethys-player::SceneRenderBridge` and
 /// `tethys-mcp::OffscreenScreenshotEngine` so interactive rendering and offscreen screenshots share
-/// identical caching, bounded eviction, stale-material pruning, and KTX2/rig loading semantics.
+/// identical caching, bounded eviction, stale-material pruning, SDF hot-swap/unload symmetry, and
+/// KTX2/rig loading semantics.
 #[derive(Debug)]
 pub struct Shared3DAssetCache {
     texture_cache: BTreeMap<String, CachedGpuTexture>,
@@ -461,9 +483,16 @@ pub struct Shared3DAssetCache {
     rig_cache: BTreeMap<String, Arc<(CookedSkeleton, CookedAnimSet)>>,
     rig_lru: VecDeque<String>,
 
+    sdf_cache: BTreeMap<String, CachedGpuSdf>,
+    sdf_lru: VecDeque<String>,
+    sdf_asset_active_key: BTreeMap<String, String>,
+    protected_sdfs: BTreeSet<String>,
+    failed_sdfs: BTreeSet<(String, String, String)>,
+
     max_textures: usize,
     max_materials: usize,
     max_rigs: usize,
+    max_sdfs: usize,
     max_vram_bytes: u64,
 }
 
@@ -497,9 +526,15 @@ impl Shared3DAssetCache {
             protected_materials: BTreeSet::new(),
             rig_cache: BTreeMap::new(),
             rig_lru: VecDeque::new(),
+            sdf_cache: BTreeMap::new(),
+            sdf_lru: VecDeque::new(),
+            sdf_asset_active_key: BTreeMap::new(),
+            protected_sdfs: BTreeSet::new(),
+            failed_sdfs: BTreeSet::new(),
             max_textures,
             max_materials,
             max_rigs,
+            max_sdfs: DEFAULT_MAX_CACHED_SDFS,
             max_vram_bytes,
         }
     }
@@ -509,6 +544,7 @@ impl Shared3DAssetCache {
     pub fn clear_frame_protections(&mut self) {
         self.protected_textures.clear();
         self.protected_materials.clear();
+        self.protected_sdfs.clear();
     }
 
     /// Returns the number of cached content-addressed GPU textures.
@@ -527,6 +563,85 @@ impl Shared3DAssetCache {
     #[must_use]
     pub fn cached_rig_count(&self) -> usize {
         self.rig_cache.len()
+    }
+
+    /// Returns the number of cached content-addressed GPU mesh SDFs currently resident in the
+    /// global SDF slab.
+    #[must_use]
+    pub fn cached_sdf_count(&self) -> usize {
+        self.sdf_cache.len()
+    }
+
+    /// Returns the active [`Handle<SdfTag>`] currently uploaded for `asset_id`, if any.
+    #[must_use]
+    pub fn cached_sdf_handle(&self, asset_id: &str) -> Option<Handle<SdfTag>> {
+        let key = self.sdf_asset_active_key.get(asset_id)?;
+        self.sdf_cache.get(key).map(|entry| entry.handle)
+    }
+
+    /// Returns `true` if `(asset_id, content_hash, sdf_rel_path)` is currently negative-cached
+    /// after a failed load or upload attempt.
+    #[must_use]
+    pub fn has_failed_sdf(&self, asset_id: &str, content_hash: &str, sdf_rel_path: &str) -> bool {
+        self.failed_sdfs.contains(&(
+            asset_id.to_owned(),
+            content_hash.to_owned(),
+            sdf_rel_path.to_owned(),
+        ))
+    }
+
+    /// Unloads the cached GPU mesh SDF for `asset_id` via
+    /// [`GpuResourceRegistry::unload_mesh_sdf`], reclaiming its global SDF slab VRAM immediately.
+    pub fn unload_mesh_sdf_for_asset(
+        &mut self,
+        registry: &mut GpuResourceRegistry,
+        asset_id: &str,
+    ) -> bool {
+        let Some(key) = self.sdf_asset_active_key.remove(asset_id) else {
+            return false;
+        };
+        if let Some(pos) = self.sdf_lru.iter().position(|k| k == &key) {
+            self.sdf_lru.remove(pos);
+        }
+        self.protected_sdfs.remove(&key);
+        if let Some(entry) = self.sdf_cache.remove(&key) {
+            return registry.unload_mesh_sdf(entry.handle);
+        }
+        false
+    }
+
+    /// Unloads all cached GPU mesh SDFs whose `asset_id` is absent from `active_asset_ids`,
+    /// returning the number of reclaimed SDF handles.
+    pub fn unload_scene_sdfs(
+        &mut self,
+        registry: &mut GpuResourceRegistry,
+        active_asset_ids: &BTreeSet<String>,
+    ) -> usize {
+        let stale_assets: Vec<String> = self
+            .sdf_asset_active_key
+            .keys()
+            .filter(|asset_id| !active_asset_ids.contains(*asset_id))
+            .cloned()
+            .collect();
+        let mut unloaded = 0usize;
+        for asset_id in stale_assets {
+            if self.unload_mesh_sdf_for_asset(registry, &asset_id) {
+                unloaded += 1;
+            }
+        }
+        unloaded
+    }
+
+    /// Unloads every cached GPU mesh SDF in this cache, returning SDF slab VRAM back to baseline.
+    pub fn clear_sdfs(&mut self, registry: &mut GpuResourceRegistry) -> usize {
+        let assets: Vec<String> = self.sdf_asset_active_key.keys().cloned().collect();
+        let mut unloaded = 0usize;
+        for asset_id in assets {
+            if self.unload_mesh_sdf_for_asset(registry, &asset_id) {
+                unloaded += 1;
+            }
+        }
+        unloaded
     }
 
     /// Returns the configured `(max_textures, max_materials, max_rigs, max_vram_bytes)` bounds.
@@ -551,6 +666,11 @@ impl Shared3DAssetCache {
         self.protected_materials.clear();
         self.rig_cache.clear();
         self.rig_lru.clear();
+        self.sdf_cache.clear();
+        self.sdf_lru.clear();
+        self.sdf_asset_active_key.clear();
+        self.protected_sdfs.clear();
+        self.failed_sdfs.clear();
     }
 
     /// Resolves or registers a bounded, LRU-tracked [`RenderMaterial`] in `registry` for `spec`
@@ -885,6 +1005,246 @@ impl Shared3DAssetCache {
                 break;
             };
             self.rig_cache.remove(&evict_key);
+        }
+    }
+
+    /// Applies an asynchronous [`CookedMeshSdf`] completion only if GI3D is active, `asset_id` is
+    /// still in `active_scene_assets`, present in `catalog` with matching `expected_content_hash`,
+    /// and advertises a `"sdf"` cooked artifact. Stale completions for evicted, unloaded, or
+    /// superseded assets are cleanly ignored (`Ok(None)`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_async_sdf_completion(
+        &mut self,
+        device: &RenderDevice,
+        registry: &mut GpuResourceRegistry,
+        catalog: &AssetCatalog,
+        asset_id: &str,
+        expected_content_hash: &str,
+        active_scene_assets: &BTreeSet<String>,
+        sdf: &CookedMeshSdf,
+        gi3d_mode: Gi3dMode,
+    ) -> RenderResult<Option<Handle<SdfTag>>> {
+        if device.profile() == RenderProfile::WebLite || gi3d_mode == Gi3dMode::Disabled {
+            return Ok(None);
+        }
+        if !active_scene_assets.contains(asset_id) {
+            return Ok(None);
+        }
+        let Some(manifest) = catalog.get(asset_id) else {
+            return Ok(None);
+        };
+        if manifest.content_hash != expected_content_hash {
+            return Ok(None);
+        }
+        let Some(rel_sdf) = manifest.cooked_artifacts.get("sdf") else {
+            return Ok(None);
+        };
+        let norm_rel = normalize_and_validate_asset_path(rel_sdf)
+            .map_err(|err| RenderError::asset_upload(format!("invalid SDF path: {err}")))?;
+        let key = format!(
+            "tsdf:{}:{}:{norm_rel}",
+            manifest.asset_id, manifest.content_hash
+        );
+        if let Some(existing) = self.sdf_cache.get(&key)
+            && existing.content_hash == manifest.content_hash
+            && existing.sdf_rel_path == norm_rel
+            && existing.cook_quality == manifest.cook_quality
+        {
+            touch_lru(&mut self.sdf_lru, &key);
+            return Ok(Some(existing.handle));
+        }
+
+        let handle =
+            registry.upload_mesh_sdf(device.device(), device.queue(), &manifest.asset_id, sdf)?;
+        let failed_key = (
+            manifest.asset_id.clone(),
+            manifest.content_hash.clone(),
+            norm_rel.clone(),
+        );
+        self.failed_sdfs.remove(&failed_key);
+        self.replace_cached_sdf(
+            registry,
+            &manifest.asset_id,
+            key.clone(),
+            CachedGpuSdf {
+                asset_id: manifest.asset_id.clone(),
+                content_hash: manifest.content_hash.clone(),
+                sdf_rel_path: norm_rel,
+                cook_quality: manifest.cook_quality,
+                handle,
+            },
+        );
+        self.protected_sdfs.insert(key);
+        self.evict_sdfs_if_needed(registry);
+        Ok(Some(handle))
+    }
+
+    /// Loads or retrieves a cached GPU mesh SDF for `mesh_id`, enforcing `WebLite`/non-`Full3D`
+    /// zero-SDF-VRAM bypass, `Preview` invalidation, negative caching of failed loads, and bounded
+    /// LRU + VRAM eviction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_load_bound_sdf(
+        &mut self,
+        device: &RenderDevice,
+        registry: &mut GpuResourceRegistry,
+        catalog: &AssetCatalog,
+        mesh_id: &str,
+        world_profile: WorldProfile,
+        render_profile: RenderProfile,
+        gi3d_mode: Gi3dMode,
+    ) -> Handle<SdfTag> {
+        if world_profile != WorldProfile::Full3D
+            || render_profile == RenderProfile::WebLite
+            || gi3d_mode == Gi3dMode::Disabled
+        {
+            if !self.sdf_cache.is_empty() {
+                let _ = self.clear_sdfs(registry);
+            }
+            return Handle::INVALID;
+        }
+        let Some(manifest) = catalog.get(mesh_id) else {
+            let _ = self.unload_mesh_sdf_for_asset(registry, mesh_id);
+            return Handle::INVALID;
+        };
+        let Some(rel_sdf) = manifest.cooked_artifacts.get("sdf") else {
+            // While `Preview` (`cooked_artifacts["sdf"]` absent), keep `Handle::INVALID` so the
+            // hollow-bounds AABB guard prevents single-mesh rooms from blacking out interior
+            // probes, and reclaim any superseded SDF handle if the asset was downgraded.
+            let _ = self.unload_mesh_sdf_for_asset(registry, &manifest.asset_id);
+            return Handle::INVALID;
+        };
+        let Ok(norm_rel) = normalize_and_validate_asset_path(rel_sdf) else {
+            let _ = self.unload_mesh_sdf_for_asset(registry, &manifest.asset_id);
+            return Handle::INVALID;
+        };
+        let failed_key = (
+            manifest.asset_id.clone(),
+            manifest.content_hash.clone(),
+            norm_rel.clone(),
+        );
+        if self.failed_sdfs.contains(&failed_key) {
+            let _ = self.unload_mesh_sdf_for_asset(registry, &manifest.asset_id);
+            return Handle::INVALID;
+        }
+        let key = format!(
+            "tsdf:{}:{}:{norm_rel}",
+            manifest.asset_id, manifest.content_hash
+        );
+
+        if let Some(cached) = self.sdf_cache.get(&key)
+            && cached.content_hash == manifest.content_hash
+            && cached.sdf_rel_path == norm_rel
+            && cached.cook_quality == manifest.cook_quality
+        {
+            let handle = cached.handle;
+            touch_lru(&mut self.sdf_lru, &key);
+            self.protected_sdfs.insert(key);
+            return handle;
+        }
+
+        let Ok(cooked_sdf) = catalog.load_cooked_sdf(&manifest.asset_id) else {
+            let _ = self.unload_mesh_sdf_for_asset(registry, &manifest.asset_id);
+            self.failed_sdfs.insert(failed_key);
+            return Handle::INVALID;
+        };
+        let Ok(handle) = registry.upload_mesh_sdf(
+            device.device(),
+            device.queue(),
+            &manifest.asset_id,
+            &cooked_sdf,
+        ) else {
+            let _ = self.unload_mesh_sdf_for_asset(registry, &manifest.asset_id);
+            self.failed_sdfs.insert(failed_key);
+            return Handle::INVALID;
+        };
+
+        self.failed_sdfs.remove(&failed_key);
+        self.replace_cached_sdf(
+            registry,
+            &manifest.asset_id,
+            key.clone(),
+            CachedGpuSdf {
+                asset_id: manifest.asset_id.clone(),
+                content_hash: manifest.content_hash.clone(),
+                sdf_rel_path: norm_rel,
+                cook_quality: manifest.cook_quality,
+                handle,
+            },
+        );
+        self.protected_sdfs.insert(key);
+        self.evict_sdfs_if_needed(registry);
+        handle
+    }
+
+    /// Reclaims any cached GPU SDF whose asset was removed from `catalog` or reverted to a
+    /// `Preview` manifest lacking `"sdf"`.
+    pub fn prune_catalog_removed_sdfs(
+        &mut self,
+        registry: &mut GpuResourceRegistry,
+        catalog: &AssetCatalog,
+    ) {
+        let stale: Vec<String> = self
+            .sdf_asset_active_key
+            .keys()
+            .filter(|asset_id| {
+                catalog
+                    .get(asset_id)
+                    .is_none_or(|m| !m.cooked_artifacts.contains_key("sdf"))
+            })
+            .cloned()
+            .collect();
+        for asset_id in stale {
+            let _ = self.unload_mesh_sdf_for_asset(registry, &asset_id);
+        }
+    }
+
+    fn replace_cached_sdf(
+        &mut self,
+        registry: &mut GpuResourceRegistry,
+        asset_id: &str,
+        new_key: String,
+        entry: CachedGpuSdf,
+    ) {
+        if let Some(old_key) = self
+            .sdf_asset_active_key
+            .insert(asset_id.to_owned(), new_key.clone())
+        {
+            if let Some(pos) = self.sdf_lru.iter().position(|k| k == &old_key) {
+                self.sdf_lru.remove(pos);
+            }
+            if let Some(old_entry) = self.sdf_cache.remove(&old_key)
+                && old_entry.handle != entry.handle
+            {
+                let _ = registry.unload_mesh_sdf(old_entry.handle);
+            }
+        }
+        self.sdf_cache.insert(new_key.clone(), entry);
+        self.sdf_lru.push_back(new_key);
+    }
+
+    fn evict_sdfs_if_needed(&mut self, registry: &mut GpuResourceRegistry) {
+        while self.sdf_cache.len() > self.max_sdfs
+            || registry.uploaded_vram_bytes() > self.max_vram_bytes
+        {
+            let Some(pos) = self
+                .sdf_lru
+                .iter()
+                .position(|k| !self.protected_sdfs.contains(k))
+            else {
+                break;
+            };
+            if let Some(evict_key) = self.sdf_lru.remove(pos)
+                && let Some(entry) = self.sdf_cache.remove(&evict_key)
+            {
+                if self
+                    .sdf_asset_active_key
+                    .get(&entry.asset_id)
+                    .is_some_and(|k| k == &evict_key)
+                {
+                    self.sdf_asset_active_key.remove(&entry.asset_id);
+                }
+                let _ = registry.unload_mesh_sdf(entry.handle);
+            }
         }
     }
 }

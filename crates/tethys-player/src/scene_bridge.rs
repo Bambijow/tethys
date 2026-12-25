@@ -8,9 +8,8 @@ use std::sync::Arc;
 
 use tethys_argus::{ColliderShapeSummary, SceneColliderSummary, SceneGeometrySummary};
 use tethys_assets::{
-    AssetCatalog, AssetManifest, CookQuality, CookedAtlas, CookedFlipbook, CookedMesh,
-    CookedMeshSdf, TextureColorSpace, decode_ktx2_zstd_to_uncompressed,
-    normalize_and_validate_asset_path,
+    AssetCatalog, AssetManifest, CookedAtlas, CookedFlipbook, CookedMesh, CookedMeshSdf,
+    TextureColorSpace, decode_ktx2_zstd_to_uncompressed, normalize_and_validate_asset_path,
 };
 use tethys_core::Handle;
 use tethys_core::math::{Mat4, Quat, Vec3, canonicalize_zero_f32};
@@ -336,15 +335,6 @@ struct CachedGpuMesh {
     bounds_max: [f32; 3],
 }
 
-#[derive(Clone, Debug)]
-struct CachedGpuSdf {
-    asset_id: String,
-    content_hash: String,
-    sdf_rel_path: String,
-    cook_quality: CookQuality,
-    handle: Handle<SdfTag>,
-}
-
 #[derive(Copy, Clone, Debug)]
 struct BoundSpriteResources {
     albedo: CachedGpuTexture,
@@ -371,10 +361,6 @@ pub struct SceneRenderBridge {
     mesh_cache: BTreeMap<String, CachedGpuMesh>,
     mesh_lru: VecDeque<String>,
     mesh_asset_active_key: BTreeMap<String, String>,
-    cached_sdfs: BTreeMap<String, CachedGpuSdf>,
-    sdf_lru: VecDeque<String>,
-    sdf_asset_active_key: BTreeMap<String, String>,
-    failed_sdfs: BTreeSet<(String, String, String)>,
     asset_cache: Shared3DAssetCache,
     atlas_cache: BTreeMap<String, CookedAtlas>,
     flipbook_cache: BTreeMap<String, CookedFlipbook>,
@@ -389,7 +375,6 @@ pub struct SceneRenderBridge {
 
     // Reusable per-frame transient scratch buffers (cleared on every discontinuity & frame).
     scratch_protected_meshes: BTreeSet<String>,
-    scratch_protected_sdfs: BTreeSet<String>,
     scratch_collider_items: Vec<ColliderOverlayItem>,
     scratch_velocity_items: Vec<VelocityOverlayItem>,
     scratch_som_targets: Vec<SetOfMarkTarget>,
@@ -447,10 +432,6 @@ impl SceneRenderBridge {
             mesh_cache: BTreeMap::new(),
             mesh_lru: VecDeque::new(),
             mesh_asset_active_key: BTreeMap::new(),
-            cached_sdfs: BTreeMap::new(),
-            sdf_lru: VecDeque::new(),
-            sdf_asset_active_key: BTreeMap::new(),
-            failed_sdfs: BTreeSet::new(),
             asset_cache: Shared3DAssetCache::new(
                 MAX_CACHED_GPU_TEXTURES,
                 DEFAULT_MAX_CACHED_MATERIALS,
@@ -464,7 +445,6 @@ impl SceneRenderBridge {
             last_joint_palettes: Vec::new(),
             last_punctual_light_count: 0,
             scratch_protected_meshes: BTreeSet::new(),
-            scratch_protected_sdfs: BTreeSet::new(),
             scratch_collider_items: Vec::new(),
             scratch_velocity_items: Vec::new(),
             scratch_som_targets: Vec::new(),
@@ -560,59 +540,32 @@ impl SceneRenderBridge {
     /// global SDF slab.
     #[must_use]
     pub fn cached_sdf_count(&self) -> usize {
-        self.cached_sdfs.len()
+        self.asset_cache.cached_sdf_count()
     }
 
     /// Returns the active [`Handle<SdfTag>`] currently uploaded for `asset_id`, if any.
     #[must_use]
     pub fn cached_sdf_handle(&self, asset_id: &str) -> Option<Handle<SdfTag>> {
-        let key = self.sdf_asset_active_key.get(asset_id)?;
-        self.cached_sdfs.get(key).map(|entry| entry.handle)
+        self.asset_cache.cached_sdf_handle(asset_id)
     }
 
     /// Unloads the cached GPU mesh SDF for `asset_id` via
     /// [`GpuResourceRegistry::unload_mesh_sdf`], reclaiming its global SDF slab VRAM immediately.
     pub fn unload_mesh_sdf_for_asset(&mut self, asset_id: &str) -> bool {
-        let Some(key) = self.sdf_asset_active_key.remove(asset_id) else {
-            return false;
-        };
-        if let Some(pos) = self.sdf_lru.iter().position(|k| k == &key) {
-            self.sdf_lru.remove(pos);
-        }
-        if let Some(entry) = self.cached_sdfs.remove(&key) {
-            return self.registry.unload_mesh_sdf(entry.handle);
-        }
-        false
+        self.asset_cache
+            .unload_mesh_sdf_for_asset(&mut self.registry, asset_id)
     }
 
     /// Unloads all cached GPU mesh SDFs whose `asset_id` is absent from `active_asset_ids`,
     /// returning the number of reclaimed SDF handles.
     pub fn unload_scene_sdfs(&mut self, active_asset_ids: &BTreeSet<String>) -> usize {
-        let stale_assets: Vec<String> = self
-            .sdf_asset_active_key
-            .keys()
-            .filter(|asset_id| !active_asset_ids.contains(*asset_id))
-            .cloned()
-            .collect();
-        let mut unloaded = 0usize;
-        for asset_id in stale_assets {
-            if self.unload_mesh_sdf_for_asset(&asset_id) {
-                unloaded += 1;
-            }
-        }
-        unloaded
+        self.asset_cache
+            .unload_scene_sdfs(&mut self.registry, active_asset_ids)
     }
 
     /// Unloads every cached GPU mesh SDF in this bridge, returning SDF slab VRAM back to baseline.
     pub fn clear_cached_sdfs(&mut self) -> usize {
-        let assets: Vec<String> = self.sdf_asset_active_key.keys().cloned().collect();
-        let mut unloaded = 0usize;
-        for asset_id in assets {
-            if self.unload_mesh_sdf_for_asset(&asset_id) {
-                unloaded += 1;
-            }
-        }
-        unloaded
+        self.asset_cache.clear_sdfs(&mut self.registry)
     }
 
     /// Applies an asynchronous [`CookedMeshSdf`] completion only if `asset_id` is still active in
@@ -628,63 +581,16 @@ impl SceneRenderBridge {
         active_scene_assets: &BTreeSet<String>,
         sdf: &CookedMeshSdf,
     ) -> PlayerResult<Option<Handle<SdfTag>>> {
-        if device.profile() == RenderProfile::WebLite
-            || self.pipeline.gi3d_config().mode == Gi3dMode::Disabled
-        {
-            return Ok(None);
-        }
-        if !active_scene_assets.contains(asset_id) {
-            return Ok(None);
-        }
-        let Some(manifest) = catalog.get(asset_id) else {
-            return Ok(None);
-        };
-        if manifest.content_hash != expected_content_hash {
-            return Ok(None);
-        }
-        let Some(rel_sdf) = manifest.cooked_artifacts.get("sdf") else {
-            return Ok(None);
-        };
-        let norm_rel = normalize_and_validate_asset_path(rel_sdf)?;
-        let key = format!(
-            "tsdf:{}:{}:{norm_rel}",
-            manifest.asset_id, manifest.content_hash
-        );
-        if let Some(existing) = self.cached_sdfs.get(&key)
-            && existing.content_hash == manifest.content_hash
-            && existing.sdf_rel_path == norm_rel
-            && existing.cook_quality == manifest.cook_quality
-        {
-            touch_lru(&mut self.sdf_lru, &key);
-            return Ok(Some(existing.handle));
-        }
-
-        let handle = self.registry.upload_mesh_sdf(
-            device.device(),
-            device.queue(),
-            &manifest.asset_id,
+        Ok(self.asset_cache.apply_async_sdf_completion(
+            device,
+            &mut self.registry,
+            catalog,
+            asset_id,
+            expected_content_hash,
+            active_scene_assets,
             sdf,
-        )?;
-        let failed_key = (
-            manifest.asset_id.clone(),
-            manifest.content_hash.clone(),
-            norm_rel.clone(),
-        );
-        self.failed_sdfs.remove(&failed_key);
-        self.replace_cached_sdf(
-            &manifest.asset_id,
-            key.clone(),
-            CachedGpuSdf {
-                asset_id: manifest.asset_id.clone(),
-                content_hash: manifest.content_hash.clone(),
-                sdf_rel_path: norm_rel,
-                cook_quality: manifest.cook_quality,
-                handle,
-            },
-        );
-        self.scratch_protected_sdfs.insert(key);
-        self.evict_sdfs_if_needed();
-        Ok(Some(handle))
+            self.pipeline.gi3d_config().mode,
+        )?)
     }
 
     /// Evicts pooled transient render-graph targets on swapchain or viewport resize.
@@ -786,7 +692,6 @@ impl SceneRenderBridge {
     pub fn on_timeline_discontinuity(&mut self) {
         self.pipeline.reset_temporal_history();
         self.scratch_protected_meshes.clear();
-        self.scratch_protected_sdfs.clear();
         self.asset_cache.clear_frame_protections();
         self.scratch_collider_items.clear();
         self.scratch_velocity_items.clear();
@@ -1004,12 +909,12 @@ impl SceneRenderBridge {
         };
 
         self.scratch_protected_meshes.clear();
-        self.scratch_protected_sdfs.clear();
         self.asset_cache.clear_frame_protections();
+        let gi3d_mode = self.pipeline.gi3d_config().mode;
         let sdf_gi_enabled = scene_ctx.world_profile == WorldProfile::Full3D
             && aux.render_profile != RenderProfile::WebLite
-            && self.pipeline.gi3d_config().mode != Gi3dMode::Disabled;
-        if !sdf_gi_enabled && !self.cached_sdfs.is_empty() {
+            && gi3d_mode != Gi3dMode::Disabled;
+        if !sdf_gi_enabled && self.asset_cache.cached_sdf_count() > 0 {
             let _ = self.clear_cached_sdfs();
         }
         self.scratch_collider_items.clear();
@@ -1069,12 +974,14 @@ impl SceneRenderBridge {
                 {
                     aux.mesh_handles.insert(entity, cached.handle);
                     aux.material_handles.insert(entity, self.mat_default);
-                    let sdf_handle = self.try_load_bound_sdf(
+                    let sdf_handle = self.asset_cache.try_load_bound_sdf(
                         device,
+                        &mut self.registry,
                         scene_ctx.catalog,
                         mesh_id,
                         scene_ctx.world_profile,
                         aux.render_profile,
+                        gi3d_mode,
                     );
                     aux.sdf_handles.insert(entity, sdf_handle);
                     bound_mesh_bounds = Some((cached.bounds_min, cached.bounds_max));
@@ -1155,8 +1062,7 @@ impl SceneRenderBridge {
                 let world_center = world_mat.transform_point3(Vec3::from_array(col.offset));
 
                 if build_static_colliders_3d && col.is_static() {
-                    static_collider_specs_3d.push(overlay_shape_to_static_spec_3d(
-                        scaled_shape,
+                    static_collider_specs_3d.push(scaled_shape.to_static_spec_3d(
                         world_center,
                         world_rot,
                         Some(entity),
@@ -1296,7 +1202,8 @@ impl SceneRenderBridge {
 
         // Reclaim any cached GPU SDF whose asset was removed from the live `AssetCatalog` or
         // reverted to a `Preview` manifest lacking `"sdf"`.
-        self.prune_catalog_removed_sdfs(scene_ctx.catalog);
+        self.asset_cache
+            .prune_catalog_removed_sdfs(&mut self.registry, scene_ctx.catalog);
 
         {
             let shader_handles = self.registry.custom_shader_paths().clone();
@@ -1672,185 +1579,6 @@ impl SceneRenderBridge {
             }
         }
     }
-
-    fn try_load_bound_sdf(
-        &mut self,
-        device: &RenderDevice,
-        catalog: &AssetCatalog,
-        mesh_id: &str,
-        world_profile: WorldProfile,
-        render_profile: RenderProfile,
-    ) -> Handle<SdfTag> {
-        if world_profile != WorldProfile::Full3D
-            || render_profile == RenderProfile::WebLite
-            || self.pipeline.gi3d_config().mode == Gi3dMode::Disabled
-        {
-            if !self.cached_sdfs.is_empty() {
-                let _ = self.clear_cached_sdfs();
-            }
-            return Handle::INVALID;
-        }
-        let Some(manifest) = catalog.get(mesh_id) else {
-            let _ = self.unload_mesh_sdf_for_asset(mesh_id);
-            return Handle::INVALID;
-        };
-        let Some(rel_sdf) = manifest.cooked_artifacts.get("sdf") else {
-            // While `Preview` (`cooked_artifacts["sdf"]` absent), keep `Handle::INVALID` so T3's
-            // hollow-bounds AABB guard prevents single-mesh rooms from blacking out interior
-            // probes, and reclaim any superseded SDF handle if the asset was downgraded.
-            let _ = self.unload_mesh_sdf_for_asset(&manifest.asset_id);
-            return Handle::INVALID;
-        };
-        let Ok(norm_rel) = normalize_and_validate_asset_path(rel_sdf) else {
-            let _ = self.unload_mesh_sdf_for_asset(&manifest.asset_id);
-            return Handle::INVALID;
-        };
-        let failed_key = (
-            manifest.asset_id.clone(),
-            manifest.content_hash.clone(),
-            norm_rel.clone(),
-        );
-        if self.failed_sdfs.contains(&failed_key) {
-            let _ = self.unload_mesh_sdf_for_asset(&manifest.asset_id);
-            return Handle::INVALID;
-        }
-        let key = format!(
-            "tsdf:{}:{}:{norm_rel}",
-            manifest.asset_id, manifest.content_hash
-        );
-
-        if let Some(cached) = self.cached_sdfs.get(&key)
-            && cached.content_hash == manifest.content_hash
-            && cached.sdf_rel_path == norm_rel
-            && cached.cook_quality == manifest.cook_quality
-        {
-            let handle = cached.handle;
-            touch_lru(&mut self.sdf_lru, &key);
-            self.scratch_protected_sdfs.insert(key);
-            return handle;
-        }
-
-        let Ok(cooked_sdf) = catalog.load_cooked_sdf(&manifest.asset_id) else {
-            let _ = self.unload_mesh_sdf_for_asset(&manifest.asset_id);
-            self.failed_sdfs.insert(failed_key);
-            return Handle::INVALID;
-        };
-        let Ok(handle) = self.registry.upload_mesh_sdf(
-            device.device(),
-            device.queue(),
-            &manifest.asset_id,
-            &cooked_sdf,
-        ) else {
-            let _ = self.unload_mesh_sdf_for_asset(&manifest.asset_id);
-            self.failed_sdfs.insert(failed_key);
-            return Handle::INVALID;
-        };
-
-        self.failed_sdfs.remove(&failed_key);
-        self.replace_cached_sdf(
-            &manifest.asset_id,
-            key.clone(),
-            CachedGpuSdf {
-                asset_id: manifest.asset_id.clone(),
-                content_hash: manifest.content_hash.clone(),
-                sdf_rel_path: norm_rel,
-                cook_quality: manifest.cook_quality,
-                handle,
-            },
-        );
-        self.scratch_protected_sdfs.insert(key);
-        self.evict_sdfs_if_needed();
-        handle
-    }
-
-    fn replace_cached_sdf(&mut self, asset_id: &str, new_key: String, entry: CachedGpuSdf) {
-        if let Some(old_key) = self
-            .sdf_asset_active_key
-            .insert(asset_id.to_owned(), new_key.clone())
-        {
-            if let Some(pos) = self.sdf_lru.iter().position(|k| k == &old_key) {
-                self.sdf_lru.remove(pos);
-            }
-            if let Some(old_entry) = self.cached_sdfs.remove(&old_key)
-                && old_entry.handle != entry.handle
-            {
-                let _ = self.registry.unload_mesh_sdf(old_entry.handle);
-            }
-        }
-        self.cached_sdfs.insert(new_key.clone(), entry);
-        self.sdf_lru.push_back(new_key);
-    }
-
-    fn evict_sdfs_if_needed(&mut self) {
-        while self.cached_sdfs.len() > MAX_CACHED_GPU_SDFS
-            || self.registry.uploaded_vram_bytes() > MAX_CACHED_VRAM_BYTES
-        {
-            let Some(pos) = self
-                .sdf_lru
-                .iter()
-                .position(|k| !self.scratch_protected_sdfs.contains(k))
-            else {
-                break;
-            };
-            if let Some(evict_key) = self.sdf_lru.remove(pos)
-                && let Some(entry) = self.cached_sdfs.remove(&evict_key)
-            {
-                if self
-                    .sdf_asset_active_key
-                    .get(&entry.asset_id)
-                    .is_some_and(|k| k == &evict_key)
-                {
-                    self.sdf_asset_active_key.remove(&entry.asset_id);
-                }
-                let _ = self.registry.unload_mesh_sdf(entry.handle);
-            }
-        }
-    }
-
-    fn prune_catalog_removed_sdfs(&mut self, catalog: &AssetCatalog) {
-        let stale: Vec<String> = self
-            .sdf_asset_active_key
-            .keys()
-            .filter(|asset_id| {
-                catalog
-                    .get(asset_id)
-                    .is_none_or(|m| !m.cooked_artifacts.contains_key("sdf"))
-            })
-            .cloned()
-            .collect();
-        for asset_id in stale {
-            let _ = self.unload_mesh_sdf_for_asset(&asset_id);
-        }
-    }
-}
-
-fn overlay_shape_to_static_spec_3d(
-    shape: ColliderOverlayShape,
-    world_center: Vec3,
-    world_rot: Quat,
-    entity: Option<EntityId>,
-    flags: u8,
-    collision_groups: u32,
-    collision_mask: u32,
-) -> StaticColliderSpec3D {
-    let base = match shape {
-        ColliderOverlayShape::Cuboid { half_extents } => {
-            StaticColliderSpec3D::cuboid(world_center, Vec3::from_array(half_extents))
-        }
-        ColliderOverlayShape::Ball { radius } => StaticColliderSpec3D::ball(world_center, radius),
-        ColliderOverlayShape::CapsuleY {
-            half_height,
-            radius,
-        } => StaticColliderSpec3D::capsule_y(world_center, half_height, radius),
-        ColliderOverlayShape::CapsuleX {
-            half_height,
-            radius,
-        } => StaticColliderSpec3D::capsule_x(world_center, half_height, radius),
-    };
-    base.with_entity(entity)
-        .with_rotation(world_rot)
-        .with_flags(flags | ColliderFlags::STATIC)
-        .with_groups(collision_groups, collision_mask)
 }
 
 fn hydrate_static_collider_spec_from_summary(
@@ -1878,8 +1606,7 @@ fn hydrate_static_collider_spec_from_summary(
             .with_groups(summary.collision_groups, summary.collision_mask);
     }
 
-    overlay_shape_to_static_spec_3d(
-        fallback_shape,
+    fallback_shape.to_static_spec_3d(
         aabb_center,
         rot,
         Some(summary.entity_id()),
@@ -2187,6 +1914,7 @@ fn canonical_quat_arr(q: Quat) -> [f32; 4] {
 
 #[cfg(test)]
 mod tests {
+    use tethys_assets::CookQuality;
     use tethys_render::{OffscreenTarget, RenderDeviceConfig};
     use tethys_sim::{ColliderFlags, SimClock, WorldProfileConfig, register_sim_defaults};
 
@@ -3696,11 +3424,11 @@ fn fs_forward_opaque() -> @location(0) vec4<f32> {{
         assert_eq!(bridge.cached_sdf_count(), 0);
         assert_eq!(bridge.uploaded_vram_bytes(), vram_without_sdf);
         assert!(
-            bridge.failed_sdfs.contains(&(
-                asset_id.to_owned(),
-                "b3_3333333333333333333333333333333333333333333333333333333333333333".to_owned(),
-                corrupt_sdf_rel.to_owned(),
-            )),
+            bridge.asset_cache.has_failed_sdf(
+                asset_id,
+                "b3_3333333333333333333333333333333333333333333333333333333333333333",
+                corrupt_sdf_rel,
+            ),
             "corrupt .tsdf key must be negative-cached"
         );
 
