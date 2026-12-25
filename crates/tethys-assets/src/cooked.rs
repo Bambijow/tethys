@@ -1,10 +1,11 @@
 //! Versioned, bounds-checked, deterministic little-endian cooked binary codecs (`.tmesh`, `.tskel`,
-//! `.tanim`, `.tcol`, `.tatlas`, `.tflipbook`, `.taudio`), scale/winding-aware
+//! `.tanim`, `.tcol`, `.tatlas`, `.tflipbook`, `.taudio`, `.tsdf`), scale/winding-aware
 //! [`CookedCollider::to_rapier_shared_shape`], and [`Ktx2HeaderSummary`] validation.
 //!
 //! All types in this module are available in standalone runtime builds (`--no-default-features`).
 
-use std::path::Path;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 
 use bincode as _;
 use bytemuck as _;
@@ -33,6 +34,15 @@ pub const TATLAS_MAGIC: [u8; 4] = *b"TATL";
 pub const TFLIPBOOK_MAGIC: [u8; 4] = *b"TFLB";
 /// 4-byte binary magic for [`CookedAudio`] (`*.taudio`).
 pub const TAUDIO_MAGIC: [u8; 4] = *b"TAUD";
+/// 4-byte binary magic for [`CookedMeshSdf`] (`*.tsdf`).
+pub const TSDF_MAGIC: [u8; 4] = *b"TSDF";
+
+/// Minimum adaptive per-axis resolution (`8`) targeted by local mesh SDF baking.
+pub const MIN_SDF_AXIS_DIM: u32 = 8;
+/// Maximum per-axis resolution (`32`) permitted for [`CookedMeshSdf`].
+pub const MAX_SDF_AXIS_DIM: u32 = 32;
+/// Hard upper bound (`32_768` = `32^3`) on total voxels in a [`CookedMeshSdf`].
+pub const MAX_SDF_VOXELS: usize = 32_768;
 
 /// Cooked binary container format version (`1`).
 pub const COOKED_FORMAT_VERSION: u32 = 1;
@@ -2451,6 +2461,335 @@ pub fn decode_ktx2_zstd_to_uncompressed(ktx2_bytes: &[u8]) -> AssetResult<Vec<u8
 }
 
 // =============================================================================
+// 8. CookedMeshSdf (`.tsdf`, `b"TSDF"`) & WGSL `unpack2x16snorm` Packing Parity
+// =============================================================================
+
+/// Quantizes a local signed distance `dist_m` (in meters) into a symmetric `snorm16` integer in
+/// `[-32767, +32767]` relative to `max_distance_m`.
+///
+/// Normalizes `dist_m / max_distance_m` into `[-1.0, 1.0]`, multiplies by `32767.0`, and rounds
+/// deterministically so `-32768` is never emitted. Returns `0` when `dist_m` is `NaN` or
+/// `max_distance_m` is non-finite or `<= 0.0`.
+#[inline]
+pub fn quantize_distance_snorm16(dist_m: f32, max_distance_m: f32) -> i16 {
+    if !max_distance_m.is_finite() || max_distance_m <= 0.0 || dist_m.is_nan() {
+        return 0;
+    }
+    let norm = (dist_m / max_distance_m).clamp(-1.0, 1.0);
+    let rounded = (norm * 32_767.0).round();
+    rounded.clamp(-32_767.0, 32_767.0) as i16
+}
+
+/// Dequantizes a single `snorm16` signed integer into `[-1.0, 1.0]` using the exact WGSL
+/// `unpack2x16snorm` formula: `max(f32(v) / 32767.0, -1.0)` (equivalently
+/// `((v as f32) / 32767.0).clamp(-1.0, 1.0)`).
+#[inline]
+pub fn dequantize_snorm16_unit(v: i16) -> f32 {
+    canonicalize_zero_f32(((v as f32) / 32_767.0).clamp(-1.0, 1.0))
+}
+
+/// Unpacks a little-endian `u32` containing two packed `i16` values into normalized `[-1.0, 1.0]`
+/// floats matching WGSL `unpack2x16snorm(word)` exactly:
+/// - `[0]` decodes the low 16 bits (`word & 0xFFFF`) as `i16`.
+/// - `[1]` decodes the high 16 bits (`word >> 16`) as `i16`.
+#[inline]
+pub fn decode_packed_u32_snorm(word: u32) -> [f32; 2] {
+    let lo = (word & 0xFFFF) as u16 as i16;
+    let hi = (word >> 16) as u16 as i16;
+    [dequantize_snorm16_unit(lo), dequantize_snorm16_unit(hi)]
+}
+
+/// Cooked local-space 3D signed/unsigned distance field (`*.tsdf`, magic `b"TSDF"`).
+///
+/// Voxels are stored as quantized `snorm16` integers (`[-32767, +32767]` mapped linearly to
+/// `[-max_distance_m, +max_distance_m]`) indexed linearly by `x + y * nx + z * nx * ny`.
+/// For WGSL Core GPU storage buffers (which lack scalar `i16`), [`Self::to_packed_u32_snorm`]
+/// packs adjacent voxel pairs into `u32` words decoded identically by WGSL `unpack2x16snorm`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CookedMeshSdf {
+    /// Grid resolution `[nx, ny, nz]` (each axis in `1..=MAX_SDF_AXIS_DIM`, product `<= MAX_SDF_VOXELS`).
+    pub dims: [u32; 3],
+    /// Padded local-space AABB minimum corner `[x, y, z]` in meters (`bounds_min[i] < bounds_max[i]`).
+    pub bounds_min: [f32; 3],
+    /// Padded local-space AABB maximum corner `[x, y, z]` in meters (`bounds_min[i] < bounds_max[i]`).
+    pub bounds_max: [f32; 3],
+    /// Strictly positive finite quantization scale in meters (`i16::MAX` maps to `+max_distance_m`).
+    pub max_distance_m: f32,
+    /// `true` when baked from a closed orientable 2-manifold mesh (negative inside, positive
+    /// outside); `false` for open/non-manifold meshes (non-negative unsigned shell distances only).
+    pub is_closed_manifold: bool,
+    /// Linear voxel array of length `dims[0] * dims[1] * dims[2]`, indexed `x + y * nx + z * nx * ny`.
+    pub voxels_i16: Vec<i16>,
+}
+
+impl CookedMeshSdf {
+    /// Quantizes `dist_m` into a symmetric `snorm16` value in `[-32767, +32767]`.
+    #[inline]
+    pub fn quantize_distance_snorm16(dist_m: f32, max_distance_m: f32) -> i16 {
+        quantize_distance_snorm16(dist_m, max_distance_m)
+    }
+
+    /// Dequantizes a single `snorm16` value into `[-1.0, 1.0]` matching WGSL `unpack2x16snorm`.
+    #[inline]
+    pub fn dequantize_snorm16_unit(v: i16) -> f32 {
+        dequantize_snorm16_unit(v)
+    }
+
+    /// Decodes a packed `u32` word into two `[-1.0, 1.0]` floats matching WGSL `unpack2x16snorm`.
+    #[inline]
+    pub fn decode_packed_u32_snorm(word: u32) -> [f32; 2] {
+        decode_packed_u32_snorm(word)
+    }
+
+    /// Validates dimensions, finite non-inverted bounds, positive `max_distance_m`, and exact
+    /// voxel buffer length.
+    pub fn validate(&self) -> AssetResult<()> {
+        const ART: &str = ".tsdf";
+        for (axis, &d) in self.dims.iter().enumerate() {
+            if d == 0 || d > MAX_SDF_AXIS_DIM {
+                return Err(AssetError::corrupt_cooked(
+                    ART,
+                    format!("SDF dims[{axis}] ({d}) must be in 1..={MAX_SDF_AXIS_DIM}"),
+                ));
+            }
+        }
+        let expected_voxels = (self.dims[0] as usize)
+            .checked_mul(self.dims[1] as usize)
+            .and_then(|v| v.checked_mul(self.dims[2] as usize))
+            .ok_or_else(|| AssetError::corrupt_cooked(ART, "SDF voxel count overflow"))?;
+        if expected_voxels > MAX_SDF_VOXELS {
+            return Err(AssetError::memory_limit(
+                ART,
+                expected_voxels as u64,
+                MAX_SDF_VOXELS as u64,
+            ));
+        }
+        check_finite_arr(&self.bounds_min, ART, "bounds_min")?;
+        check_finite_arr(&self.bounds_max, ART, "bounds_max")?;
+        for axis in 0..3 {
+            if self.bounds_min[axis] >= self.bounds_max[axis] {
+                return Err(AssetError::corrupt_cooked(
+                    ART,
+                    format!(
+                        "SDF bounds_min[{axis}] ({}) must be strictly less than bounds_max[{axis}] ({})",
+                        self.bounds_min[axis], self.bounds_max[axis]
+                    ),
+                ));
+            }
+        }
+        if !self.max_distance_m.is_finite() || self.max_distance_m <= 0.0 {
+            return Err(AssetError::corrupt_cooked(
+                ART,
+                format!(
+                    "SDF max_distance_m ({}) must be finite and > 0.0",
+                    self.max_distance_m
+                ),
+            ));
+        }
+        if self.voxels_i16.len() != expected_voxels {
+            return Err(AssetError::corrupt_cooked(
+                ART,
+                format!(
+                    "SDF voxels_i16 length ({}) does not match dims product ({expected_voxels})",
+                    self.voxels_i16.len()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Packs voxel pairs `(v[2*k], v[2*k+1])` into little-endian `u32` words for WGSL Core
+    /// `array<u32>` storage buffers decoded via `unpack2x16snorm`.
+    ///
+    /// When `voxels_i16.len()` is odd, the trailing voxel is paired with `0_i16` in the high
+    /// 16 bits.
+    pub fn to_packed_u32_snorm(&self) -> Vec<u32> {
+        let mut out = Vec::with_capacity(self.voxels_i16.len().div_ceil(2));
+        let mut chunks = self.voxels_i16.chunks_exact(2);
+        for pair in &mut chunks {
+            let lo = pair[0] as u16 as u32;
+            let hi = pair[1] as u16 as u32;
+            out.push(lo | (hi << 16));
+        }
+        if let Some(&last) = chunks.remainder().first() {
+            let lo = last as u16 as u32;
+            out.push(lo);
+        }
+        out
+    }
+
+    /// Evaluates the local signed distance (in meters) at `local_pos` via trilinear interpolation
+    /// using the exact GPU `dequantize_snorm16_unit(v) * max_distance_m` (`unpack2x16snorm`)
+    /// formula.
+    ///
+    /// Coordinates inside `[bounds_min, bounds_max]` are clamped to voxel cell centers; points
+    /// outside `[bounds_min, bounds_max]` combine the Euclidean distance to the padded AABB
+    /// (`outside_dist`) with `max(inside_dist, 0.0)` in quadrature
+    /// (`sqrt(outside_dist^2 + inner^2)`), yielding a Lipschitz-safe conservative lower bound
+    /// that is continuous across every AABB face.
+    pub fn sample_trilinear(&self, local_pos: [f32; 3]) -> f32 {
+        let nx = self.dims[0] as usize;
+        let ny = self.dims[1] as usize;
+        let nz = self.dims[2] as usize;
+        if nx == 0 || ny == 0 || nz == 0 || self.voxels_i16.len() < nx * ny * nz {
+            return canonicalize_zero_f32(self.max_distance_m.max(0.0));
+        }
+
+        let mut clamped = [0.0_f32; 3];
+        let mut outside_sq = 0.0_f32;
+        for a in 0..3 {
+            let c = local_pos[a].clamp(self.bounds_min[a], self.bounds_max[a]);
+            clamped[a] = c;
+            let diff = local_pos[a] - c;
+            outside_sq += diff * diff;
+        }
+        let outside_dist = outside_sq.sqrt();
+
+        let mut i0 = [0_usize; 3];
+        let mut i1 = [0_usize; 3];
+        let mut frac = [0.0_f32; 3];
+        for a in 0..3 {
+            let extent = self.bounds_max[a] - self.bounds_min[a];
+            let dim = self.dims[a] as usize;
+            if extent <= 0.0 || dim <= 1 {
+                i0[a] = 0;
+                i1[a] = 0;
+                frac[a] = 0.0;
+                continue;
+            }
+            let u_norm = ((clamped[a] - self.bounds_min[a]) / extent).clamp(0.0, 1.0);
+            let max_idx = (dim - 1) as f32;
+            let g = (u_norm * (dim as f32) - 0.5).clamp(0.0, max_idx);
+            let lo = (g.floor() as usize).min(dim - 1);
+            let hi = (lo + 1).min(dim - 1);
+            i0[a] = lo;
+            i1[a] = hi;
+            frac[a] = (g - (lo as f32)).clamp(0.0, 1.0);
+        }
+
+        let sample_voxel = |x: usize, y: usize, z: usize| -> f32 {
+            let idx = x + y * nx + z * nx * ny;
+            dequantize_snorm16_unit(self.voxels_i16[idx]) * self.max_distance_m
+        };
+
+        let d000 = sample_voxel(i0[0], i0[1], i0[2]);
+        let d100 = sample_voxel(i1[0], i0[1], i0[2]);
+        let d010 = sample_voxel(i0[0], i1[1], i0[2]);
+        let d110 = sample_voxel(i1[0], i1[1], i0[2]);
+        let d001 = sample_voxel(i0[0], i0[1], i1[2]);
+        let d101 = sample_voxel(i1[0], i0[1], i1[2]);
+        let d011 = sample_voxel(i0[0], i1[1], i1[2]);
+        let d111 = sample_voxel(i1[0], i1[1], i1[2]);
+
+        let fx = frac[0];
+        let fy = frac[1];
+        let fz = frac[2];
+
+        let c00 = d000 + (d100 - d000) * fx;
+        let c10 = d010 + (d110 - d010) * fx;
+        let c01 = d001 + (d101 - d001) * fx;
+        let c11 = d011 + (d111 - d011) * fx;
+
+        let c0 = c00 + (c10 - c00) * fy;
+        let c1 = c01 + (c11 - c01) * fy;
+
+        let inside_dist = c0 + (c1 - c0) * fz;
+        if outside_dist > 0.0 {
+            let inner = inside_dist.max(0.0);
+            canonicalize_zero_f32((outside_dist * outside_dist + inner * inner).sqrt())
+        } else {
+            canonicalize_zero_f32(inside_dist)
+        }
+    }
+
+    /// Encodes this SDF into deterministic little-endian `.tsdf` bytes.
+    pub fn encode_bytes(&self) -> AssetResult<Vec<u8>> {
+        self.validate()?;
+        let mut w = ByteWriter::new(".tsdf");
+        for &d in &self.dims {
+            w.write_u32(d);
+        }
+        w.write_f32_arr(&self.bounds_min)?;
+        w.write_f32_arr(&self.bounds_max)?;
+        w.write_f32(self.max_distance_m)?;
+        w.write_bool(self.is_closed_manifold);
+        w.write_u32(self.voxels_i16.len() as u32);
+        for &v in &self.voxels_i16 {
+            w.write_i16(v);
+        }
+        w.finish(TSDF_MAGIC)
+    }
+
+    /// Decodes a [`CookedMeshSdf`] from `.tsdf` bytes, validating header, dims, bounds, and
+    /// voxel count before allocating.
+    pub fn decode_bytes(bytes: &[u8]) -> AssetResult<Self> {
+        const ART: &str = ".tsdf";
+        let mut r = ByteReader::open(bytes, TSDF_MAGIC, ART)?;
+        let dims = [r.read_u32()?, r.read_u32()?, r.read_u32()?];
+        for (axis, &d) in dims.iter().enumerate() {
+            if d == 0 || d > MAX_SDF_AXIS_DIM {
+                return Err(AssetError::corrupt_cooked(
+                    ART,
+                    format!("SDF dims[{axis}] ({d}) must be in 1..={MAX_SDF_AXIS_DIM}"),
+                ));
+            }
+        }
+        let expected_voxels = (dims[0] as usize)
+            .checked_mul(dims[1] as usize)
+            .and_then(|v| v.checked_mul(dims[2] as usize))
+            .ok_or_else(|| AssetError::corrupt_cooked(ART, "SDF voxel count overflow"))?;
+        if expected_voxels > MAX_SDF_VOXELS {
+            return Err(AssetError::memory_limit(
+                ART,
+                expected_voxels as u64,
+                MAX_SDF_VOXELS as u64,
+            ));
+        }
+
+        let bounds_min = r.read_f32_arr::<3>()?;
+        let bounds_max = r.read_f32_arr::<3>()?;
+        let max_distance_m = r.read_f32()?;
+        let is_closed_manifold = r.read_bool()?;
+        let voxel_count = r.read_len_capped(2, MAX_SDF_VOXELS)?;
+        if voxel_count != expected_voxels {
+            return Err(AssetError::corrupt_cooked(
+                ART,
+                format!(
+                    "SDF voxel count ({voxel_count}) does not match dims product ({expected_voxels})"
+                ),
+            ));
+        }
+
+        let mut voxels_i16 = Vec::with_capacity(voxel_count);
+        for _ in 0..voxel_count {
+            voxels_i16.push(r.read_i16()?);
+        }
+        r.ensure_exhausted()?;
+
+        let sdf = Self {
+            dims,
+            bounds_min,
+            bounds_max,
+            max_distance_m,
+            is_closed_manifold,
+            voxels_i16,
+        };
+        sdf.validate()?;
+        Ok(sdf)
+    }
+
+    /// Atomically writes this cooked SDF to `path`.
+    pub fn write_to_file(&self, path: &Path) -> AssetResult<()> {
+        atomic_write_bytes(path, &self.encode_bytes()?)
+    }
+
+    /// Reads and decodes a [`CookedMeshSdf`] from `path`, enforcing [`MAX_COOKED_BYTES`].
+    pub fn read_from_file(path: &Path) -> AssetResult<Self> {
+        Self::decode_bytes(&read_cooked_file_bounded(path, ".tsdf")?)
+    }
+}
+
+// =============================================================================
 // Internal Bounds-Checked Deterministic Little-Endian Binary Codec
 // =============================================================================
 
@@ -2486,14 +2825,77 @@ fn check_finite_slice(
     Ok(())
 }
 
+/// Walks every relative path component of `norm_rel` under `root` using `symlink_metadata`,
+/// rejecting any symlink component with [`AssetError::invalid_path`] and verifying the final
+/// target exists as a regular file (`meta.is_file()`).
+pub(crate) fn verify_no_symlink_under_root(root: &Path, norm_rel: &str) -> AssetResult<PathBuf> {
+    let mut cur = root.to_path_buf();
+    let mut final_meta = None;
+    for segment in norm_rel.split('/') {
+        cur.push(segment);
+        let meta = std::fs::symlink_metadata(&cur).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                AssetError::not_found(norm_rel)
+            } else {
+                AssetError::io(cur.display().to_string(), err)
+            }
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(AssetError::invalid_path(
+                norm_rel,
+                "symlink path component inside project_root is forbidden",
+            ));
+        }
+        final_meta = Some(meta);
+    }
+    let Some(meta) = final_meta else {
+        return Err(AssetError::invalid_path(
+            norm_rel,
+            "relative path must not be empty",
+        ));
+    };
+    if !meta.is_file() {
+        return Err(AssetError::invalid_path(
+            norm_rel,
+            "cooked artifact target must be a regular file",
+        ));
+    }
+    Ok(cur)
+}
+
 fn read_cooked_file_bounded(path: &Path, artifact: &'static str) -> AssetResult<Vec<u8>> {
     let label = path.display().to_string();
-    let meta = std::fs::metadata(path).map_err(|err| AssetError::io(&label, err))?;
+    let meta = std::fs::symlink_metadata(path).map_err(|err| AssetError::io(&label, err))?;
+    if meta.file_type().is_symlink() {
+        return Err(AssetError::invalid_path(
+            &label,
+            "cooked artifact path must not be a symlink",
+        ));
+    }
+    if !meta.is_file() {
+        return Err(AssetError::invalid_path(
+            &label,
+            "cooked artifact path must be a regular file",
+        ));
+    }
     let max_total = (MAX_COOKED_BYTES + COOKED_HEADER_BYTES) as u64;
     if meta.len() > max_total {
         return Err(AssetError::memory_limit(artifact, meta.len(), max_total));
     }
-    std::fs::read(path).map_err(|err| AssetError::io(label, err))
+    let file = std::fs::File::open(path).map_err(|err| AssetError::io(&label, err))?;
+    let mut bounded = file.take(max_total.saturating_add(1));
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+    bounded
+        .read_to_end(&mut bytes)
+        .map_err(|err| AssetError::io(&label, err))?;
+    if (bytes.len() as u64) > max_total {
+        return Err(AssetError::memory_limit(
+            artifact,
+            bytes.len() as u64,
+            max_total,
+        ));
+    }
+    Ok(bytes)
 }
 
 struct ByteWriter {
@@ -2518,6 +2920,10 @@ impl ByteWriter {
     }
 
     fn write_u16(&mut self, v: u16) {
+        self.payload.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_i16(&mut self, v: i16) {
         self.payload.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -2718,6 +3124,12 @@ impl<'a> ByteReader<'a> {
         let mut arr = [0u8; 2];
         arr.copy_from_slice(self.take(2)?);
         Ok(u16::from_le_bytes(arr))
+    }
+
+    fn read_i16(&mut self) -> AssetResult<i16> {
+        let mut arr = [0u8; 2];
+        arr.copy_from_slice(self.take(2)?);
+        Ok(i16::from_le_bytes(arr))
     }
 
     fn read_u32(&mut self) -> AssetResult<u32> {
@@ -3283,5 +3695,286 @@ mod tests {
         let decoded =
             decode_ktx2_zstd_to_uncompressed(&zstd_ktx2).expect("decode real ingest Zstd KTX2");
         assert_eq!(decoded, uncompressed);
+    }
+
+    #[test]
+    fn cooked_mesh_sdf_snorm16_unpack2x16snorm_parity_even_and_odd() {
+        // Verify exact WGSL `unpack2x16snorm` clamping and quantization edge cases.
+        assert_eq!(quantize_distance_snorm16(0.0, 2.0), 0);
+        assert_eq!(quantize_distance_snorm16(-0.0, 2.0), 0);
+        assert_eq!(quantize_distance_snorm16(2.0, 2.0), 32_767);
+        assert_eq!(quantize_distance_snorm16(5.0, 2.0), 32_767);
+        assert_eq!(quantize_distance_snorm16(-2.0, 2.0), -32_767);
+        assert_eq!(quantize_distance_snorm16(-5.0, 2.0), -32_767);
+        assert_eq!(quantize_distance_snorm16(f32::NAN, 2.0), 0);
+        assert_eq!(quantize_distance_snorm16(1.0, 0.0), 0);
+        assert_eq!(dequantize_snorm16_unit(-32_768), -1.0);
+        assert_eq!(dequantize_snorm16_unit(-32_767), -1.0);
+        assert_eq!(dequantize_snorm16_unit(32_767), 1.0);
+        assert_eq!(dequantize_snorm16_unit(0).to_bits(), 0.0_f32.to_bits());
+
+        // 1. Even voxel count (2 x 2 x 2 = 8 voxels)
+        let max_d = 4.0_f32;
+        let even_voxels = vec![
+            quantize_distance_snorm16(-2.0, max_d),
+            quantize_distance_snorm16(-1.0, max_d),
+            quantize_distance_snorm16(-0.25, max_d),
+            quantize_distance_snorm16(0.0, max_d),
+            quantize_distance_snorm16(0.5, max_d),
+            quantize_distance_snorm16(1.25, max_d),
+            quantize_distance_snorm16(3.0, max_d),
+            quantize_distance_snorm16(4.0, max_d),
+        ];
+        let even_sdf = CookedMeshSdf {
+            dims: [2, 2, 2],
+            bounds_min: [-1.0, -1.0, -1.0],
+            bounds_max: [1.0, 1.0, 1.0],
+            max_distance_m: max_d,
+            is_closed_manifold: true,
+            voxels_i16: even_voxels.clone(),
+        };
+        let packed_even = even_sdf.to_packed_u32_snorm();
+        assert_eq!(packed_even.len(), 4);
+
+        let mut gpu_decoded_even = Vec::with_capacity(8);
+        for &word in &packed_even {
+            let pair = decode_packed_u32_snorm(word);
+            gpu_decoded_even.push(pair[0] * max_d);
+            gpu_decoded_even.push(pair[1] * max_d);
+        }
+
+        // Sample exact voxel centers and assert bit-exact parity with WGSL `unpack2x16snorm` decode.
+        for z in 0..2 {
+            for y in 0..2 {
+                for x in 0..2 {
+                    let idx = x + y * 2 + z * 4;
+                    let center = [
+                        -1.0 + (x as f32 + 0.5) * 1.0,
+                        -1.0 + (y as f32 + 0.5) * 1.0,
+                        -1.0 + (z as f32 + 0.5) * 1.0,
+                    ];
+                    let cpu_val = even_sdf.sample_trilinear(center);
+                    assert_eq!(
+                        cpu_val.to_bits(),
+                        gpu_decoded_even[idx].to_bits(),
+                        "voxel ({x},{y},{z}) CPU sample_trilinear must match unpack2x16snorm bit-for-bit"
+                    );
+                }
+            }
+        }
+
+        // Verify midpoint trilinear interpolation matches manual trilinear of `decode_packed_u32_snorm` values.
+        let mid_cpu = even_sdf.sample_trilinear([0.0, 0.0, 0.0]);
+        let mid_gpu = gpu_decoded_even.iter().sum::<f32>() / 8.0;
+        assert!((mid_cpu - mid_gpu).abs() < 1e-6);
+
+        // Verify outside-AABB point uses conservative quadrature lower bound `sqrt(outside^2 + inner^2)`.
+        let corner_boundary = even_sdf.sample_trilinear([1.0, 1.0, 1.0]);
+        let outside_pt = even_sdf.sample_trilinear([4.0, 5.0, 1.0]); // delta = (3, 4, 0) -> outside_dist = 5.0
+        let expected_quad = (5.0_f32 * 5.0 + corner_boundary.max(0.0).powi(2)).sqrt();
+        assert!((outside_pt - expected_quad).abs() < 1e-5);
+
+        // 2. Odd voxel count (3 x 3 x 1 = 9 voxels -> 5 packed u32 words, high 16 bits of last word == 0).
+        let odd_voxels: Vec<i16> = vec![-32_767, -16_384, -1, 0, 1, 8_192, 16_384, 24_576, 32_767];
+        let odd_sdf = CookedMeshSdf {
+            dims: [3, 3, 1],
+            bounds_min: [0.0, 0.0, -0.5],
+            bounds_max: [3.0, 3.0, 0.5],
+            max_distance_m: 2.0,
+            is_closed_manifold: true,
+            voxels_i16: odd_voxels,
+        };
+        let packed_odd = odd_sdf.to_packed_u32_snorm();
+        assert_eq!(packed_odd.len(), 5);
+        assert_eq!(decode_packed_u32_snorm(packed_odd[4])[1], 0.0);
+        for y in 0..3 {
+            for x in 0..3 {
+                let idx = x + y * 3;
+                let pair = decode_packed_u32_snorm(packed_odd[idx / 2]);
+                let gpu_d = pair[idx % 2] * odd_sdf.max_distance_m;
+                let cpu_d = odd_sdf.sample_trilinear([x as f32 + 0.5, y as f32 + 0.5, 0.0]);
+                assert_eq!(cpu_d.to_bits(), gpu_d.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn cooked_mesh_sdf_round_trip_and_corrupt_rejection() {
+        let sdf = CookedMeshSdf {
+            dims: [2, 3, 2],
+            bounds_min: [-0.0, -1.0, -2.0],
+            bounds_max: [1.0, 2.0, 3.0],
+            max_distance_m: 6.0,
+            is_closed_manifold: false,
+            voxels_i16: vec![0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100],
+        };
+        let bytes = sdf.encode_bytes().unwrap();
+        assert_eq!(&bytes[..4], &TSDF_MAGIC);
+        let rt = CookedMeshSdf::decode_bytes(&bytes).unwrap();
+        assert_eq!(rt.bounds_min[0].to_bits(), 0.0_f32.to_bits());
+        assert_eq!(rt.dims, sdf.dims);
+        assert_eq!(rt.bounds_max, sdf.bounds_max);
+        assert_eq!(rt.max_distance_m, sdf.max_distance_m);
+        assert_eq!(rt.is_closed_manifold, sdf.is_closed_manifold);
+        assert_eq!(rt.voxels_i16, sdf.voxels_i16);
+
+        // Corrupt magic
+        let mut bad_magic = bytes.clone();
+        bad_magic[..4].copy_from_slice(b"BAD!");
+        assert_eq!(
+            CookedMeshSdf::decode_bytes(&bad_magic)
+                .unwrap_err()
+                .error_code(),
+            AssetErrorCode::ErrAssetCorruptCooked
+        );
+
+        // Unsupported version
+        let mut bad_ver = bytes.clone();
+        bad_ver[4..8].copy_from_slice(&99_u32.to_le_bytes());
+        assert_eq!(
+            CookedMeshSdf::decode_bytes(&bad_ver)
+                .unwrap_err()
+                .error_code(),
+            AssetErrorCode::ErrAssetCorruptCooked
+        );
+
+        // Truncated payload
+        assert_eq!(
+            CookedMeshSdf::decode_bytes(&bytes[..bytes.len() - 2])
+                .unwrap_err()
+                .error_code(),
+            AssetErrorCode::ErrAssetCorruptCooked
+        );
+
+        // Oversized header OOM rejection -> ERR_ASSET_MEMORY_LIMIT
+        let mut oom_hdr = Vec::new();
+        oom_hdr.extend_from_slice(&TSDF_MAGIC);
+        oom_hdr.extend_from_slice(&COOKED_FORMAT_VERSION.to_le_bytes());
+        oom_hdr.extend_from_slice(&((MAX_COOKED_BYTES as u64) + 1).to_le_bytes());
+        assert_eq!(
+            CookedMeshSdf::decode_bytes(&oom_hdr)
+                .unwrap_err()
+                .error_code(),
+            AssetErrorCode::ErrAssetMemoryLimit
+        );
+
+        // NaN bounds, inverted bounds, non-positive max_distance_m, zero/oversize dims, mismatched voxel len
+        let mut nan_sdf = rt.clone();
+        nan_sdf.bounds_min[1] = f32::NAN;
+        assert_eq!(
+            nan_sdf.encode_bytes().unwrap_err().error_code(),
+            AssetErrorCode::ErrAssetCorruptCooked
+        );
+
+        let mut inv_sdf = rt.clone();
+        inv_sdf.bounds_min[0] = inv_sdf.bounds_max[0];
+        assert_eq!(
+            inv_sdf.encode_bytes().unwrap_err().error_code(),
+            AssetErrorCode::ErrAssetCorruptCooked
+        );
+
+        let mut bad_maxd = rt.clone();
+        bad_maxd.max_distance_m = 0.0;
+        assert_eq!(
+            bad_maxd.encode_bytes().unwrap_err().error_code(),
+            AssetErrorCode::ErrAssetCorruptCooked
+        );
+
+        let mut zero_dim = rt.clone();
+        zero_dim.dims = [0, 2, 2];
+        assert_eq!(
+            zero_dim.encode_bytes().unwrap_err().error_code(),
+            AssetErrorCode::ErrAssetCorruptCooked
+        );
+
+        let mut oversize_dim = rt.clone();
+        oversize_dim.dims = [MAX_SDF_AXIS_DIM + 1, 1, 1];
+        assert_eq!(
+            oversize_dim.encode_bytes().unwrap_err().error_code(),
+            AssetErrorCode::ErrAssetCorruptCooked
+        );
+
+        let mut bad_len = rt.clone();
+        bad_len.voxels_i16.pop();
+        assert_eq!(
+            bad_len.encode_bytes().unwrap_err().error_code(),
+            AssetErrorCode::ErrAssetCorruptCooked
+        );
+
+        // Corrupt dims on wire (oversize dim=64) must fail before allocating
+        let mut bad_wire_dims = bytes.clone();
+        bad_wire_dims[COOKED_HEADER_BYTES..COOKED_HEADER_BYTES + 4]
+            .copy_from_slice(&64_u32.to_le_bytes());
+        assert_eq!(
+            CookedMeshSdf::decode_bytes(&bad_wire_dims)
+                .unwrap_err()
+                .error_code(),
+            AssetErrorCode::ErrAssetCorruptCooked
+        );
+    }
+
+    #[test]
+    fn cooked_mesh_sdf_exterior_distance_is_conservative_lower_bound_and_continuous() {
+        // Analytic unit sphere (radius 1.0) inside padded AABB [-1.2, 1.2]^3.
+        let dim = 16_usize;
+        let bounds_min = [-1.2_f32; 3];
+        let bounds_max = [1.2_f32; 3];
+        let extent = bounds_max[0] - bounds_min[0];
+        let voxel_size = extent / (dim as f32);
+        let max_distance_m = (3.0_f32 * extent * extent).sqrt();
+
+        let mut voxels_i16 = Vec::with_capacity(dim * dim * dim);
+        for z in 0..dim {
+            let pz = bounds_min[2] + (z as f32 + 0.5) * voxel_size;
+            for y in 0..dim {
+                let py = bounds_min[1] + (y as f32 + 0.5) * voxel_size;
+                for x in 0..dim {
+                    let px = bounds_min[0] + (x as f32 + 0.5) * voxel_size;
+                    let analytic = (px * px + py * py + pz * pz).sqrt() - 1.0;
+                    voxels_i16.push(quantize_distance_snorm16(analytic, max_distance_m));
+                }
+            }
+        }
+
+        let sdf = CookedMeshSdf {
+            dims: [dim as u32; 3],
+            bounds_min,
+            bounds_max,
+            max_distance_m,
+            is_closed_manifold: true,
+            voxels_i16,
+        };
+
+        // Off-axis exterior queries must never overestimate the true analytic sphere distance.
+        for p in [
+            [3.0_f32, 1.2, 0.0],
+            [2.4, 2.4, 0.0],
+            [2.5, -1.8, 1.9],
+            [-3.5, 0.0, 0.0],
+        ] {
+            let true_analytic = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt() - 1.0;
+            let sampled = sdf.sample_trilinear(p);
+            assert!(
+                sampled > 0.0,
+                "exterior point {p:?} must be strictly positive, got {sampled}"
+            );
+            assert!(
+                sampled <= true_analytic + voxel_size,
+                "off-axis exterior sample {sampled} at {p:?} exceeded true_analytic ({true_analytic}) + voxel_tol ({voxel_size})"
+            );
+        }
+
+        // Continuity across the +X AABB face (`x = 1.2`).
+        let on_face = sdf.sample_trilinear([1.2, 0.4, -0.3]);
+        let just_out = sdf.sample_trilinear([1.2 + 1e-4, 0.4, -0.3]);
+        let just_in = sdf.sample_trilinear([1.2 - 1e-4, 0.4, -0.3]);
+        assert!(
+            (just_out - on_face).abs() < 1e-3,
+            "discontinuity across AABB face going outward: on_face={on_face}, just_out={just_out}"
+        );
+        assert!(
+            (on_face - just_in).abs() < 1e-3,
+            "discontinuity across AABB face going inward: on_face={on_face}, just_in={just_in}"
+        );
     }
 }
