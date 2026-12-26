@@ -6,9 +6,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use base64::Engine as _;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tethys_argus::{
-    ColliderShapeSummary, RecordedSceneSnapshot, SceneColliderSummary, SceneGeometrySummary,
+    ColliderShapeSummary, GpuBudgetObservation, PlayBudgets, RecordedRun, RecordedSceneSnapshot,
+    SceneColliderSummary, SceneGeometrySummary,
 };
 use tethys_assets::{
     AssetCatalog, AssetManifest, CookedAtlas, CookedFlipbook, CookedMesh, CookedMeshSdf,
@@ -21,15 +22,16 @@ use tethys_render::{
     AdapterPreference, AlphaMode, ArgusOverlayInput, ArgusOverlayKind, BillboardMode,
     CachedGpuTexture, CameraProjectionMode, ColliderOverlayCategory, ColliderOverlayItem,
     ColliderOverlayShape, CompiledShaderArtifact, DEFAULT_MAX_CACHED_MATERIALS, DebugView,
-    DirectionalLight, Entity3DBindingInput, ForwardPlusPipeline, FrameCounters, Gi3dConfig,
-    Gi3dMode, Gi3dProbeGrid, GpuResourceRegistry, MaterialTag, MeshTag, OffscreenTarget,
+    DirectionalLight, Entity3DBindingInput,
+    ForwardPlusPipeline, FrameCounters, Gi3dConfig, Gi3dMode, Gi3dProbeGrid, GpuResourceRegistry,
+    LightingAuditReport, LightingAuditRequest, MaterialTag, MeshTag, OffscreenTarget,
     PresentationAuxInputs, PresentationExtractor, RenderCamera, RenderDevice, RenderDeviceConfig,
     RenderEnvironment, RenderMaterial, RenderProfile, ScreenshotFormat, SdfTag, SetOfMarkTable,
     SetOfMarkTarget, ShaderDiagnostic, ShaderPipelineProfile, ShaderTag, Shared3DAssetCache,
     Shared3DAssetResolver, SpriteCardInstance, TemporalUpscalerMode, TextureTag,
     VelocityOverlayItem, WorldCameraPolicy, blake3_rgba8_digest, build_collider_proxy_cooked_mesh,
     decompose_signed_trs, encode_rgba8, populate_3d_world_aux_with_shaders,
-    resolve_active_camera_3d, resolve_safe_cooked_path, touch_lru,
+    project_world_aabb_to_screen, resolve_active_camera_3d, resolve_safe_cooked_path, touch_lru,
 };
 use tethys_scene::{CameraProjection, CameraSpec, EntityAssetBindings};
 use tethys_sim::{
@@ -399,6 +401,148 @@ pub struct ScreenshotCapture {
     pub frame_counters: FrameCounters,
 }
 
+/// Self-contained reconstructed world + play-time snapshot input handed to
+/// [`OffscreenScreenshotEngine::run_lighting_audit`] strictly after releasing any `SimSession`
+/// lock.
+pub struct LightingAuditRequestData {
+    /// Reconstructed simulation tick.
+    pub tick: u64,
+    /// Canonical scene directory recorded on the [`RecordedRun`].
+    pub scene: String,
+    /// Reconstructed ECS [`World`] at [`Self::tick`].
+    pub world: World,
+    /// Immutable play-time presentation metadata snapshot from [`RecordedRun`].
+    pub scene_snapshot: RecordedSceneSnapshot,
+    /// Frame-0 scene geometry summary (consulted ONLY for cooked `.tcol` static colliders without
+    /// ECS `Collider` rows; never live `SimSession` state).
+    pub geometry: SceneGeometrySummary,
+    /// Immutable published [`AssetCatalog`] snapshot for content-addressed cooked asset lookup.
+    pub catalog: Arc<AssetCatalog>,
+    /// Frame-0 semantic entity name -> generational [`EntityId`] map from [`RecordedRun`].
+    pub entity_ids: BTreeMap<String, EntityId>,
+    /// Validated [`RenderCamera`] merged from play-time scene camera + optional call override.
+    pub camera: RenderCamera,
+    /// Requested output width in physical pixels (`1..=2048`).
+    pub width: u32,
+    /// Requested output height in physical pixels (`1..=2048`).
+    pub height: u32,
+    /// Ordered ascending prefix frames strictly prior to [`Self::tick`] for bounded `MitTsr` GPU
+    /// history warmup.
+    pub temporal_prefix: Vec<TemporalScreenshotPrefixFrame>,
+    /// Active temporal upscaler mode (`Passthrough` or `MitTsr`).
+    pub upscaler_mode: TemporalUpscalerMode,
+    /// Optional explicit focus entity name for silhouette-vs-halo contrast auditing.
+    pub focus_entity: Option<String>,
+    /// Maximum acceptable per-pixel stencil overdraw count before flagging `excessive_overdraw`
+    /// (`>= 1`, default [`tethys_render::DEFAULT_OVERDRAW_THRESHOLD`]).
+    pub overdraw_threshold: u32,
+}
+
+/// Completed offscreen photometric lighting, overdraw, and focus-contrast audit returned by
+/// [`OffscreenScreenshotEngine::run_lighting_audit`] with zero RGBA readback or image encoding.
+#[derive(Clone, Debug)]
+pub struct LightingAuditCapture {
+    /// Deterministic photometric luminance, hardware stencil overdraw, and focus-contrast report.
+    pub report: LightingAuditReport,
+    /// Deterministic architectural render-graph frame counters.
+    pub frame_counters: FrameCounters,
+    /// Active `wgpu` adapter name.
+    pub adapter_name: String,
+    /// Active `wgpu` graphics backend identifier.
+    pub adapter_backend: String,
+    /// Whether the active adapter is a software/CPU rasterizer (e.g. Vulkan Lavapipe).
+    pub adapter_is_software: bool,
+}
+
+/// Single sampled tick observation and budget violation list produced during GPU budget
+/// evaluation.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GpuBudgetTickSample {
+    /// 0-indexed simulation tick that was rendered and measured.
+    pub tick: u64,
+    /// Deterministic GPU counters observed at [`Self::tick`].
+    pub observation: GpuBudgetObservation,
+    /// Deterministic GPU budget violations triggered at [`Self::tick`] (empty if within budget).
+    pub violations: Vec<String>,
+}
+
+/// Aggregated multi-tick architectural GPU budget evaluation result returned by `critic.play`
+/// and reusable by `tethys-cli`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GpuBudgetEvaluation {
+    /// Per-tick observations and violations in ascending tick order.
+    pub samples: Vec<GpuBudgetTickSample>,
+    /// Flattened list of all GPU budget violations across all sampled ticks.
+    pub violations: Vec<String>,
+    /// Active `wgpu` adapter name.
+    pub adapter_name: String,
+    /// Active `wgpu` graphics backend identifier.
+    pub adapter_backend: String,
+    /// Whether the active adapter is a software/CPU rasterizer (e.g. Vulkan Lavapipe).
+    pub adapter_is_software: bool,
+}
+
+/// Reconstructs read-only [`ScreenshotRequestData`] snapshots for every sampled tick in `ticks`
+/// from `run` so callers (`tethys-mcp::handle_critic_play` and `tethys-cli`) can release any
+/// `SimSession` lock completely before invoking the offscreen GPU renderer.
+pub fn prepare_gpu_budget_tick_requests(
+    run: &RecordedRun,
+    catalog: &Arc<AssetCatalog>,
+    ticks: &[u64],
+    width: u32,
+    height: u32,
+) -> McpResult<Vec<ScreenshotRequestData>> {
+    let world_profile = run
+        .scene_snapshot
+        .world_profile
+        .world_profile()
+        .map_err(|err| McpError::InvalidParams {
+            reason: format!("invalid recorded world_profile: {err}"),
+        })?;
+    let mut requests = Vec::with_capacity(ticks.len());
+    for &tick in ticks {
+        let mut scratch_world = run.build_scratch_world()?;
+        run.recorder.reconstruct_ecs_at(tick, &mut scratch_world)?;
+        let camera = build_and_validate_render_camera_for_world(
+            &scratch_world,
+            &run.scene_snapshot.camera,
+            None,
+            [width, height],
+            world_profile,
+        )?;
+        requests.push(ScreenshotRequestData {
+            tick,
+            scene: run.report.scene.clone(),
+            world: scratch_world,
+            scene_snapshot: run.scene_snapshot.clone(),
+            geometry: run.geometry.clone(),
+            catalog: Arc::clone(catalog),
+            camera,
+            width,
+            height,
+            overlays: BTreeSet::new(),
+            debug_view: DebugView::Final,
+            format: ScreenshotFormat::Png,
+            temporal_prefix: Vec::new(),
+            upscaler_mode: TemporalUpscalerMode::Passthrough,
+        });
+    }
+    Ok(requests)
+}
+
+/// Computes the half-open display-pixel background halo rectangle `[min_x, min_y, max_x, max_y]`
+/// surrounding a clipped screen-space entity AABB `[x, y, w, h]` inside `[0, width) x [0, height)`.
+#[inline]
+pub fn compute_focus_halo_rect_px(screen_aabb: [u32; 4], width: u32, height: u32) -> [u32; 4] {
+    let [x, y, w, h] = screen_aabb;
+    let margin = (w.min(h) / 4).clamp(8, 32);
+    let halo_min_x = x.saturating_sub(margin);
+    let halo_min_y = y.saturating_sub(margin);
+    let halo_max_x = x.saturating_add(w).saturating_add(margin).min(width);
+    let halo_max_y = y.saturating_add(h).saturating_add(margin).min(height);
+    [halo_min_x, halo_min_y, halo_max_x, halo_max_y]
+}
+
 pub use tethys_render::ResolvedSpriteUv;
 
 /// Validates that every tag in `flipbook.tags` hashes to a non-zero, strictly distinct 32-bit
@@ -560,10 +704,19 @@ pub struct OffscreenScreenshotEngine {
     flipbook_cache: BTreeMap<String, CookedFlipbook>,
 }
 
+struct EntityRenderBounds {
+    entity: EntityId,
+    stable_name: String,
+    world_aabb_min: [f32; 3],
+    world_aabb_max: [f32; 3],
+    renderable: bool,
+}
+
 struct PreparedWorldAux {
     aux: PresentationAuxInputs,
     proxy_local_offsets: BTreeMap<EntityId, [f32; 3]>,
     overlay_input: Option<ArgusOverlayInput>,
+    entity_bounds: Vec<EntityRenderBounds>,
 }
 
 impl OffscreenScreenshotEngine {
@@ -836,6 +989,320 @@ impl OffscreenScreenshotEngine {
         self.capture_screenshot_inner(req, &session_handles, static_colliders_3d)
     }
 
+    /// Runs a deterministic photometric lighting, hardware stencil overdraw, and focus-contrast
+    /// audit against reconstructed ECS state without reading back RGBA pixels or encoding any
+    /// image bytes (`INV-1`: zero image tokens).
+    pub fn run_lighting_audit(
+        &mut self,
+        req: &LightingAuditRequestData,
+        shader_handles: &BTreeMap<String, Handle<ShaderTag>>,
+        explicit_static_colliders_3d: Option<Arc<StaticColliderSet3D>>,
+    ) -> McpResult<LightingAuditCapture> {
+        self.ensure_resolution(req.width, req.height)?;
+
+        let world_profile = req
+            .scene_snapshot
+            .world_profile
+            .world_profile()
+            .map_err(tethys_render::RenderError::from)?;
+        let physics_plane = req
+            .scene_snapshot
+            .world_profile
+            .plane()
+            .map_err(tethys_render::RenderError::from)?;
+
+        let ui_tree = match req.scene_snapshot.ui_document {
+            Some(ref doc) => Some(
+                UiTree::from_document_with_metrics(
+                    doc,
+                    [req.width as f32, req.height as f32],
+                    Arc::new(DeterministicMonospaceMetrics::default()),
+                )
+                .map_err(tethys_render::RenderError::from)?,
+            ),
+            None => None,
+        };
+
+        let directional_light = default_directional_light(world_profile);
+
+        // Configure deterministic per-call upscaler and GI3D settings (`temporal_hysteresis = 1.0`)
+        // and reset GPU temporal history so every audit is 100% isolated and reproducible.
+        let effective_upscaler_mode = if world_profile == WorldProfile::Pure2D {
+            TemporalUpscalerMode::Passthrough
+        } else {
+            req.upscaler_mode
+        };
+        self.pipeline.set_gi3d_config(Gi3dConfig {
+            temporal_hysteresis: 1.0,
+            ..Gi3dConfig::default()
+        })?;
+        self.pipeline
+            .set_temporal_upscaler_mode(effective_upscaler_mode)?;
+        self.pipeline.reset_temporal_history();
+
+        let warmup_gpu_tsr = matches!(effective_upscaler_mode, TemporalUpscalerMode::MitTsr(_));
+        let mut extractor = PresentationExtractor::new();
+        if warmup_gpu_tsr {
+            for prefix in &req.temporal_prefix {
+                let prepared_prefix = self.prepare_world_aux_inputs(
+                    &req.scene_snapshot,
+                    &req.geometry,
+                    &req.catalog,
+                    DebugView::Final,
+                    None,
+                    &prefix.world,
+                    prefix.tick,
+                    prefix.camera,
+                    world_profile,
+                    physics_plane,
+                    directional_light,
+                    shader_handles,
+                    explicit_static_colliders_3d.as_ref(),
+                    false,
+                    false,
+                )?;
+                let mut prefix_frame = extractor.extract_from_world(
+                    &prefix.world,
+                    prefix.tick,
+                    world_profile,
+                    physics_plane,
+                    ui_tree.as_ref(),
+                    1.0,
+                    &prepared_prefix.aux,
+                )?;
+                Self::apply_proxy_local_offsets(
+                    &mut prefix_frame,
+                    &prepared_prefix.proxy_local_offsets,
+                );
+                prefix_frame.debug_view = DebugView::Final;
+                let _ = self.pipeline.render_offscreen(
+                    &self.device,
+                    &self.registry,
+                    &prefix_frame,
+                    &self.target,
+                )?;
+            }
+        }
+
+        let prepared = self.prepare_world_aux_inputs(
+            &req.scene_snapshot,
+            &req.geometry,
+            &req.catalog,
+            DebugView::Final,
+            None,
+            &req.world,
+            req.tick,
+            req.camera,
+            world_profile,
+            physics_plane,
+            directional_light,
+            shader_handles,
+            explicit_static_colliders_3d.as_ref(),
+            false,
+            true,
+        )?;
+
+        let cam_mats = req
+            .camera
+            .compute_camera_matrices([req.width, req.height], world_profile)
+            .map_err(|err| McpError::InvalidParams {
+                reason: format!("invalid lighting audit camera: {err}"),
+            })?;
+        let audit_req = resolve_lighting_audit_focus(
+            &req.world,
+            &req.entity_ids,
+            &prepared.entity_bounds,
+            &prepared.aux.visibility,
+            req.focus_entity.as_deref(),
+            req.camera.target,
+            cam_mats.view_proj,
+            [req.width, req.height],
+            req.overdraw_threshold.max(1),
+        )?;
+
+        let mut frame = extractor.extract_from_world(
+            &req.world,
+            req.tick,
+            world_profile,
+            physics_plane,
+            ui_tree.as_ref(),
+            1.0,
+            &prepared.aux,
+        )?;
+        Self::apply_proxy_local_offsets(&mut frame, &prepared.proxy_local_offsets);
+        frame.debug_view = DebugView::Final;
+
+        let (frame_counters, report) = self.pipeline.render_offscreen_with_lighting_audit(
+            &self.device,
+            &self.registry,
+            &frame,
+            &self.target,
+            &audit_req,
+        )?;
+
+        // Restore neutral Passthrough state & clean history after audit.
+        let _ = self
+            .pipeline
+            .set_temporal_upscaler_mode(TemporalUpscalerMode::Passthrough);
+        self.pipeline.reset_temporal_history();
+
+        let adapter_info = self.device.adapter_info();
+        Ok(LightingAuditCapture {
+            report,
+            frame_counters,
+            adapter_name: adapter_info.name.clone(),
+            adapter_backend: adapter_info.backend.to_str().to_owned(),
+            adapter_is_software: adapter_info.is_software,
+        })
+    }
+
+    /// Synchronizes `compiled_shaders` for the calling session and runs
+    /// [`Self::run_lighting_audit`].
+    pub fn run_lighting_audit_with_shaders(
+        &mut self,
+        req: &LightingAuditRequestData,
+        compiled_shaders: &BTreeMap<String, Arc<CompiledShaderArtifact>>,
+    ) -> McpResult<LightingAuditCapture> {
+        let session_handles = self.sync_session_shaders(compiled_shaders)?;
+        self.run_lighting_audit(req, &session_handles, None)
+    }
+
+    /// Renders a single pre-reconstructed tick snapshot in `DebugView::Final` + `Passthrough`
+    /// mode, optionally executing the hardware stencil overdraw counter pass, and returns the
+    /// resulting [`GpuBudgetObservation`] without RGBA readback or image encoding.
+    pub fn measure_gpu_budget_tick(
+        &mut self,
+        req: &ScreenshotRequestData,
+        measure_overdraw: bool,
+        shader_handles: &BTreeMap<String, Handle<ShaderTag>>,
+        explicit_static_colliders_3d: Option<Arc<StaticColliderSet3D>>,
+    ) -> McpResult<GpuBudgetObservation> {
+        self.ensure_resolution(req.width, req.height)?;
+
+        let world_profile = req
+            .scene_snapshot
+            .world_profile
+            .world_profile()
+            .map_err(tethys_render::RenderError::from)?;
+        let physics_plane = req
+            .scene_snapshot
+            .world_profile
+            .plane()
+            .map_err(tethys_render::RenderError::from)?;
+
+        let ui_tree = match req.scene_snapshot.ui_document {
+            Some(ref doc) => Some(
+                UiTree::from_document_with_metrics(
+                    doc,
+                    [req.width as f32, req.height as f32],
+                    Arc::new(DeterministicMonospaceMetrics::default()),
+                )
+                .map_err(tethys_render::RenderError::from)?,
+            ),
+            None => None,
+        };
+
+        let directional_light = default_directional_light(world_profile);
+
+        self.pipeline.set_gi3d_config(Gi3dConfig {
+            temporal_hysteresis: 1.0,
+            ..Gi3dConfig::default()
+        })?;
+        self.pipeline
+            .set_temporal_upscaler_mode(TemporalUpscalerMode::Passthrough)?;
+        self.pipeline.reset_temporal_history();
+
+        let prepared = self.prepare_world_aux_inputs(
+            &req.scene_snapshot,
+            &req.geometry,
+            &req.catalog,
+            DebugView::Final,
+            None,
+            &req.world,
+            req.tick,
+            req.camera,
+            world_profile,
+            physics_plane,
+            directional_light,
+            shader_handles,
+            explicit_static_colliders_3d.as_ref(),
+            false,
+            false,
+        )?;
+
+        let mut extractor = PresentationExtractor::new();
+        let mut frame = extractor.extract_from_world(
+            &req.world,
+            req.tick,
+            world_profile,
+            physics_plane,
+            ui_tree.as_ref(),
+            1.0,
+            &prepared.aux,
+        )?;
+        Self::apply_proxy_local_offsets(&mut frame, &prepared.proxy_local_offsets);
+        frame.debug_view = DebugView::Final;
+
+        let counters = self.pipeline.render_offscreen_with_overdraw_counters(
+            &self.device,
+            &self.registry,
+            &frame,
+            &self.target,
+            measure_overdraw,
+        )?;
+
+        let _ = self
+            .pipeline
+            .set_temporal_upscaler_mode(TemporalUpscalerMode::Passthrough);
+        self.pipeline.reset_temporal_history();
+
+        Ok(GpuBudgetObservation {
+            draw_calls: counters.draw_calls,
+            triangles: counters.triangles,
+            overdraw_ratio: counters.overdraw_ratio,
+            vram_estimate_bytes: counters.vram_estimate_bytes,
+        })
+    }
+
+    /// Evaluates architectural GPU budgets across a pre-reconstructed slice of tick snapshots
+    /// (typically produced by [`prepare_gpu_budget_tick_requests`]) and returns the aggregated
+    /// [`GpuBudgetEvaluation`].
+    pub fn evaluate_gpu_budget_requests(
+        &mut self,
+        requests: &[ScreenshotRequestData],
+        budgets: &PlayBudgets,
+        compiled_shaders: &BTreeMap<String, Arc<CompiledShaderArtifact>>,
+        explicit_static_colliders_3d: Option<Arc<StaticColliderSet3D>>,
+    ) -> McpResult<GpuBudgetEvaluation> {
+        let session_handles = self.sync_session_shaders(compiled_shaders)?;
+        let measure_overdraw = budgets.requires_overdraw_audit();
+        let mut samples = Vec::with_capacity(requests.len());
+        let mut all_violations = Vec::new();
+        for req in requests {
+            let observation = self.measure_gpu_budget_tick(
+                req,
+                measure_overdraw,
+                &session_handles,
+                explicit_static_colliders_3d.clone(),
+            )?;
+            let tick_violations = budgets.evaluate_gpu_budgets(req.tick, observation);
+            all_violations.extend(tick_violations.iter().cloned());
+            samples.push(GpuBudgetTickSample {
+                tick: req.tick,
+                observation,
+                violations: tick_violations,
+            });
+        }
+        let adapter_info = self.device.adapter_info();
+        Ok(GpuBudgetEvaluation {
+            samples,
+            violations: all_violations,
+            adapter_name: adapter_info.name.clone(),
+            adapter_backend: adapter_info.backend.to_str().to_owned(),
+            adapter_is_software: adapter_info.is_software,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare_world_aux(
         &mut self,
@@ -850,7 +1317,45 @@ impl OffscreenScreenshotEngine {
         explicit_static_colliders_3d: Option<&Arc<StaticColliderSet3D>>,
         collect_overlays: bool,
     ) -> McpResult<PreparedWorldAux> {
-        let env_spec = &req.scene_snapshot.environment;
+        self.prepare_world_aux_inputs(
+            &req.scene_snapshot,
+            &req.geometry,
+            &req.catalog,
+            req.debug_view,
+            Some(&req.overlays),
+            world,
+            tick,
+            camera,
+            world_profile,
+            physics_plane,
+            directional_light,
+            shader_handles,
+            explicit_static_colliders_3d,
+            collect_overlays,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_world_aux_inputs(
+        &mut self,
+        scene_snapshot: &RecordedSceneSnapshot,
+        geometry: &SceneGeometrySummary,
+        catalog: &AssetCatalog,
+        debug_view: DebugView,
+        overlays: Option<&BTreeSet<ArgusOverlayKind>>,
+        world: &World,
+        tick: u64,
+        camera: RenderCamera,
+        world_profile: WorldProfile,
+        physics_plane: PhysicsPlane,
+        directional_light: Option<DirectionalLight>,
+        shader_handles: &BTreeMap<String, Handle<ShaderTag>>,
+        explicit_static_colliders_3d: Option<&Arc<StaticColliderSet3D>>,
+        collect_overlays: bool,
+        collect_entity_bounds: bool,
+    ) -> McpResult<PreparedWorldAux> {
+        let env_spec = &scene_snapshot.environment;
         let mut aux = PresentationAuxInputs {
             camera,
             environment: RenderEnvironment {
@@ -860,7 +1365,7 @@ impl OffscreenScreenshotEngine {
             },
             directional_light,
             render_profile: self.device.profile(),
-            debug_view: req.debug_view,
+            debug_view,
             static_colliders_3d: explicit_static_colliders_3d.cloned(),
             ..PresentationAuxInputs::default()
         };
@@ -877,6 +1382,7 @@ impl OffscreenScreenshotEngine {
         let mut collider_items: Vec<ColliderOverlayItem> = Vec::new();
         let mut velocity_items: Vec<VelocityOverlayItem> = Vec::new();
         let mut som_targets: Vec<SetOfMarkTarget> = Vec::new();
+        let mut entity_bounds: Vec<EntityRenderBounds> = Vec::new();
         let mut proxy_local_offsets: BTreeMap<EntityId, [f32; 3]> = BTreeMap::new();
         let mut ecs_collider_entities: BTreeSet<EntityId> = BTreeSet::new();
         let mut ecs_collider_names: BTreeSet<String> = BTreeSet::new();
@@ -888,8 +1394,7 @@ impl OffscreenScreenshotEngine {
         let mut mesh_3d_bindings: Vec<Entity3DBindingInput<'_>> = Vec::new();
         let mut entity_shader_paths: BTreeMap<EntityId, String> = BTreeMap::new();
 
-        let static_by_name: BTreeMap<&str, &SceneColliderSummary> = req
-            .geometry
+        let static_by_name: BTreeMap<&str, &SceneColliderSummary> = geometry
             .static_colliders
             .iter()
             .map(|s| (s.entity_name.as_str(), s))
@@ -922,20 +1427,20 @@ impl OffscreenScreenshotEngine {
             let mut bound_mesh_bounds: Option<([f32; 3], [f32; 3])> = None;
             let mut bound_sprite_bounds: Option<([f32; 3], [f32; 3])> = None;
 
-            if let Some(asset_bindings) = req.scene_snapshot.entity_assets.get(&label) {
+            if let Some(asset_bindings) = scene_snapshot.entity_assets.get(&label) {
                 if let Some(ref shader_path) = asset_bindings.shader {
                     entity_shader_paths.insert(entity, shader_path.clone());
                 }
                 if let Some(ref mesh_id) = asset_bindings.mesh
                     && let Some(cached) =
-                        self.try_load_bound_mesh(&req.catalog, mesh_id, &mut protected_meshes)
+                        self.try_load_bound_mesh(catalog, mesh_id, &mut protected_meshes)
                 {
                     aux.mesh_handles.insert(entity, cached.handle);
                     aux.material_handles.insert(entity, self.mat_default);
                     let sdf_handle = self.asset_cache.try_load_bound_sdf(
                         &self.device,
                         &mut self.registry,
-                        &req.catalog,
+                        catalog,
                         mesh_id,
                         world_profile,
                         aux.render_profile,
@@ -963,7 +1468,7 @@ impl OffscreenScreenshotEngine {
                         .map_err(map_ecs_err)?
                         .copied();
                     if let Some(sprite) = self.try_load_bound_sprite(
-                        &req.catalog,
+                        catalog,
                         sprite_id,
                         flipbook_state,
                         asset_bindings.anim_clip.as_deref(),
@@ -1027,16 +1532,18 @@ impl OffscreenScreenshotEngine {
                         col.collision_mask,
                     ));
                 }
-                if collect_overlays {
+                if collect_overlays || collect_entity_bounds {
                     let scaled_shape = collider_to_scaled_overlay_shape(col, shape_kind, abs_scale);
                     let world_center = world_mat.transform_point3(Vec3::from_array(col.offset));
 
-                    collider_items.push(ColliderOverlayItem {
-                        world_position: canonical_vec3_arr(world_center),
-                        world_rotation: canonical_quat_arr(world_rot),
-                        shape: scaled_shape,
-                        category,
-                    });
+                    if collect_overlays {
+                        collider_items.push(ColliderOverlayItem {
+                            world_position: canonical_vec3_arr(world_center),
+                            world_rotation: canonical_quat_arr(world_rot),
+                            shape: scaled_shape,
+                            category,
+                        });
+                    }
 
                     collider_world_aabb = Some(compute_collider_world_aabb(
                         world_center,
@@ -1054,7 +1561,7 @@ impl OffscreenScreenshotEngine {
                     if col.offset != [0.0, 0.0, 0.0] {
                         proxy_local_offsets.insert(entity, col.offset);
                     }
-                    if let Some(asset_bindings) = req.scene_snapshot.entity_assets.get(&label)
+                    if let Some(asset_bindings) = scene_snapshot.entity_assets.get(&label)
                         && asset_bindings
                             .shader
                             .as_deref()
@@ -1069,7 +1576,9 @@ impl OffscreenScreenshotEngine {
                         });
                     }
                 }
-            } else if collect_overlays && let Some(summary) = static_by_name.get(label.as_str()) {
+            } else if (collect_overlays || collect_entity_bounds)
+                && let Some(summary) = static_by_name.get(label.as_str())
+            {
                 // Entity has no valid ECS `Collider` component but has a cooked `.tcol` static
                 // summary captured at play-time.
                 let summary_shape = summary_to_overlay_shape(summary);
@@ -1082,8 +1591,10 @@ impl OffscreenScreenshotEngine {
                 ));
             }
 
-            if collect_overlays {
-                if let Some(vel) = resolve_entity_velocity(world, entity, physics_plane)? {
+            if collect_overlays || collect_entity_bounds {
+                if collect_overlays
+                    && let Some(vel) = resolve_entity_velocity(world, entity, physics_plane)?
+                {
                     velocity_items.push(VelocityOverlayItem::new(
                         canonical_vec3_arr(world_pos),
                         canonical_arr3(vel),
@@ -1104,19 +1615,34 @@ impl OffscreenScreenshotEngine {
                     )
                 };
 
-                som_targets.push(SetOfMarkTarget {
-                    entity_id: entity,
-                    label,
-                    world_aabb_min: aabb_min,
-                    world_aabb_max: aabb_max,
-                });
+                let renderable =
+                    aux.mesh_handles.contains_key(&entity) || bound_sprite_bounds.is_some();
+
+                if collect_entity_bounds {
+                    entity_bounds.push(EntityRenderBounds {
+                        entity,
+                        stable_name: label.clone(),
+                        world_aabb_min: aabb_min,
+                        world_aabb_max: aabb_max,
+                        renderable,
+                    });
+                }
+
+                if collect_overlays {
+                    som_targets.push(SetOfMarkTarget {
+                        entity_id: entity,
+                        label,
+                        world_aabb_min: aabb_min,
+                        world_aabb_max: aabb_max,
+                    });
+                }
             }
         }
 
         if collect_overlays || build_static_colliders_3d {
             // Fall back to play-time `RecordedRun::geometry.static_colliders` ONLY for cooked `.tcol`
             // static colliders that have no ECS `Collider` row in `scratch_world`.
-            for summary in &req.geometry.static_colliders {
+            for summary in &geometry.static_colliders {
                 if ecs_collider_entities.contains(&summary.entity_id())
                     || ecs_collider_names.contains(&summary.entity_name)
                 {
@@ -1144,12 +1670,12 @@ impl OffscreenScreenshotEngine {
                         summary,
                         rot,
                         shape,
-                        req.scene_snapshot.entity_assets.get(&summary.entity_name),
+                        scene_snapshot.entity_assets.get(&summary.entity_name),
                         world_scale_by_name
                             .get(&summary.entity_name)
                             .copied()
                             .unwrap_or(Vec3::ONE),
-                        &req.catalog,
+                        catalog,
                     );
                     static_collider_specs_3d.push(spec);
                 }
@@ -1171,7 +1697,7 @@ impl OffscreenScreenshotEngine {
                 &mut self.asset_cache,
                 &mut self.registry,
                 &self.device,
-                &req.catalog,
+                catalog,
                 world_profile,
                 Some(decode_ktx2_zstd_to_uncompressed),
             );
@@ -1187,21 +1713,21 @@ impl OffscreenScreenshotEngine {
             );
         }
 
-        let overlay_input = if !collect_overlays || req.overlays.is_empty() {
-            None
-        } else {
-            Some(ArgusOverlayInput {
-                enabled: req.overlays.clone(),
+        let overlay_input = match overlays {
+            Some(enabled) if collect_overlays && !enabled.is_empty() => Some(ArgusOverlayInput {
+                enabled: enabled.clone(),
                 set_of_mark_targets: som_targets,
                 colliders: collider_items,
                 velocities: velocity_items,
-            })
+            }),
+            _ => None,
         };
 
         Ok(PreparedWorldAux {
             aux,
             proxy_local_offsets,
             overlay_input,
+            entity_bounds,
         })
     }
 
@@ -1254,22 +1780,7 @@ impl OffscreenScreenshotEngine {
             None => None,
         };
 
-        let directional_light = if world_profile == WorldProfile::Pure2D {
-            None
-        } else {
-            let key_dir = Vec3::new(-0.4, -0.8, -0.45).normalize();
-            Some(DirectionalLight {
-                direction: [
-                    canonicalize_zero_f32(key_dir.x),
-                    canonicalize_zero_f32(key_dir.y),
-                    canonicalize_zero_f32(key_dir.z),
-                ],
-                color: [1.0, 0.98, 0.95],
-                intensity: 1.4,
-                cast_shadows: true,
-                ..DirectionalLight::default()
-            })
-        };
+        let directional_light = default_directional_light(world_profile);
 
         // Configure deterministic per-call upscaler and GI3D settings (`temporal_hysteresis = 1.0`)
         // and always reset GPU temporal history so every offscreen capture is 100% isolated and
@@ -1660,6 +2171,188 @@ impl OffscreenScreenshotEngine {
                 let _ = self.registry.unload_mesh(entry.handle);
             }
         }
+    }
+}
+
+fn default_directional_light(world_profile: WorldProfile) -> Option<DirectionalLight> {
+    if world_profile == WorldProfile::Pure2D {
+        None
+    } else {
+        let key_dir = Vec3::new(-0.4, -0.8, -0.45).normalize();
+        Some(DirectionalLight {
+            direction: [
+                canonicalize_zero_f32(key_dir.x),
+                canonicalize_zero_f32(key_dir.y),
+                canonicalize_zero_f32(key_dir.z),
+            ],
+            color: [1.0, 0.98, 0.95],
+            intensity: 1.4,
+            cast_shadows: true,
+            ..DirectionalLight::default()
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_lighting_audit_focus(
+    world: &World,
+    entity_ids: &BTreeMap<String, EntityId>,
+    entity_bounds: &[EntityRenderBounds],
+    visibility: &BTreeMap<EntityId, bool>,
+    explicit_focus_name: Option<&str>,
+    camera_target: [f32; 3],
+    view_proj: Mat4,
+    viewport: [u32; 2],
+    overdraw_threshold: u32,
+) -> McpResult<LightingAuditRequest> {
+    let [width, height] = viewport;
+
+    if let Some(name) = explicit_focus_name {
+        let entity_id = entity_ids
+            .get(name)
+            .copied()
+            .or_else(|| {
+                world
+                    .iter_entities()
+                    .find(|&e| world.stable_name(e) == Some(name))
+            })
+            .ok_or_else(|| McpError::InvalidParams {
+                reason: format!("unknown focus_entity '{name}' in recorded run"),
+            })?;
+
+        let is_visible = visibility.get(&entity_id).copied().unwrap_or(true);
+        let focus_halo_rect_px = if is_visible {
+            entity_bounds
+                .iter()
+                .find(|b| b.entity == entity_id)
+                .and_then(|b| {
+                    project_world_aabb_to_screen(
+                        b.world_aabb_min,
+                        b.world_aabb_max,
+                        view_proj,
+                        viewport,
+                    )
+                })
+                .filter(|&[_, _, w, h]| w > 0 && h > 0)
+                .map(|rect| compute_focus_halo_rect_px(rect, width, height))
+        } else {
+            None
+        };
+
+        return Ok(LightingAuditRequest {
+            focus_entity: Some(entity_id),
+            focus_entity_name: Some(name.to_owned()),
+            focus_halo_rect_px,
+            overdraw_threshold,
+        });
+    }
+
+    // Auto-focus: select ONLY from logically visible AND renderable candidates with a non-empty
+    // clipped screen-space AABB (`w > 0 && h > 0`) inside `[0, width) x [0, height)`.
+    struct AutoCandidate<'a> {
+        bounds: &'a EntityRenderBounds,
+        screen_aabb: [u32; 4],
+        has_controller: bool,
+        name_rank: u8,
+        dist_sq: f32,
+    }
+
+    let target_v = Vec3::from_array(camera_target);
+    let mut candidates: Vec<AutoCandidate<'_>> = Vec::new();
+    for b in entity_bounds {
+        if !b.renderable {
+            continue;
+        }
+        if !visibility.get(&b.entity).copied().unwrap_or(true) {
+            continue;
+        }
+        let Some(screen_aabb) =
+            project_world_aabb_to_screen(b.world_aabb_min, b.world_aabb_max, view_proj, viewport)
+        else {
+            continue;
+        };
+        if screen_aabb[2] == 0 || screen_aabb[3] == 0 {
+            continue;
+        }
+        let has_controller = world
+            .get::<CharacterController2D>(b.entity)
+            .ok()
+            .flatten()
+            .is_some()
+            || world
+                .get::<CharacterController3D>(b.entity)
+                .ok()
+                .flatten()
+                .is_some();
+
+        let lower = b.stable_name.to_ascii_lowercase();
+        let name_rank = if lower == "player" || lower == "hero" {
+            0
+        } else if lower.starts_with("player") || lower.starts_with("hero") {
+            1
+        } else {
+            2
+        };
+
+        let center = (Vec3::from_array(b.world_aabb_min) + Vec3::from_array(b.world_aabb_max))
+            * 0.5;
+        let dist_sq = center.distance_squared(target_v);
+
+        candidates.push(AutoCandidate {
+            bounds: b,
+            screen_aabb,
+            has_controller,
+            name_rank,
+            dist_sq,
+        });
+    }
+
+    // Priority 1: CharacterController2D / CharacterController3D
+    // Priority 2: Exact "player"/"hero", then prefix "player"/"hero"
+    // Priority 3: Closest world-space AABB center distance to camera.target
+    candidates.sort_by(|a, b| {
+        let tier_a: u8 = if a.has_controller {
+            0
+        } else if a.name_rank < 2 {
+            1 + a.name_rank
+        } else {
+            3
+        };
+        let tier_b: u8 = if b.has_controller {
+            0
+        } else if b.name_rank < 2 {
+            1 + b.name_rank
+        } else {
+            3
+        };
+        tier_a
+            .cmp(&tier_b)
+            .then_with(|| {
+                if tier_a == 3 {
+                    a.dist_sq.total_cmp(&b.dist_sq)
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .then_with(|| a.bounds.stable_name.cmp(&b.bounds.stable_name))
+            .then_with(|| a.bounds.entity.index.cmp(&b.bounds.entity.index))
+            .then_with(|| a.bounds.entity.generation.cmp(&b.bounds.entity.generation))
+    });
+
+    if let Some(best) = candidates.first() {
+        Ok(LightingAuditRequest {
+            focus_entity: Some(best.bounds.entity),
+            focus_entity_name: Some(best.bounds.stable_name.clone()),
+            focus_halo_rect_px: Some(compute_focus_halo_rect_px(best.screen_aabb, width, height)),
+            overdraw_threshold,
+        })
+    } else {
+        Ok(LightingAuditRequest {
+            focus_entity: None,
+            focus_entity_name: None,
+            focus_halo_rect_px: None,
+            overdraw_threshold,
+        })
     }
 }
 
@@ -2158,6 +2851,25 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("duplicate 32-bit flipbook clip hash")
+        );
+    }
+
+    #[test]
+    fn compute_focus_halo_rect_px_clamps_margin_and_viewport_bounds() {
+        // Small box: min(20, 20)/4 = 5 -> clamped to 8 px margin.
+        assert_eq!(
+            compute_focus_halo_rect_px([10, 10, 20, 20], 100, 100),
+            [2, 2, 38, 38]
+        );
+        // Large box: min(200, 160)/4 = 40 -> clamped to 32 px margin.
+        assert_eq!(
+            compute_focus_halo_rect_px([40, 40, 200, 160], 300, 250),
+            [8, 8, 272, 232]
+        );
+        // Near origin and far edge -> saturates to [0, 0, width, height].
+        assert_eq!(
+            compute_focus_halo_rect_px([2, 3, 95, 95], 100, 100),
+            [0, 0, 100, 100]
         );
     }
 }
