@@ -640,6 +640,10 @@ impl ForwardPlusPipeline {
     /// Suppresses UI and Argus overlays so post-tonemap luminance reflects unpolluted scene
     /// lighting, reads back only the compact 7,240-byte atomic reduction buffer, populates
     /// `counters.overdraw_ratio`, and returns `(FrameCounters, LightingAuditReport)`.
+    ///
+    /// Returns [`RenderError::invalid_resource_desc`] before any GPU work when `frame.debug_view`
+    /// is incompatible with the diagnostic forward depth-stencil audit pass
+    /// (`DebugView::MotionVectors`, `DebugView::ReactiveMask`, or `DebugView::GiProbes`).
     pub async fn render_offscreen_with_lighting_audit_async(
         &mut self,
         device: &RenderDevice,
@@ -696,7 +700,9 @@ impl ForwardPlusPipeline {
     /// populates `counters.overdraw_ratio` without polluting `draw_calls` or `triangles`.
     ///
     /// When `measure_overdraw == false`, executes the standard non-blocking `render_offscreen`
-    /// path with zero stencil pass and zero GPU readback.
+    /// path with zero stencil pass and zero GPU readback. When `measure_overdraw == true`, returns
+    /// [`RenderError::invalid_resource_desc`] before any GPU work for incompatible debug views
+    /// (`DebugView::MotionVectors`, `DebugView::ReactiveMask`, or `DebugView::GiProbes`).
     pub async fn render_offscreen_with_overdraw_counters_async(
         &mut self,
         device: &RenderDevice,
@@ -854,6 +860,19 @@ impl ForwardPlusPipeline {
 
         let diagnostic_depth_stencil_active = diag_mode.uses_depth_stencil();
         let audit_compute_active = diag_mode.runs_audit_compute();
+        if audit_compute_active {
+            if frame.debug_view.requires_prepass() {
+                return Err(RenderError::invalid_resource_desc(format!(
+                    "overdraw and lighting audit require an active forward scene view (unsupported DebugView::{:?})",
+                    frame.debug_view
+                )));
+            }
+            if frame.debug_view == DebugView::GiProbes {
+                return Err(RenderError::invalid_resource_desc(
+                    "overdraw and lighting audit do not support DebugView::GiProbes because probe debug overlay spheres are incompatible with the diagnostic Depth24PlusStencil8 audit pass",
+                ));
+            }
+        }
         let audit_request = match diag_mode {
             DiagnosticRenderMode::FullLightingAudit(req) => Some(req),
             _ => None,

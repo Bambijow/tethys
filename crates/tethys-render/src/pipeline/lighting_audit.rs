@@ -643,33 +643,33 @@ struct DiagMeshVaryings {
 };
 
 fn diag_mesh_skin_pos(v: GpuVertexInput) -> vec4<f32> {
-    var local_pos = vec4<f32>(v.pos, 1.0);
+    var model_pos = vec4<f32>(v.pos, 1.0);
     if (instance.skin_flags.x != 0u) {
-        let j_count = max(instance.skin_flags.z, 1u);
-        let j0 = min(v.joints.x, j_count - 1u);
-        let j1 = min(v.joints.y, j_count - 1u);
-        let j2 = min(v.joints.z, j_count - 1u);
-        let j3 = min(v.joints.w, j_count - 1u);
-        let w = v.weights;
-        let w_sum = w.x + w.y + w.z + w.w;
+        let w_sum = v.weights.x + v.weights.y + v.weights.z + v.weights.w;
         if (w_sum > 1e-6) {
-            let inv_w = 1.0 / w_sum;
-            let skinned = (skinning.joints[j0] * local_pos) * (w.x * inv_w)
-                + (skinning.joints[j1] * local_pos) * (w.y * inv_w)
-                + (skinning.joints[j2] * local_pos) * (w.z * inv_w)
-                + (skinning.joints[j3] * local_pos) * (w.w * inv_w);
-            local_pos = vec4<f32>(skinned.xyz, 1.0);
+            let nw = v.weights / w_sum;
+            let base_offset = instance.skin_flags.y;
+            let j0 = min(base_offset + v.joints.x, MAX_SKIN_JOINTS - 1u);
+            let j1 = min(base_offset + v.joints.y, MAX_SKIN_JOINTS - 1u);
+            let j2 = min(base_offset + v.joints.z, MAX_SKIN_JOINTS - 1u);
+            let j3 = min(base_offset + v.joints.w, MAX_SKIN_JOINTS - 1u);
+
+            let skin_mat = skinning.joints[j0] * nw.x
+                + skinning.joints[j1] * nw.y
+                + skinning.joints[j2] * nw.z
+                + skinning.joints[j3] * nw.w;
+            model_pos = skin_mat * model_pos;
         }
     }
-    return local_pos;
+    return model_pos;
 }
 
 @vertex
 fn vs_diag_mesh(v: GpuVertexInput) -> DiagMeshVaryings {
-    let local_pos = diag_mesh_skin_pos(v);
-    let world_pos = instance.model * local_pos;
+    let model_pos = diag_mesh_skin_pos(v);
+    let world_pos4 = instance.model * model_pos;
     var out: DiagMeshVaryings;
-    out.clip_pos = frame.view_proj * world_pos;
+    out.clip_pos = frame.view_proj * world_pos4;
     out.uv = v.uv0;
     return out;
 }
@@ -3046,6 +3046,508 @@ mod tests {
         assert_eq!(occ_focus.silhouette_pixels, 0);
         assert_eq!(occ_focus.contrast_ratio, None);
         assert!(!occ_report.low_focus_contrast);
+
+        let validation_err = pollster::block_on(dev.device().pop_error_scope());
+        assert!(
+            validation_err.is_none(),
+            "unexpected wgpu validation error: {validation_err:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lavapipe_audit_rejects_prepass_and_gi_probes_views_without_returning_stale_data() {
+        use tethys_core::math::{Quat, Vec3};
+        use tethys_sim::{GlobalTransform3D, Transform3D};
+
+        use crate::error::RenderErrorCode;
+        use crate::pipeline::ForwardPlusPipeline;
+        use crate::presentation::{ExtractedEntity, RenderMaterial};
+        use crate::rhi::OffscreenTarget;
+        use crate::screenshot::DebugView;
+
+        let Some((_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device() else {
+            return;
+        };
+        dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let mut registry = GpuResourceRegistry::new(dev.device(), dev.queue());
+        let quad = registry
+            .upload_mesh(
+                dev.device(),
+                dev.queue(),
+                "reject-views-quad",
+                &make_unit_quad_cooked_mesh(),
+            )
+            .expect("upload quad");
+        let mat = registry
+            .register_material(RenderMaterial {
+                albedo_color: [0.5, 0.5, 0.5, 1.0],
+                emissive_color: [0.6, 0.6, 0.6],
+                ..RenderMaterial::default()
+            })
+            .expect("mat");
+
+        let make_frame = |debug_view: DebugView| {
+            let entity = ExtractedEntity {
+                entity: EntityId {
+                    index: 1,
+                    generation: 1,
+                },
+                world_transform: GlobalTransform3D::from_mat4(
+                    Transform3D::from_pos_rot_scale(
+                        Vec3::ZERO,
+                        Quat::IDENTITY,
+                        Vec3::new(2.0, 2.0, 1.0),
+                    )
+                    .to_mat4(),
+                ),
+                prev_world_transform: GlobalTransform3D::IDENTITY,
+                mesh_handle: quad,
+                material_handle: mat,
+                visible: true,
+                ..ExtractedEntity::default()
+            };
+            make_test_ortho_frame(
+                vec![entity],
+                [0.0, 0.0, 0.0, 1.0],
+                debug_view,
+                WorldProfile::Full3D,
+            )
+        };
+
+        let mut pipeline = ForwardPlusPipeline::new(&dev, wgpu::TextureFormat::Rgba8Unorm)
+            .expect("create pipeline");
+        let target =
+            OffscreenTarget::new(&dev, 64, 64, wgpu::TextureFormat::Rgba8Unorm).expect("target");
+
+        // 1. First audit a normal DebugView::Final frame so the staging buffer holds non-zero bins.
+        let final_frame = make_frame(DebugView::Final);
+        let (_, final_report) = pipeline
+            .render_offscreen_with_lighting_audit(
+                &dev,
+                &registry,
+                &final_frame,
+                &target,
+                &LightingAuditRequest::default(),
+            )
+            .expect("initial Final audit must succeed");
+        assert!(final_report.overdraw.covered_pixels > 0);
+
+        // 2. Immediately invoke both audit & overdraw-counter entry points with MotionVectors,
+        //    ReactiveMask, and GiProbes on the SAME pipeline -> all MUST return Err (never stale Ok!).
+        for unsupported in [
+            DebugView::MotionVectors,
+            DebugView::ReactiveMask,
+            DebugView::GiProbes,
+        ] {
+            let frame = make_frame(unsupported);
+
+            let audit_err = pipeline
+                .render_offscreen_with_lighting_audit(
+                    &dev,
+                    &registry,
+                    &frame,
+                    &target,
+                    &LightingAuditRequest::default(),
+                )
+                .expect_err("lighting audit must reject unsupported debug view");
+            assert_eq!(
+                audit_err.code(),
+                RenderErrorCode::ErrRenderInvalidResourceDesc.as_str(),
+                "unexpected error code for lighting audit on {unsupported:?}: {audit_err:?}"
+            );
+
+            let ov_err = pipeline
+                .render_offscreen_with_overdraw_counters(&dev, &registry, &frame, &target, true)
+                .expect_err("overdraw counters (true) must reject unsupported debug view");
+            assert_eq!(
+                ov_err.code(),
+                RenderErrorCode::ErrRenderInvalidResourceDesc.as_str(),
+                "unexpected error code for overdraw counters on {unsupported:?}: {ov_err:?}"
+            );
+        }
+
+        // 3. Verify strict draw_calls & triangles parity (measure_overdraw=false vs true) across
+        //    all supported forward debug views.
+        for supported in [
+            DebugView::Final,
+            DebugView::Albedo,
+            DebugView::Normals,
+            DebugView::Depth,
+            DebugView::Overdraw,
+        ] {
+            let frame = make_frame(supported);
+            let base = pipeline
+                .render_offscreen_with_overdraw_counters(&dev, &registry, &frame, &target, false)
+                .expect("base render on supported view");
+            let measured = pipeline
+                .render_offscreen_with_overdraw_counters(&dev, &registry, &frame, &target, true)
+                .expect("overdraw render on supported view");
+            assert_eq!(
+                measured.draw_calls, base.draw_calls,
+                "draw_calls parity violated for {supported:?}"
+            );
+            assert_eq!(
+                measured.triangles, base.triangles,
+                "triangles parity violated for {supported:?}"
+            );
+            assert!(
+                measured.overdraw_ratio.is_some_and(|r| (r - 1.0).abs() < 0.05),
+                "expected overdraw_ratio ~1.0 for {supported:?}, got {:?}",
+                measured.overdraw_ratio
+            );
+        }
+
+        let validation_err = pollster::block_on(dev.device().pop_error_scope());
+        assert!(
+            validation_err.is_none(),
+            "unexpected wgpu validation error: {validation_err:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lavapipe_mit_tsr_half_scale_lighting_audit_dimensions_overdraw_and_focus_silhouette() {
+        use tethys_core::math::{Quat, Vec3};
+        use tethys_sim::{GlobalTransform3D, Transform3D};
+
+        use crate::hooks::{TemporalUpscalerMode, TsrConfig};
+        use crate::pipeline::ForwardPlusPipeline;
+        use crate::presentation::{ExtractedEntity, RenderMaterial};
+        use crate::rhi::OffscreenTarget;
+        use crate::screenshot::DebugView;
+
+        let Some((_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device() else {
+            return;
+        };
+        dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let mut registry = GpuResourceRegistry::new(dev.device(), dev.queue());
+        let quad = registry
+            .upload_mesh(
+                dev.device(),
+                dev.queue(),
+                "tsr-audit-quad",
+                &make_unit_quad_cooked_mesh(),
+            )
+            .expect("upload quad");
+
+        let bg_mat = registry
+            .register_material(RenderMaterial {
+                albedo_color: [0.0, 0.0, 0.0, 1.0],
+                emissive_color: [0.02, 0.02, 0.02],
+                ..RenderMaterial::default()
+            })
+            .expect("bg mat");
+        let focus_mat = registry
+            .register_material(RenderMaterial {
+                albedo_color: [0.0, 0.0, 0.0, 1.0],
+                emissive_color: [2.5, 2.5, 2.5],
+                ..RenderMaterial::default()
+            })
+            .expect("focus mat");
+
+        let focus_id = EntityId {
+            index: 77,
+            generation: 1,
+        };
+        let bg_entity = ExtractedEntity {
+            entity: EntityId {
+                index: 10,
+                generation: 1,
+            },
+            world_transform: GlobalTransform3D::from_mat4(
+                Transform3D::from_pos_rot_scale(
+                    Vec3::new(0.0, 0.0, -0.5),
+                    Quat::IDENTITY,
+                    Vec3::new(2.0, 2.0, 1.0),
+                )
+                .to_mat4(),
+            ),
+            prev_world_transform: GlobalTransform3D::from_mat4(
+                Transform3D::from_pos_rot_scale(
+                    Vec3::new(0.0, 0.0, -0.5),
+                    Quat::IDENTITY,
+                    Vec3::new(2.0, 2.0, 1.0),
+                )
+                .to_mat4(),
+            ),
+            mesh_handle: quad,
+            material_handle: bg_mat,
+            visible: true,
+            ..ExtractedEntity::default()
+        };
+        let focus_tf = Transform3D::from_pos_rot_scale(
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            Vec3::new(0.5, 0.5, 1.0),
+        )
+        .to_mat4();
+        let focus_entity = ExtractedEntity {
+            entity: focus_id,
+            world_transform: GlobalTransform3D::from_mat4(focus_tf),
+            prev_world_transform: GlobalTransform3D::from_mat4(focus_tf),
+            mesh_handle: quad,
+            material_handle: focus_mat,
+            visible: true,
+            ..ExtractedEntity::default()
+        };
+
+        let mut frame = make_test_ortho_frame(
+            vec![bg_entity, focus_entity],
+            [0.0, 0.0, 0.0, 1.0],
+            DebugView::Final,
+            WorldProfile::Full3D,
+        );
+        frame.reset_history = true;
+
+        let mut pipeline = ForwardPlusPipeline::new(&dev, wgpu::TextureFormat::Rgba8Unorm)
+            .expect("create pipeline");
+        pipeline
+            .set_temporal_upscaler_mode(TemporalUpscalerMode::MitTsr(TsrConfig {
+                render_scale: 0.5,
+                ..TsrConfig::default()
+            }))
+            .expect("enable MitTsr at render_scale = 0.5");
+
+        let target =
+            OffscreenTarget::new(&dev, 64, 64, wgpu::TextureFormat::Rgba8Unorm).expect("target");
+        let audit_req = LightingAuditRequest {
+            focus_entity: Some(focus_id),
+            focus_entity_name: Some("tsr_hero".to_owned()),
+            focus_halo_rect_px: Some([0, 0, 64, 64]),
+            overdraw_threshold: 4,
+        };
+
+        let base_counters = pipeline
+            .render_offscreen_with_overdraw_counters(&dev, &registry, &frame, &target, false)
+            .expect("base MitTsr render");
+        let (audit_counters, report) = pipeline
+            .render_offscreen_with_lighting_audit(&dev, &registry, &frame, &target, &audit_req)
+            .expect("MitTsr 0.5 lighting audit");
+
+        assert_eq!(audit_counters.draw_calls, base_counters.draw_calls);
+        assert_eq!(audit_counters.triangles, base_counters.triangles);
+
+        assert_eq!(report.output_dimensions, [64, 64]);
+        assert!(
+            report.internal_dimensions[0] < report.output_dimensions[0]
+                && report.internal_dimensions[1] < report.output_dimensions[1],
+            "expected internal_dimensions < output_dimensions under MitTsr 0.5, got internal={:?} output={:?}",
+            report.internal_dimensions,
+            report.output_dimensions
+        );
+        let expected_internal_pixels = u64::from(report.internal_dimensions[0])
+            * u64::from(report.internal_dimensions[1]);
+        assert_eq!(
+            report.overdraw.total_internal_pixels, expected_internal_pixels,
+            "total_internal_pixels must equal internal_w * internal_h"
+        );
+        assert_eq!(report.overdraw.covered_pixels, expected_internal_pixels);
+        assert_eq!(report.overdraw.max_overdraw, 2);
+        // Full background quad (1.0) + center 0.5x0.5 focus quad (0.25) => ~1.25 overdraw_ratio.
+        assert!(
+            (report.overdraw.overdraw_ratio - 1.25).abs() < 0.15,
+            "expected overdraw_ratio ~1.25 under MitTsr 0.5, got {}",
+            report.overdraw.overdraw_ratio
+        );
+        assert_eq!(
+            audit_counters.overdraw_ratio,
+            Some(report.overdraw.overdraw_ratio)
+        );
+
+        let focus = report.focus.as_ref().expect("focus metrics present");
+        assert!(!focus.occluded_or_absent);
+        // Center 0.5x0.5 quad covers ~25% of 64x64 display pixels (~1024 px).
+        assert!(
+            (700..=1400).contains(&focus.silhouette_pixels),
+            "expected display-space silhouette ~1024 px under MitTsr 0.5, got {}",
+            focus.silhouette_pixels
+        );
+        assert_eq!(
+            focus.silhouette_pixels + focus.background_pixels,
+            64 * 64,
+            "focus + background halo must partition the full [0,0,64,64) halo"
+        );
+        assert!(
+            focus.contrast_ratio.is_some_and(|r| r > 3.0),
+            "expected strong focus contrast ratio under MitTsr 0.5, got {:?}",
+            focus.contrast_ratio
+        );
+
+        let validation_err = pollster::block_on(dev.device().pop_error_scope());
+        assert!(
+            validation_err.is_none(),
+            "unexpected wgpu validation error: {validation_err:?}"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lavapipe_alpha_mask_discard_excludes_transparent_texels_from_overdraw_and_focus_silhouette()
+    {
+        use tethys_assets::{TextureColorSpace, TextureFilter};
+        use tethys_core::math::{Quat, Vec3};
+        use tethys_sim::{GlobalTransform3D, Transform3D};
+
+        use crate::pipeline::ForwardPlusPipeline;
+        use crate::presentation::{BillboardMode, ExtractedEntity, RenderMaterial, SpriteCardInstance};
+        use crate::rhi::OffscreenTarget;
+        use crate::screenshot::DebugView;
+
+        let Some((_guard, dev)) = crate::rhi::device::acquire_lavapipe_test_device() else {
+            return;
+        };
+        dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let mut registry = GpuResourceRegistry::new(dev.device(), dev.queue());
+        let quad = registry
+            .upload_mesh(
+                dev.device(),
+                dev.queue(),
+                "alpha-mask-quad",
+                &make_unit_quad_cooked_mesh(),
+            )
+            .expect("upload quad");
+
+        // Build a 16x16 RGBA8 texture where left half (x < 8) is fully transparent (alpha = 0)
+        // and right half (x >= 8) is fully opaque white (alpha = 255).
+        let tex_w = 16_u32;
+        let tex_h = 16_u32;
+        let mut rgba = Vec::with_capacity((tex_w * tex_h * 4) as usize);
+        for _y in 0..tex_h {
+            for x in 0..tex_w {
+                if x < tex_w / 2 {
+                    rgba.extend_from_slice(&[255, 255, 255, 0]);
+                } else {
+                    rgba.extend_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        let half_alpha_tex = registry
+            .upload_rgba8_texture(
+                dev.device(),
+                dev.queue(),
+                "half-alpha-mask-tex",
+                tex_w,
+                tex_h,
+                &rgba,
+                TextureColorSpace::Srgb,
+                TextureFilter::Nearest,
+            )
+            .expect("upload half-alpha texture");
+
+        let mut pipeline = ForwardPlusPipeline::new(&dev, wgpu::TextureFormat::Rgba8Unorm)
+            .expect("create pipeline");
+        let target =
+            OffscreenTarget::new(&dev, 64, 64, wgpu::TextureFormat::Rgba8Unorm).expect("target");
+        let focus_id = EntityId {
+            index: 55,
+            generation: 1,
+        };
+        let audit_req = LightingAuditRequest {
+            focus_entity: Some(focus_id),
+            focus_entity_name: Some("masked_half".to_owned()),
+            focus_halo_rect_px: Some([0, 0, 64, 64]),
+            overdraw_threshold: 4,
+        };
+
+        // 1. AlphaMode::Mask mesh covering the entire 64x64 viewport ([-1, 1] x [-1, 1]).
+        let masked_mat = registry
+            .register_material(RenderMaterial {
+                albedo_texture: half_alpha_tex,
+                albedo_color: [1.0, 1.0, 1.0, 1.0],
+                emissive_color: [0.9, 0.9, 0.9],
+                alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
+                double_sided: true,
+                ..RenderMaterial::default()
+            })
+            .expect("masked mat");
+        let masked_entity = ExtractedEntity {
+            entity: focus_id,
+            world_transform: GlobalTransform3D::from_mat4(
+                Transform3D::from_pos_rot_scale(Vec3::ZERO, Quat::IDENTITY, Vec3::ONE).to_mat4(),
+            ),
+            prev_world_transform: GlobalTransform3D::IDENTITY,
+            mesh_handle: quad,
+            material_handle: masked_mat,
+            visible: true,
+            ..ExtractedEntity::default()
+        };
+        let mesh_frame = make_test_ortho_frame(
+            vec![masked_entity],
+            [0.0, 0.0, 0.0, 1.0],
+            DebugView::Final,
+            WorldProfile::Pure2D,
+        );
+        let (_, mesh_report) = pipeline
+            .render_offscreen_with_lighting_audit(&dev, &registry, &mesh_frame, &target, &audit_req)
+            .expect("masked mesh audit");
+        let total_px = 64_u64 * 64_u64;
+        let half_px = total_px / 2;
+        assert_eq!(
+            mesh_report.overdraw.covered_pixels, half_px,
+            "discarded transparent mesh texels must NOT increment stencil overdraw (expected {half_px}, got {})",
+            mesh_report.overdraw.covered_pixels
+        );
+        assert_eq!(mesh_report.overdraw.total_stencil_writes, half_px);
+        assert!((mesh_report.overdraw.overdraw_ratio - 0.5).abs() < 1e-4);
+        let mesh_focus = mesh_report.focus.as_ref().expect("mesh focus metrics");
+        assert!(!mesh_focus.occluded_or_absent);
+        assert_eq!(
+            mesh_focus.silhouette_pixels, half_px,
+            "discarded transparent mesh texels must NOT increment focus.silhouette_pixels (expected {half_px}, got {})",
+            mesh_focus.silhouette_pixels
+        );
+        assert_eq!(mesh_focus.background_pixels, half_px);
+
+        // 2. AlphaMode::Mask SpriteCardInstance covering the entire 64x64 viewport.
+        let mut sprite_frame = make_test_ortho_frame(
+            Vec::new(),
+            [0.0, 0.0, 0.0, 1.0],
+            DebugView::Final,
+            WorldProfile::Pure2D,
+        );
+        sprite_frame.sprite_cards.push(SpriteCardInstance {
+            sort_id: 1,
+            entity_id: Some(focus_id),
+            world_transform: GlobalTransform3D::IDENTITY,
+            prev_world_transform: GlobalTransform3D::IDENTITY,
+            size: [2.0, 2.0],
+            pivot: [0.5, 0.5],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            albedo_texture: half_alpha_tex,
+            tint: [1.0, 1.0, 1.0, 1.0],
+            alpha_mode: AlphaMode::Mask { cutoff: 0.5 },
+            billboard: BillboardMode::None,
+            pixel_perfect: true,
+            ..SpriteCardInstance::default()
+        });
+        let (_, sprite_report) = pipeline
+            .render_offscreen_with_lighting_audit(
+                &dev,
+                &registry,
+                &sprite_frame,
+                &target,
+                &audit_req,
+            )
+            .expect("masked sprite audit");
+        assert_eq!(
+            sprite_report.overdraw.covered_pixels, half_px,
+            "discarded transparent sprite texels must NOT increment stencil overdraw (expected {half_px}, got {})",
+            sprite_report.overdraw.covered_pixels
+        );
+        assert_eq!(sprite_report.overdraw.total_stencil_writes, half_px);
+        assert!((sprite_report.overdraw.overdraw_ratio - 0.5).abs() < 1e-4);
+        let sprite_focus = sprite_report.focus.as_ref().expect("sprite focus metrics");
+        assert!(!sprite_focus.occluded_or_absent);
+        assert_eq!(
+            sprite_focus.silhouette_pixels, half_px,
+            "discarded transparent sprite texels must NOT increment focus.silhouette_pixels (expected {half_px}, got {})",
+            sprite_focus.silhouette_pixels
+        );
+        assert_eq!(sprite_focus.background_pixels, half_px);
 
         let validation_err = pollster::block_on(dev.device().pop_error_scope());
         assert!(
