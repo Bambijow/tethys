@@ -453,6 +453,7 @@ struct CachedEntityMaterial {
 
 #[derive(Clone, Debug)]
 struct CachedGpuSdf {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     asset_id: String,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     content_hash: String,
@@ -492,6 +493,7 @@ pub struct Shared3DAssetCache {
     max_textures: usize,
     max_materials: usize,
     max_rigs: usize,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     max_sdfs: usize,
     max_vram_bytes: u64,
 }

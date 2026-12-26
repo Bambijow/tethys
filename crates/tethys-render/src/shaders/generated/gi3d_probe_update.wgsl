@@ -1,521 +1,774 @@
-// Generated WebGPU Core WGSL for `crates/tethys-render/shaders/slang/gi3d_probe_update.slang`
-// (`-target wgsl -matrix-layout-column-major`, verified via `naga::valid::Capabilities::empty()`).
-
-const PI: f32 = 3.141592653589793;
-const INV_PI: f32 = 0.3183098861837907;
-const GOLDEN_ANGLE: f32 = 2.399963229728653;
-const MAX_WG_CULLED_SDFS: u32 = 64u;
-const MAX_GI_PUNCTUAL_LIGHTS: u32 = 128u;
-const HIT_EPSILON_M: f32 = 0.015;
-const SELF_CLEARANCE_M: f32 = 0.04;
-
-struct Gi3dUpdateUniform {
-    grid_dims_count: vec4<u32>,
-    counts_limits: vec4<u32>,
-    frame_flags: vec4<u32>,
-    trace_params: vec4<f32>,
-    dir_light_dir_enabled: vec4<f32>,
-    dir_light_radiance_pad: vec4<f32>,
-    ambient_color_intensity: vec4<f32>,
+struct Gi3dUpdateUniform_std140_0
+{
+    @align(16) grid_dims_count_0 : vec4<u32>,
+    @align(16) counts_limits_0 : vec4<u32>,
+    @align(16) frame_flags_0 : vec4<u32>,
+    @align(16) trace_params_0 : vec4<f32>,
+    @align(16) dir_light_dir_enabled_0 : vec4<f32>,
+    @align(16) dir_light_radiance_pad_0 : vec4<f32>,
+    @align(16) ambient_color_intensity_0 : vec4<f32>,
 };
 
-struct GpuSdfInstance {
-    world_to_local: mat4x4<f32>,
-    world_aabb_min_scale: vec4<f32>,
-    world_aabb_max_flags: vec4<f32>,
-    local_bounds_min_max_dist: vec4<f32>,
-    local_bounds_max_pad: vec4<f32>,
-    sdf_dims_offset: vec4<u32>,
-    albedo_metallic: vec4<f32>,
-    emissive_pad: vec4<f32>,
+@binding(0) @group(0) var<uniform> params_0 : Gi3dUpdateUniform_std140_0;
+struct GpuGi3dProbe_std430_0
+{
+    @align(16) pos_active_0 : vec4<f32>,
+    @align(16) sh_r_0 : vec4<f32>,
+    @align(16) sh_g_0 : vec4<f32>,
+    @align(16) sh_b_0 : vec4<f32>,
+    @align(16) reflection_ao_0 : vec4<f32>,
 };
 
-struct GpuPunctualLight {
-    pos_range: vec4<f32>,
-    color_intensity: vec4<f32>,
-    dir_inner_cos: vec4<f32>,
-    spot_outer_kind: vec4<f32>,
+@binding(4) @group(0) var<storage, read> prev_probes_0 : array<GpuGi3dProbe_std430_0>;
+
+struct _MatrixStorage_float4x4_ColMajorstd430_0
+{
+    @align(16) data_0 : array<vec4<f32>, i32(4)>,
 };
 
-struct GpuGi3dProbe {
-    pos_active: vec4<f32>,
-    sh_r: vec4<f32>,
-    sh_g: vec4<f32>,
-    sh_b: vec4<f32>,
-    reflection_ao: vec4<f32>,
+struct GpuSdfInstance_std430_0
+{
+    @align(16) world_to_local_0 : _MatrixStorage_float4x4_ColMajorstd430_0,
+    @align(16) world_aabb_min_scale_0 : vec4<f32>,
+    @align(16) world_aabb_max_flags_0 : vec4<f32>,
+    @align(16) local_bounds_min_max_dist_0 : vec4<f32>,
+    @align(16) local_bounds_max_pad_0 : vec4<f32>,
+    @align(16) sdf_dims_offset_0 : vec4<u32>,
+    @align(16) albedo_metallic_0 : vec4<f32>,
+    @align(16) emissive_pad_0 : vec4<f32>,
 };
 
-@group(0) @binding(0) var<uniform> params: Gi3dUpdateUniform;
-@group(0) @binding(1) var<storage, read> sdf_instances: array<GpuSdfInstance>;
-@group(0) @binding(2) var<storage, read> sdf_slab: array<u32>;
-@group(0) @binding(3) var<storage, read> punctual_lights: array<GpuPunctualLight>;
-@group(0) @binding(4) var<storage, read> prev_probes: array<GpuGi3dProbe>;
-@group(0) @binding(5) var<storage, read_write> out_probes: array<GpuGi3dProbe>;
+@binding(1) @group(0) var<storage, read> sdf_instances_0 : array<GpuSdfInstance_std430_0>;
 
-var<workgroup> wg_probe_pos: array<vec3<f32>, 64>;
-var<workgroup> wg_slot_flag: array<u32, 64>;
-var<workgroup> wg_culled_ids: array<u32, 64>;
-var<workgroup> wg_culled_dist2: array<f32, 64>;
-var<workgroup> wg_culled_count: u32;
-var<workgroup> wg_any_active: u32;
-var<workgroup> wg_cull_bmin: vec3<f32>;
-var<workgroup> wg_cull_bmax: vec3<f32>;
+@binding(5) @group(0) var<storage, read_write> out_probes_0 : array<GpuGi3dProbe_std430_0>;
 
-fn sanitize_hdr_channel(v: f32) -> f32 {
-    if (v > 0.0 && v < 65504.0) {
-        return v;
+@binding(2) @group(0) var<storage, read> sdf_slab_0 : array<u32>;
+
+struct GpuPunctualLight_std430_0
+{
+    @align(16) pos_range_0 : vec4<f32>,
+    @align(16) color_intensity_0 : vec4<f32>,
+    @align(16) dir_inner_cos_0 : vec4<f32>,
+    @align(16) spot_outer_kind_0 : vec4<f32>,
+};
+
+@binding(3) @group(0) var<storage, read> punctual_lights_0 : array<GpuPunctualLight_std430_0>;
+
+var<workgroup> wg_probe_pos_0 : array<vec3<f32>, i32(64)>;
+
+var<workgroup> wg_slot_flag_0 : array<u32, i32(64)>;
+
+var<workgroup> wg_culled_count_0 : u32;
+
+var<workgroup> wg_any_active_0 : u32;
+
+var<workgroup> wg_cull_bmin_0 : vec3<f32>;
+
+var<workgroup> wg_cull_bmax_0 : vec3<f32>;
+
+var<workgroup> wg_culled_ids_0 : array<u32, i32(64)>;
+
+var<workgroup> wg_culled_dist2_0 : array<f32, i32(64)>;
+
+fn safe_normalize_or_0( v_0 : vec3<f32>,  fallback_0 : vec3<f32>) -> vec3<f32>
+{
+    var len_sq_0 : f32 = dot(v_0, v_0);
+    if((len_sq_0 > 9.999999960041972e-13f))
+    {
+        return v_0 * vec3<f32>(inverseSqrt(len_sq_0));
     }
-    if (v >= 65504.0) {
-        return 65504.0;
+    return fallback_0;
+}
+
+fn unpack_snorm16_half_0( word_0 : u32,  is_hi_0 : u32) -> f32
+{
+    var raw16_0 : u32;
+    if(is_hi_0 != u32(0))
+    {
+        raw16_0 = (word_0 >> (u32(16)));
     }
-    return 0.0;
-}
-
-fn sanitize_hdr3(rgb: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(
-        sanitize_hdr_channel(rgb.r),
-        sanitize_hdr_channel(rgb.g),
-        sanitize_hdr_channel(rgb.b),
-    );
-}
-
-fn safe_normalize_or(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
-    let len_sq = dot(v, v);
-    if (len_sq > 1e-12) {
-        return v * inverseSqrt(len_sq);
+    else
+    {
+        raw16_0 = (word_0 & (u32(65535)));
     }
-    return fallback;
+    var signed16_0 : i32;
+    if((raw16_0 >= u32(32768)))
+    {
+        signed16_0 = i32(raw16_0) - i32(65536);
+    }
+    else
+    {
+        signed16_0 = i32(raw16_0);
+    }
+    return clamp(f32(signed16_0) / 32767.0f, -1.0f, 1.0f);
 }
 
-fn sample_sdf_voxel(
-    slab_offset: u32,
-    nx: u32,
-    ny: u32,
-    x: u32,
-    y: u32,
-    z: u32,
-    max_dist_m: f32,
-) -> f32 {
-    let linear_idx = x + y * nx + z * nx * ny;
-    let word = sdf_slab[slab_offset + (linear_idx >> 1u)];
-    let pair = unpack2x16snorm(word);
-    let unit_val = select(pair.x, pair.y, (linear_idx & 1u) != 0u);
-    return unit_val * max_dist_m;
+fn sample_sdf_voxel_0( slab_offset_0 : u32,  nx_0 : u32,  ny_0 : u32,  x_0 : u32,  y_0 : u32,  z_0 : u32,  max_dist_m_0 : f32) -> f32
+{
+    var linear_idx_0 : u32 = x_0 + y_0 * nx_0 + z_0 * nx_0 * ny_0;
+    return unpack_snorm16_half_0(sdf_slab_0[slab_offset_0 + ((linear_idx_0 >> (u32(1))))], (linear_idx_0 & (u32(1)))) * max_dist_m_0;
 }
 
-fn eval_instance_sdf_ws(inst: GpuSdfInstance, p_ws: vec3<f32>, ray_origin_ws: vec3<f32>) -> f32 {
-    let flags = inst.world_aabb_max_flags.w;
-    let has_sdf = flags > 0.5;
-    let is_closed = flags > 2.0;
-    let min_scale = max(inst.world_aabb_min_scale.w, 1e-4);
-
-    if (!has_sdf) {
-        let wmin = inst.world_aabb_min_scale.xyz;
-        let wmax = inst.world_aabb_max_flags.xyz;
-        if (all(ray_origin_ws > wmin) && all(ray_origin_ws < wmax)) {
-            return 1e6;
+fn eval_instance_sdf_ws_0( _S1 : u32,  _S2 : vec3<f32>,  _S3 : vec3<f32>) -> f32
+{
+    var _S4 : vec4<f32> = sdf_instances_0[_S1].world_aabb_max_flags_0;
+    var flags_0 : f32 = sdf_instances_0[_S1].world_aabb_max_flags_0.w;
+    var is_closed_0 : bool = (flags_0 > 2.0f);
+    var _S5 : vec4<f32> = sdf_instances_0[_S1].world_aabb_min_scale_0;
+    var _S6 : f32 = max(sdf_instances_0[_S1].world_aabb_min_scale_0.w, 9.9999997473787516e-05f);
+    if(!(flags_0 > 0.5f))
+    {
+        var wmax_0 : vec3<f32> = _S4.xyz;
+        var _S7 : bool;
+        if((all(((_S3 > (_S5.xyz))))))
+        {
+            _S7 = (all(((_S3 < wmax_0))));
         }
-        let p_local_box = (inst.world_to_local * vec4<f32>(p_ws, 1.0)).xyz;
-        let lmin_b = inst.local_bounds_min_max_dist.xyz;
-        let lmax_b = inst.local_bounds_max_pad.xyz;
-        let center = 0.5 * (lmin_b + lmax_b);
-        let half_ext = max(0.5 * (lmax_b - lmin_b), vec3<f32>(1e-4));
-        let q = abs(p_local_box - center) - half_ext;
-        let box_local = length(max(q, vec3<f32>(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0);
-        return box_local * min_scale;
+        else
+        {
+            _S7 = false;
+        }
+        if(_S7)
+        {
+            return 1.0e+06f;
+        }
+        var lmin_b_0 : vec3<f32> = sdf_instances_0[_S1].local_bounds_min_max_dist_0.xyz;
+        var lmax_b_0 : vec3<f32> = sdf_instances_0[_S1].local_bounds_max_pad_0.xyz;
+        var _S8 : vec3<f32> = vec3<f32>(0.5f);
+        var q_0 : vec3<f32> = abs((((vec4<f32>(_S2, 1.0f)) * (mat4x4<f32>(sdf_instances_0[_S1].world_to_local_0.data_0[i32(0)][i32(0)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(1)][i32(0)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(2)][i32(0)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(3)][i32(0)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(0)][i32(1)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(1)][i32(1)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(2)][i32(1)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(3)][i32(1)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(0)][i32(2)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(1)][i32(2)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(2)][i32(2)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(3)][i32(2)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(0)][i32(3)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(1)][i32(3)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(2)][i32(3)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(3)][i32(3)])))).xyz - _S8 * (lmin_b_0 + lmax_b_0)) - max(_S8 * (lmax_b_0 - lmin_b_0), vec3<f32>(9.9999997473787516e-05f, 9.9999997473787516e-05f, 9.9999997473787516e-05f));
+        return (length(max(q_0, vec3<f32>(0.0f, 0.0f, 0.0f))) + min(max(q_0.x, max(q_0.y, q_0.z)), 0.0f)) * _S6;
     }
-
-    let p_local = (inst.world_to_local * vec4<f32>(p_ws, 1.0)).xyz;
-    let lmin = inst.local_bounds_min_max_dist.xyz;
-    let max_dist = inst.local_bounds_min_max_dist.w;
-    let lmax = inst.local_bounds_max_pad.xyz;
-    let dims = max(inst.sdf_dims_offset.xyz, vec3<u32>(1u));
-    let slab_offset = inst.sdf_dims_offset.w;
-
-    let clamped = clamp(p_local, lmin, lmax);
-    let diff_out = p_local - clamped;
-    let outside_dist = length(diff_out);
-
-    let extent = max(lmax - lmin, vec3<f32>(1e-6));
-    let dims_f = vec3<f32>(dims);
-    let max_idx_f = max(dims_f - vec3<f32>(1.0), vec3<f32>(0.0));
-    let u_norm = clamp((clamped - lmin) / extent, vec3<f32>(0.0), vec3<f32>(1.0));
-    let g = clamp(u_norm * dims_f - vec3<f32>(0.5), vec3<f32>(0.0), max_idx_f);
-    let max_u = dims - vec3<u32>(1u);
-    let i0 = min(vec3<u32>(floor(g)), max_u);
-    let i1 = min(i0 + vec3<u32>(1u), max_u);
-    let frac = clamp(g - vec3<f32>(i0), vec3<f32>(0.0), vec3<f32>(1.0));
-
-    let d000 = sample_sdf_voxel(slab_offset, dims.x, dims.y, i0.x, i0.y, i0.z, max_dist);
-    let d100 = sample_sdf_voxel(slab_offset, dims.x, dims.y, i1.x, i0.y, i0.z, max_dist);
-    let d010 = sample_sdf_voxel(slab_offset, dims.x, dims.y, i0.x, i1.y, i0.z, max_dist);
-    let d110 = sample_sdf_voxel(slab_offset, dims.x, dims.y, i1.x, i1.y, i0.z, max_dist);
-    let d001 = sample_sdf_voxel(slab_offset, dims.x, dims.y, i0.x, i0.y, i1.z, max_dist);
-    let d101 = sample_sdf_voxel(slab_offset, dims.x, dims.y, i1.x, i0.y, i1.z, max_dist);
-    let d011 = sample_sdf_voxel(slab_offset, dims.x, dims.y, i0.x, i1.y, i1.z, max_dist);
-    let d111 = sample_sdf_voxel(slab_offset, dims.x, dims.y, i1.x, i1.y, i1.z, max_dist);
-
-    let c00 = mix(d000, d100, frac.x);
-    let c10 = mix(d010, d110, frac.x);
-    let c01 = mix(d001, d101, frac.x);
-    let c11 = mix(d011, d111, frac.x);
-    let c0 = mix(c00, c10, frac.y);
-    let c1 = mix(c01, c11, frac.y);
-    let inside_dist = mix(c0, c1, frac.z);
-
-    var local_dist = inside_dist;
-    if (outside_dist > 0.0) {
-        let inner = max(inside_dist, 0.0);
-        local_dist = sqrt(outside_dist * outside_dist + inner * inner);
+    var p_local_0 : vec3<f32> = (((vec4<f32>(_S2, 1.0f)) * (mat4x4<f32>(sdf_instances_0[_S1].world_to_local_0.data_0[i32(0)][i32(0)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(1)][i32(0)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(2)][i32(0)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(3)][i32(0)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(0)][i32(1)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(1)][i32(1)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(2)][i32(1)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(3)][i32(1)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(0)][i32(2)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(1)][i32(2)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(2)][i32(2)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(3)][i32(2)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(0)][i32(3)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(1)][i32(3)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(2)][i32(3)], sdf_instances_0[_S1].world_to_local_0.data_0[i32(3)][i32(3)])))).xyz;
+    var lmin_0 : vec3<f32> = sdf_instances_0[_S1].local_bounds_min_max_dist_0.xyz;
+    var max_dist_0 : f32 = sdf_instances_0[_S1].local_bounds_min_max_dist_0.w;
+    var lmax_0 : vec3<f32> = sdf_instances_0[_S1].local_bounds_max_pad_0.xyz;
+    const _S9 : vec3<u32> = vec3<u32>(u32(1), u32(1), u32(1));
+    var _S10 : vec3<u32> = max(sdf_instances_0[_S1].sdf_dims_offset_0.xyz, _S9);
+    var slab_offset_1 : u32 = sdf_instances_0[_S1].sdf_dims_offset_0.w;
+    var clamped_0 : vec3<f32> = clamp(p_local_0, lmin_0, lmax_0);
+    var outside_dist_0 : f32 = length(p_local_0 - clamped_0);
+    var _S11 : vec3<f32> = max(lmax_0 - lmin_0, vec3<f32>(9.99999997475242708e-07f, 9.99999997475242708e-07f, 9.99999997475242708e-07f));
+    var _S12 : u32 = _S10.x;
+    var _S13 : u32 = _S10.y;
+    var dims_f_0 : vec3<f32> = vec3<f32>(f32(_S12), f32(_S13), f32(_S10.z));
+    const _S14 : vec3<f32> = vec3<f32>(1.0f, 1.0f, 1.0f);
+    const _S15 : vec3<f32> = vec3<f32>(0.0f, 0.0f, 0.0f);
+    var g_0 : vec3<f32> = clamp(clamp((clamped_0 - lmin_0) / _S11, _S15, _S14) * dims_f_0 - vec3<f32>(0.5f, 0.5f, 0.5f), _S15, max(dims_f_0 - _S14, _S15));
+    var max_u_0 : vec3<u32> = _S10 - _S9;
+    var _S16 : vec3<u32> = min(vec3<u32>(floor(g_0)), max_u_0);
+    var _S17 : vec3<u32> = min(_S16 + _S9, max_u_0);
+    var _S18 : u32 = _S16.x;
+    var _S19 : u32 = _S16.y;
+    var _S20 : u32 = _S16.z;
+    var frac_0 : vec3<f32> = clamp(g_0 - vec3<f32>(f32(_S18), f32(_S19), f32(_S20)), _S15, _S14);
+    var _S21 : u32 = _S17.x;
+    var _S22 : u32 = _S17.y;
+    var _S23 : u32 = _S17.z;
+    var _S24 : f32 = frac_0.x;
+    var _S25 : f32 = frac_0.y;
+    var inside_dist_0 : f32 = mix(mix(mix(sample_sdf_voxel_0(slab_offset_1, _S12, _S13, _S18, _S19, _S20, max_dist_0), sample_sdf_voxel_0(slab_offset_1, _S12, _S13, _S21, _S19, _S20, max_dist_0), _S24), mix(sample_sdf_voxel_0(slab_offset_1, _S12, _S13, _S18, _S22, _S20, max_dist_0), sample_sdf_voxel_0(slab_offset_1, _S12, _S13, _S21, _S22, _S20, max_dist_0), _S24), _S25), mix(mix(sample_sdf_voxel_0(slab_offset_1, _S12, _S13, _S18, _S19, _S23, max_dist_0), sample_sdf_voxel_0(slab_offset_1, _S12, _S13, _S21, _S19, _S23, max_dist_0), _S24), mix(sample_sdf_voxel_0(slab_offset_1, _S12, _S13, _S18, _S22, _S23, max_dist_0), sample_sdf_voxel_0(slab_offset_1, _S12, _S13, _S21, _S22, _S23, max_dist_0), _S24), _S25), frac_0.z);
+    var local_dist_0 : f32;
+    if((outside_dist_0 > 0.0f))
+    {
+        var _S26 : f32 = max(inside_dist_0, 0.0f);
+        local_dist_0 = sqrt(outside_dist_0 * outside_dist_0 + _S26 * _S26);
     }
-    if (!is_closed) {
-        let voxel_size = extent / dims_f;
-        let min_voxel = min(voxel_size.x, min(voxel_size.y, voxel_size.z));
-        local_dist = local_dist - 0.5 * min_voxel;
+    else
+    {
+        local_dist_0 = inside_dist_0;
     }
-    return local_dist * min_scale;
+    if(!is_closed_0)
+    {
+        var voxel_size_0 : vec3<f32> = _S11 / dims_f_0;
+        local_dist_0 = local_dist_0 - 0.5f * min(voxel_size_0.x, min(voxel_size_0.y, voxel_size_0.z));
+    }
+    return local_dist_0 * _S6;
 }
 
-fn trace_shadow_visibility(
-    shadow_origin: vec3<f32>,
-    shadow_dir: vec3<f32>,
-    max_dist: f32,
-    culled_count: u32,
-) -> f32 {
-    if (culled_count == 0u || max_dist <= SELF_CLEARANCE_M) {
-        return 1.0;
+fn trace_shadow_visibility_0( shadow_origin_0 : vec3<f32>,  shadow_dir_0 : vec3<f32>,  max_dist_1 : f32,  culled_count_0 : u32) -> f32
+{
+    var _S27 : bool;
+    if(culled_count_0 == u32(0))
+    {
+        _S27 = true;
     }
-    var t: f32 = SELF_CLEARANCE_M;
-    for (var step: u32 = 0u; step < 12u; step = step + 1u) {
-        if (t >= max_dist) {
-            return 1.0;
-        }
-        let p = shadow_origin + shadow_dir * t;
-        var min_d: f32 = 1e6;
-        for (var k: u32 = 0u; k < culled_count; k = k + 1u) {
-            let inst_id = wg_culled_ids[k];
-            let d = eval_instance_sdf_ws(sdf_instances[inst_id], p, shadow_origin);
-            min_d = min(min_d, d);
-        }
-        if (min_d <= HIT_EPSILON_M) {
-            return 0.0;
-        }
-        t = t + max(min_d, 0.02);
+    else
+    {
+        _S27 = (max_dist_1 <= 0.039999999105930328f);
     }
-    return 1.0;
+    if(_S27)
+    {
+        return 1.0f;
+    }
+    var step_0 : u32 = u32(0);
+    var t_0 : f32 = 0.039999999105930328f;
+    loop
+    {
+        if((step_0 < u32(12)))
+        {
+        }
+        else
+        {
+            break;
+        }
+        if((t_0 >= max_dist_1))
+        {
+            return 1.0f;
+        }
+        var _S28 : vec3<f32> = shadow_origin_0 + shadow_dir_0 * vec3<f32>(t_0);
+        var k_0 : u32 = u32(0);
+        var min_d_0 : f32 = 1.0e+06f;
+        loop
+        {
+            if((k_0 < culled_count_0))
+            {
+            }
+            else
+            {
+                break;
+            }
+            var _S29 : f32 = min(min_d_0, eval_instance_sdf_ws_0(wg_culled_ids_0[k_0], _S28, shadow_origin_0));
+            k_0 = k_0 + u32(1);
+            min_d_0 = _S29;
+        }
+        if((min_d_0 <= 0.014999999664723873f))
+        {
+            return 0.0f;
+        }
+        var _S30 : f32 = t_0 + max(min_d_0, 0.019999999552965164f);
+        step_0 = step_0 + u32(1);
+        t_0 = _S30;
+    }
+    return 1.0f;
 }
 
-fn evaluate_punctual_direct_at_hit(
-    light: GpuPunctualLight,
-    hit_pos: vec3<f32>,
-    hit_n: vec3<f32>,
-    shadow_origin: vec3<f32>,
-    culled_count: u32,
-) -> vec3<f32> {
-    let to_light = light.pos_range.xyz - hit_pos;
-    let dist_sq = dot(to_light, to_light);
-    let range = light.pos_range.w;
-    if (range <= 1e-5 || dist_sq >= range * range) {
-        return vec3<f32>(0.0);
+fn evaluate_punctual_direct_at_hit_0( light_0 : ptr<function, GpuPunctualLight_std430_0>,  hit_pos_0 : vec3<f32>,  hit_n_0 : vec3<f32>,  shadow_origin_1 : vec3<f32>,  culled_count_1 : u32) -> vec3<f32>
+{
+    var _S31 : vec3<f32> = (*light_0).pos_range_0.xyz;
+    var to_light_0 : vec3<f32> = _S31 - hit_pos_0;
+    var dist_sq_0 : f32 = dot(to_light_0, to_light_0);
+    var range_0 : f32 = (*light_0).pos_range_0.w;
+    var _S32 : bool;
+    if((range_0 <= 9.9999997473787516e-06f))
+    {
+        _S32 = true;
     }
-    let dist = sqrt(dist_sq);
-    let l_dir = to_light / max(dist, 1e-5);
-    let ndl = max(dot(hit_n, l_dir), 0.0);
-    if (ndl <= 0.0) {
-        return vec3<f32>(0.0);
+    else
+    {
+        _S32 = (dist_sq_0 >= (range_0 * range_0));
     }
-
-    let ratio = dist / range;
-    let ratio2 = ratio * ratio;
-    let window = clamp(1.0 - ratio2 * ratio2, 0.0, 1.0);
-    var atten = (window * window) / (1.0 + dist_sq);
-
-    if (light.spot_outer_kind.y > 0.5) {
-        let spot_dir = safe_normalize_or(light.dir_inner_cos.xyz, vec3<f32>(0.0, -1.0, 0.0));
-        let cos_theta = dot(-l_dir, spot_dir);
-        let outer_cos = light.spot_outer_kind.x;
-        let inner_cos = max(light.dir_inner_cos.w, outer_cos + 1e-5);
-        atten = atten * smoothstep(outer_cos, inner_cos, cos_theta);
+    if(_S32)
+    {
+        return vec3<f32>(0.0f, 0.0f, 0.0f);
     }
-
-    let lum = light.color_intensity.w * atten * ndl;
-    if (lum <= 1e-4) {
-        return vec3<f32>(0.0);
+    var dist_0 : f32 = sqrt(dist_sq_0);
+    var l_dir_0 : vec3<f32> = to_light_0 / vec3<f32>(max(dist_0, 9.9999997473787516e-06f));
+    var _S33 : f32 = max(dot(hit_n_0, l_dir_0), 0.0f);
+    if((_S33 <= 0.0f))
+    {
+        return vec3<f32>(0.0f, 0.0f, 0.0f);
     }
-
-    let shadow_to_light = light.pos_range.xyz - shadow_origin;
-    let shadow_dist = length(shadow_to_light);
-    let shadow_dir = shadow_to_light / max(shadow_dist, 1e-5);
-    let vis = trace_shadow_visibility(
-        shadow_origin,
-        shadow_dir,
-        max(shadow_dist - 0.05, 0.0),
-        culled_count,
-    );
-    return light.color_intensity.rgb * (lum * vis);
+    var ratio_0 : f32 = dist_0 / range_0;
+    var ratio2_0 : f32 = ratio_0 * ratio_0;
+    var window_0 : f32 = clamp(1.0f - ratio2_0 * ratio2_0, 0.0f, 1.0f);
+    var atten_0 : f32 = window_0 * window_0 / (1.0f + dist_sq_0);
+    var _S34 : vec4<f32> = (*light_0).spot_outer_kind_0;
+    var atten_1 : f32;
+    if((((*light_0).spot_outer_kind_0.y) > 0.5f))
+    {
+        var outer_cos_0 : f32 = _S34.x;
+        atten_1 = atten_0 * smoothstep(outer_cos_0, max((*light_0).dir_inner_cos_0.w, outer_cos_0 + 9.9999997473787516e-06f), dot(- l_dir_0, safe_normalize_or_0((*light_0).dir_inner_cos_0.xyz, vec3<f32>(0.0f, -1.0f, 0.0f))));
+    }
+    else
+    {
+        atten_1 = atten_0;
+    }
+    var _S35 : vec4<f32> = (*light_0).color_intensity_0;
+    var lum_0 : f32 = (*light_0).color_intensity_0.w * atten_1 * _S33;
+    if((lum_0 <= 9.9999997473787516e-05f))
+    {
+        return vec3<f32>(0.0f, 0.0f, 0.0f);
+    }
+    var shadow_to_light_0 : vec3<f32> = _S31 - shadow_origin_1;
+    var shadow_dist_0 : f32 = length(shadow_to_light_0);
+    return _S35.xyz * vec3<f32>((lum_0 * trace_shadow_visibility_0(shadow_origin_1, shadow_to_light_0 / vec3<f32>(max(shadow_dist_0, 9.9999997473787516e-06f)), max(shadow_dist_0 - 0.05000000074505806f, 0.0f), culled_count_1)));
 }
 
-@compute @workgroup_size(64, 1, 1)
-fn cs_gi3d_probe_update(
-    @builtin(global_invocation_id) gid: vec3<u32>,
-    @builtin(local_invocation_index) local_idx: u32,
-) {
-    let probe_count = params.grid_dims_count.w;
-    let sdf_count = params.counts_limits.x;
-    let punctual_count = min(params.counts_limits.y, MAX_GI_PUNCTUAL_LIGHTS);
-    let rays_per_probe = clamp(params.counts_limits.z, 8u, 64u);
-    let sdf_step_limit = clamp(params.counts_limits.w, 4u, 32u);
-    let max_trace_dist = max(params.trace_params.x, 0.5);
-    let hysteresis_alpha = clamp(params.trace_params.y, 0.0, 1.0);
-
-    let probe_idx = gid.x;
-    var prev_probe: GpuGi3dProbe;
-    prev_probe.pos_active = vec4<f32>(0.0);
-    prev_probe.sh_r = vec4<f32>(0.0);
-    prev_probe.sh_g = vec4<f32>(0.0);
-    prev_probe.sh_b = vec4<f32>(0.0);
-    prev_probe.reflection_ao = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-
-    let in_range = probe_idx < probe_count;
-    if (in_range) {
-        prev_probe = prev_probes[probe_idx];
+fn sanitize_hdr_channel_0( v_1 : f32) -> f32
+{
+    var _S36 : bool;
+    if((v_1 > 0.0f))
+    {
+        _S36 = (v_1 < 65504.0f);
     }
-    let is_active = in_range && (prev_probe.pos_active.w > 0.5);
+    else
+    {
+        _S36 = false;
+    }
+    var _S37 : f32;
+    if(_S36)
+    {
+        _S37 = v_1;
+    }
+    else
+    {
+        if((v_1 >= 65504.0f))
+        {
+            _S37 = 65504.0f;
+        }
+        else
+        {
+            _S37 = 0.0f;
+        }
+    }
+    return _S37;
+}
 
-    // 1. Cooperative workgroup active-probe bounding box reduction.
-    wg_probe_pos[local_idx] = prev_probe.pos_active.xyz;
-    wg_slot_flag[local_idx] = select(0u, 1u, is_active);
-    if (local_idx == 0u) {
-        wg_culled_count = 0u;
-        wg_any_active = 0u;
+fn sanitize_hdr3_0( rgb_0 : vec3<f32>) -> vec3<f32>
+{
+    return vec3<f32>(sanitize_hdr_channel_0(rgb_0.x), sanitize_hdr_channel_0(rgb_0.y), sanitize_hdr_channel_0(rgb_0.z));
+}
+
+struct GpuGi3dProbe_0
+{
+     pos_active_0 : vec4<f32>,
+     sh_r_0 : vec4<f32>,
+     sh_g_0 : vec4<f32>,
+     sh_b_0 : vec4<f32>,
+     reflection_ao_0 : vec4<f32>,
+};
+
+@compute
+@workgroup_size(64, 1, 1)
+fn cs_gi3d_probe_update(@builtin(global_invocation_id) gid_0 : vec3<u32>, @builtin(local_invocation_index) local_idx_0 : u32)
+{
+    var did_hit_0 : bool;
+    var s_0 : u32;
+    var k_1 : u32;
+    var worst_slot_0 : u32;
+    var worst_d2_0 : f32;
+    var hit_t_0 : f32;
+    var probe_count_0 : u32 = params_0.grid_dims_count_0.w;
+    var _S38 : u32 = params_0.counts_limits_0.x;
+    var _S39 : u32 = min(params_0.counts_limits_0.y, u32(128));
+    var rays_per_probe_0 : u32 = clamp(params_0.counts_limits_0.z, u32(8), u32(64));
+    var _S40 : u32 = clamp(params_0.counts_limits_0.w, u32(4), u32(32));
+    var _S41 : f32 = max(params_0.trace_params_0.x, 0.5f);
+    var hysteresis_alpha_0 : f32 = clamp(params_0.trace_params_0.y, 0.0f, 1.0f);
+    var probe_idx_0 : u32 = gid_0.x;
+    var prev_probe_0 : GpuGi3dProbe_0;
+    const _S42 : vec4<f32> = vec4<f32>(0.0f, 0.0f, 0.0f, 0.0f);
+    prev_probe_0.pos_active_0 = _S42;
+    prev_probe_0.sh_r_0 = _S42;
+    prev_probe_0.sh_g_0 = _S42;
+    prev_probe_0.sh_b_0 = _S42;
+    prev_probe_0.reflection_ao_0 = vec4<f32>(0.0f, 0.0f, 0.0f, 1.0f);
+    var in_range_0 : bool = (probe_idx_0 < probe_count_0);
+    if(in_range_0)
+    {
+        var _S43 : GpuGi3dProbe_std430_0 = prev_probes_0[probe_idx_0];
+        prev_probe_0.pos_active_0 = _S43.pos_active_0;
+        prev_probe_0.sh_r_0 = _S43.sh_r_0;
+        prev_probe_0.sh_g_0 = _S43.sh_g_0;
+        prev_probe_0.sh_b_0 = _S43.sh_b_0;
+        prev_probe_0.reflection_ao_0 = _S43.reflection_ao_0;
+    }
+    var is_active_0 : bool;
+    if(in_range_0)
+    {
+        is_active_0 = ((prev_probe_0.pos_active_0.w) > 0.5f);
+    }
+    else
+    {
+        is_active_0 = false;
+    }
+    wg_probe_pos_0[local_idx_0] = prev_probe_0.pos_active_0.xyz;
+    var base_0 : u32;
+    if(is_active_0)
+    {
+        base_0 = u32(1);
+    }
+    else
+    {
+        base_0 = u32(0);
+    }
+    wg_slot_flag_0[local_idx_0] = base_0;
+    var _S44 : bool = local_idx_0 == u32(0);
+    if(_S44)
+    {
+        wg_culled_count_0 = u32(0);
+        wg_any_active_0 = u32(0);
     }
     workgroupBarrier();
-
-    if (local_idx == 0u) {
-        var bmin = vec3<f32>(1e30);
-        var bmax = vec3<f32>(-1e30);
-        var any_act: u32 = 0u;
-        for (var i: u32 = 0u; i < 64u; i = i + 1u) {
-            if (wg_slot_flag[i] != 0u) {
-                let p = wg_probe_pos[i];
-                bmin = min(bmin, p);
-                bmax = max(bmax, p);
-                any_act = 1u;
+    var overlaps_0 : u32;
+    var acc_refl_0 : vec3<f32>;
+    var ray_radiance_0 : vec3<f32>;
+    if(_S44)
+    {
+        const _S45 : vec3<f32> = vec3<f32>(1.00000001504746622e+30f, 1.00000001504746622e+30f, 1.00000001504746622e+30f);
+        const _S46 : vec3<f32> = vec3<f32>(-1.00000001504746622e+30f, -1.00000001504746622e+30f, -1.00000001504746622e+30f);
+        base_0 = u32(0);
+        acc_refl_0 = _S45;
+        ray_radiance_0 = _S46;
+        overlaps_0 = u32(0);
+        loop
+        {
+            if((base_0 < u32(64)))
+            {
             }
+            else
+            {
+                break;
+            }
+            if((wg_slot_flag_0[base_0]) != u32(0))
+            {
+                var _S47 : vec3<f32> = max(ray_radiance_0, wg_probe_pos_0[base_0]);
+                acc_refl_0 = min(acc_refl_0, wg_probe_pos_0[base_0]);
+                ray_radiance_0 = _S47;
+                overlaps_0 = u32(1);
+            }
+            base_0 = base_0 + u32(1);
         }
-        let expand = vec3<f32>(max_trace_dist);
-        wg_cull_bmin = bmin - expand;
-        wg_cull_bmax = bmax + expand;
-        wg_any_active = any_act;
+        var expand_0 : vec3<f32> = vec3<f32>(_S41, _S41, _S41);
+        wg_cull_bmin_0 = acc_refl_0 - expand_0;
+        wg_cull_bmax_0 = ray_radiance_0 + expand_0;
+        wg_any_active_0 = overlaps_0;
     }
     workgroupBarrier();
-
-    // 2. Cooperative deterministic workgroup spatial AABB culling across uniform 64-instance chunks.
-    for (var base: u32 = 0u; base < sdf_count; base = base + 64u) {
-        let inst_idx = base + local_idx;
-        var overlaps: u32 = 0u;
-        if (wg_any_active != 0u && inst_idx < sdf_count) {
-            let cand = sdf_instances[inst_idx];
-            let imin = cand.world_aabb_min_scale.xyz;
-            let imax = cand.world_aabb_max_flags.xyz;
-            if (all(imax >= wg_cull_bmin) && all(imin <= wg_cull_bmax)) {
-                overlaps = 1u;
+    base_0 = u32(0);
+    loop
+    {
+        if((base_0 < _S38))
+        {
+        }
+        else
+        {
+            break;
+        }
+        var inst_idx_0 : u32 = base_0 + local_idx_0;
+        if(wg_any_active_0 != u32(0))
+        {
+            did_hit_0 = (inst_idx_0 < _S38);
+        }
+        else
+        {
+            did_hit_0 = false;
+        }
+        if(did_hit_0)
+        {
+            var imin_0 : vec3<f32> = sdf_instances_0[inst_idx_0].world_aabb_min_scale_0.xyz;
+            var _S48 : bool;
+            if((all((((sdf_instances_0[inst_idx_0].world_aabb_max_flags_0.xyz) >= wg_cull_bmin_0)))))
+            {
+                _S48 = (all(((imin_0 <= wg_cull_bmax_0))));
+            }
+            else
+            {
+                _S48 = false;
+            }
+            if(_S48)
+            {
+                overlaps_0 = u32(1);
+            }
+            else
+            {
+                overlaps_0 = u32(0);
             }
         }
-        wg_slot_flag[local_idx] = overlaps;
+        else
+        {
+            overlaps_0 = u32(0);
+        }
+        wg_slot_flag_0[local_idx_0] = overlaps_0;
         workgroupBarrier();
-
-        if (local_idx == 0u) {
-            let wg_center = 0.5 * (wg_cull_bmin + wg_cull_bmax);
-            for (var k: u32 = 0u; k < 64u; k = k + 1u) {
-                if (wg_slot_flag[k] != 0u) {
-                    let idx = base + k;
-                    let cand = sdf_instances[idx];
-                    let imin = cand.world_aabb_min_scale.xyz;
-                    let imax = cand.world_aabb_max_flags.xyz;
-                    let q = max(imin - wg_center, max(wg_center - imax, vec3<f32>(0.0)));
-                    let d2 = dot(q, q);
-                    if (wg_culled_count < MAX_WG_CULLED_SDFS) {
-                        wg_culled_ids[wg_culled_count] = idx;
-                        wg_culled_dist2[wg_culled_count] = d2;
-                        wg_culled_count = wg_culled_count + 1u;
-                    } else {
-                        var worst_slot: u32 = 0u;
-                        var worst_d2: f32 = wg_culled_dist2[0u];
-                        for (var s: u32 = 1u; s < MAX_WG_CULLED_SDFS; s = s + 1u) {
-                            if (wg_culled_dist2[s] > worst_d2) {
-                                worst_d2 = wg_culled_dist2[s];
-                                worst_slot = s;
+        if(_S44)
+        {
+            var _S49 : vec3<f32> = vec3<f32>(0.5f) * (wg_cull_bmin_0 + wg_cull_bmax_0);
+            k_1 = u32(0);
+            loop
+            {
+                if((k_1 < u32(64)))
+                {
+                }
+                else
+                {
+                    break;
+                }
+                if((wg_slot_flag_0[k_1]) != u32(0))
+                {
+                    var idx_0 : u32 = base_0 + k_1;
+                    var _S50 : vec3<f32> = max(sdf_instances_0[idx_0].world_aabb_min_scale_0.xyz - _S49, max(_S49 - sdf_instances_0[idx_0].world_aabb_max_flags_0.xyz, vec3<f32>(0.0f, 0.0f, 0.0f)));
+                    var d2_0 : f32 = dot(_S50, _S50);
+                    if((wg_culled_count_0 < u32(64)))
+                    {
+                        wg_culled_ids_0[wg_culled_count_0] = idx_0;
+                        wg_culled_dist2_0[wg_culled_count_0] = d2_0;
+                        wg_culled_count_0 = wg_culled_count_0 + u32(1);
+                    }
+                    else
+                    {
+                        s_0 = u32(1);
+                        worst_d2_0 = wg_culled_dist2_0[u32(0)];
+                        worst_slot_0 = u32(0);
+                        loop
+                        {
+                            if((s_0 < u32(64)))
+                            {
                             }
+                            else
+                            {
+                                break;
+                            }
+                            var _S51 : u32 = s_0;
+                            if(((wg_culled_dist2_0[_S51]) > worst_d2_0))
+                            {
+                                worst_d2_0 = wg_culled_dist2_0[_S51];
+                                worst_slot_0 = s_0;
+                            }
+                            s_0 = s_0 + u32(1);
                         }
-                        if (d2 < worst_d2) {
-                            wg_culled_ids[worst_slot] = idx;
-                            wg_culled_dist2[worst_slot] = d2;
+                        if((d2_0 < worst_d2_0))
+                        {
+                            wg_culled_ids_0[worst_slot_0] = idx_0;
+                            wg_culled_dist2_0[worst_slot_0] = d2_0;
                         }
                     }
                 }
+                k_1 = k_1 + u32(1);
             }
         }
         workgroupBarrier();
+        base_0 = base_0 + u32(64);
     }
-
-    if (!in_range) {
+    if(!in_range_0)
+    {
         return;
     }
-    if (!is_active) {
-        var inactive_out: GpuGi3dProbe;
-        inactive_out.pos_active = vec4<f32>(prev_probe.pos_active.xyz, 0.0);
-        inactive_out.sh_r = vec4<f32>(0.0);
-        inactive_out.sh_g = vec4<f32>(0.0);
-        inactive_out.sh_b = vec4<f32>(0.0);
-        inactive_out.reflection_ao = vec4<f32>(0.0);
-        out_probes[probe_idx] = inactive_out;
+    if(!is_active_0)
+    {
+        var inactive_out_0 : GpuGi3dProbe_0;
+        inactive_out_0.pos_active_0 = vec4<f32>(prev_probe_0.pos_active_0.xyz, 0.0f);
+        inactive_out_0.sh_r_0 = _S42;
+        inactive_out_0.sh_g_0 = _S42;
+        inactive_out_0.sh_b_0 = _S42;
+        inactive_out_0.reflection_ao_0 = _S42;
+        out_probes_0[probe_idx_0].pos_active_0 = inactive_out_0.pos_active_0;
+        out_probes_0[probe_idx_0].sh_r_0 = inactive_out_0.sh_r_0;
+        out_probes_0[probe_idx_0].sh_g_0 = inactive_out_0.sh_g_0;
+        out_probes_0[probe_idx_0].sh_b_0 = inactive_out_0.sh_b_0;
+        out_probes_0[probe_idx_0].reflection_ao_0 = inactive_out_0.reflection_ao_0;
         return;
     }
-
-    let culled_count = min(wg_culled_count, MAX_WG_CULLED_SDFS);
-    let probe_pos = prev_probe.pos_active.xyz;
-    let sky_base = params.ambient_color_intensity.rgb * max(params.ambient_color_intensity.w, 0.0);
-    let dir_enabled = params.dir_light_dir_enabled.w > 0.5;
-    let dir_to_sun = safe_normalize_or(-params.dir_light_dir_enabled.xyz, vec3<f32>(0.0, 1.0, 0.0));
-    let dir_radiance = params.dir_light_radiance_pad.rgb;
-
-    let phi_jitter = select(
-        f32(params.frame_flags.x & 63u) * GOLDEN_ANGLE,
-        0.0,
-        hysteresis_alpha >= 0.999,
-    );
-    let ao_norm_dist = max(min(max_trace_dist * 0.35, 2.5), 0.25);
-
-    var acc_sh_r = vec4<f32>(0.0);
-    var acc_sh_g = vec4<f32>(0.0);
-    var acc_sh_b = vec4<f32>(0.0);
-    var acc_refl = vec3<f32>(0.0);
-    var acc_ao: f32 = 0.0;
-
-    let rays_f = f32(rays_per_probe);
-    for (var r: u32 = 0u; r < rays_per_probe; r = r + 1u) {
-        let z_cos = 1.0 - (2.0 * (f32(r) + 0.5)) / rays_f;
-        let r_sin = sqrt(max(1.0 - z_cos * z_cos, 0.0));
-        let phi = f32(r) * GOLDEN_ANGLE + phi_jitter;
-        let ray_dir = vec3<f32>(r_sin * cos(phi), z_cos, r_sin * sin(phi));
-
-        var t: f32 = SELF_CLEARANCE_M;
-        var did_hit: bool = false;
-        var hit_inst_id: u32 = 0u;
-        var hit_t: f32 = max_trace_dist;
-
-        for (var step: u32 = 0u; step < sdf_step_limit; step = step + 1u) {
-            if (t >= max_trace_dist || culled_count == 0u) {
+    var _S52 : u32 = min(wg_culled_count_0, u32(64));
+    var probe_pos_0 : vec3<f32> = prev_probe_0.pos_active_0.xyz;
+    var _S53 : vec3<f32> = params_0.ambient_color_intensity_0.xyz * vec3<f32>(max(params_0.ambient_color_intensity_0.w, 0.0f));
+    var _S54 : bool = ((params_0.dir_light_dir_enabled_0.w) > 0.5f);
+    var _S55 : vec3<f32> = safe_normalize_or_0(- params_0.dir_light_dir_enabled_0.xyz, vec3<f32>(0.0f, 1.0f, 0.0f));
+    var _S56 : vec3<f32> = params_0.dir_light_radiance_pad_0.xyz;
+    if((hysteresis_alpha_0 >= 0.99900001287460327f))
+    {
+        worst_d2_0 = 0.0f;
+    }
+    else
+    {
+        worst_d2_0 = f32(((params_0.frame_flags_0.x) & (u32(63)))) * 2.3999631404876709f;
+    }
+    var _S57 : f32 = max(min(_S41 * 0.34999999403953552f, 2.5f), 0.25f);
+    const _S58 : vec3<f32> = vec3<f32>(0.0f, 0.0f, 0.0f);
+    var rays_f_0 : f32 = f32(rays_per_probe_0);
+    overlaps_0 = u32(0);
+    var acc_sh_r_0 : vec4<f32> = _S42;
+    var acc_sh_g_0 : vec4<f32> = _S42;
+    var acc_sh_b_0 : vec4<f32> = _S42;
+    acc_refl_0 = _S58;
+    var acc_ao_0 : f32 = 0.0f;
+    loop
+    {
+        if((overlaps_0 < rays_per_probe_0))
+        {
+        }
+        else
+        {
+            break;
+        }
+        var _S59 : f32 = f32(overlaps_0);
+        var z_cos_0 : f32 = 1.0f - 2.0f * (_S59 + 0.5f) / rays_f_0;
+        var r_sin_0 : f32 = sqrt(max(1.0f - z_cos_0 * z_cos_0, 0.0f));
+        var phi_0 : f32 = _S59 * 2.3999631404876709f + worst_d2_0;
+        var _S60 : f32 = r_sin_0 * cos(phi_0);
+        var _S61 : f32 = r_sin_0 * sin(phi_0);
+        var ray_dir_0 : vec3<f32> = vec3<f32>(_S60, z_cos_0, _S61);
+        s_0 = u32(0);
+        var t_1 : f32 = 0.039999999105930328f;
+        loop
+        {
+            if((s_0 < _S40))
+            {
+            }
+            else
+            {
+                did_hit_0 = false;
+                k_1 = u32(0);
+                hit_t_0 = _S41;
                 break;
             }
-            let sample_p = probe_pos + ray_dir * t;
-            var closest_d: f32 = 1e6;
-            var closest_id: u32 = 0u;
-            for (var k: u32 = 0u; k < culled_count; k = k + 1u) {
-                let cand_id = wg_culled_ids[k];
-                let d = eval_instance_sdf_ws(sdf_instances[cand_id], sample_p, probe_pos);
-                if (d < closest_d) {
-                    closest_d = d;
-                    closest_id = cand_id;
-                }
+            if((t_1 >= _S41))
+            {
+                is_active_0 = true;
             }
-            if (closest_d <= HIT_EPSILON_M) {
-                did_hit = true;
-                hit_inst_id = closest_id;
-                hit_t = t;
+            else
+            {
+                is_active_0 = _S52 == u32(0);
+            }
+            if(is_active_0)
+            {
+                did_hit_0 = false;
+                k_1 = u32(0);
+                hit_t_0 = _S41;
                 break;
             }
-            t = t + max(closest_d, HIT_EPSILON_M);
-        }
-
-        var ray_radiance: vec3<f32>;
-        var ray_ao: f32;
-        if (did_hit) {
-            let hit_inst = sdf_instances[hit_inst_id];
-            let hit_pos = probe_pos + ray_dir * hit_t;
-            let e: f32 = 0.025;
-            let grad =
-                  vec3<f32>( 1.0, -1.0, -1.0) * eval_instance_sdf_ws(hit_inst, hit_pos + vec3<f32>( e, -e, -e), probe_pos)
-                + vec3<f32>(-1.0, -1.0,  1.0) * eval_instance_sdf_ws(hit_inst, hit_pos + vec3<f32>(-e, -e,  e), probe_pos)
-                + vec3<f32>(-1.0,  1.0, -1.0) * eval_instance_sdf_ws(hit_inst, hit_pos + vec3<f32>(-e,  e, -e), probe_pos)
-                + vec3<f32>( 1.0,  1.0,  1.0) * eval_instance_sdf_ws(hit_inst, hit_pos + vec3<f32>( e,  e,  e), probe_pos);
-            var hit_n = safe_normalize_or(grad, -ray_dir);
-            if (dot(hit_n, -ray_dir) < 0.0) {
-                hit_n = -hit_n;
+            var _S62 : vec3<f32> = probe_pos_0 + ray_dir_0 * vec3<f32>(t_1);
+            k_1 = u32(0);
+            hit_t_0 = 1.0e+06f;
+            worst_slot_0 = u32(0);
+            loop
+            {
+                if((k_1 < _S52))
+                {
+                }
+                else
+                {
+                    break;
+                }
+                var cand_id_0 : u32 = wg_culled_ids_0[k_1];
+                var _S63 : f32 = eval_instance_sdf_ws_0(wg_culled_ids_0[k_1], _S62, probe_pos_0);
+                if((_S63 < hit_t_0))
+                {
+                    hit_t_0 = _S63;
+                    worst_slot_0 = cand_id_0;
+                }
+                k_1 = k_1 + u32(1);
             }
-
-            let shadow_origin = hit_pos + hit_n * 0.05;
-            var direct_irradiance = vec3<f32>(0.0);
-
-            if (dir_enabled) {
-                let ndl = max(dot(hit_n, dir_to_sun), 0.0);
-                if (ndl > 0.0) {
-                    let sun_vis = trace_shadow_visibility(
-                        shadow_origin,
-                        dir_to_sun,
-                        max_trace_dist,
-                        culled_count,
-                    );
-                    direct_irradiance = direct_irradiance + dir_radiance * (ndl * sun_vis);
+            if((hit_t_0 <= 0.014999999664723873f))
+            {
+                did_hit_0 = true;
+                k_1 = worst_slot_0;
+                hit_t_0 = t_1;
+                break;
+            }
+            var _S64 : f32 = t_1 + max(hit_t_0, 0.014999999664723873f);
+            s_0 = s_0 + u32(1);
+            t_1 = _S64;
+        }
+        var ray_ao_0 : f32;
+        if(did_hit_0)
+        {
+            var _S65 : u32 = k_1;
+            var hit_pos_1 : vec3<f32> = probe_pos_0 + ray_dir_0 * vec3<f32>(hit_t_0);
+            var _S66 : vec3<f32> = - ray_dir_0;
+            var hit_n_1 : vec3<f32> = safe_normalize_or_0(vec3<f32>(1.0f, -1.0f, -1.0f) * vec3<f32>(eval_instance_sdf_ws_0(k_1, hit_pos_1 + vec3<f32>(0.02500000037252903f, -0.02500000037252903f, -0.02500000037252903f), probe_pos_0)) + vec3<f32>(-1.0f, -1.0f, 1.0f) * vec3<f32>(eval_instance_sdf_ws_0(k_1, hit_pos_1 + vec3<f32>(-0.02500000037252903f, -0.02500000037252903f, 0.02500000037252903f), probe_pos_0)) + vec3<f32>(-1.0f, 1.0f, -1.0f) * vec3<f32>(eval_instance_sdf_ws_0(k_1, hit_pos_1 + vec3<f32>(-0.02500000037252903f, 0.02500000037252903f, -0.02500000037252903f), probe_pos_0)) + vec3<f32>(eval_instance_sdf_ws_0(k_1, hit_pos_1 + vec3<f32>(0.02500000037252903f, 0.02500000037252903f, 0.02500000037252903f), probe_pos_0)), _S66);
+            if(((dot(hit_n_1, _S66)) < 0.0f))
+            {
+                ray_radiance_0 = - hit_n_1;
+            }
+            else
+            {
+                ray_radiance_0 = hit_n_1;
+            }
+            var shadow_origin_2 : vec3<f32> = hit_pos_1 + ray_radiance_0 * vec3<f32>(0.05000000074505806f);
+            var direct_irradiance_0 : vec3<f32>;
+            if(_S54)
+            {
+                var _S67 : f32 = max(dot(ray_radiance_0, _S55), 0.0f);
+                if((_S67 > 0.0f))
+                {
+                    direct_irradiance_0 = _S56 * vec3<f32>((_S67 * trace_shadow_visibility_0(shadow_origin_2, _S55, _S41, _S52)));
+                }
+                else
+                {
+                    direct_irradiance_0 = _S58;
                 }
             }
-
-            for (var li: u32 = 0u; li < punctual_count; li = li + 1u) {
-                direct_irradiance = direct_irradiance + evaluate_punctual_direct_at_hit(
-                    punctual_lights[li],
-                    hit_pos,
-                    hit_n,
-                    shadow_origin,
-                    culled_count,
-                );
+            else
+            {
+                direct_irradiance_0 = _S58;
             }
-
-            let metallic = clamp(hit_inst.albedo_metallic.w, 0.0, 1.0);
-            let diffuse_albedo = clamp(hit_inst.albedo_metallic.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * (1.0 - metallic);
-            let sky_hemi = 0.5 + 0.5 * hit_n.y;
-            let sky_bounce = sky_base * (0.25 * sky_hemi) * diffuse_albedo;
-
-            ray_radiance = sanitize_hdr3(
-                diffuse_albedo * (direct_irradiance * INV_PI)
-                + hit_inst.emissive_pad.rgb
-                + sky_bounce,
-            );
-            ray_ao = clamp(hit_t / ao_norm_dist, 0.0, 1.0);
-        } else {
-            let sky_grad = mix(0.75, 1.15, clamp(0.5 + 0.5 * ray_dir.y, 0.0, 1.0));
-            ray_radiance = sanitize_hdr3(sky_base * sky_grad);
-            ray_ao = 1.0;
+            worst_slot_0 = u32(0);
+            var direct_irradiance_1 : vec3<f32> = direct_irradiance_0;
+            loop
+            {
+                if((worst_slot_0 < _S39))
+                {
+                }
+                else
+                {
+                    break;
+                }
+                var _S68 : GpuPunctualLight_std430_0 = punctual_lights_0[worst_slot_0];
+                var _S69 : vec3<f32> = evaluate_punctual_direct_at_hit_0(&(_S68), hit_pos_1, ray_radiance_0, shadow_origin_2, _S52);
+                var _S70 : vec3<f32> = direct_irradiance_1 + _S69;
+                worst_slot_0 = worst_slot_0 + u32(1);
+                direct_irradiance_1 = _S70;
+            }
+            var diffuse_albedo_0 : vec3<f32> = clamp(sdf_instances_0[_S65].albedo_metallic_0.xyz, _S58, vec3<f32>(1.0f, 1.0f, 1.0f)) * vec3<f32>((1.0f - clamp(sdf_instances_0[_S65].albedo_metallic_0.w, 0.0f, 1.0f)));
+            var _S71 : f32 = clamp(hit_t_0 / _S57, 0.0f, 1.0f);
+            ray_radiance_0 = sanitize_hdr3_0(diffuse_albedo_0 * (direct_irradiance_1 * vec3<f32>(0.31830987334251404f)) + sdf_instances_0[_S65].emissive_pad_0.xyz + _S53 * vec3<f32>((0.25f * (0.5f + 0.5f * ray_radiance_0.y))) * diffuse_albedo_0);
+            ray_ao_0 = _S71;
         }
-
-        let sh_basis = vec4<f32>(1.0, ray_dir.x, ray_dir.y, ray_dir.z);
-        acc_sh_r = acc_sh_r + sh_basis * ray_radiance.r;
-        acc_sh_g = acc_sh_g + sh_basis * ray_radiance.g;
-        acc_sh_b = acc_sh_b + sh_basis * ray_radiance.b;
-        acc_refl = acc_refl + ray_radiance;
-        acc_ao = acc_ao + ray_ao;
+        else
+        {
+            ray_radiance_0 = sanitize_hdr3_0(_S53 * vec3<f32>(mix(0.75f, 1.1499999761581421f, clamp(0.5f + 0.5f * z_cos_0, 0.0f, 1.0f))));
+            ray_ao_0 = 1.0f;
+        }
+        var sh_basis_0 : vec4<f32> = vec4<f32>(1.0f, _S60, z_cos_0, _S61);
+        var _S72 : vec4<f32> = acc_sh_r_0 + sh_basis_0 * vec4<f32>(ray_radiance_0.x);
+        var _S73 : vec4<f32> = acc_sh_g_0 + sh_basis_0 * vec4<f32>(ray_radiance_0.y);
+        var _S74 : vec4<f32> = acc_sh_b_0 + sh_basis_0 * vec4<f32>(ray_radiance_0.z);
+        var _S75 : vec3<f32> = acc_refl_0 + ray_radiance_0;
+        var _S76 : f32 = acc_ao_0 + ray_ao_0;
+        overlaps_0 = overlaps_0 + u32(1);
+        acc_sh_r_0 = _S72;
+        acc_sh_g_0 = _S73;
+        acc_sh_b_0 = _S74;
+        acc_refl_0 = _S75;
+        acc_ao_0 = _S76;
     }
-
-    let inv_rays = 1.0 / rays_f;
-    let curr_sh_r = acc_sh_r * inv_rays;
-    let curr_sh_g = acc_sh_g * inv_rays;
-    let curr_sh_b = acc_sh_b * inv_rays;
-    let curr_refl_ao = vec4<f32>(sanitize_hdr3(acc_refl * inv_rays), clamp(acc_ao * inv_rays, 0.0, 1.0));
-
-    let use_history = (params.frame_flags.y != 0u) && (hysteresis_alpha < 0.9999);
-    var out_p: GpuGi3dProbe;
-    out_p.pos_active = vec4<f32>(probe_pos, 1.0);
-    if (use_history) {
-        out_p.sh_r = prev_probe.sh_r + (curr_sh_r - prev_probe.sh_r) * hysteresis_alpha;
-        out_p.sh_g = prev_probe.sh_g + (curr_sh_g - prev_probe.sh_g) * hysteresis_alpha;
-        out_p.sh_b = prev_probe.sh_b + (curr_sh_b - prev_probe.sh_b) * hysteresis_alpha;
-        out_p.reflection_ao =
-            prev_probe.reflection_ao + (curr_refl_ao - prev_probe.reflection_ao) * hysteresis_alpha;
-    } else {
-        out_p.sh_r = curr_sh_r;
-        out_p.sh_g = curr_sh_g;
-        out_p.sh_b = curr_sh_b;
-        out_p.reflection_ao = curr_refl_ao;
+    var inv_rays_0 : f32 = 1.0f / rays_f_0;
+    var _S77 : vec4<f32> = vec4<f32>(inv_rays_0);
+    var curr_sh_r_0 : vec4<f32> = acc_sh_r_0 * _S77;
+    var curr_sh_g_0 : vec4<f32> = acc_sh_g_0 * _S77;
+    var curr_sh_b_0 : vec4<f32> = acc_sh_b_0 * _S77;
+    var curr_refl_ao_0 : vec4<f32> = vec4<f32>(sanitize_hdr3_0(acc_refl_0 * vec3<f32>(inv_rays_0)), clamp(acc_ao_0 * inv_rays_0, 0.0f, 1.0f));
+    if((params_0.frame_flags_0.y) != u32(0))
+    {
+        did_hit_0 = (hysteresis_alpha_0 < 0.99989998340606689f);
     }
-    out_probes[probe_idx] = out_p;
+    else
+    {
+        did_hit_0 = false;
+    }
+    var out_p_0 : GpuGi3dProbe_0;
+    out_p_0.pos_active_0 = vec4<f32>(probe_pos_0, 1.0f);
+    if(did_hit_0)
+    {
+        var _S78 : vec4<f32> = vec4<f32>(hysteresis_alpha_0);
+        out_p_0.sh_r_0 = prev_probe_0.sh_r_0 + (curr_sh_r_0 - prev_probe_0.sh_r_0) * _S78;
+        out_p_0.sh_g_0 = prev_probe_0.sh_g_0 + (curr_sh_g_0 - prev_probe_0.sh_g_0) * _S78;
+        out_p_0.sh_b_0 = prev_probe_0.sh_b_0 + (curr_sh_b_0 - prev_probe_0.sh_b_0) * _S78;
+        out_p_0.reflection_ao_0 = prev_probe_0.reflection_ao_0 + (curr_refl_ao_0 - prev_probe_0.reflection_ao_0) * _S78;
+    }
+    else
+    {
+        out_p_0.sh_r_0 = curr_sh_r_0;
+        out_p_0.sh_g_0 = curr_sh_g_0;
+        out_p_0.sh_b_0 = curr_sh_b_0;
+        out_p_0.reflection_ao_0 = curr_refl_ao_0;
+    }
+    out_probes_0[probe_idx_0].pos_active_0 = out_p_0.pos_active_0;
+    out_probes_0[probe_idx_0].sh_r_0 = out_p_0.sh_r_0;
+    out_probes_0[probe_idx_0].sh_g_0 = out_p_0.sh_g_0;
+    out_probes_0[probe_idx_0].sh_b_0 = out_p_0.sh_b_0;
+    out_probes_0[probe_idx_0].reflection_ao_0 = out_p_0.reflection_ao_0;
+    return;
 }
+

@@ -1654,6 +1654,8 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {{
                 "bloom_upsample".to_owned(),
                 "dof_bokeh".to_owned(),
                 "dof_coc".to_owned(),
+                "gi3d_probe_debug".to_owned(),
+                "gi3d_probe_update".to_owned(),
                 "pixel_art_aa".to_owned(),
                 "post_tonemap".to_owned(),
                 "prepass_mesh".to_owned(),
@@ -1669,7 +1671,7 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {{
                 "tsr_resolve".to_owned(),
                 "tsr_sharpen".to_owned(),
             ],
-            "all eighteen canonical T-18 + T-19 + T-20 Slang-Core shaders must be present"
+            "all twenty canonical T-18 + T-19 + T-20 + T-21 Slang-Core shaders must be present"
         );
 
         let temp_dir = crate::shader::compiler::ScopedTempDir::create("tethys_t18_slang_parity")
