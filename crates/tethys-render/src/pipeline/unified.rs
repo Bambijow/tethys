@@ -252,7 +252,10 @@ impl DiagnosticRenderMode<'_> {
 
     #[inline]
     const fn runs_audit_compute(self) -> bool {
-        matches!(self, Self::OverdrawCountersOnly | Self::FullLightingAudit(_))
+        matches!(
+            self,
+            Self::OverdrawCountersOnly | Self::FullLightingAudit(_)
+        )
     }
 
     #[inline]
@@ -1160,8 +1163,7 @@ impl ForwardPlusPipeline {
                 ));
             }
             if self.lighting_audit_pass.is_none() {
-                self.lighting_audit_pass =
-                    Some(LightingAuditPass::new(raw_device, &self.layouts));
+                self.lighting_audit_pass = Some(LightingAuditPass::new(raw_device, &self.layouts));
             }
         }
 
@@ -1732,7 +1734,8 @@ impl ForwardPlusPipeline {
                 Some(builder.add_pass(PASS_FORWARD_PLUS, |p| {
                     p.write(hdr_color_res);
                     if forward_reuses_prepass_depth {
-                        let dp_id = depth_producer_id.expect("reusing prepass depth requires dp_id");
+                        let dp_id =
+                            depth_producer_id.expect("reusing prepass depth requires dp_id");
                         p.read_write(forward_depth_res).after(dp_id);
                     } else {
                         p.write(forward_depth_res);
@@ -1760,19 +1763,20 @@ impl ForwardPlusPipeline {
 
             // 5a. Diagnostic stencil overdraw pass (`PASS_OVERDRAW_STENCIL`) and optional focus
             //     entity silhouette pass (`PASS_FOCUS_SILHOUETTE`) sharing `Depth24PlusStencil8`.
-            let overdraw_stencil_pass_id = if let (Some(ds_res), Some(fwd_id)) =
-                (diag_depth_stencil_res, forward_pass_id)
-            {
-                Some(builder.add_pass(PASS_OVERDRAW_STENCIL, |p| {
-                    p.read_write(ds_res).after(fwd_id);
-                })?)
-            } else {
-                None
-            };
+            let overdraw_stencil_pass_id =
+                if let (Some(ds_res), Some(fwd_id)) = (diag_depth_stencil_res, forward_pass_id) {
+                    Some(builder.add_pass(PASS_OVERDRAW_STENCIL, |p| {
+                        p.read_write(ds_res).after(fwd_id);
+                    })?)
+                } else {
+                    None
+                };
 
-            let focus_silhouette_pass_id = if let (Some(ds_res), Some(mask_res), Some(ov_id)) =
-                (diag_depth_stencil_res, focus_mask_res, overdraw_stencil_pass_id)
-            {
+            let focus_silhouette_pass_id = if let (Some(ds_res), Some(mask_res), Some(ov_id)) = (
+                diag_depth_stencil_res,
+                focus_mask_res,
+                overdraw_stencil_pass_id,
+            ) {
                 Some(builder.add_pass(PASS_FOCUS_SILHOUETTE, |p| {
                     p.read(ds_res).write(mask_res).after(ov_id);
                 })?)
@@ -1925,30 +1929,27 @@ impl ForwardPlusPipeline {
 
             // 9b. Slang-Core `PASS_LIGHTING_AUDIT` compute reduction reading post-tonemap scene
             //     color (BEFORE UI/Argus overlays), internal `StencilOnly`, and optional focus mask.
-            let lighting_audit_pass_id = if let (
-                Some((audit_bins_res, _)),
-                Some(ds_res),
-                Some(ov_id),
-            ) = (
-                audit_bins_handle.as_ref(),
-                diag_depth_stencil_res,
-                overdraw_stencil_pass_id,
-            ) {
-                Some(builder.add_pass(PASS_LIGHTING_AUDIT, |p| {
-                    p.read(ds_res).write(*audit_bins_res).after(ov_id);
-                    if audit_request.is_some() {
-                        p.read(final_output_res).after(tonemap_pass_id);
-                    }
-                    if let Some(mask_res) = focus_mask_res {
-                        p.read(mask_res);
-                    }
-                    if let Some(sil_id) = focus_silhouette_pass_id {
-                        p.after(sil_id);
-                    }
-                })?)
-            } else {
-                None
-            };
+            let lighting_audit_pass_id =
+                if let (Some((audit_bins_res, _)), Some(ds_res), Some(ov_id)) = (
+                    audit_bins_handle.as_ref(),
+                    diag_depth_stencil_res,
+                    overdraw_stencil_pass_id,
+                ) {
+                    Some(builder.add_pass(PASS_LIGHTING_AUDIT, |p| {
+                        p.read(ds_res).write(*audit_bins_res).after(ov_id);
+                        if audit_request.is_some() {
+                            p.read(final_output_res).after(tonemap_pass_id);
+                        }
+                        if let Some(mask_res) = focus_mask_res {
+                            p.read(mask_res);
+                        }
+                        if let Some(sil_id) = focus_silhouette_pass_id {
+                            p.after(sil_id);
+                        }
+                    })?)
+                } else {
+                    None
+                };
             let ui_pass_id = if prepared_ui.is_some() {
                 Some(builder.add_pass(PASS_UI_OVERLAY, |p| {
                     p.read_write(final_output_res).after(tonemap_pass_id);
@@ -2561,12 +2562,7 @@ impl ForwardPlusPipeline {
                     }),
                 );
 
-                if let (
-                    Some(audit_id),
-                    Some(ds_res),
-                    Some(audit_u),
-                    Some(audit_cell),
-                ) = (
+                if let (Some(audit_id), Some(ds_res), Some(audit_u), Some(audit_cell)) = (
                     lighting_audit_pass_id,
                     diag_depth_stencil_res,
                     lighting_audit_uniform,

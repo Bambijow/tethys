@@ -22,9 +22,10 @@ use tethys_mcp::screenshot::{ScreenshotRequestData, build_and_validate_render_ca
 use tethys_mcp::{
     DEFAULT_HTTP_BIND, DEFAULT_HTTP_MAX_CONNECTIONS, DEFAULT_HTTP_READ_TIMEOUT_MS,
     DEFAULT_HTTP_SESSION_IDLE_TIMEOUT_MS, DEFAULT_HTTP_WRITE_TIMEOUT_MS,
-    DEFAULT_MAX_RUNS_PER_SESSION, DEFAULT_MAX_SESSIONS, HttpServerConfig, McpResult,
-    OffscreenScreenshotEngine, SessionPool, SharedProjectBase, SlangPreFlightValidator,
-    collect_project_slang_shaders, prepare_gpu_budget_tick_requests, serve_http, serve_stdio,
+    DEFAULT_MAX_RUNS_PER_SESSION, DEFAULT_MAX_SESSIONS, DEFAULT_SCREENSHOT_HEIGHT,
+    DEFAULT_SCREENSHOT_WIDTH, HttpServerConfig, McpResult, OffscreenScreenshotEngine, SessionPool,
+    SharedProjectBase, SlangPreFlightValidator, collect_project_slang_shaders,
+    prepare_gpu_budget_tick_requests, serve_http, serve_stdio,
 };
 use tethys_player::{
     DEFAULT_PLAYER_HEIGHT, DEFAULT_PLAYER_WIDTH, MonotonicTimer, PlayerLaunchConfig,
@@ -1053,8 +1054,8 @@ fn run_play<WOut: Write>(args: &PlayCliArgs, out: &mut WOut) -> Result<(), Strin
                         &outcome.recorded_run,
                         &catalog,
                         &sampled_ticks,
-                        args.width,
-                        args.height,
+                        DEFAULT_SCREENSHOT_WIDTH,
+                        DEFAULT_SCREENSHOT_HEIGHT,
                     )
                     .map_err(|e| {
                         format!(
@@ -1072,8 +1073,8 @@ fn run_play<WOut: Write>(args: &PlayCliArgs, out: &mut WOut) -> Result<(), Strin
                                 AdapterPreference::Auto
                             };
                             let created = OffscreenScreenshotEngine::new_with_preference(
-                                args.width,
-                                args.height,
+                                DEFAULT_SCREENSHOT_WIDTH,
+                                DEFAULT_SCREENSHOT_HEIGHT,
                                 pref,
                             )
                             .map_err(|e| {
@@ -2772,40 +2773,70 @@ return M
                 "max_ticks": 4,
                 "budgets": {
                     "max_draw_calls": 0,
+                    "max_vram_estimate_mb": 0.0001,
                     "gpu_budget_ticks": [0]
                 }
             }"#,
         )
         .unwrap();
 
-        let mut fail_out = Vec::new();
-        let mut fail_err = Vec::new();
-        let fail_code = execute_cli(
-            [
-                "play",
-                "--project",
-                tmp.path().to_str().unwrap(),
-                "--headless",
-                "--software",
-                "--width",
-                "96",
-                "--height",
-                "64",
-                "--contracts",
-                tight_path.to_str().unwrap(),
-            ],
-            None,
-            &mut fail_out,
-            &mut fail_err,
+        let run_tight_at_resolution = |w: &str, h: &str| -> Vec<String> {
+            let mut fail_out = Vec::new();
+            let mut fail_err = Vec::new();
+            let fail_code = execute_cli(
+                [
+                    "play",
+                    "--project",
+                    tmp.path().to_str().unwrap(),
+                    "--headless",
+                    "--software",
+                    "--width",
+                    w,
+                    "--height",
+                    h,
+                    "--contracts",
+                    tight_path.to_str().unwrap(),
+                ],
+                None,
+                &mut fail_out,
+                &mut fail_err,
+            );
+            let fail_stdout = String::from_utf8(fail_out).unwrap();
+            assert_eq!(
+                fail_code, EXIT_RUNTIME_ERROR,
+                "tight GPU budget contract must fail at {w}x{h}; stdout={fail_stdout}"
+            );
+            assert!(
+                fail_stdout.contains("status=FAIL") && fail_stdout.contains("[gpu-budget]"),
+                "expected status=FAIL and [gpu-budget] violation at {w}x{h}; stdout={fail_stdout}"
+            );
+            fail_stdout
+                .lines()
+                .filter(|line| line.contains("[gpu-budget]"))
+                .map(str::to_owned)
+                .collect()
+        };
+
+        let small_res_violations = run_tight_at_resolution("96", "64");
+        let canonical_res_violations = run_tight_at_resolution(
+            &DEFAULT_SCREENSHOT_WIDTH.to_string(),
+            &DEFAULT_SCREENSHOT_HEIGHT.to_string(),
         );
-        let fail_stdout = String::from_utf8(fail_out).unwrap();
-        assert_eq!(
-            fail_code, EXIT_RUNTIME_ERROR,
-            "tight max_draw_calls=0 GPU budget contract must fail; stdout={fail_stdout}"
-        );
+        let large_res_violations = run_tight_at_resolution("1280", "720");
+
         assert!(
-            fail_stdout.contains("status=FAIL") && fail_stdout.contains("[gpu-budget]"),
-            "expected status=FAIL and [gpu-budget] violation in stdout: {fail_stdout}"
+            small_res_violations
+                .iter()
+                .any(|line| line.contains("vram_estimate_mb")),
+            "expected vram_estimate_mb violation line: {small_res_violations:?}"
+        );
+        assert_eq!(
+            small_res_violations, canonical_res_violations,
+            "CLI --contracts GPU budget evaluation must ignore --width/--height and match canonical 640x360 MCP resolution"
+        );
+        assert_eq!(
+            large_res_violations, canonical_res_violations,
+            "CLI --contracts GPU budget evaluation at 1280x720 must match canonical 640x360 MCP resolution"
         );
     }
 }

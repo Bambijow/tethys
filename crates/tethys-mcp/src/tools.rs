@@ -5018,9 +5018,7 @@ den = 60
             Ok(out) => out,
             Err(err) => {
                 if std::env::var("TETHYS_REQUIRE_LAVAPIPE").ok().as_deref() == Some("1") {
-                    panic!(
-                        "argus.lighting_audit failed with TETHYS_REQUIRE_LAVAPIPE=1: {err}"
-                    );
+                    panic!("argus.lighting_audit failed with TETHYS_REQUIRE_LAVAPIPE=1: {err}");
                 }
                 return;
             }
@@ -5037,7 +5035,10 @@ den = 60
         assert_eq!(s["tick"], 4);
         assert_eq!(s["resolution"], json!([96, 64]));
         assert!(s["internal_resolution"].is_array());
-        assert_eq!(s["luminance"]["log2_histogram"].as_array().unwrap().len(), 16);
+        assert_eq!(
+            s["luminance"]["log2_histogram"].as_array().unwrap().len(),
+            16
+        );
         assert_eq!(s["overdraw"]["threshold"], 2);
         assert_eq!(s["focus_contrast"]["entity_name"], "hero");
         assert!(s["diagnostics"]["underexposed"].is_boolean());

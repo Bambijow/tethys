@@ -1995,12 +1995,13 @@ impl ForwardPass {
                     load: depth_load_op,
                     store: wgpu::StoreOp::Store,
                 }),
-                stencil_ops: self.depth_format.has_stencil_aspect().then_some(
-                    wgpu::Operations {
+                stencil_ops: self
+                    .depth_format
+                    .has_stencil_aspect()
+                    .then_some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(0),
                         store: wgpu::StoreOp::Store,
-                    },
-                ),
+                    }),
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -2411,11 +2412,7 @@ impl PostTonemapUniform {
     /// Sets the internal render / stencil dimensions and display output dimensions used to remap
     /// display pixels to internal stencil texels when `debug_view == DebugView::Overdraw`.
     #[inline]
-    pub const fn with_dimensions(
-        mut self,
-        internal_dims: [u32; 2],
-        output_dims: [u32; 2],
-    ) -> Self {
+    pub const fn with_dimensions(mut self, internal_dims: [u32; 2], output_dims: [u32; 2]) -> Self {
         self.internal_width = internal_dims[0];
         self.internal_height = internal_dims[1];
         self.output_width = output_dims[0];

@@ -1806,13 +1806,14 @@ fn ac5_weblite_strict_bypass_20_shader_slang_core_parity_and_mcp_gi_probes() {
         .collect();
     stems.sort();
 
-    let expected_20 = vec![
+    let expected_21 = vec![
         "bloom_downsample".to_owned(),
         "bloom_upsample".to_owned(),
         "dof_bokeh".to_owned(),
         "dof_coc".to_owned(),
         "gi3d_probe_debug".to_owned(),
         "gi3d_probe_update".to_owned(),
+        "lighting_audit".to_owned(),
         "pixel_art_aa".to_owned(),
         "post_tonemap".to_owned(),
         "prepass_mesh".to_owned(),
@@ -1828,10 +1829,10 @@ fn ac5_weblite_strict_bypass_20_shader_slang_core_parity_and_mcp_gi_probes() {
         "tsr_resolve".to_owned(),
         "tsr_sharpen".to_owned(),
     ];
-    assert_eq!(stems.len(), 20);
+    assert_eq!(stems.len(), 21);
     assert_eq!(
-        stems, expected_20,
-        "expected all 20 canonical Slang-Core shaders"
+        stems, expected_21,
+        "expected all 21 canonical Slang-Core shaders"
     );
 
     // Always validate portability pre-scan and checked-in WGSL WebGPU Core (`Capabilities::empty()`)

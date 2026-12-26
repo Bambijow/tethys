@@ -479,9 +479,7 @@ impl PlayBudgets {
             && (!v.is_finite() || v < 0.0)
         {
             return Err(ArgusError::InvalidConfig {
-                reason: format!(
-                    "PlayBudgets::max_overdraw_ratio ({v}) must be finite and >= 0.0"
-                ),
+                reason: format!("PlayBudgets::max_overdraw_ratio ({v}) must be finite and >= 0.0"),
             });
         }
         if let Some(v) = self.max_vram_estimate_mb

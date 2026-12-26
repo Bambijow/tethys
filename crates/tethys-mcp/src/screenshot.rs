@@ -22,16 +22,16 @@ use tethys_render::{
     AdapterPreference, AlphaMode, ArgusOverlayInput, ArgusOverlayKind, BillboardMode,
     CachedGpuTexture, CameraProjectionMode, ColliderOverlayCategory, ColliderOverlayItem,
     ColliderOverlayShape, CompiledShaderArtifact, DEFAULT_MAX_CACHED_MATERIALS, DebugView,
-    DirectionalLight, Entity3DBindingInput,
-    ForwardPlusPipeline, FrameCounters, Gi3dConfig, Gi3dMode, Gi3dProbeGrid, GpuResourceRegistry,
-    LightingAuditReport, LightingAuditRequest, MaterialTag, MeshTag, OffscreenTarget,
-    PresentationAuxInputs, PresentationExtractor, RenderCamera, RenderDevice, RenderDeviceConfig,
-    RenderEnvironment, RenderMaterial, RenderProfile, ScreenshotFormat, SdfTag, SetOfMarkTable,
-    SetOfMarkTarget, ShaderDiagnostic, ShaderPipelineProfile, ShaderTag, Shared3DAssetCache,
-    Shared3DAssetResolver, SpriteCardInstance, TemporalUpscalerMode, TextureTag,
-    VelocityOverlayItem, WorldCameraPolicy, blake3_rgba8_digest, build_collider_proxy_cooked_mesh,
-    decompose_signed_trs, encode_rgba8, populate_3d_world_aux_with_shaders,
-    project_world_aabb_to_screen, resolve_active_camera_3d, resolve_safe_cooked_path, touch_lru,
+    DirectionalLight, Entity3DBindingInput, ForwardPlusPipeline, FrameCounters, Gi3dConfig,
+    Gi3dMode, Gi3dProbeGrid, GpuResourceRegistry, LightingAuditReport, LightingAuditRequest,
+    MaterialTag, MeshTag, OffscreenTarget, PresentationAuxInputs, PresentationExtractor,
+    RenderCamera, RenderDevice, RenderDeviceConfig, RenderEnvironment, RenderMaterial,
+    RenderProfile, ScreenshotFormat, SdfTag, SetOfMarkTable, SetOfMarkTarget, ShaderDiagnostic,
+    ShaderPipelineProfile, ShaderTag, Shared3DAssetCache, Shared3DAssetResolver,
+    SpriteCardInstance, TemporalUpscalerMode, TextureTag, VelocityOverlayItem, WorldCameraPolicy,
+    blake3_rgba8_digest, build_collider_proxy_cooked_mesh, decompose_signed_trs, encode_rgba8,
+    populate_3d_world_aux_with_shaders, project_world_aabb_to_screen, resolve_active_camera_3d,
+    resolve_safe_cooked_path, touch_lru,
 };
 use tethys_scene::{CameraProjection, CameraSpec, EntityAssetBindings};
 use tethys_sim::{
@@ -480,6 +480,16 @@ pub struct GpuBudgetEvaluation {
     pub adapter_backend: String,
     /// Whether the active adapter is a software/CPU rasterizer (e.g. Vulkan Lavapipe).
     pub adapter_is_software: bool,
+}
+
+/// Shared deterministic per-call scene/UI/light/upscaler context prepared by
+/// [`OffscreenScreenshotEngine::with_deterministic_audit_setup`].
+struct DeterministicSceneContext {
+    world_profile: WorldProfile,
+    physics_plane: PhysicsPlane,
+    ui_tree: Option<UiTree>,
+    directional_light: Option<DirectionalLight>,
+    effective_upscaler_mode: TemporalUpscalerMode,
 }
 
 /// Reconstructs read-only [`ScreenshotRequestData`] snapshots for every sampled tick in `ticks`
@@ -989,33 +999,36 @@ impl OffscreenScreenshotEngine {
         self.capture_screenshot_inner(req, &session_handles, static_colliders_3d)
     }
 
-    /// Runs a deterministic photometric lighting, hardware stencil overdraw, and focus-contrast
-    /// audit against reconstructed ECS state without reading back RGBA pixels or encoding any
-    /// image bytes (`INV-1`: zero image tokens).
-    pub fn run_lighting_audit(
+    /// Prepares deterministic per-call resolution, scene profile/UI/light context, GI3D
+    /// `temporal_hysteresis = 1.0`, and upscaler/history state, runs `body`, and unconditionally
+    /// restores neutral `Passthrough` state + clean temporal history afterward.
+    fn with_deterministic_audit_setup<T, F>(
         &mut self,
-        req: &LightingAuditRequestData,
-        shader_handles: &BTreeMap<String, Handle<ShaderTag>>,
-        explicit_static_colliders_3d: Option<Arc<StaticColliderSet3D>>,
-    ) -> McpResult<LightingAuditCapture> {
-        self.ensure_resolution(req.width, req.height)?;
+        scene_snapshot: &RecordedSceneSnapshot,
+        width: u32,
+        height: u32,
+        requested_upscaler_mode: TemporalUpscalerMode,
+        body: F,
+    ) -> McpResult<T>
+    where
+        F: FnOnce(&mut Self, &DeterministicSceneContext) -> McpResult<T>,
+    {
+        self.ensure_resolution(width, height)?;
 
-        let world_profile = req
-            .scene_snapshot
+        let world_profile = scene_snapshot
             .world_profile
             .world_profile()
             .map_err(tethys_render::RenderError::from)?;
-        let physics_plane = req
-            .scene_snapshot
+        let physics_plane = scene_snapshot
             .world_profile
             .plane()
             .map_err(tethys_render::RenderError::from)?;
 
-        let ui_tree = match req.scene_snapshot.ui_document {
+        let ui_tree = match scene_snapshot.ui_document {
             Some(ref doc) => Some(
                 UiTree::from_document_with_metrics(
                     doc,
-                    [req.width as f32, req.height as f32],
+                    [width as f32, height as f32],
                     Arc::new(DeterministicMonospaceMetrics::default()),
                 )
                 .map_err(tethys_render::RenderError::from)?,
@@ -1026,11 +1039,11 @@ impl OffscreenScreenshotEngine {
         let directional_light = default_directional_light(world_profile);
 
         // Configure deterministic per-call upscaler and GI3D settings (`temporal_hysteresis = 1.0`)
-        // and reset GPU temporal history so every audit is 100% isolated and reproducible.
+        // and reset GPU temporal history so every audit/measurement is 100% isolated and reproducible.
         let effective_upscaler_mode = if world_profile == WorldProfile::Pure2D {
             TemporalUpscalerMode::Passthrough
         } else {
-            req.upscaler_mode
+            requested_upscaler_mode
         };
         self.pipeline.set_gi3d_config(Gi3dConfig {
             temporal_hysteresis: 1.0,
@@ -1040,125 +1053,151 @@ impl OffscreenScreenshotEngine {
             .set_temporal_upscaler_mode(effective_upscaler_mode)?;
         self.pipeline.reset_temporal_history();
 
-        let result: McpResult<LightingAuditCapture> = (|| {
-            let warmup_gpu_tsr =
-                matches!(effective_upscaler_mode, TemporalUpscalerMode::MitTsr(_));
-            let mut extractor = PresentationExtractor::new();
-            if warmup_gpu_tsr {
-                for prefix in &req.temporal_prefix {
-                    let prepared_prefix = self.prepare_world_aux_inputs(
-                        &req.scene_snapshot,
-                        &req.geometry,
-                        &req.catalog,
-                        DebugView::Final,
-                        None,
-                        &prefix.world,
-                        prefix.tick,
-                        prefix.camera,
-                        world_profile,
-                        physics_plane,
-                        directional_light,
-                        shader_handles,
-                        explicit_static_colliders_3d.as_ref(),
-                        false,
-                        false,
-                    )?;
-                    let mut prefix_frame = extractor.extract_from_world(
-                        &prefix.world,
-                        prefix.tick,
-                        world_profile,
-                        physics_plane,
-                        ui_tree.as_ref(),
-                        1.0,
-                        &prepared_prefix.aux,
-                    )?;
-                    Self::apply_proxy_local_offsets(
-                        &mut prefix_frame,
-                        &prepared_prefix.proxy_local_offsets,
-                    );
-                    prefix_frame.debug_view = DebugView::Final;
-                    let _ = self.pipeline.render_offscreen(
-                        &self.device,
-                        &self.registry,
-                        &prefix_frame,
-                        &self.target,
-                    )?;
-                }
-            }
+        let ctx = DeterministicSceneContext {
+            world_profile,
+            physics_plane,
+            ui_tree,
+            directional_light,
+            effective_upscaler_mode,
+        };
 
-            let prepared = self.prepare_world_aux_inputs(
-                &req.scene_snapshot,
-                &req.geometry,
-                &req.catalog,
-                DebugView::Final,
-                None,
-                &req.world,
-                req.tick,
-                req.camera,
-                world_profile,
-                physics_plane,
-                directional_light,
-                shader_handles,
-                explicit_static_colliders_3d.as_ref(),
-                false,
-                true,
-            )?;
+        let result = body(self, &ctx);
 
-            let cam_mats = req
-                .camera
-                .compute_camera_matrices([req.width, req.height], world_profile)
-                .map_err(|err| McpError::InvalidParams {
-                    reason: format!("invalid lighting audit camera: {err}"),
-                })?;
-            let audit_req = resolve_lighting_audit_focus(
-                &req.world,
-                &req.entity_ids,
-                &prepared.entity_bounds,
-                &prepared.aux.visibility,
-                req.focus_entity.as_deref(),
-                req.camera.target,
-                cam_mats.view_proj,
-                [req.width, req.height],
-                req.overdraw_threshold.max(1),
-            )?;
-
-            let mut frame = extractor.extract_from_world(
-                &req.world,
-                req.tick,
-                world_profile,
-                physics_plane,
-                ui_tree.as_ref(),
-                1.0,
-                &prepared.aux,
-            )?;
-            Self::apply_proxy_local_offsets(&mut frame, &prepared.proxy_local_offsets);
-            frame.debug_view = DebugView::Final;
-
-            let (frame_counters, report) = self.pipeline.render_offscreen_with_lighting_audit(
-                &self.device,
-                &self.registry,
-                &frame,
-                &self.target,
-                &audit_req,
-            )?;
-
-            let adapter_info = self.device.adapter_info();
-            Ok(LightingAuditCapture {
-                report,
-                frame_counters,
-                adapter_name: adapter_info.name.clone(),
-                adapter_backend: adapter_info.backend.to_str().to_owned(),
-                adapter_is_software: adapter_info.is_software,
-            })
-        })();
-
-        // Restore neutral Passthrough state & clean history after audit, even on error.
+        // Restore neutral Passthrough state & clean history after audit/measurement, even on error.
         let _ = self
             .pipeline
             .set_temporal_upscaler_mode(TemporalUpscalerMode::Passthrough);
         self.pipeline.reset_temporal_history();
 
         result
+    }
+
+    /// Runs a deterministic photometric lighting, hardware stencil overdraw, and focus-contrast
+    /// audit against reconstructed ECS state without reading back RGBA pixels or encoding any
+    /// image bytes (`INV-1`: zero image tokens).
+    pub fn run_lighting_audit(
+        &mut self,
+        req: &LightingAuditRequestData,
+        shader_handles: &BTreeMap<String, Handle<ShaderTag>>,
+        explicit_static_colliders_3d: Option<Arc<StaticColliderSet3D>>,
+    ) -> McpResult<LightingAuditCapture> {
+        self.with_deterministic_audit_setup(
+            &req.scene_snapshot,
+            req.width,
+            req.height,
+            req.upscaler_mode,
+            |this, ctx| {
+                let warmup_gpu_tsr =
+                    matches!(ctx.effective_upscaler_mode, TemporalUpscalerMode::MitTsr(_));
+                let mut extractor = PresentationExtractor::new();
+                if warmup_gpu_tsr {
+                    for prefix in &req.temporal_prefix {
+                        let prepared_prefix = this.prepare_world_aux_inputs(
+                            &req.scene_snapshot,
+                            &req.geometry,
+                            &req.catalog,
+                            DebugView::Final,
+                            None,
+                            &prefix.world,
+                            prefix.tick,
+                            prefix.camera,
+                            ctx.world_profile,
+                            ctx.physics_plane,
+                            ctx.directional_light,
+                            shader_handles,
+                            explicit_static_colliders_3d.as_ref(),
+                            false,
+                            false,
+                        )?;
+                        let mut prefix_frame = extractor.extract_from_world(
+                            &prefix.world,
+                            prefix.tick,
+                            ctx.world_profile,
+                            ctx.physics_plane,
+                            ctx.ui_tree.as_ref(),
+                            1.0,
+                            &prepared_prefix.aux,
+                        )?;
+                        Self::apply_proxy_local_offsets(
+                            &mut prefix_frame,
+                            &prepared_prefix.proxy_local_offsets,
+                        );
+                        prefix_frame.debug_view = DebugView::Final;
+                        let _ = this.pipeline.render_offscreen(
+                            &this.device,
+                            &this.registry,
+                            &prefix_frame,
+                            &this.target,
+                        )?;
+                    }
+                }
+
+                let prepared = this.prepare_world_aux_inputs(
+                    &req.scene_snapshot,
+                    &req.geometry,
+                    &req.catalog,
+                    DebugView::Final,
+                    None,
+                    &req.world,
+                    req.tick,
+                    req.camera,
+                    ctx.world_profile,
+                    ctx.physics_plane,
+                    ctx.directional_light,
+                    shader_handles,
+                    explicit_static_colliders_3d.as_ref(),
+                    false,
+                    true,
+                )?;
+
+                let cam_mats = req
+                    .camera
+                    .compute_camera_matrices([req.width, req.height], ctx.world_profile)
+                    .map_err(|err| McpError::InvalidParams {
+                        reason: format!("invalid lighting audit camera: {err}"),
+                    })?;
+                let audit_req = resolve_lighting_audit_focus(
+                    &req.world,
+                    &req.entity_ids,
+                    &prepared.entity_bounds,
+                    &prepared.aux.visibility,
+                    req.focus_entity.as_deref(),
+                    req.camera.target,
+                    cam_mats.view_proj,
+                    [req.width, req.height],
+                    req.overdraw_threshold.max(1),
+                )?;
+
+                let mut frame = extractor.extract_from_world(
+                    &req.world,
+                    req.tick,
+                    ctx.world_profile,
+                    ctx.physics_plane,
+                    ctx.ui_tree.as_ref(),
+                    1.0,
+                    &prepared.aux,
+                )?;
+                Self::apply_proxy_local_offsets(&mut frame, &prepared.proxy_local_offsets);
+                frame.debug_view = DebugView::Final;
+
+                let (frame_counters, report) = this.pipeline.render_offscreen_with_lighting_audit(
+                    &this.device,
+                    &this.registry,
+                    &frame,
+                    &this.target,
+                    &audit_req,
+                )?;
+
+                let adapter_info = this.device.adapter_info();
+                Ok(LightingAuditCapture {
+                    report,
+                    frame_counters,
+                    adapter_name: adapter_info.name.clone(),
+                    adapter_backend: adapter_info.backend.to_str().to_owned(),
+                    adapter_is_software: adapter_info.is_software,
+                })
+            },
+        )
     }
 
     /// Synchronizes `compiled_shaders` for the calling session and runs
@@ -1182,96 +1221,59 @@ impl OffscreenScreenshotEngine {
         shader_handles: &BTreeMap<String, Handle<ShaderTag>>,
         explicit_static_colliders_3d: Option<Arc<StaticColliderSet3D>>,
     ) -> McpResult<GpuBudgetObservation> {
-        self.ensure_resolution(req.width, req.height)?;
+        self.with_deterministic_audit_setup(
+            &req.scene_snapshot,
+            req.width,
+            req.height,
+            TemporalUpscalerMode::Passthrough,
+            |this, ctx| {
+                let prepared = this.prepare_world_aux_inputs(
+                    &req.scene_snapshot,
+                    &req.geometry,
+                    &req.catalog,
+                    DebugView::Final,
+                    None,
+                    &req.world,
+                    req.tick,
+                    req.camera,
+                    ctx.world_profile,
+                    ctx.physics_plane,
+                    ctx.directional_light,
+                    shader_handles,
+                    explicit_static_colliders_3d.as_ref(),
+                    false,
+                    false,
+                )?;
 
-        let world_profile = req
-            .scene_snapshot
-            .world_profile
-            .world_profile()
-            .map_err(tethys_render::RenderError::from)?;
-        let physics_plane = req
-            .scene_snapshot
-            .world_profile
-            .plane()
-            .map_err(tethys_render::RenderError::from)?;
+                let mut extractor = PresentationExtractor::new();
+                let mut frame = extractor.extract_from_world(
+                    &req.world,
+                    req.tick,
+                    ctx.world_profile,
+                    ctx.physics_plane,
+                    ctx.ui_tree.as_ref(),
+                    1.0,
+                    &prepared.aux,
+                )?;
+                Self::apply_proxy_local_offsets(&mut frame, &prepared.proxy_local_offsets);
+                frame.debug_view = DebugView::Final;
 
-        let ui_tree = match req.scene_snapshot.ui_document {
-            Some(ref doc) => Some(
-                UiTree::from_document_with_metrics(
-                    doc,
-                    [req.width as f32, req.height as f32],
-                    Arc::new(DeterministicMonospaceMetrics::default()),
-                )
-                .map_err(tethys_render::RenderError::from)?,
-            ),
-            None => None,
-        };
+                let counters = this.pipeline.render_offscreen_with_overdraw_counters(
+                    &this.device,
+                    &this.registry,
+                    &frame,
+                    &this.target,
+                    measure_overdraw,
+                )?;
 
-        let directional_light = default_directional_light(world_profile);
-
-        self.pipeline.set_gi3d_config(Gi3dConfig {
-            temporal_hysteresis: 1.0,
-            ..Gi3dConfig::default()
-        })?;
-        self.pipeline
-            .set_temporal_upscaler_mode(TemporalUpscalerMode::Passthrough)?;
-        self.pipeline.reset_temporal_history();
-
-        let result: McpResult<GpuBudgetObservation> = (|| {
-            let prepared = self.prepare_world_aux_inputs(
-                &req.scene_snapshot,
-                &req.geometry,
-                &req.catalog,
-                DebugView::Final,
-                None,
-                &req.world,
-                req.tick,
-                req.camera,
-                world_profile,
-                physics_plane,
-                directional_light,
-                shader_handles,
-                explicit_static_colliders_3d.as_ref(),
-                false,
-                false,
-            )?;
-
-            let mut extractor = PresentationExtractor::new();
-            let mut frame = extractor.extract_from_world(
-                &req.world,
-                req.tick,
-                world_profile,
-                physics_plane,
-                ui_tree.as_ref(),
-                1.0,
-                &prepared.aux,
-            )?;
-            Self::apply_proxy_local_offsets(&mut frame, &prepared.proxy_local_offsets);
-            frame.debug_view = DebugView::Final;
-
-            let counters = self.pipeline.render_offscreen_with_overdraw_counters(
-                &self.device,
-                &self.registry,
-                &frame,
-                &self.target,
-                measure_overdraw,
-            )?;
-
-            Ok(GpuBudgetObservation {
-                draw_calls: counters.draw_calls,
-                triangles: counters.triangles,
-                overdraw_ratio: counters.overdraw_ratio,
-                vram_estimate_bytes: counters.vram_estimate_bytes,
-            })
-        })();
-
-        // Restore neutral Passthrough state & clean history after measurement, even on error.
-        let _ = self
-            .pipeline
-            .set_temporal_upscaler_mode(TemporalUpscalerMode::Passthrough);
-        self.pipeline.reset_temporal_history();
-
-        result
+                Ok(GpuBudgetObservation {
+                    draw_calls: counters.draw_calls,
+                    triangles: counters.triangles,
+                    overdraw_ratio: counters.overdraw_ratio,
+                    vram_estimate_bytes: counters.vram_estimate_bytes,
+                })
+            },
+        )
     }
 
     /// Evaluates architectural GPU budgets across a pre-reconstructed slice of tick snapshots
@@ -2300,8 +2302,8 @@ fn resolve_lighting_audit_focus(
             2
         };
 
-        let center = (Vec3::from_array(b.world_aabb_min) + Vec3::from_array(b.world_aabb_max))
-            * 0.5;
+        let center =
+            (Vec3::from_array(b.world_aabb_min) + Vec3::from_array(b.world_aabb_max)) * 0.5;
         let dist_sq = center.distance_squared(target_v);
 
         candidates.push(AutoCandidate {

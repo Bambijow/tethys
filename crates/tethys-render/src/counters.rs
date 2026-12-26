@@ -270,7 +270,9 @@ impl FrameBudget {
                 Some(observed) if !observed.is_finite() => {
                     return Err(RenderError::budget_exceeded_detail(
                         "overdraw_ratio",
-                        format!("observed overdraw_ratio is non-finite ({observed}), required <= {limit:.4}"),
+                        format!(
+                            "observed overdraw_ratio is non-finite ({observed}), required <= {limit:.4}"
+                        ),
                     ));
                 }
                 Some(observed) if observed > limit => {

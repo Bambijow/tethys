@@ -409,8 +409,8 @@ impl LightingAuditReport {
             )));
         }
 
-        let lum_fine = &raw_bins
-            [LIGHTING_AUDIT_OFFSET_LUM_FINE..LIGHTING_AUDIT_OFFSET_LUM_FINE + LIGHTING_AUDIT_LUM_FINE_BINS];
+        let lum_fine = &raw_bins[LIGHTING_AUDIT_OFFSET_LUM_FINE
+            ..LIGHTING_AUDIT_OFFSET_LUM_FINE + LIGHTING_AUDIT_LUM_FINE_BINS];
         let mut lum_total_pixels = 0_u64;
         let mut lum_weighted_sum = 0_u64;
         for (bin, &raw_count) in lum_fine.iter().enumerate() {
@@ -431,8 +431,8 @@ impl LightingAuditReport {
 
         let mut log2_histogram = [0_u32; LIGHTING_AUDIT_LOG_BINS];
         log2_histogram.copy_from_slice(
-            &raw_bins
-                [LIGHTING_AUDIT_OFFSET_LOG_HIST..LIGHTING_AUDIT_OFFSET_LOG_HIST + LIGHTING_AUDIT_LOG_BINS],
+            &raw_bins[LIGHTING_AUDIT_OFFSET_LOG_HIST
+                ..LIGHTING_AUDIT_OFFSET_LOG_HIST + LIGHTING_AUDIT_LOG_BINS],
         );
 
         let total_output_pixels = u64::from(output_dims[0])
@@ -440,8 +440,9 @@ impl LightingAuditReport {
             .max(1);
         let burned_pixels = u64::from(raw_bins[LIGHTING_AUDIT_OFFSET_BURNED_PIXELS]);
         let crushed_pixels = u64::from(raw_bins[LIGHTING_AUDIT_OFFSET_CRUSHED_PIXELS]);
-        let burned_pixels_pct =
-            canonicalize_zero_f32(((burned_pixels as f64 * 100.0) / total_output_pixels as f64) as f32);
+        let burned_pixels_pct = canonicalize_zero_f32(
+            ((burned_pixels as f64 * 100.0) / total_output_pixels as f64) as f32,
+        );
         let crushed_pixels_pct = canonicalize_zero_f32(
             ((crushed_pixels as f64 * 100.0) / total_output_pixels as f64) as f32,
         );
@@ -601,8 +602,12 @@ pub fn resolve_focus_halo_rect_px(
         if card.entity_id != Some(target_id) || card.size[0] <= 0.0 || card.size[1] <= 0.0 {
             continue;
         }
-        let (model, center) =
-            compute_sprite_model_and_world_center(card, camera_matrices, render_size, frame.profile);
+        let (model, center) = compute_sprite_model_and_world_center(
+            card,
+            camera_matrices,
+            render_size,
+            frame.profile,
+        );
         let half_w = 0.5 * card.size[0] * model.x_axis.truncate().length().max(1e-6);
         let half_h = 0.5 * card.size[1] * model.y_axis.truncate().length().max(1e-6);
         let r = half_w.max(half_h);
@@ -1209,16 +1214,46 @@ fn build_diag_mesh_set(
         )
     };
     DiagMeshPipelineSet {
-        opaque_back: make("opaque-back", opaque_fs, wgpu::FrontFace::Ccw, Some(wgpu::Face::Back)),
-        opaque_back_cw: make("opaque-back-cw", opaque_fs, wgpu::FrontFace::Cw, Some(wgpu::Face::Back)),
+        opaque_back: make(
+            "opaque-back",
+            opaque_fs,
+            wgpu::FrontFace::Ccw,
+            Some(wgpu::Face::Back),
+        ),
+        opaque_back_cw: make(
+            "opaque-back-cw",
+            opaque_fs,
+            wgpu::FrontFace::Cw,
+            Some(wgpu::Face::Back),
+        ),
         opaque_2sided: make("opaque-2sided", opaque_fs, wgpu::FrontFace::Ccw, None),
         opaque_2sided_cw: make("opaque-2sided-cw", opaque_fs, wgpu::FrontFace::Cw, None),
-        mask_back: make("mask-back", mask_fs, wgpu::FrontFace::Ccw, Some(wgpu::Face::Back)),
-        mask_back_cw: make("mask-back-cw", mask_fs, wgpu::FrontFace::Cw, Some(wgpu::Face::Back)),
+        mask_back: make(
+            "mask-back",
+            mask_fs,
+            wgpu::FrontFace::Ccw,
+            Some(wgpu::Face::Back),
+        ),
+        mask_back_cw: make(
+            "mask-back-cw",
+            mask_fs,
+            wgpu::FrontFace::Cw,
+            Some(wgpu::Face::Back),
+        ),
         mask_2sided: make("mask-2sided", mask_fs, wgpu::FrontFace::Ccw, None),
         mask_2sided_cw: make("mask-2sided-cw", mask_fs, wgpu::FrontFace::Cw, None),
-        blend_back: make("blend-back", blend_fs, wgpu::FrontFace::Ccw, Some(wgpu::Face::Back)),
-        blend_back_cw: make("blend-back-cw", blend_fs, wgpu::FrontFace::Cw, Some(wgpu::Face::Back)),
+        blend_back: make(
+            "blend-back",
+            blend_fs,
+            wgpu::FrontFace::Ccw,
+            Some(wgpu::Face::Back),
+        ),
+        blend_back_cw: make(
+            "blend-back-cw",
+            blend_fs,
+            wgpu::FrontFace::Cw,
+            Some(wgpu::Face::Back),
+        ),
         blend_2sided: make("blend-2sided", blend_fs, wgpu::FrontFace::Ccw, None),
         blend_2sided_cw: make("blend-2sided-cw", blend_fs, wgpu::FrontFace::Cw, None),
     }
@@ -1736,9 +1771,7 @@ impl LightingAuditPass {
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: self.audit_uniform_buffer.buffer(),
                         offset: 0,
-                        size: NonZeroU64::new(
-                            core::mem::size_of::<LightingAuditUniform>() as u64,
-                        ),
+                        size: NonZeroU64::new(core::mem::size_of::<LightingAuditUniform>() as u64),
                     }),
                 },
                 wgpu::BindGroupEntry {
@@ -1980,13 +2013,8 @@ fn record_diagnostic_geometry_pass(
         };
 
         let model = entity.world_transform.to_mat4();
-        let instance_uniform = MeshInstanceUniform::from_transform(
-            model,
-            is_skinned_draw,
-            0,
-            joint_count_u32,
-            false,
-        );
+        let instance_uniform =
+            MeshInstanceUniform::from_transform(model, is_skinned_draw, 0, joint_count_u32, false);
         let mesh_dyn_offset = staging.mesh_instance_packer.push(&instance_uniform)?;
         let mirrored = instance_uniform.normal_mat_col0[3] < 0.0;
         let variant =
@@ -2024,8 +2052,12 @@ fn record_diagnostic_geometry_pass(
         {
             continue;
         }
-        let (snapped_model, _) =
-            compute_sprite_model_and_world_center(card, camera_matrices, viewport_phys, frame.profile);
+        let (snapped_model, _) = compute_sprite_model_and_world_center(
+            card,
+            camera_matrices,
+            viewport_phys,
+            frame.profile,
+        );
         let gpu_sprite = SpriteCardGpuInstance::from_sprite_card_for_profile(
             card,
             Some(snapped_model),
@@ -2139,27 +2171,31 @@ fn record_diagnostic_geometry_pass(
 
     let mesh_instance_bg = (!staging.mesh_instance_packer.is_empty()).then(|| {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("tethys-bg-diag-mesh-instance-group2"),
-            layout: &layouts.mesh_instance_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: staging.mesh_instance_buffer.buffer(),
-                        offset: 0,
-                        size: NonZeroU64::new(core::mem::size_of::<MeshInstanceUniform>() as u64),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: staging.skinning_buffer.buffer(),
-                        offset: 0,
-                        size: NonZeroU64::new(core::mem::size_of::<SkinningPaletteUniform>() as u64),
-                    }),
-                },
-            ],
-        })
+                label: Some("tethys-bg-diag-mesh-instance-group2"),
+                layout: &layouts.mesh_instance_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: staging.mesh_instance_buffer.buffer(),
+                            offset: 0,
+                            size: NonZeroU64::new(
+                                core::mem::size_of::<MeshInstanceUniform>() as u64
+                            ),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: staging.skinning_buffer.buffer(),
+                            offset: 0,
+                            size: NonZeroU64::new(
+                                core::mem::size_of::<SkinningPaletteUniform>() as u64
+                            ),
+                        }),
+                    },
+                ],
+            })
     });
 
     let sprite_binding_size = NonZeroU64::new(core::mem::size_of::<SpriteCardGpuInstance>() as u64);
@@ -2364,8 +2400,8 @@ mod tests {
         let mut low_bins = vec![0_u32; LIGHTING_AUDIT_TOTAL_BINS];
         low_bins[LIGHTING_AUDIT_OFFSET_FOCUS_FG_HIST + 51] = 25;
         low_bins[LIGHTING_AUDIT_OFFSET_FOCUS_BG_HIST + 51] = 75;
-        let low = LightingAuditReport::from_raw_bins(&low_bins, [10, 10], [10, 10], &req)
-            .expect("low");
+        let low =
+            LightingAuditReport::from_raw_bins(&low_bins, [10, 10], [10, 10], &req).expect("low");
         let low_focus = low.focus.as_ref().expect("low focus");
         assert!(!low_focus.occluded_or_absent);
         assert!((low_focus.contrast_ratio.unwrap() - 1.0).abs() < 1e-4);
@@ -2634,7 +2670,10 @@ mod tests {
                 &LightingAuditRequest::default(),
             )
             .expect("dark audit");
-        assert!(dark_report.underexposed, "dark scene must flag underexposed");
+        assert!(
+            dark_report.underexposed,
+            "dark scene must flag underexposed"
+        );
         assert!(!dark_report.overexposed);
         assert!(dark_report.crushed_pixels_pct > 99.0);
         assert!(dark_report.mean_luminance < 0.01);
@@ -2653,8 +2692,12 @@ mod tests {
                 generation: 1,
             },
             world_transform: GlobalTransform3D::from_mat4(
-                Transform3D::from_pos_rot_scale(Vec3::ZERO, Quat::IDENTITY, Vec3::new(4.0, 4.0, 1.0))
-                    .to_mat4(),
+                Transform3D::from_pos_rot_scale(
+                    Vec3::ZERO,
+                    Quat::IDENTITY,
+                    Vec3::new(4.0, 4.0, 1.0),
+                )
+                .to_mat4(),
             ),
             prev_world_transform: GlobalTransform3D::IDENTITY,
             mesh_handle: quad,
@@ -2803,7 +2846,12 @@ mod tests {
                     }
                 })
                 .collect();
-            make_test_ortho_frame(entities, [0.0, 0.0, 0.0, 1.0], debug_view, WorldProfile::Full3D)
+            make_test_ortho_frame(
+                entities,
+                [0.0, 0.0, 0.0, 1.0],
+                debug_view,
+                WorldProfile::Full3D,
+            )
         };
 
         let mut pipeline = ForwardPlusPipeline::new(&dev, wgpu::TextureFormat::Rgba8Unorm)
@@ -2948,8 +2996,12 @@ mod tests {
         let make_focus_entity = |mat| ExtractedEntity {
             entity: focus_id,
             world_transform: GlobalTransform3D::from_mat4(
-                Transform3D::from_pos_rot_scale(Vec3::ZERO, Quat::IDENTITY, Vec3::new(0.5, 0.5, 1.0))
-                    .to_mat4(),
+                Transform3D::from_pos_rot_scale(
+                    Vec3::ZERO,
+                    Quat::IDENTITY,
+                    Vec3::new(0.5, 0.5, 1.0),
+                )
+                .to_mat4(),
             ),
             prev_world_transform: GlobalTransform3D::IDENTITY,
             mesh_handle: quad,
@@ -3193,7 +3245,9 @@ mod tests {
                 "triangles parity violated for {supported:?}"
             );
             assert!(
-                measured.overdraw_ratio.is_some_and(|r| (r - 1.0).abs() < 0.05),
+                measured
+                    .overdraw_ratio
+                    .is_some_and(|r| (r - 1.0).abs() < 0.05),
                 "expected overdraw_ratio ~1.0 for {supported:?}, got {:?}",
                 measured.overdraw_ratio
             );
@@ -3278,12 +3332,9 @@ mod tests {
             visible: true,
             ..ExtractedEntity::default()
         };
-        let focus_tf = Transform3D::from_pos_rot_scale(
-            Vec3::ZERO,
-            Quat::IDENTITY,
-            Vec3::new(0.5, 0.5, 1.0),
-        )
-        .to_mat4();
+        let focus_tf =
+            Transform3D::from_pos_rot_scale(Vec3::ZERO, Quat::IDENTITY, Vec3::new(0.5, 0.5, 1.0))
+                .to_mat4();
         let focus_entity = ExtractedEntity {
             entity: focus_id,
             world_transform: GlobalTransform3D::from_mat4(focus_tf),
@@ -3338,8 +3389,8 @@ mod tests {
             report.internal_dimensions,
             report.output_dimensions
         );
-        let expected_internal_pixels = u64::from(report.internal_dimensions[0])
-            * u64::from(report.internal_dimensions[1]);
+        let expected_internal_pixels =
+            u64::from(report.internal_dimensions[0]) * u64::from(report.internal_dimensions[1]);
         assert_eq!(
             report.overdraw.total_internal_pixels, expected_internal_pixels,
             "total_internal_pixels must equal internal_w * internal_h"
@@ -3392,7 +3443,9 @@ mod tests {
         use tethys_sim::{GlobalTransform3D, Transform3D};
 
         use crate::pipeline::ForwardPlusPipeline;
-        use crate::presentation::{BillboardMode, ExtractedEntity, RenderMaterial, SpriteCardInstance};
+        use crate::presentation::{
+            BillboardMode, ExtractedEntity, RenderMaterial, SpriteCardInstance,
+        };
         use crate::rhi::OffscreenTarget;
         use crate::screenshot::DebugView;
 
