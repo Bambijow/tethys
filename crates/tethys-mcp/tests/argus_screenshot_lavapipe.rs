@@ -570,7 +570,7 @@ fn headless_play_and_invalid_screenshot_never_initialize_gpu() {
         );
     }
 
-    for (idx, deferred) in ["overdraw"].into_iter().enumerate() {
+    for (idx, unknown) in ["unknown_debug_view"].into_iter().enumerate() {
         let res = call_rpc_tool_raw(
             &pool,
             20 + idx as i64,
@@ -579,14 +579,14 @@ fn headless_play_and_invalid_screenshot_never_initialize_gpu() {
                 "session_id": session_id,
                 "run_id": run_id,
                 "tick": 10,
-                "debug_view": deferred
+                "debug_view": unknown
             }),
         );
         assert_eq!(res["isError"], true);
         assert_eq!(res["structuredContent"]["code"], "ERR_INVALID_PARAMS");
         assert!(
             !pool.has_initialized_renderer(),
-            "deferred debug_view '{deferred}' must never initialize GPU"
+            "unknown debug_view '{unknown}' must never initialize GPU"
         );
     }
 
