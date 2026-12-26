@@ -11,8 +11,8 @@ use tethys_argus::{
     ColliderShapeSummary, RecordedSceneSnapshot, SceneColliderSummary, SceneGeometrySummary,
 };
 use tethys_assets::{
-    AssetCatalog, AssetManifest, CookedAtlas, CookedFlipbook, CookedMesh, TextureColorSpace,
-    decode_ktx2_zstd_to_uncompressed, normalize_and_validate_asset_path,
+    AssetCatalog, AssetManifest, CookedAtlas, CookedFlipbook, CookedMesh, CookedMeshSdf,
+    TextureColorSpace, decode_ktx2_zstd_to_uncompressed, normalize_and_validate_asset_path,
 };
 use tethys_core::Handle;
 use tethys_core::math::{Mat4, Quat, Vec3, canonicalize_zero_f32};
@@ -21,21 +21,21 @@ use tethys_render::{
     AdapterPreference, AlphaMode, ArgusOverlayInput, ArgusOverlayKind, BillboardMode,
     CachedGpuTexture, CameraProjectionMode, ColliderOverlayCategory, ColliderOverlayItem,
     ColliderOverlayShape, CompiledShaderArtifact, DEFAULT_MAX_CACHED_MATERIALS, DebugView,
-    DirectionalLight, Entity3DBindingInput, ForwardPlusPipeline, FrameCounters,
-    GpuResourceRegistry, MaterialTag, MeshTag, OffscreenTarget, PresentationAuxInputs,
-    PresentationExtractor, RenderCamera, RenderDevice, RenderDeviceConfig, RenderEnvironment,
-    RenderMaterial, ScreenshotFormat, SetOfMarkTable, SetOfMarkTarget, ShaderDiagnostic,
-    ShaderPipelineProfile, ShaderTag, Shared3DAssetCache, Shared3DAssetResolver,
-    SpriteCardInstance, TemporalUpscalerMode, TextureTag, VelocityOverlayItem, WorldCameraPolicy,
-    blake3_rgba8_digest, build_collider_proxy_cooked_mesh, decompose_signed_trs, encode_rgba8,
-    populate_3d_world_aux_with_shaders, resolve_active_camera_3d, resolve_safe_cooked_path,
-    touch_lru,
+    DirectionalLight, Entity3DBindingInput, ForwardPlusPipeline, FrameCounters, Gi3dConfig,
+    Gi3dMode, Gi3dProbeGrid, GpuResourceRegistry, MaterialTag, MeshTag, OffscreenTarget,
+    PresentationAuxInputs, PresentationExtractor, RenderCamera, RenderDevice, RenderDeviceConfig,
+    RenderEnvironment, RenderMaterial, RenderProfile, ScreenshotFormat, SdfTag, SetOfMarkTable,
+    SetOfMarkTarget, ShaderDiagnostic, ShaderPipelineProfile, ShaderTag, Shared3DAssetCache,
+    Shared3DAssetResolver, SpriteCardInstance, TemporalUpscalerMode, TextureTag,
+    VelocityOverlayItem, WorldCameraPolicy, blake3_rgba8_digest, build_collider_proxy_cooked_mesh,
+    decompose_signed_trs, encode_rgba8, populate_3d_world_aux_with_shaders,
+    resolve_active_camera_3d, resolve_safe_cooked_path, touch_lru,
 };
 use tethys_scene::{CameraProjection, CameraSpec, EntityAssetBindings};
 use tethys_sim::{
-    CharacterController2D, CharacterController3D, Collider, ColliderShapeKind,
+    CharacterController2D, CharacterController3D, Collider, ColliderFlags, ColliderShapeKind,
     DeterministicMonospaceMetrics, FlipbookState, GlobalTransform3D, PhysicsPlane, RigidBody,
-    SimClock, Transform3D, UiTree, WorldProfile,
+    SimClock, StaticColliderSet3D, StaticColliderSpec3D, Transform3D, UiTree, WorldProfile,
 };
 
 use crate::error::{McpError, McpResult};
@@ -54,6 +54,9 @@ pub const MAX_CACHED_GPU_MESHES: usize = 128;
 
 /// Maximum number of content-addressed GPU textures retained in [`OffscreenScreenshotEngine`].
 pub const MAX_CACHED_GPU_TEXTURES: usize = 128;
+
+/// Maximum number of content-addressed GPU mesh SDFs retained in [`OffscreenScreenshotEngine`].
+pub const MAX_CACHED_GPU_SDFS: usize = 128;
 
 /// Maximum estimated uploaded GPU asset VRAM retained before FIFO/LRU eviction (`128 MiB`).
 pub const MAX_CACHED_VRAM_BYTES: u64 = 128 * 1024 * 1024;
@@ -551,6 +554,7 @@ pub struct OffscreenScreenshotEngine {
 
     mesh_cache: BTreeMap<String, CachedGpuMesh>,
     mesh_lru: VecDeque<String>,
+    mesh_asset_active_key: BTreeMap<String, String>,
     asset_cache: Shared3DAssetCache,
     atlas_cache: BTreeMap<String, CookedAtlas>,
     flipbook_cache: BTreeMap<String, CookedFlipbook>,
@@ -579,7 +583,11 @@ impl OffscreenScreenshotEngine {
     ) -> McpResult<Self> {
         let device =
             RenderDevice::new_offscreen(RenderDeviceConfig::default().with_preference(preference))?;
-        let pipeline = ForwardPlusPipeline::new(&device, SCREENSHOT_TARGET_FORMAT)?;
+        let mut pipeline = ForwardPlusPipeline::new(&device, SCREENSHOT_TARGET_FORMAT)?;
+        pipeline.set_gi3d_config(Gi3dConfig {
+            temporal_hysteresis: 1.0,
+            ..Gi3dConfig::default()
+        })?;
         let mut registry = GpuResourceRegistry::new(device.device(), device.queue());
 
         let mat_default = registry.register_material(RenderMaterial {
@@ -624,6 +632,7 @@ impl OffscreenScreenshotEngine {
             mat_proxy_trigger,
             mesh_cache: BTreeMap::new(),
             mesh_lru: VecDeque::new(),
+            mesh_asset_active_key: BTreeMap::new(),
             asset_cache: Shared3DAssetCache::new(
                 MAX_CACHED_GPU_TEXTURES,
                 DEFAULT_MAX_CACHED_MATERIALS,
@@ -722,6 +731,77 @@ impl OffscreenScreenshotEngine {
         Ok(handles)
     }
 
+    /// Returns the number of cached content-addressed GPU mesh SDFs currently retained in the
+    /// offscreen engine.
+    #[inline]
+    pub fn cached_sdf_count(&self) -> usize {
+        self.asset_cache.cached_sdf_count()
+    }
+
+    /// Returns the active [`Handle<SdfTag>`] currently uploaded for `asset_id`, if any.
+    #[inline]
+    pub fn cached_sdf_handle(&self, asset_id: &str) -> Option<Handle<SdfTag>> {
+        self.asset_cache.cached_sdf_handle(asset_id)
+    }
+
+    /// Returns the estimated GPU VRAM bytes currently occupied by uploaded mesh, texture, and SDF
+    /// resources in [`GpuResourceRegistry`].
+    #[inline]
+    pub fn uploaded_vram_bytes(&self) -> u64 {
+        self.registry.uploaded_vram_bytes()
+    }
+
+    /// Returns the most recently placed [`Gi3dProbeGrid`] from the underlying
+    /// [`ForwardPlusPipeline`], if GI3D executed.
+    #[inline]
+    pub fn gi3d_probe_grid(&self) -> Option<&Gi3dProbeGrid> {
+        self.pipeline.gi3d_probe_grid()
+    }
+
+    /// Unloads the cached GPU mesh SDF for `asset_id` via
+    /// [`GpuResourceRegistry::unload_mesh_sdf`], reclaiming its global SDF slab VRAM immediately.
+    pub fn unload_mesh_sdf_for_asset(&mut self, asset_id: &str) -> bool {
+        self.asset_cache
+            .unload_mesh_sdf_for_asset(&mut self.registry, asset_id)
+    }
+
+    /// Unloads all cached GPU mesh SDFs whose `asset_id` is absent from `active_asset_ids`,
+    /// returning the number of reclaimed SDF handles.
+    pub fn unload_scene_sdfs(&mut self, active_asset_ids: &BTreeSet<String>) -> usize {
+        self.asset_cache
+            .unload_scene_sdfs(&mut self.registry, active_asset_ids)
+    }
+
+    /// Unloads every cached GPU mesh SDF in this offscreen engine, reclaiming all SDF slab VRAM
+    /// back to baseline.
+    pub fn clear_sdf_cache(&mut self) -> usize {
+        self.asset_cache.clear_sdfs(&mut self.registry)
+    }
+
+    /// Applies an asynchronous [`CookedMeshSdf`] completion only if `asset_id` is still active in
+    /// `active_scene_assets`, present in `catalog` with matching `expected_content_hash`, and
+    /// advertises a `"sdf"` cooked artifact. Stale completions for evicted, unloaded, or superseded
+    /// assets are cleanly ignored (`Ok(None)`).
+    pub fn apply_async_sdf_completion(
+        &mut self,
+        catalog: &AssetCatalog,
+        asset_id: &str,
+        expected_content_hash: &str,
+        active_scene_assets: &BTreeSet<String>,
+        sdf: &CookedMeshSdf,
+    ) -> McpResult<Option<Handle<SdfTag>>> {
+        Ok(self.asset_cache.apply_async_sdf_completion(
+            &self.device,
+            &mut self.registry,
+            catalog,
+            asset_id,
+            expected_content_hash,
+            active_scene_assets,
+            sdf,
+            self.pipeline.gi3d_config().mode,
+        )?)
+    }
+
     /// Renders a single frame from reconstructed ECS state + play-time presentation metadata and
     /// encodes the resulting RGBA8 pixels into PNG or lossless WebP.
     pub fn capture_screenshot(
@@ -729,7 +809,7 @@ impl OffscreenScreenshotEngine {
         req: &ScreenshotRequestData,
     ) -> McpResult<ScreenshotCapture> {
         let registered = self.registry.custom_shader_paths().clone();
-        self.capture_screenshot_inner(req, &registered)
+        self.capture_screenshot_inner(req, &registered, None)
     }
 
     /// Synchronizes `compiled_shaders` for the calling session and renders a single frame from
@@ -740,7 +820,20 @@ impl OffscreenScreenshotEngine {
         compiled_shaders: &BTreeMap<String, Arc<CompiledShaderArtifact>>,
     ) -> McpResult<ScreenshotCapture> {
         let session_handles = self.sync_session_shaders(compiled_shaders)?;
-        self.capture_screenshot_inner(req, &session_handles)
+        self.capture_screenshot_inner(req, &session_handles, None)
+    }
+
+    /// Synchronizes `compiled_shaders` for the calling session, optionally injects a prebuilt
+    /// [`StaticColliderSet3D`] for GI3D probe placement, and renders a single frame from
+    /// reconstructed ECS state + play-time presentation metadata.
+    pub fn capture_screenshot_with_shaders_and_colliders(
+        &mut self,
+        req: &ScreenshotRequestData,
+        compiled_shaders: &BTreeMap<String, Arc<CompiledShaderArtifact>>,
+        static_colliders_3d: Option<Arc<StaticColliderSet3D>>,
+    ) -> McpResult<ScreenshotCapture> {
+        let session_handles = self.sync_session_shaders(compiled_shaders)?;
+        self.capture_screenshot_inner(req, &session_handles, static_colliders_3d)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -754,6 +847,7 @@ impl OffscreenScreenshotEngine {
         physics_plane: PhysicsPlane,
         directional_light: Option<DirectionalLight>,
         shader_handles: &BTreeMap<String, Handle<ShaderTag>>,
+        explicit_static_colliders_3d: Option<&Arc<StaticColliderSet3D>>,
         collect_overlays: bool,
     ) -> McpResult<PreparedWorldAux> {
         let env_spec = &req.scene_snapshot.environment;
@@ -767,17 +861,29 @@ impl OffscreenScreenshotEngine {
             directional_light,
             render_profile: self.device.profile(),
             debug_view: req.debug_view,
+            static_colliders_3d: explicit_static_colliders_3d.cloned(),
             ..PresentationAuxInputs::default()
         };
 
         let mut protected_meshes = BTreeSet::new();
         self.asset_cache.clear_frame_protections();
+        let gi3d_mode = self.pipeline.gi3d_config().mode;
+        let sdf_gi_enabled = world_profile == WorldProfile::Full3D
+            && aux.render_profile != RenderProfile::WebLite
+            && gi3d_mode != Gi3dMode::Disabled;
+        if !sdf_gi_enabled && self.asset_cache.cached_sdf_count() > 0 {
+            let _ = self.clear_sdf_cache();
+        }
         let mut collider_items: Vec<ColliderOverlayItem> = Vec::new();
         let mut velocity_items: Vec<VelocityOverlayItem> = Vec::new();
         let mut som_targets: Vec<SetOfMarkTarget> = Vec::new();
         let mut proxy_local_offsets: BTreeMap<EntityId, [f32; 3]> = BTreeMap::new();
         let mut ecs_collider_entities: BTreeSet<EntityId> = BTreeSet::new();
         let mut ecs_collider_names: BTreeSet<String> = BTreeSet::new();
+        let mut static_collider_specs_3d: Vec<StaticColliderSpec3D> = Vec::new();
+        let mut world_scale_by_name: BTreeMap<String, Vec3> = BTreeMap::new();
+        let build_static_colliders_3d =
+            world_profile == WorldProfile::Full3D && aux.static_colliders_3d.is_none();
         let mut sprite_sort_counter: u64 = 1;
         let mut mesh_3d_bindings: Vec<Entity3DBindingInput<'_>> = Vec::new();
         let mut entity_shader_paths: BTreeMap<EntityId, String> = BTreeMap::new();
@@ -809,6 +915,10 @@ impl OffscreenScreenshotEngine {
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{}:{}", entity.index, entity.generation));
 
+            if build_static_colliders_3d {
+                world_scale_by_name.insert(label.clone(), world_scale);
+            }
+
             let mut bound_mesh_bounds: Option<([f32; 3], [f32; 3])> = None;
             let mut bound_sprite_bounds: Option<([f32; 3], [f32; 3])> = None;
 
@@ -822,6 +932,16 @@ impl OffscreenScreenshotEngine {
                 {
                     aux.mesh_handles.insert(entity, cached.handle);
                     aux.material_handles.insert(entity, self.mat_default);
+                    let sdf_handle = self.asset_cache.try_load_bound_sdf(
+                        &self.device,
+                        &mut self.registry,
+                        &req.catalog,
+                        mesh_id,
+                        world_profile,
+                        aux.render_profile,
+                        gi3d_mode,
+                    );
+                    aux.sdf_handles.insert(entity, sdf_handle);
                     bound_mesh_bounds = Some((cached.bounds_min, cached.bounds_max));
                     mesh_3d_bindings.push(Entity3DBindingInput {
                         entity,
@@ -891,10 +1011,23 @@ impl OffscreenScreenshotEngine {
             {
                 let category = classify_collider(col);
                 let local_shape = collider_to_local_overlay_shape(col, shape_kind);
-                if collect_overlays {
+                if collect_overlays || build_static_colliders_3d {
                     ecs_collider_entities.insert(entity);
                     ecs_collider_names.insert(label.clone());
-
+                }
+                if build_static_colliders_3d && col.is_static() {
+                    let scaled_shape = collider_to_scaled_overlay_shape(col, shape_kind, abs_scale);
+                    let world_center = world_mat.transform_point3(Vec3::from_array(col.offset));
+                    static_collider_specs_3d.push(scaled_shape.to_static_spec_3d(
+                        world_center,
+                        world_rot,
+                        Some(entity),
+                        col.flags,
+                        col.collision_groups,
+                        col.collision_mask,
+                    ));
+                }
+                if collect_overlays {
                     let scaled_shape = collider_to_scaled_overlay_shape(col, shape_kind, abs_scale);
                     let world_center = world_mat.transform_point3(Vec3::from_array(col.offset));
 
@@ -980,7 +1113,7 @@ impl OffscreenScreenshotEngine {
             }
         }
 
-        if collect_overlays {
+        if collect_overlays || build_static_colliders_3d {
             // Fall back to play-time `RecordedRun::geometry.static_colliders` ONLY for cooked `.tcol`
             // static colliders that have no ECS `Collider` row in `scratch_world`.
             for summary in &req.geometry.static_colliders {
@@ -989,20 +1122,47 @@ impl OffscreenScreenshotEngine {
                 {
                     continue;
                 }
-                let category = if summary.is_sensor {
-                    ColliderOverlayCategory::Trigger
-                } else if summary.is_static {
-                    ColliderOverlayCategory::Static
-                } else {
-                    ColliderOverlayCategory::Dynamic
-                };
+                let rot = decode_unit_quat(summary.world_rotation);
                 let shape = summary_to_overlay_shape(summary);
-                collider_items.push(ColliderOverlayItem {
-                    world_position: canonical_arr3(summary.world_position),
-                    world_rotation: canonical_quat_arr(decode_unit_quat(summary.world_rotation)),
-                    shape,
-                    category,
-                });
+                if collect_overlays {
+                    let category = if summary.is_sensor {
+                        ColliderOverlayCategory::Trigger
+                    } else if summary.is_static {
+                        ColliderOverlayCategory::Static
+                    } else {
+                        ColliderOverlayCategory::Dynamic
+                    };
+                    collider_items.push(ColliderOverlayItem {
+                        world_position: canonical_arr3(summary.world_position),
+                        world_rotation: canonical_quat_arr(rot),
+                        shape,
+                        category,
+                    });
+                }
+                if build_static_colliders_3d && summary.is_static {
+                    let spec = hydrate_static_collider_spec_from_summary(
+                        summary,
+                        rot,
+                        shape,
+                        req.scene_snapshot.entity_assets.get(&summary.entity_name),
+                        world_scale_by_name
+                            .get(&summary.entity_name)
+                            .copied()
+                            .unwrap_or(Vec3::ONE),
+                        &req.catalog,
+                    );
+                    static_collider_specs_3d.push(spec);
+                }
+            }
+        }
+
+        if build_static_colliders_3d && !static_collider_specs_3d.is_empty() {
+            let mut builder = StaticColliderSet3D::builder();
+            for spec in static_collider_specs_3d {
+                builder.add_collider(spec);
+            }
+            if let Ok(built_set) = builder.build_arc() {
+                aux.static_colliders_3d = Some(built_set);
             }
         }
 
@@ -1067,6 +1227,7 @@ impl OffscreenScreenshotEngine {
         &mut self,
         req: &ScreenshotRequestData,
         shader_handles: &BTreeMap<String, Handle<ShaderTag>>,
+        explicit_static_colliders_3d: Option<Arc<StaticColliderSet3D>>,
     ) -> McpResult<ScreenshotCapture> {
         self.ensure_resolution(req.width, req.height)?;
 
@@ -1110,13 +1271,18 @@ impl OffscreenScreenshotEngine {
             })
         };
 
-        // Configure deterministic per-call upscaler mode and always reset GPU temporal history so
-        // every offscreen capture is 100% isolated and byte-reproducible regardless of prior calls.
+        // Configure deterministic per-call upscaler and GI3D settings (`temporal_hysteresis = 1.0`)
+        // and always reset GPU temporal history so every offscreen capture is 100% isolated and
+        // byte-reproducible regardless of prior calls.
         let effective_upscaler_mode = if world_profile == WorldProfile::Pure2D {
             TemporalUpscalerMode::Passthrough
         } else {
             req.upscaler_mode
         };
+        self.pipeline.set_gi3d_config(Gi3dConfig {
+            temporal_hysteresis: 1.0,
+            ..Gi3dConfig::default()
+        })?;
         self.pipeline
             .set_temporal_upscaler_mode(effective_upscaler_mode)?;
         self.pipeline.reset_temporal_history();
@@ -1137,6 +1303,7 @@ impl OffscreenScreenshotEngine {
                     physics_plane,
                     directional_light,
                     shader_handles,
+                    explicit_static_colliders_3d.as_ref(),
                     false,
                 )?;
                 let mut prefix_frame = extractor.extract_from_world(
@@ -1172,6 +1339,7 @@ impl OffscreenScreenshotEngine {
             physics_plane,
             directional_light,
             shader_handles,
+            explicit_static_colliders_3d.as_ref(),
             !req.overlays.is_empty(),
         )?;
 
@@ -1270,6 +1438,20 @@ impl OffscreenScreenshotEngine {
             bounds_min: cooked.bounds_min,
             bounds_max: cooked.bounds_max,
         };
+        if let Some(old_key) = self
+            .mesh_asset_active_key
+            .insert(manifest.asset_id.clone(), key.clone())
+            && old_key != key
+        {
+            if let Some(pos) = self.mesh_lru.iter().position(|k| k == &old_key) {
+                self.mesh_lru.remove(pos);
+            }
+            if let Some(old_mesh) = self.mesh_cache.remove(&old_key)
+                && old_mesh.handle != handle
+            {
+                let _ = self.registry.unload_mesh(old_mesh.handle);
+            }
+        }
         self.mesh_cache.insert(key.clone(), cached);
         self.mesh_lru.push_back(key.clone());
         protected_meshes.insert(key);
@@ -1479,6 +1661,41 @@ impl OffscreenScreenshotEngine {
             }
         }
     }
+}
+
+fn hydrate_static_collider_spec_from_summary(
+    summary: &SceneColliderSummary,
+    rot: Quat,
+    fallback_shape: ColliderOverlayShape,
+    bindings: Option<&EntityAssetBindings>,
+    world_scale: Vec3,
+    catalog: &AssetCatalog,
+) -> StaticColliderSpec3D {
+    let aabb_center = Vec3::from_array(summary.world_position);
+    let entity_pos = aabb_center - Vec3::from_array(summary.local_offset);
+    if let Some(asset_bindings) = bindings
+        && let Some(target_asset) = asset_bindings.collider_mesh.as_deref().or_else(|| {
+            (asset_bindings.use_mesh_collider == Some(true))
+                .then_some(asset_bindings.mesh.as_deref())
+                .flatten()
+        })
+        && let Ok(shared_shape) = catalog.get_or_hydrate_collider(target_asset, world_scale)
+    {
+        return StaticColliderSpec3D::custom_shape(entity_pos, shared_shape)
+            .with_entity(Some(summary.entity_id()))
+            .with_rotation(rot)
+            .with_flags(summary.flags | ColliderFlags::STATIC)
+            .with_groups(summary.collision_groups, summary.collision_mask);
+    }
+
+    fallback_shape.to_static_spec_3d(
+        aabb_center,
+        rot,
+        Some(summary.entity_id()),
+        summary.flags,
+        summary.collision_groups,
+        summary.collision_mask,
+    )
 }
 
 fn quantize_extent_i32(v: f32) -> i32 {

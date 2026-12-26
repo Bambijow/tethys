@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use tethys_assets::{CookedMesh, CookedMeshLod, CookedSubmesh, CookedVertex};
 use tethys_core::math::{Mat4, Quat, Vec2, Vec3, Vec4, canonicalize_zero_f32};
 use tethys_ecs::EntityId;
+use tethys_sim::{ColliderFlags, StaticColliderSpec3D};
 
 use crate::counters::FrameCounters;
 use crate::error::{RenderError, RenderResult};
@@ -189,6 +190,40 @@ pub enum ColliderOverlayShape {
         /// Endcap and cylinder radius in meters.
         radius: f32,
     },
+}
+
+impl ColliderOverlayShape {
+    /// Converts this scaled primitive overlay shape into a [`StaticColliderSpec3D`] with
+    /// [`ColliderFlags::STATIC`] set, preserving entity attribution, rotation, flags, and groups.
+    #[must_use]
+    pub fn to_static_spec_3d(
+        self,
+        world_center: Vec3,
+        world_rot: Quat,
+        entity: Option<EntityId>,
+        flags: u8,
+        collision_groups: u32,
+        collision_mask: u32,
+    ) -> StaticColliderSpec3D {
+        let base = match self {
+            Self::Cuboid { half_extents } => {
+                StaticColliderSpec3D::cuboid(world_center, Vec3::from_array(half_extents))
+            }
+            Self::Ball { radius } => StaticColliderSpec3D::ball(world_center, radius),
+            Self::CapsuleY {
+                half_height,
+                radius,
+            } => StaticColliderSpec3D::capsule_y(world_center, half_height, radius),
+            Self::CapsuleX {
+                half_height,
+                radius,
+            } => StaticColliderSpec3D::capsule_x(world_center, half_height, radius),
+        };
+        base.with_entity(entity)
+            .with_rotation(world_rot)
+            .with_flags(flags | ColliderFlags::STATIC)
+            .with_groups(collision_groups, collision_mask)
+    }
 }
 
 /// World-space collider wireframe item queued for [`ArgusOverlayKind::Colliders`].

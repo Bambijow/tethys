@@ -39,13 +39,16 @@ pub use cooked::{
     AnimChannelTrack, AnimInterpolation, AnimMarker, AnimTargetProperty, AtlasSpriteEntry,
     AudioEncoding, CANONICAL_AUDIO_SAMPLE_RATE, COOKED_FORMAT_VERSION, COOKED_HEADER_BYTES,
     CookedAnimClip, CookedAnimSet, CookedAtlas, CookedAudio, CookedCollider, CookedColliderShape,
-    CookedFlipbook, CookedJoint, CookedMesh, CookedMeshLod, CookedSkeleton, CookedSubmesh,
-    CookedVertex, FlipbookFrame, FlipbookTag, KTX2_IDENTIFIER, KTX2_SUPERCOMPRESSION_BASIS_LZ,
-    KTX2_SUPERCOMPRESSION_NONE, KTX2_SUPERCOMPRESSION_ZSTD, Ktx2HeaderSummary, MAX_COOKED_BYTES,
-    MAX_HULLS, MAX_MESH_LODS, MAX_RUNTIME_DECODED_AUDIO_FRAMES, MAX_RUNTIME_DECODED_AUDIO_SAMPLES,
-    MAX_RUNTIME_DECODED_STEREO_BYTES, MAX_STR_VEC_ITEMS, MIN_COLLIDER_AXIS_SCALE,
-    PrimitiveColliderShape, TANIM_MAGIC, TATLAS_MAGIC, TAUDIO_MAGIC, TCOL_MAGIC, TFLIPBOOK_MAGIC,
-    TMESH_MAGIC, TSKEL_MAGIC, UNIFORM_COLLIDER_SCALE_TOLERANCE,
+    CookedFlipbook, CookedJoint, CookedMesh, CookedMeshLod, CookedMeshSdf, CookedSkeleton,
+    CookedSubmesh, CookedVertex, FlipbookFrame, FlipbookTag, KTX2_IDENTIFIER,
+    KTX2_SUPERCOMPRESSION_BASIS_LZ, KTX2_SUPERCOMPRESSION_NONE, KTX2_SUPERCOMPRESSION_ZSTD,
+    Ktx2HeaderSummary, MAX_COOKED_BYTES, MAX_HULLS, MAX_MESH_LODS,
+    MAX_RUNTIME_DECODED_AUDIO_FRAMES, MAX_RUNTIME_DECODED_AUDIO_SAMPLES,
+    MAX_RUNTIME_DECODED_STEREO_BYTES, MAX_SDF_AXIS_DIM, MAX_SDF_VOXELS, MAX_STR_VEC_ITEMS,
+    MIN_COLLIDER_AXIS_SCALE, MIN_SDF_AXIS_DIM, PrimitiveColliderShape, TANIM_MAGIC, TATLAS_MAGIC,
+    TAUDIO_MAGIC, TCOL_MAGIC, TFLIPBOOK_MAGIC, TMESH_MAGIC, TSDF_MAGIC, TSKEL_MAGIC,
+    UNIFORM_COLLIDER_SCALE_TOLERANCE, decode_packed_u32_snorm, dequantize_snorm16_unit,
+    quantize_distance_snorm16,
 };
 pub use error::{AssetError, AssetErrorCode, AssetResult};
 #[cfg(feature = "ingest")]

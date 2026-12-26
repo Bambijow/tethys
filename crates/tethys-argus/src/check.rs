@@ -15,8 +15,9 @@ use rapier3d::geometry::SharedShape as SharedShape3D;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tethys_assets::{
-    AssetCatalog, AssetKind, AssetWarningCode, CatalogEntry, ColliderManifest, ColliderMode,
-    MAX_CATALOG_AXIS_SCALE, MIN_COLLIDER_AXIS_SCALE, UNIFORM_COLLIDER_SCALE_TOLERANCE,
+    AssetCatalog, AssetKind, AssetWarningCode, Bounds3M, CatalogEntry, ColliderManifest,
+    ColliderMode, MAX_CATALOG_AXIS_SCALE, MIN_COLLIDER_AXIS_SCALE,
+    UNIFORM_COLLIDER_SCALE_TOLERANCE,
 };
 use tethys_core::math::{Mat3, Quat, Vec3, canonicalize_zero_f32};
 use tethys_ecs::{EntityId, SimComponent, World};
@@ -40,8 +41,8 @@ use tethys_sim::{
 use crate::bootstrap::{
     ColliderShapeSummary, ExtractedEntityGeometry, FastPrefabIndex, SceneColliderSummary,
     ValidatedEntitySlot, build_cooked_asset_collider_3d, effective_collider_asset,
-    is_entity_invariants_fast_valid, is_valid_pod_value, is_valid_relative_path_str,
-    resolve_slot_world_pose_3d, resolve_slot_world_pose_and_scale_3d,
+    is_effective_asset_collider_static, is_entity_invariants_fast_valid, is_valid_pod_value,
+    is_valid_relative_path_str, resolve_slot_world_pose_3d, resolve_slot_world_pose_and_scale_3d,
     validate_and_extract_entity_fast, validate_static_collider_2d, validate_static_collider_3d,
 };
 use crate::error::ArgusError;
@@ -1553,6 +1554,7 @@ fn validate_slots_asset_bindings(
             .count();
 
         let is_static_entity = is_slot_static_for_mesh_warnings(slot, bindings);
+        let mut emitted_open_wall = false;
 
         // 1. `mesh` existence, kind (`MeshStatic` | `MeshRigged`), and `OPEN_NON_MANIFOLD_WALL`.
         let mut valid_mesh_entry: Option<&CatalogEntry> = None;
@@ -1600,9 +1602,10 @@ fn validate_slots_asset_bindings(
                         });
                     } else {
                         valid_mesh_entry = Some(entry);
-                        if is_static_entity {
+                        if is_static_entity && !emitted_open_wall {
                             for warning in &entry.manifest.warnings {
                                 if warning.code == AssetWarningCode::OpenNonManifoldWall {
+                                    emitted_open_wall = true;
                                     diagnostics.push(CheckDiagnostic {
                                         code: AssetWarningCode::OpenNonManifoldWall
                                             .as_str()
@@ -1617,6 +1620,7 @@ fn validate_slots_asset_bindings(
                                                 .to_owned(),
                                         ),
                                     });
+                                    break;
                                 }
                             }
                         }
@@ -1685,7 +1689,10 @@ fn validate_slots_asset_bindings(
                             diagnostics,
                         );
                     }
-                    if is_static_entity && bindings.mesh.as_deref() != Some(cid.as_str()) {
+                    if is_static_entity
+                        && !emitted_open_wall
+                        && bindings.mesh.as_deref() != Some(cid.as_str())
+                    {
                         for warning in &col_entry.manifest.warnings {
                             if warning.code == AssetWarningCode::OpenNonManifoldWall {
                                 diagnostics.push(CheckDiagnostic {
@@ -1702,6 +1709,7 @@ fn validate_slots_asset_bindings(
                                             .to_owned(),
                                     ),
                                 });
+                                break;
                             }
                         }
                     }
@@ -2209,6 +2217,7 @@ fn check_slots_geometry_zero_alloc(
             for rank in 0..slots.len() {
                 let slot_idx = sorted_order.get(rank).copied().unwrap_or(rank);
                 let slot = &slots[slot_idx];
+                let mut emitted_thin_wall = false;
 
                 let had_asset_err = slot_asset_errors.get(slot_idx).copied().unwrap_or(false);
                 if !had_asset_err
@@ -2235,6 +2244,29 @@ fn check_slots_geometry_zero_alloc(
                         false,
                     ) {
                         if !summary.is_sensor {
+                            if summary.is_static {
+                                let min_thickness = shared_shape_local_min_thickness(&shared_shape)
+                                    .or_else(|| {
+                                        catalog
+                                            .get_entry(target_asset)
+                                            .and_then(|e| e.manifest.bounds_m.as_ref())
+                                            .and_then(|b| {
+                                                scaled_bounds_min_thickness(b, entity_scale3)
+                                            })
+                                    });
+                                if let Some(thickness) = min_thickness
+                                    && thickness < thin_threshold
+                                {
+                                    emit_thin_static_wall_warning(
+                                        ordered_layers[slot.layer_idx].1.as_str(),
+                                        slot.id,
+                                        "3D static cooked collider",
+                                        thickness,
+                                        thin_threshold,
+                                        diagnostics,
+                                    );
+                                }
+                            }
                             let bc = BorrowedCollider {
                                 entity_name: slot.id,
                                 layer_idx: slot.layer_idx,
@@ -2264,9 +2296,61 @@ fn check_slots_geometry_zero_alloc(
                         }
                         continue;
                     }
+
+                    let is_static_asset_col =
+                        is_effective_asset_collider_static(slot.geom.rigid_body_type, bindings);
+                    let is_sensor_asset_col = bindings
+                        .collider_flags
+                        .is_some_and(|f| (f & ColliderFlags::SENSOR) != 0)
+                        || slot.geom.collider.is_some_and(|c| c.is_sensor());
+                    if is_static_asset_col
+                        && !is_sensor_asset_col
+                        && let Some(thickness) = catalog
+                            .get_entry(target_asset)
+                            .and_then(|e| e.manifest.bounds_m.as_ref())
+                            .and_then(|b| scaled_bounds_min_thickness(b, entity_scale3))
+                        && thickness < thin_threshold
+                    {
+                        emitted_thin_wall = true;
+                        emit_thin_static_wall_warning(
+                            ordered_layers[slot.layer_idx].1.as_str(),
+                            slot.id,
+                            "3D static cooked collider",
+                            thickness,
+                            thin_threshold,
+                            diagnostics,
+                        );
+                    }
                 }
 
                 let Some(collider) = slot.geom.collider else {
+                    if !emitted_thin_wall
+                        && !had_asset_err
+                        && let (Some(catalog), Some(bindings)) = (assets, slot.assets.as_deref())
+                        && is_slot_static_for_mesh_warnings(slot, bindings)
+                        && !bindings
+                            .collider_flags
+                            .is_some_and(|f| (f & ColliderFlags::SENSOR) != 0)
+                        && let Some(ref mesh_id) = bindings.mesh
+                        && let Some(entry) = catalog.get_entry(mesh_id)
+                        && entry.manifest.kind == AssetKind::MeshStatic
+                        && let Some(ref bounds) = entry.manifest.bounds_m
+                    {
+                        let (_, _, entity_scale3) =
+                            resolve_slot_world_pose_and_scale_3d(slot_idx, slots, &globals);
+                        if let Some(thickness) = scaled_bounds_min_thickness(bounds, entity_scale3)
+                            && thickness < thin_threshold
+                        {
+                            emit_thin_static_wall_warning(
+                                ordered_layers[slot.layer_idx].1.as_str(),
+                                slot.id,
+                                "3D static mesh occluder",
+                                thickness,
+                                thin_threshold,
+                                diagnostics,
+                            );
+                        }
+                    }
                     continue;
                 };
                 let shape_kind = collider.kind()?;
@@ -2300,7 +2384,7 @@ fn check_slots_geometry_zero_alloc(
                 if collider.is_static() {
                     validate_static_collider_3d(&collider, shape_kind, world_center3, entity_rot3)?;
                     if !bc.is_sensor {
-                        if bc.shape == ColliderShapeSummary::Cuboid {
+                        if !emitted_thin_wall && bc.shape == ColliderShapeSummary::Cuboid {
                             let min_half = bc.half_extents[0]
                                 .min(bc.half_extents[1])
                                 .min(bc.half_extents[2]);
@@ -2344,6 +2428,55 @@ fn check_slots_geometry_zero_alloc(
     }
 
     Ok(())
+}
+
+#[inline]
+fn scaled_bounds_min_thickness(bounds: &Bounds3M, world_scale: Vec3) -> Option<f32> {
+    if !world_scale.x.is_finite() || !world_scale.y.is_finite() || !world_scale.z.is_finite() {
+        return None;
+    }
+    let dx = bounds.size[0].abs() * world_scale.x.abs();
+    let dy = bounds.size[1].abs() * world_scale.y.abs();
+    let dz = bounds.size[2].abs() * world_scale.z.abs();
+    if !dx.is_finite() || !dy.is_finite() || !dz.is_finite() {
+        return None;
+    }
+    Some(canonicalize_zero_f32(dx.min(dy).min(dz)))
+}
+
+#[inline]
+fn shared_shape_local_min_thickness(shape: &SharedShape3D) -> Option<f32> {
+    let local_aabb = shape.compute_local_aabb();
+    let dx = (local_aabb.maxs.x - local_aabb.mins.x).max(0.0);
+    let dy = (local_aabb.maxs.y - local_aabb.mins.y).max(0.0);
+    let dz = (local_aabb.maxs.z - local_aabb.mins.z).max(0.0);
+    if !dx.is_finite() || !dy.is_finite() || !dz.is_finite() {
+        return None;
+    }
+    Some(canonicalize_zero_f32(dx.min(dy).min(dz)))
+}
+
+fn emit_thin_static_wall_warning(
+    layer_file: &str,
+    entity_name: &str,
+    subject_label: &str,
+    thickness_m: f32,
+    thin_threshold: f32,
+    diagnostics: &mut Vec<CheckDiagnostic>,
+) {
+    diagnostics.push(CheckDiagnostic {
+        code: "WARN_THIN_STATIC_WALL".to_owned(),
+        severity: CheckSeverity::Warning,
+        file: layer_file.to_owned(),
+        entity: Some(entity_name.to_owned()),
+        line: None,
+        message: format!(
+            "{subject_label} '{entity_name}' has minimum world-space thickness {thickness_m:.4} m (< {thin_threshold:.4} m threshold), risking GI/SDF light leaks"
+        ),
+        hint: Some(format!(
+            "thicken '{entity_name}' along its thinnest axis to at least {thin_threshold:.3} m"
+        )),
+    });
 }
 
 #[inline]
@@ -4178,5 +4311,349 @@ den = 60
             .expect("expected injected ERR_SHADER_COMPILE diagnostic");
         assert_eq!(compile_diag.file, "shaders/toon_water.slang");
         assert_eq!(compile_diag.line, Some(12));
+    }
+
+    #[test]
+    fn extended_3d_wall_guard_catches_inline_cooked_scaled_rotated_mesh_and_open_walls() {
+        use serde_json::json;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tethys_assets::{AssetPipeline, ColliderMode, IngestOptions};
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tethys_argus_wall_guard_{}_{}",
+            std::process::id(),
+            NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("walls")).expect("create temp walls dir");
+
+        struct DirGuard(std::path::PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = DirGuard(dir.clone());
+
+        fn build_glb(positions: &[[f32; 3]], indices: &[u32]) -> Vec<u8> {
+            let mut bin = Vec::new();
+            let pos_offset = bin.len();
+            let mut min_p = [f32::INFINITY; 3];
+            let mut max_p = [f32::NEG_INFINITY; 3];
+            for p in positions {
+                for i in 0..3 {
+                    min_p[i] = min_p[i].min(p[i]);
+                    max_p[i] = max_p[i].max(p[i]);
+                    bin.extend_from_slice(&p[i].to_le_bytes());
+                }
+            }
+            let pos_len = bin.len() - pos_offset;
+
+            let idx_offset = bin.len();
+            for &idx in indices {
+                bin.extend_from_slice(&idx.to_le_bytes());
+            }
+            let idx_len = bin.len() - idx_offset;
+            while bin.len() % 4 != 0 {
+                bin.push(0);
+            }
+
+            let gltf_json = json!({
+                "asset": { "version": "2.0" },
+                "scene": 0,
+                "scenes": [{ "nodes": [0] }],
+                "nodes": [{ "name": "Wall", "mesh": 0 }],
+                "materials": [{ "name": "wall_mat" }],
+                "meshes": [{
+                    "name": "WallMesh",
+                    "primitives": [{
+                        "attributes": { "POSITION": 0 },
+                        "indices": 1,
+                        "material": 0
+                    }]
+                }],
+                "buffers": [{ "byteLength": bin.len() }],
+                "bufferViews": [
+                    { "buffer": 0, "byteOffset": pos_offset, "byteLength": pos_len, "target": 34962 },
+                    { "buffer": 0, "byteOffset": idx_offset, "byteLength": idx_len, "target": 34963 }
+                ],
+                "accessors": [
+                    {
+                        "bufferView": 0,
+                        "componentType": 5126,
+                        "count": positions.len(),
+                        "type": "VEC3",
+                        "min": min_p,
+                        "max": max_p
+                    },
+                    {
+                        "bufferView": 1,
+                        "componentType": 5125,
+                        "count": indices.len(),
+                        "type": "SCALAR"
+                    }
+                ]
+            });
+
+            let mut json_bytes = serde_json::to_vec(&gltf_json).expect("serialize gltf json");
+            while json_bytes.len() % 4 != 0 {
+                json_bytes.push(b' ');
+            }
+
+            let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+            let mut glb = Vec::with_capacity(total_len);
+            glb.extend_from_slice(b"glTF");
+            glb.extend_from_slice(&2_u32.to_le_bytes());
+            glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+            glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+            glb.extend_from_slice(b"JSON");
+            glb.extend_from_slice(&json_bytes);
+            glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+            glb.extend_from_slice(b"BIN\0");
+            glb.extend_from_slice(&bin);
+            glb
+        }
+
+        fn build_box_glb(sx: f32, sy: f32, sz: f32) -> Vec<u8> {
+            let hx = sx * 0.5;
+            let hz = sz * 0.5;
+            let positions = [
+                [-hx, 0.0, -hz],
+                [hx, 0.0, -hz],
+                [hx, sy, -hz],
+                [-hx, sy, -hz],
+                [-hx, 0.0, hz],
+                [hx, 0.0, hz],
+                [hx, sy, hz],
+                [-hx, sy, hz],
+            ];
+            let indices: [u32; 36] = [
+                0, 2, 1, 0, 3, 2, // -Z
+                4, 5, 6, 4, 6, 7, // +Z
+                0, 4, 7, 0, 7, 3, // -X
+                1, 2, 6, 1, 6, 5, // +X
+                0, 1, 5, 0, 5, 4, // -Y
+                3, 7, 6, 3, 6, 2, // +Y
+            ];
+            build_glb(&positions, &indices)
+        }
+
+        fn build_open_quad_glb(width: f32, height: f32) -> Vec<u8> {
+            let hw = width * 0.5;
+            let positions = [
+                [-hw, 0.0, 0.0],
+                [hw, 0.0, 0.0],
+                [hw, height, 0.0],
+                [-hw, height, 0.0],
+            ];
+            let indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
+            build_glb(&positions, &indices)
+        }
+
+        std::fs::write(
+            dir.join("walls/thin_trimesh.glb"),
+            build_box_glb(0.02, 3.0, 4.0),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("walls/thin_hull.glb"),
+            build_box_glb(0.02, 3.0, 4.0),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("walls/thick_box.glb"),
+            build_box_glb(0.20, 3.0, 4.0),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("walls/thin_visual_only.glb"),
+            build_box_glb(0.02, 3.0, 4.0),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("walls/open_quad.glb"),
+            build_open_quad_glb(4.0, 3.0),
+        )
+        .unwrap();
+
+        let pipeline = AssetPipeline::open(&dir).expect("open AssetPipeline");
+        let ingest_opts = |mode: ColliderMode| IngestOptions {
+            collider_mode: Some(mode),
+            ..IngestOptions::default()
+        };
+        let mut catalog = AssetCatalog::new(Some(dir.clone()));
+        for (rel, mode) in [
+            ("walls/thin_trimesh.glb", ColliderMode::TrimeshStatic),
+            ("walls/thin_hull.glb", ColliderMode::ConvexHull),
+            ("walls/thick_box.glb", ColliderMode::TrimeshStatic),
+            ("walls/thin_visual_only.glb", ColliderMode::None),
+            ("walls/open_quad.glb", ColliderMode::TrimeshStatic),
+        ] {
+            let manifest = pipeline
+                .ingest_asset(rel, &ingest_opts(mode))
+                .expect("ingest wall fixture");
+            catalog.upsert(manifest).expect("upsert wall manifest");
+        }
+
+        // 45-degree rotation around Y: `[0, sin(22.5°), 0, cos(22.5°)]`.
+        let rot45 = Quat::from_rotation_y(core::f32::consts::FRAC_PI_4);
+        let project_toml = r#"
+schema_version = 1
+name = "wall_guard_test"
+profile = "Full3D"
+physics_plane = "XZ"
+gravity = [0.0, -9.81, 0.0]
+entry_scene = "scenes/arena/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+"#;
+        let scene_json = r#"{
+            "schema_version": 1,
+            "id": "arena",
+            "camera": {
+                "projection": "perspective",
+                "pos": [0.0, 4.0, 12.0],
+                "target": [0.0, 1.5, 0.0],
+                "fov_deg": 60.0
+            },
+            "layers": ["world"],
+            "ui": []
+        }"#;
+        let world_layer = format!(
+            r#"{{
+                "schema_version": 1,
+                "name": "world",
+                "entities": [
+                    {{
+                        "id": "inline_thin_cuboid",
+                        "components": {{
+                            "Transform3D": {{ "pos": [-10.0, 1.5, 0.0] }},
+                            "Collider": {{
+                                "shape_kind": 0,
+                                "flags": {},
+                                "half_extents": [0.01, 1.5, 2.0]
+                            }}
+                        }}
+                    }},
+                    {{
+                        "id": "cooked_thin_trimesh",
+                        "components": {{ "Transform3D": {{ "pos": [-6.0, 0.0, 0.0] }} }},
+                        "assets": {{
+                            "mesh": "walls/thin_trimesh.glb",
+                            "use_mesh_collider": true
+                        }}
+                    }},
+                    {{
+                        "id": "cooked_thin_hull",
+                        "components": {{ "Transform3D": {{ "pos": [-2.0, 0.0, 0.0] }} }},
+                        "assets": {{
+                            "mesh": "walls/thin_hull.glb",
+                            "use_mesh_collider": true
+                        }}
+                    }},
+                    {{
+                        "id": "cooked_scaled_rotated_45",
+                        "components": {{
+                            "Transform3D": {{
+                                "pos": [2.0, 0.0, 0.0],
+                                "rot": [{}, {}, {}, {}],
+                                "scale": [0.1, 1.0, 1.0]
+                            }}
+                        }},
+                        "assets": {{
+                            "mesh": "walls/thick_box.glb",
+                            "use_mesh_collider": true
+                        }}
+                    }},
+                    {{
+                        "id": "static_mesh_only_thin",
+                        "components": {{ "Transform3D": {{ "pos": [6.0, 0.0, 0.0] }} }},
+                        "assets": {{
+                            "mesh": "walls/thin_visual_only.glb"
+                        }}
+                    }},
+                    {{
+                        "id": "open_quad_wall",
+                        "components": {{ "Transform3D": {{ "pos": [10.0, 0.0, 0.0] }} }},
+                        "assets": {{
+                            "mesh": "walls/open_quad.glb",
+                            "use_mesh_collider": true
+                        }}
+                    }},
+                    {{
+                        "id": "thick_closed_wall",
+                        "components": {{ "Transform3D": {{ "pos": [14.0, 0.0, 0.0] }} }},
+                        "assets": {{
+                            "mesh": "walls/thick_box.glb",
+                            "use_mesh_collider": true
+                        }}
+                    }}
+                ]
+            }}"#,
+            ColliderFlags::STATIC,
+            rot45.x,
+            rot45.y,
+            rot45.z,
+            rot45.w
+        );
+
+        let files = BTreeMap::from([
+            ("project.toml".to_owned(), project_toml.to_owned()),
+            ("scenes/arena/scene.json".to_owned(), scene_json.to_owned()),
+            (
+                "scenes/arena/layers/world.layer.json".to_owned(),
+                world_layer,
+            ),
+        ]);
+        let ws = ProjectWorkspace::load_from_files(&files).unwrap();
+        let rep = critic_check_with_assets(
+            &ws,
+            &BTreeMap::new(),
+            &CheckOptions::default(),
+            Some(&catalog),
+        );
+
+        assert!(
+            rep.ok,
+            "all thin/open wall findings must be non-blocking warnings: {:?}",
+            rep.diagnostics
+        );
+
+        let count_diag = |entity: &str, code: &str| -> usize {
+            rep.diagnostics
+                .iter()
+                .filter(|d| {
+                    d.severity == CheckSeverity::Warning
+                        && d.entity.as_deref() == Some(entity)
+                        && d.code == code
+                })
+                .count()
+        };
+
+        assert_eq!(count_diag("inline_thin_cuboid", "WARN_THIN_STATIC_WALL"), 1);
+        assert_eq!(
+            count_diag("cooked_thin_trimesh", "WARN_THIN_STATIC_WALL"),
+            1
+        );
+        assert_eq!(count_diag("cooked_thin_hull", "WARN_THIN_STATIC_WALL"), 1);
+        assert_eq!(
+            count_diag("cooked_scaled_rotated_45", "WARN_THIN_STATIC_WALL"),
+            1,
+            "45-deg rotated 0.20 m * 0.1 = 0.02 m wall must STILL emit WARN_THIN_STATIC_WALL"
+        );
+        assert_eq!(
+            count_diag("static_mesh_only_thin", "WARN_THIN_STATIC_WALL"),
+            1
+        );
+        assert_eq!(
+            count_diag("open_quad_wall", "OPEN_NON_MANIFOLD_WALL"),
+            1,
+            "open single-sided quad must emit deduplicated OPEN_NON_MANIFOLD_WALL"
+        );
+        assert_eq!(count_diag("thick_closed_wall", "WARN_THIN_STATIC_WALL"), 0);
+        assert_eq!(count_diag("thick_closed_wall", "OPEN_NON_MANIFOLD_WALL"), 0);
     }
 }

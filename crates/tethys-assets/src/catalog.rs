@@ -10,7 +10,10 @@ use std::sync::{Arc, Mutex};
 use glam::Vec3;
 use rapier3d::geometry::SharedShape;
 
-use crate::cooked::{CookedCollider, MIN_COLLIDER_AXIS_SCALE, UNIFORM_COLLIDER_SCALE_TOLERANCE};
+use crate::cooked::{
+    CookedCollider, CookedMeshSdf, MIN_COLLIDER_AXIS_SCALE, UNIFORM_COLLIDER_SCALE_TOLERANCE,
+    verify_no_symlink_under_root,
+};
 use crate::error::{AssetError, AssetResult};
 use crate::manifest::{AssetKind, AssetManifest};
 use crate::options::normalize_and_validate_asset_path;
@@ -143,6 +146,7 @@ pub struct AssetCatalog {
     assets: BTreeMap<String, CatalogEntry>,
     by_hash: BTreeMap<String, BTreeSet<String>>,
     in_memory_colliders: BTreeMap<String, CookedCollider>,
+    in_memory_sdfs: BTreeMap<String, CookedMeshSdf>,
     shape_cache: Arc<Mutex<BTreeMap<ShapeCacheKey, CachedColliderShape>>>,
 }
 
@@ -161,6 +165,7 @@ impl AssetCatalog {
             assets: BTreeMap::new(),
             by_hash: BTreeMap::new(),
             in_memory_colliders: BTreeMap::new(),
+            in_memory_sdfs: BTreeMap::new(),
             shape_cache: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
@@ -275,6 +280,57 @@ impl AssetCatalog {
     ) {
         self.in_memory_colliders
             .insert(content_hash.into(), collider);
+    }
+
+    /// Registers an in-memory [`CookedMeshSdf`] keyed by `content_hash` (useful for pure
+    /// in-memory headless tests when `project_root` is `None`).
+    pub fn insert_in_memory_sdf(&mut self, content_hash: impl Into<String>, sdf: CookedMeshSdf) {
+        self.in_memory_sdfs.insert(content_hash.into(), sdf);
+    }
+
+    /// Loads a [`CookedMeshSdf`] (`*.tsdf`) by asset ID, `"b3_..."` content hash, or direct
+    /// relative `.tsdf` path under `project_root`.
+    ///
+    /// Checks in-memory overrides registered via [`Self::insert_in_memory_sdf`] first, then
+    /// resolves `manifest.cooked_artifacts["sdf"]` (or a direct `.tsdf` relative path) against
+    /// `project_root`.
+    pub fn load_cooked_sdf(&self, handle_or_path: &str) -> AssetResult<CookedMeshSdf> {
+        if let Some(entry) = self.get_entry(handle_or_path) {
+            if let Some(mem_sdf) = self.in_memory_sdfs.get(&entry.manifest.content_hash) {
+                return Ok(mem_sdf.clone());
+            }
+            let rel_tsdf = entry.manifest.cooked_artifacts.get("sdf").ok_or_else(|| {
+                AssetError::not_found(format!(
+                    "asset '{}' manifest has no 'sdf' entry in cooked_artifacts",
+                    entry.manifest.asset_id
+                ))
+            })?;
+            let norm_tsdf = normalize_and_validate_asset_path(rel_tsdf)?;
+            let root = self.project_root.as_ref().ok_or_else(|| {
+                AssetError::not_found(format!(
+                    "cannot load '{norm_tsdf}' because AssetCatalog has no project_root"
+                ))
+            })?;
+            let full = verify_no_symlink_under_root(root, &norm_tsdf)?;
+            return CookedMeshSdf::read_from_file(&full);
+        }
+
+        if let Some(mem_sdf) = self.in_memory_sdfs.get(handle_or_path) {
+            return Ok(mem_sdf.clone());
+        }
+
+        if handle_or_path.ends_with(".tsdf") {
+            let norm_tsdf = normalize_and_validate_asset_path(handle_or_path)?;
+            let root = self.project_root.as_ref().ok_or_else(|| {
+                AssetError::not_found(format!(
+                    "cannot load '{norm_tsdf}' because AssetCatalog has no project_root"
+                ))
+            })?;
+            let full = verify_no_symlink_under_root(root, &norm_tsdf)?;
+            return CookedMeshSdf::read_from_file(&full);
+        }
+
+        Err(AssetError::not_found(handle_or_path))
     }
 
     /// Removes an asset by path or `"b3_..."` hash, incrementing `catalog_rev`.
@@ -528,7 +584,8 @@ impl AssetCatalog {
                 "cannot load '{norm_tcol}' because AssetCatalog has no project_root"
             ))
         })?;
-        CookedCollider::read_from_file(&root.join(norm_tcol))
+        let full = verify_no_symlink_under_root(root, &norm_tcol)?;
+        CookedCollider::read_from_file(&full)
     }
 }
 
@@ -603,4 +660,115 @@ fn collect_manifest_files_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Asset
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod symlink_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    use crate::error::AssetErrorCode;
+    use crate::manifest::{AssetManifest, CookQuality};
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_minimal_sdf() -> CookedMeshSdf {
+        CookedMeshSdf {
+            dims: [2, 2, 2],
+            bounds_min: [-1.0, -1.0, -1.0],
+            bounds_max: [1.0, 1.0, 1.0],
+            max_distance_m: 2.0,
+            is_closed_manifold: true,
+            voxels_i16: vec![0; 8],
+        }
+    }
+
+    fn make_sdf_manifest(asset_id: &str, sdf_rel: &str) -> AssetManifest {
+        let mut cooked_artifacts = BTreeMap::new();
+        cooked_artifacts.insert("sdf".to_owned(), sdf_rel.to_owned());
+        AssetManifest {
+            asset_id: asset_id.to_owned(),
+            content_hash: "b3_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_owned(),
+            kind: AssetKind::MeshStatic,
+            cook_quality: CookQuality::Final,
+            bounds_m: None,
+            pivot: None,
+            lods: Vec::new(),
+            collider: None,
+            materials: Vec::new(),
+            skeleton: None,
+            animations: Vec::new(),
+            sprite: None,
+            texture: None,
+            audio: None,
+            cooked_artifacts,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn load_cooked_sdf_rejects_symlinked_file_and_symlinked_parent_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "tethys_catalog_sdf_symlink_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let _guard = TempDirGuard(base.clone());
+
+        let outside_dir = base.join("outside");
+        let project_root = base.join("project");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::create_dir_all(project_root.join(".tethys/cooked/sym_file")).unwrap();
+
+        let outside_sdf = outside_dir.join("secret.tsdf");
+        make_minimal_sdf().write_to_file(&outside_sdf).unwrap();
+
+        // 1. Symlinked leaf file `.tethys/cooked/sym_file/sdf.tsdf` -> `outside/secret.tsdf`.
+        let sym_file_rel = ".tethys/cooked/sym_file/sdf.tsdf";
+        symlink(&outside_sdf, project_root.join(sym_file_rel)).unwrap();
+
+        // 2. Symlinked parent directory `.tethys/cooked/sym_dir` -> `outside`.
+        let sym_dir_rel = ".tethys/cooked/sym_dir/secret.tsdf";
+        symlink(&outside_dir, project_root.join(".tethys/cooked/sym_dir")).unwrap();
+
+        let mut catalog = AssetCatalog::new(Some(project_root));
+        catalog
+            .upsert(make_sdf_manifest("assets/sym_file.glb", sym_file_rel))
+            .unwrap();
+        catalog
+            .upsert(make_sdf_manifest("assets/sym_dir.glb", sym_dir_rel))
+            .unwrap();
+
+        // Both manifest-resolved and direct-path loads must reject the symlinked leaf file.
+        let err_manifest_file = catalog.load_cooked_sdf("assets/sym_file.glb").unwrap_err();
+        assert_eq!(
+            err_manifest_file.error_code(),
+            AssetErrorCode::ErrAssetInvalidPath
+        );
+        let err_direct_file = catalog.load_cooked_sdf(sym_file_rel).unwrap_err();
+        assert_eq!(
+            err_direct_file.error_code(),
+            AssetErrorCode::ErrAssetInvalidPath
+        );
+
+        // Both manifest-resolved and direct-path loads must reject the symlinked parent directory.
+        let err_manifest_dir = catalog.load_cooked_sdf("assets/sym_dir.glb").unwrap_err();
+        assert_eq!(
+            err_manifest_dir.error_code(),
+            AssetErrorCode::ErrAssetInvalidPath
+        );
+        let err_direct_dir = catalog.load_cooked_sdf(sym_dir_rel).unwrap_err();
+        assert_eq!(
+            err_direct_dir.error_code(),
+            AssetErrorCode::ErrAssetInvalidPath
+        );
+    }
 }

@@ -24,6 +24,7 @@ use crate::ingest::collider::{
 use crate::ingest::mesh_opt::{
     build_lod_chain, canonicalize_vertex, generate_mikktspace_tangents, normalize_skin_weights,
 };
+use crate::ingest::sdf::bake_mesh_sdf;
 use crate::ingest::{CookedAssetArtifacts, IngestContext, IngestFormatResult};
 use crate::manifest::{
     AnimMarkerManifest, AnimationManifest, AssetKind, AssetManifest, AssetWarning,
@@ -181,6 +182,19 @@ pub fn ingest_gltf(ctx: &IngestContext, raw_bytes: &[u8]) -> AssetResult<IngestF
     };
     cooked_mesh.validate()?;
 
+    // Defer local SDF baking out of `CookQuality::Preview` (`fast_preview: true`) so foreground
+    // preview ingestion stays snappy while generation-fenced background Final upgrades cook
+    // `sdf.tsdf` and publish the upgraded manifest.
+    let cooked_sdf = if ctx.options.fast_preview {
+        None
+    } else {
+        Some(bake_mesh_sdf(
+            &collider_positions,
+            &collider_indices,
+            &topo,
+        )?)
+    };
+
     let (cooked_animations, animation_manifests) =
         extract_animations(doc, &buffers, &node_to_joint, global_scale)?;
 
@@ -203,6 +217,9 @@ pub fn ingest_gltf(ctx: &IngestContext, raw_bytes: &[u8]) -> AssetResult<IngestF
             "collider".to_owned(),
             ctx.cooked_relative_path("collider.tcol"),
         );
+    }
+    if cooked_sdf.is_some() {
+        cooked_artifacts.insert("sdf".to_owned(), ctx.cooked_relative_path("sdf.tsdf"));
     }
     if cooked_skeleton.is_some() {
         cooked_artifacts.insert(
@@ -245,6 +262,7 @@ pub fn ingest_gltf(ctx: &IngestContext, raw_bytes: &[u8]) -> AssetResult<IngestF
         skeleton: cooked_skeleton,
         animations: cooked_animations,
         collider: cooked_collider,
+        sdf: cooked_sdf,
         ..CookedAssetArtifacts::default()
     };
 
@@ -3297,12 +3315,15 @@ mod tests {
         assert_eq!(res.manifest.animations[1].markers.len(), 2);
 
         // Check `cooked_artifacts` keys.
-        for key in ["mesh", "collider", "skeleton", "animations"] {
+        for key in ["mesh", "collider", "sdf", "skeleton", "animations"] {
             assert!(
                 res.manifest.cooked_artifacts.contains_key(key),
                 "missing cooked_artifacts['{key}']"
             );
         }
+        assert!(!preview_res.manifest.cooked_artifacts.contains_key("sdf"));
+        assert!(preview_res.artifacts.sdf.is_none());
+        assert!(res.artifacts.sdf.is_some());
 
         // Check `LOD0..=LOD3` generation and normalized bone weights (`sum == 1.0`) on every vertex!
         assert_eq!(mesh.lods.len(), 4);
@@ -3575,6 +3596,7 @@ mod tests {
         // Persist cooked artifacts and store in `AssetCache` with `res.dependency_paths`.
         let tmesh_rel = &res.manifest.cooked_artifacts["mesh"];
         let tcol_rel = &res.manifest.cooked_artifacts["collider"];
+        let tsdf_rel = &res.manifest.cooked_artifacts["sdf"];
         res.artifacts
             .mesh
             .as_ref()
@@ -3586,6 +3608,12 @@ mod tests {
             .as_ref()
             .unwrap()
             .write_to_file(&root.join(tcol_rel))
+            .unwrap();
+        res.artifacts
+            .sdf
+            .as_ref()
+            .unwrap()
+            .write_to_file(&root.join(tsdf_rel))
             .unwrap();
         cache
             .store_with_deps(
