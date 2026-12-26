@@ -536,6 +536,7 @@ fn draw_debug_hud(
                     (DebugView::Depth, "Depth"),
                     (DebugView::MotionVectors, "Motion"),
                     (DebugView::ReactiveMask, "Reactive"),
+                    (DebugView::GiProbes, "GI Probes"),
                 ] {
                     if ui
                         .selectable_label(toggles.debug_view == view, label)
@@ -1181,44 +1182,49 @@ mod tests {
     }
 
     #[test]
-    fn debug_hud_renders_motion_reactive_and_tsr_controls_without_clipping() {
+    fn debug_hud_renders_motion_reactive_gi_probes_and_tsr_controls_without_clipping() {
         let snapshot = sample_overlay_snapshot(PlaybackMode::Live, false);
-        let ctx = egui::Context::default();
-        ctx.set_fonts(crate::default_overlay_font_definitions());
-        let mut ui_state = OverlayUiState {
-            debug_expanded: true,
-            diff_drawer_open: false,
-            ..OverlayUiState::default()
-        };
-
-        let mut last_texts = Vec::new();
-        for _ in 0..2 {
-            let raw_input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(
-                    egui::pos2(0.0, 0.0),
-                    Vec2::new(1280.0, 720.0),
-                )),
-                ..Default::default()
+        for (label, width, height) in [
+            ("720p", 1280.0_f32, 720.0_f32),
+            ("1080p", 1920.0_f32, 1080.0_f32),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(crate::default_overlay_font_definitions());
+            let mut ui_state = OverlayUiState {
+                debug_expanded: true,
+                diff_drawer_open: false,
+                ..OverlayUiState::default()
             };
-            let full_output = ctx.run(raw_input, |ctx| {
-                let _ = draw_overlay(ctx, &snapshot, &mut ui_state);
-            });
-            last_texts.clear();
-            for clipped in &full_output.shapes {
-                collect_shape_texts(&clipped.shape, &mut last_texts);
-            }
-        }
 
-        assert!(
-            !ui_state.last_layout.has_overlap_or_clipping(),
-            "unexpected overlap or clipping with TSR/Motion/Reactive controls: {:?}",
-            ui_state.last_layout
-        );
-        for expected in ["TSR", "Motion", "Reactive"] {
+            let mut last_texts = Vec::new();
+            for _ in 0..2 {
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        Vec2::new(width, height),
+                    )),
+                    ..Default::default()
+                };
+                let full_output = ctx.run(raw_input, |ctx| {
+                    let _ = draw_overlay(ctx, &snapshot, &mut ui_state);
+                });
+                last_texts.clear();
+                for clipped in &full_output.shapes {
+                    collect_shape_texts(&clipped.shape, &mut last_texts);
+                }
+            }
+
             assert!(
-                last_texts.iter().any(|t| t == expected),
-                "expected debug HUD control '{expected}' to be rendered, got {last_texts:?}"
+                !ui_state.last_layout.has_overlap_or_clipping(),
+                "{label}: unexpected overlap or clipping with TSR/Motion/Reactive/GI Probes controls: {:?}",
+                ui_state.last_layout
             );
+            for expected in ["TSR", "Motion", "Reactive", "GI Probes"] {
+                assert!(
+                    last_texts.iter().any(|t| t == expected),
+                    "{label}: expected debug HUD control '{expected}' to be rendered, got {last_texts:?}"
+                );
+            }
         }
     }
 }

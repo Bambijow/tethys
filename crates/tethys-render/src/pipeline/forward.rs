@@ -20,6 +20,7 @@ use tethys_sim::WorldProfile;
 use crate::counters::FrameCounters;
 use crate::error::{RenderError, RenderResult};
 use crate::graph::PassExecutionContext;
+use crate::pipeline::gi3d::{Gi3dSampleUniform, GpuGi3dProbe, GpuSdfInstance};
 use crate::pipeline::rc2d::{
     GROUP3_RC2D_SAMPLE_WGSL, Rc2dSampleUniform, create_rc2d_sample_bind_group_layout,
 };
@@ -588,6 +589,10 @@ pub struct ForwardPass {
 
     rc2d_sample_layout: wgpu::BindGroupLayout,
     rc2d_disabled_uniform_buffer: wgpu::Buffer,
+    rc2d_disabled_gi3d_uniform_buffer: wgpu::Buffer,
+    rc2d_disabled_probe_buffer: wgpu::Buffer,
+    rc2d_disabled_sdf_instance_buffer: wgpu::Buffer,
+    rc2d_disabled_sdf_slab_buffer: wgpu::Buffer,
     rc2d_disabled_texture: wgpu::Texture,
     rc2d_disabled_bind_group: wgpu::BindGroup,
 
@@ -812,6 +817,63 @@ impl ForwardPass {
             mipmap_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
+        let rc2d_disabled_gi3d_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tethys-forward-gi3d-disabled-uniform"),
+            size: core::mem::size_of::<Gi3dSampleUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: true,
+        });
+        {
+            let disabled_gi3d = Gi3dSampleUniform::disabled();
+            let mut mapped = rc2d_disabled_gi3d_uniform_buffer
+                .slice(..)
+                .get_mapped_range_mut();
+            mapped.copy_from_slice(bytemuck::bytes_of(&disabled_gi3d));
+        }
+        rc2d_disabled_gi3d_uniform_buffer.unmap();
+
+        let rc2d_disabled_probe_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tethys-forward-gi3d-disabled-probe"),
+            size: core::mem::size_of::<GpuGi3dProbe>() as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: true,
+        });
+        {
+            let zero_probe = GpuGi3dProbe::zeroed();
+            let mut mapped = rc2d_disabled_probe_buffer.slice(..).get_mapped_range_mut();
+            mapped.copy_from_slice(bytemuck::bytes_of(&zero_probe));
+        }
+        rc2d_disabled_probe_buffer.unmap();
+
+        let rc2d_disabled_sdf_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tethys-forward-gi3d-disabled-sdf-instance"),
+            size: core::mem::size_of::<GpuSdfInstance>() as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: true,
+        });
+        {
+            let zero_inst = GpuSdfInstance::zeroed();
+            let mut mapped = rc2d_disabled_sdf_instance_buffer
+                .slice(..)
+                .get_mapped_range_mut();
+            mapped.copy_from_slice(bytemuck::bytes_of(&zero_inst));
+        }
+        rc2d_disabled_sdf_instance_buffer.unmap();
+
+        let rc2d_disabled_sdf_slab_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tethys-forward-gi3d-disabled-sdf-slab"),
+            size: core::mem::size_of::<u32>() as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: true,
+        });
+        {
+            let mut mapped = rc2d_disabled_sdf_slab_buffer
+                .slice(..)
+                .get_mapped_range_mut();
+            mapped.copy_from_slice(bytemuck::bytes_of(&0_u32));
+        }
+        rc2d_disabled_sdf_slab_buffer.unmap();
+
         let rc2d_disabled_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tethys-forward-rc2d-disabled-group3"),
             layout: &rc2d_sample_layout,
@@ -827,6 +889,22 @@ impl ForwardPass {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&rc2d_disabled_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: rc2d_disabled_gi3d_uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: rc2d_disabled_probe_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: rc2d_disabled_sdf_instance_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: rc2d_disabled_sdf_slab_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -1030,6 +1108,10 @@ impl ForwardPass {
             empty_group1_bind_group,
             rc2d_sample_layout,
             rc2d_disabled_uniform_buffer,
+            rc2d_disabled_gi3d_uniform_buffer,
+            rc2d_disabled_probe_buffer,
+            rc2d_disabled_sdf_instance_buffer,
+            rc2d_disabled_sdf_slab_buffer,
             rc2d_disabled_texture,
             rc2d_disabled_bind_group,
             mesh_opaque_cull_back,
@@ -1259,6 +1341,10 @@ impl ForwardPass {
             .saturating_add(self.skinning_buffer.capacity())
             .saturating_add(self.sprite_instance_buffer.capacity())
             .saturating_add(core::mem::size_of::<Rc2dSampleUniform>() as u64)
+            .saturating_add(core::mem::size_of::<Gi3dSampleUniform>() as u64)
+            .saturating_add(core::mem::size_of::<GpuGi3dProbe>() as u64)
+            .saturating_add(core::mem::size_of::<GpuSdfInstance>() as u64)
+            .saturating_add(core::mem::size_of::<u32>() as u64)
     }
 
     /// Explicitly destroys all persistent GPU uniform buffers owned by this [`ForwardPass`].
@@ -1268,6 +1354,10 @@ impl ForwardPass {
         self.skinning_buffer.destroy();
         self.sprite_instance_buffer.destroy();
         self.rc2d_disabled_uniform_buffer.destroy();
+        self.rc2d_disabled_gi3d_uniform_buffer.destroy();
+        self.rc2d_disabled_probe_buffer.destroy();
+        self.rc2d_disabled_sdf_instance_buffer.destroy();
+        self.rc2d_disabled_sdf_slab_buffer.destroy();
         self.rc2d_disabled_texture.destroy();
     }
 
@@ -1878,7 +1968,7 @@ impl ForwardPass {
         // 6. Open `forward_plus_pass` and record opaque -> alpha-masked -> unified transparent draws.
         //    For non-Final debug views (`Albedo`, `Normals`, `Depth`), isolate empty background pixels
         //    with exact `wgpu::Color::BLACK` so they deterministically read `0.0` after tonemap bypass.
-        let clear_color = if frame.debug_view == DebugView::Final {
+        let clear_color = if matches!(frame.debug_view, DebugView::Final | DebugView::GiProbes) {
             let clear = frame.environment.clear_color;
             wgpu::Color {
                 r: f64::from(clear[0]),
@@ -3030,6 +3120,7 @@ mod tests {
             scale_factor: 1.0,
             render_profile: RenderProfile::IndieStandard,
             debug_view: DebugView::Final,
+            static_colliders_3d: None,
         }
     }
 
@@ -3315,6 +3406,7 @@ mod tests {
             cast_shadows: true,
             receive_shadows: true,
             mesh_handle,
+            sdf_handle: Handle::INVALID,
             material_handle,
             flipbook: None,
             animation_pose,
@@ -4813,7 +4905,7 @@ mod tests {
         z_bias: f32,
         gi_intensity: f32,
         normal_bias_texels: f32,
-    ) -> (wgpu::Buffer, wgpu::Texture, wgpu::BindGroup) {
+    ) -> (Vec<wgpu::Buffer>, wgpu::Texture, wgpu::BindGroup) {
         use crate::radiance_cascades::{RadianceCascades2DConfig, compute_rc2d_atlas_dims};
 
         let cfg = RadianceCascades2DConfig {
@@ -4847,18 +4939,47 @@ mod tests {
         let (tex, view) =
             upload_rgba16f_test_tex(dev, "rc2d-synth-cascade0", atlas_w, atlas_h, &pixels);
 
+        let make_buf = |label: &str, usage: wgpu::BufferUsages, bytes: &[u8]| {
+            let buf = dev.device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes.len() as u64,
+                usage,
+                mapped_at_creation: true,
+            });
+            {
+                let mut mapped = buf.slice(..).get_mapped_range_mut();
+                mapped.copy_from_slice(bytes);
+            }
+            buf.unmap();
+            buf
+        };
+
         let uniform = Rc2dSampleUniform::from_active(dims, &params);
-        let ub = dev.device().create_buffer(&wgpu::BufferDescriptor {
-            label: Some("rc2d-synth-sample-ub"),
-            size: core::mem::size_of::<Rc2dSampleUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM,
-            mapped_at_creation: true,
-        });
-        {
-            let mut mapped = ub.slice(..).get_mapped_range_mut();
-            mapped.copy_from_slice(bytemuck::bytes_of(&uniform));
-        }
-        ub.unmap();
+        let ub = make_buf(
+            "rc2d-synth-sample-ub",
+            wgpu::BufferUsages::UNIFORM,
+            bytemuck::bytes_of(&uniform),
+        );
+        let gi3d_ub = make_buf(
+            "rc2d-synth-gi3d-disabled-ub",
+            wgpu::BufferUsages::UNIFORM,
+            bytemuck::bytes_of(&Gi3dSampleUniform::disabled()),
+        );
+        let gi3d_probes_buf = make_buf(
+            "rc2d-synth-gi3d-dummy-probe",
+            wgpu::BufferUsages::STORAGE,
+            bytemuck::bytes_of(&GpuGi3dProbe::zeroed()),
+        );
+        let gi3d_inst_buf = make_buf(
+            "rc2d-synth-gi3d-dummy-inst",
+            wgpu::BufferUsages::STORAGE,
+            bytemuck::bytes_of(&GpuSdfInstance::zeroed()),
+        );
+        let gi3d_slab_buf = make_buf(
+            "rc2d-synth-gi3d-dummy-slab",
+            wgpu::BufferUsages::STORAGE,
+            bytemuck::bytes_of(&0_u32),
+        );
 
         let bg = dev.device().create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rc2d-synth-group3"),
@@ -4876,9 +4997,29 @@ mod tests {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: gi3d_ub.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: gi3d_probes_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: gi3d_inst_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: gi3d_slab_buf.as_entire_binding(),
+                },
             ],
         });
-        (ub, tex, bg)
+        (
+            vec![ub, gi3d_ub, gi3d_probes_buf, gi3d_inst_buf, gi3d_slab_buf],
+            tex,
+            bg,
+        )
     }
 
     #[cfg(not(target_arch = "wasm32"))]

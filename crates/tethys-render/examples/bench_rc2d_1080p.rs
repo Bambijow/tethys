@@ -120,6 +120,7 @@ mod native {
             prev_world_transform: tf,
             mesh_handle,
             material_handle,
+            sdf_handle: Handle::INVALID,
             visible: true,
             cast_shadows,
             receive_shadows: true,
@@ -368,6 +369,7 @@ mod native {
             ui_primitives: Vec::new(),
             ui_visuals: BTreeMap::new(),
             audio_commands: Vec::new(),
+            static_colliders_3d: None,
         }
     }
 

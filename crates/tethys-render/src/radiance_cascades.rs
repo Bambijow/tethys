@@ -15,6 +15,7 @@ use tethys_core::math::{Vec3, canonicalize_zero_f32};
 use tethys_sim::WorldProfile;
 
 use crate::error::{RenderError, RenderResult};
+use crate::gi3d::Gi3dConfig;
 use crate::hooks::{LightingBackend, LightingBackendCapabilities, LightingFrameInputs};
 use crate::presentation::PresentationFrame;
 use crate::resource::RenderProfile;
@@ -660,12 +661,15 @@ pub fn has_active_emissive_sources(
     false
 }
 
-/// Concrete 1.0 Zero-Bake Raster [`LightingBackend`] driving 2D Radiance Cascades and SDSM
-/// directional shadows without hardware ray queries or offline lightmap baking.
+/// Concrete 1.0 Zero-Bake Raster [`LightingBackend`] driving 2D Radiance Cascades, 3D SDF +
+/// irradiance probe GI, and SDSM directional shadows without hardware ray queries or offline
+/// lightmap baking.
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct ZeroBakeRasterLightingBackend {
     config: RadianceCascades2DConfig,
+    gi3d_config: Gi3dConfig,
     last_active: bool,
+    last_gi3d_active: bool,
 }
 
 impl ZeroBakeRasterLightingBackend {
@@ -675,16 +679,21 @@ impl ZeroBakeRasterLightingBackend {
         config.validate()?;
         Ok(Self {
             config,
+            gi3d_config: Gi3dConfig::default(),
             last_active: false,
+            last_gi3d_active: false,
         })
     }
 
-    /// Constructs a [`ZeroBakeRasterLightingBackend`] with default [`RadianceCascades2DConfig`].
+    /// Constructs a [`ZeroBakeRasterLightingBackend`] with default [`RadianceCascades2DConfig`]
+    /// and [`Gi3dConfig`].
     #[inline]
     pub fn with_default_config() -> Self {
         Self {
             config: RadianceCascades2DConfig::default(),
+            gi3d_config: Gi3dConfig::default(),
             last_active: false,
+            last_gi3d_active: false,
         }
     }
 
@@ -707,6 +716,27 @@ impl ZeroBakeRasterLightingBackend {
     pub const fn last_active(&self) -> bool {
         self.last_active
     }
+
+    /// Returns the active [`Gi3dConfig`].
+    #[inline]
+    pub const fn gi3d_config(&self) -> Gi3dConfig {
+        self.gi3d_config
+    }
+
+    /// Validates and replaces the active [`Gi3dConfig`].
+    pub fn set_gi3d_config(&mut self, config: Gi3dConfig) -> RenderResult<()> {
+        let config = config.canonicalized();
+        config.validate()?;
+        self.gi3d_config = config;
+        Ok(())
+    }
+
+    /// Returns whether 3D SDF + probe GI was active on the most recent
+    /// [`LightingBackend::prepare_frame`] call.
+    #[inline]
+    pub const fn last_gi3d_active(&self) -> bool {
+        self.last_gi3d_active
+    }
 }
 
 impl LightingBackend for ZeroBakeRasterLightingBackend {
@@ -719,7 +749,7 @@ impl LightingBackend for ZeroBakeRasterLightingBackend {
     fn capabilities(&self) -> LightingBackendCapabilities {
         LightingBackendCapabilities {
             supports_radiance_cascades_2d: true,
-            supports_sdf_probe_gi_3d: false,
+            supports_sdf_probe_gi_3d: true,
             supports_sdsm_shadows: true,
             requires_ray_query: false,
         }
@@ -727,6 +757,7 @@ impl LightingBackend for ZeroBakeRasterLightingBackend {
 
     fn prepare_frame(&mut self, inputs: &LightingFrameInputs) -> RenderResult<()> {
         self.config.validate()?;
+        self.gi3d_config.validate()?;
         if inputs.depth == Some(inputs.output_hdr) {
             return Err(RenderError::invalid_resource_desc(format!(
                 "LightingFrameInputs.depth ({}) must not alias output_hdr ({})",
@@ -742,6 +773,11 @@ impl LightingBackend for ZeroBakeRasterLightingBackend {
         self.last_active = self
             .config
             .is_active(inputs.world_profile, DebugView::Final, true);
+        self.last_gi3d_active = self.gi3d_config.is_active(
+            inputs.world_profile,
+            inputs.render_profile,
+            DebugView::Final,
+        );
         Ok(())
     }
 }
@@ -1088,7 +1124,7 @@ mod tests {
         assert_eq!(backend.name(), "zero_bake_raster");
         let caps = backend.capabilities();
         assert!(caps.supports_radiance_cascades_2d);
-        assert!(!caps.supports_sdf_probe_gi_3d);
+        assert!(caps.supports_sdf_probe_gi_3d);
         assert!(caps.supports_sdsm_shadows);
         assert!(!caps.requires_ray_query);
 
@@ -1103,6 +1139,7 @@ mod tests {
             .prepare_frame(&valid_inputs)
             .expect("valid lighting frame inputs");
         assert!(backend.last_active());
+        assert!(!backend.last_gi3d_active());
 
         let full3d_inputs = LightingFrameInputs {
             world_profile: WorldProfile::Full3D,
@@ -1110,8 +1147,26 @@ mod tests {
         };
         backend
             .prepare_frame(&full3d_inputs)
-            .expect("Full3D Auto2D frame valid");
+            .expect("Full3D Auto2D/Auto3D frame valid");
         assert!(!backend.last_active());
+        assert!(backend.last_gi3d_active());
+
+        let full3d_weblite_inputs = LightingFrameInputs {
+            world_profile: WorldProfile::Full3D,
+            render_profile: RenderProfile::WebLite,
+            ..valid_inputs
+        };
+        backend
+            .prepare_frame(&full3d_weblite_inputs)
+            .expect("Full3D WebLite frame valid");
+        assert!(!backend.last_gi3d_active());
+
+        let mut bad_gi3d = backend.gi3d_config();
+        bad_gi3d.temporal_hysteresis = 0.0;
+        assert_eq!(
+            backend.set_gi3d_config(bad_gi3d).unwrap_err().error_code(),
+            RenderErrorCode::ErrRenderInvalidResourceDesc
+        );
 
         let aliased_depth = LightingFrameInputs {
             depth: Some(ResourceId(0)),
@@ -1169,6 +1224,7 @@ mod tests {
             scale_factor: 1.0,
             render_profile: RenderProfile::IndieStandard,
             debug_view: DebugView::Final,
+            static_colliders_3d: None,
         };
 
         // 1. Empty frame -> false.
@@ -1214,6 +1270,7 @@ mod tests {
             receive_shadows: true,
             mesh_handle: Handle::INVALID,
             material_handle: mat,
+            sdf_handle: Handle::INVALID,
             flipbook: None,
             animation_pose: None,
             prev_animation_pose: None,

@@ -42,11 +42,13 @@ use tethys_sim::WorldProfile;
 
 use crate::counters::FrameCounters;
 use crate::error::{RenderError, RenderResult};
+use crate::gi3d::{Gi3dConfig, Gi3dMode, Gi3dProbeGrid, Gi3dProbeGridSpec};
 use crate::graph::{
     ExternalBindings, PassCallback, PassId, RenderGraphBuilder, RenderGraphExecutor,
 };
 use crate::hooks::{
-    TemporalUpscaler as _, TemporalUpscalerMode, UpscalerFrameInputs, camera_jitter_for_profile,
+    LightingBackend as _, LightingFrameInputs, TemporalUpscaler as _, TemporalUpscalerMode,
+    UpscalerFrameInputs, camera_jitter_for_profile,
 };
 use crate::overlay::{ArgusOverlayInput, ArgusOverlayPass, SetOfMarkTable};
 use crate::pipeline::bloom::{
@@ -63,6 +65,9 @@ use crate::pipeline::forward::{
     DEFAULT_SCENE_EXPOSURE, FORWARD_DEPTH_FORMAT, FORWARD_HDR_COLOR_FORMAT,
     ForwardLightingResources, ForwardPass, ForwardPassGraphParams, TonemapPass,
     compute_sprite_model_and_world_center,
+};
+use crate::pipeline::gi3d::{
+    Gi3dPass, Gi3dPrepareParams, PASS_GI3D_PROBE_DEBUG, PASS_GI3D_PROBE_UPDATE,
 };
 use crate::pipeline::prepass::{
     PASS_PREPASS, PREPASS_DEPTH_FORMAT, PREPASS_MOTION_VECTORS_FORMAT, PREPASS_NORMALS_FORMAT,
@@ -93,9 +98,10 @@ use crate::pipeline::uniforms::{
 use crate::postprocess::{PostProcessConfig, SdsmConfig, ShadowBiasMode};
 use crate::presentation::{PresentationFrame, RenderEnvironment, RenderMaterial, ShaderTag};
 use crate::radiance_cascades::{
-    RadianceCascades2DConfig, RadianceCascades2DMode, has_active_emissive_sources,
+    RadianceCascades2DConfig, RadianceCascades2DMode, ZeroBakeRasterLightingBackend,
+    has_active_emissive_sources,
 };
-use crate::resource::{BufferDesc, ResourceId, TextureDesc};
+use crate::resource::{BufferDesc, RenderProfile, ResourceId, TextureDesc};
 use crate::rhi::{OffscreenTarget, RenderDevice};
 use crate::scene::{CameraMatrices, GpuResourceRegistry, GrowableGpuBuffer};
 use crate::screenshot::DebugView;
@@ -235,6 +241,7 @@ pub struct ForwardPlusPipeline {
     depth_prepass_pass: DepthPrepassPass,
     sdsm_pass: SdsmPass,
     rc2d_pass: RadianceCascades2DPass,
+    gi3d_pass: Gi3dPass,
     forward_pass: ForwardPass,
     tsr_pass: TsrComputePass,
     dof_pass: TiltShiftDofPass,
@@ -249,6 +256,8 @@ pub struct ForwardPlusPipeline {
     sdsm_config: SdsmConfig,
     post_process_config: PostProcessConfig,
     rc2d_config: RadianceCascades2DConfig,
+    gi3d_config: Gi3dConfig,
+    lighting_backend: ZeroBakeRasterLightingBackend,
 
     frame_uniform_buffer: GrowableGpuBuffer,
     shadow_uniform_buffer: GrowableGpuBuffer,
@@ -290,6 +299,7 @@ impl ForwardPlusPipeline {
         let depth_prepass_pass = DepthPrepassPass::new(raw_device, &layouts);
         let sdsm_pass = SdsmPass::new(raw_device);
         let rc2d_pass = RadianceCascades2DPass::new(raw_device, raw_queue, &layouts);
+        let gi3d_pass = Gi3dPass::new(raw_device, FORWARD_HDR_COLOR_FORMAT, FORWARD_DEPTH_FORMAT);
         let forward_pass = ForwardPass::new(raw_device, &layouts);
         let tsr_pass = TsrComputePass::new(raw_device);
         let dof_pass = TiltShiftDofPass::new(raw_device);
@@ -327,6 +337,7 @@ impl ForwardPlusPipeline {
             depth_prepass_pass,
             sdsm_pass,
             rc2d_pass,
+            gi3d_pass,
             forward_pass,
             tsr_pass,
             dof_pass,
@@ -340,6 +351,8 @@ impl ForwardPlusPipeline {
             sdsm_config: SdsmConfig::default(),
             post_process_config: PostProcessConfig::default(),
             rc2d_config: RadianceCascades2DConfig::default(),
+            gi3d_config: Gi3dConfig::default(),
+            lighting_backend: ZeroBakeRasterLightingBackend::with_default_config(),
             frame_uniform_buffer,
             shadow_uniform_buffer,
             frame_uniform_gen: 1,
@@ -428,6 +441,7 @@ impl ForwardPlusPipeline {
         let canon = config.canonicalized();
         canon.validate()?;
         self.rc2d_config = canon;
+        self.lighting_backend.set_config(canon)?;
         if canon.mode == RadianceCascades2DMode::Disabled {
             self.rc2d_pass.on_surface_resize();
         }
@@ -438,6 +452,70 @@ impl ForwardPlusPipeline {
     #[inline]
     pub fn radiance_cascades_2d_pass(&self) -> &RadianceCascades2DPass {
         &self.rc2d_pass
+    }
+
+    /// Returns the active [`Gi3dConfig`] controlling 3D SDF + irradiance probe global illumination.
+    #[inline]
+    pub const fn gi3d_config(&self) -> Gi3dConfig {
+        self.gi3d_config
+    }
+
+    /// Canonicalizes, validates, and updates the active [`Gi3dConfig`].
+    ///
+    /// When `mode` is [`Gi3dMode::Disabled`], all lazily allocated GI3D GPU buffers and cached
+    /// probe grids are immediately released to reclaim VRAM (`persistent_vram_bytes() == 0`).
+    pub fn set_gi3d_config(&mut self, config: Gi3dConfig) -> RenderResult<()> {
+        let canon = config.canonicalized();
+        canon.validate()?;
+        self.gi3d_config = canon;
+        self.lighting_backend.set_gi3d_config(canon)?;
+        if canon.mode == Gi3dMode::Disabled {
+            self.gi3d_pass.release_resources();
+        } else {
+            self.gi3d_pass.reset_history();
+        }
+        Ok(())
+    }
+
+    /// Returns the currently placed [`Gi3dProbeGrid`] cached inside [`Gi3dPass`], if active.
+    #[inline]
+    pub fn gi3d_probe_grid(&self) -> Option<&Gi3dProbeGrid> {
+        self.gi3d_pass.probe_grid()
+    }
+
+    /// Returns any explicit [`Gi3dProbeGridSpec`] override configured on [`Gi3dPass`].
+    #[inline]
+    pub const fn gi3d_probe_grid_spec(&self) -> Option<Gi3dProbeGridSpec> {
+        self.gi3d_pass.probe_grid_spec_override()
+    }
+
+    /// Sets or clears an explicit [`Gi3dProbeGridSpec`] override (`None` restores automatic scene
+    /// static-collider + visible-entity bounds fitting).
+    #[inline]
+    pub fn set_gi3d_probe_grid_spec(
+        &mut self,
+        spec: Option<Gi3dProbeGridSpec>,
+    ) -> RenderResult<()> {
+        self.gi3d_pass.set_probe_grid_spec_override(spec)
+    }
+
+    /// Discards accumulated temporal 3D GI probe L1 SH history so the next active GI3D frame
+    /// converges immediately (`hysteresis_alpha = 1.0`).
+    #[inline]
+    pub fn reset_gi3d_history(&mut self) {
+        self.gi3d_pass.reset_history();
+    }
+
+    /// Returns a read-only reference to the owned [`Gi3dPass`].
+    #[inline]
+    pub fn gi3d_pass(&self) -> &Gi3dPass {
+        &self.gi3d_pass
+    }
+
+    /// Returns a read-only reference to the owned [`ZeroBakeRasterLightingBackend`].
+    #[inline]
+    pub fn lighting_backend(&self) -> &ZeroBakeRasterLightingBackend {
+        &self.lighting_backend
     }
 
     /// Configures the active [`TemporalUpscalerMode`], validating [`crate::hooks::TsrConfig`] and
@@ -459,11 +537,13 @@ impl ForwardPlusPipeline {
         Ok(())
     }
 
-    /// Discards accumulated TSR ping-pong history and GPU skinning palette ping-pong validity.
+    /// Discards accumulated TSR ping-pong history, GPU skinning palette ping-pong validity, and
+    /// 3D GI probe temporal irradiance history.
     #[inline]
     pub fn reset_temporal_history(&mut self) {
         self.mit_tsr_upscaler.reset_history();
         self.prepass_pass.reset_history();
+        self.gi3d_pass.reset_history();
     }
 
     /// Evicts all pooled transient GPU targets immediately in response to a swapchain or viewport
@@ -656,7 +736,7 @@ impl ForwardPlusPipeline {
 
         let forward_active = !prepass_debug_view;
         let shadows_requested = forward_active
-            && frame.debug_view == DebugView::Final
+            && matches!(frame.debug_view, DebugView::Final | DebugView::GiProbes)
             && !is_pure_2d
             && frame
                 .directional_light
@@ -699,6 +779,20 @@ impl ForwardPlusPipeline {
             && self
                 .rc2d_config
                 .is_active(frame.profile, frame.debug_view, rc2d_has_emitters);
+        let gi3d_active_for_frame = forward_active
+            && self
+                .gi3d_config
+                .is_active(frame.profile, frame.render_profile, frame.debug_view);
+        if !gi3d_active_for_frame {
+            if matches!(frame.render_profile, RenderProfile::WebLite)
+                || frame.profile != WorldProfile::Full3D
+                || self.gi3d_config.mode == Gi3dMode::Disabled
+            {
+                self.gi3d_pass.release_resources();
+            } else {
+                self.gi3d_pass.reset_history();
+            }
+        }
 
         let raw_device = device.device();
         let raw_queue = device.queue();
@@ -731,7 +825,7 @@ impl ForwardPlusPipeline {
             ambient_intensity: 0.0,
             clear_color: [0.0, 0.0, 0.0, 1.0],
         };
-        let effective_env = if frame.debug_view == DebugView::Final {
+        let effective_env = if matches!(frame.debug_view, DebugView::Final | DebugView::GiProbes) {
             &frame.environment
         } else {
             &isolated_env
@@ -862,6 +956,29 @@ impl ForwardPlusPipeline {
             None
         };
 
+        // Pre-pass preparation of 3D SDF + irradiance probe GI strictly when active
+        // (short-circuiting completely when bypassed under WebLite, 2D/2.5D/HD-2D, or non-GI debug
+        // views so zero GI3D passes or VRAM are allocated).
+        if gi3d_active_for_frame {
+            self.gi3d_pass.prepare_frame(
+                raw_device,
+                raw_queue,
+                &Gi3dPrepareParams {
+                    frame,
+                    camera_matrices: &camera_matrices,
+                    environment: effective_env,
+                    config: &self.gi3d_config,
+                    registry,
+                    punctual_lights_buffer: self.cluster_cull_pass.lights_buffer(),
+                    lights_buffer_gen: self.lights_buffer_gen,
+                    active_punctual_count,
+                    rc2d_pass: &self.rc2d_pass,
+                    rc2d_active: rc2d_active_for_frame,
+                    deterministic_single_frame: false,
+                },
+            )?;
+        }
+
         // Pre-pass preparation of BOTH `PASS_UI_OVERLAY` (strictly gated on `DebugView::Final`)
         // and `PASS_ARGUS_OVERLAY` (dedicated `glyphon::TextRenderer` sharing `ui_pass`'s bundled
         // Noto Mono font/atlas) BEFORE opening any `RenderPass` and WITHOUT calling `trim()` until
@@ -910,6 +1027,7 @@ impl ForwardPlusPipeline {
         let mut imported_prepass_vram = 0_u64;
         let mut imported_tsr_vram = 0_u64;
         let mut imported_rc2d_vram = 0_u64;
+        let mut imported_gi3d_vram = 0_u64;
 
         // Wrap render-graph construction, compilation, and execution in a fallible closure so
         // `self.ui_pass.trim_text_atlas()` ALWAYS runs on both success and every early-return
@@ -1034,6 +1152,34 @@ impl ForwardPlusPipeline {
                     FORWARD_DEPTH_FORMAT,
                     depth_usage,
                 ))?
+            };
+
+            self.lighting_backend.prepare_frame(&LightingFrameInputs {
+                world_profile: frame.profile,
+                render_profile: frame.render_profile,
+                depth: Some(scene_depth_res),
+                normals: prepass_handles.as_ref().map(|(_, n, ..)| *n),
+                output_hdr: hdr_color_res,
+            })?;
+
+            let gi3d_probe_handle = if gi3d_active_for_frame {
+                let probe_buf = self
+                    .gi3d_pass
+                    .active_probe_buffer()
+                    .ok_or_else(|| RenderError::pipeline("GI3D active probe buffer missing"))?
+                    .clone();
+                let probe_bytes = self.gi3d_pass.active_probe_buffer_bytes();
+                imported_gi3d_vram = probe_bytes;
+                let probe_res = builder.import_external_buffer(BufferDesc::new(
+                    "tethys-gi3d-active-probes-storage",
+                    probe_bytes,
+                    wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_DST
+                        | wgpu::BufferUsages::COPY_SRC,
+                ))?;
+                Some((probe_res, probe_buf))
+            } else {
+                None
             };
 
             // Optionally snapshot persistent TSR ping-pong textures and prepare `MitTsrUpscaler`.
@@ -1266,6 +1412,16 @@ impl ForwardPlusPipeline {
                     (None, None, None)
                 };
 
+            // 4c. 3D SDF + L1 SH irradiance probe update (registered strictly before Forward+ only when active).
+            let gi3d_update_pass_id = if let Some((gi3d_probes_res, _)) = gi3d_probe_handle.as_ref()
+            {
+                Some(builder.add_pass(PASS_GI3D_PROBE_UPDATE, |p| {
+                    p.write(*gi3d_probes_res);
+                })?)
+            } else {
+                None
+            };
+
             // 5. Unified Forward+ HDR scene pass (reuses prepass/depth-prepass depth with LoadOp::Load).
             let forward_pass_id = if forward_active {
                 Some(builder.add_pass(PASS_FORWARD_PLUS, |p| {
@@ -1286,6 +1442,27 @@ impl ForwardPlusPipeline {
                     {
                         p.read(rc2d.cascade[0]).after(cascade_id);
                     }
+                    if let (Some((gi3d_probes_res, _)), Some(gi3d_id)) =
+                        (gi3d_probe_handle.as_ref(), gi3d_update_pass_id)
+                    {
+                        p.read(*gi3d_probes_res).after(gi3d_id);
+                    }
+                })?)
+            } else {
+                None
+            };
+
+            // 5b. Procedural instanced L1 SH sphere visualization (`DebugView::GiProbes`).
+            let gi3d_debug_pass_id = if gi3d_active_for_frame
+                && frame.debug_view == DebugView::GiProbes
+                && let (Some((gi3d_probes_res, _)), Some(fwd_id)) =
+                    (gi3d_probe_handle.as_ref(), forward_pass_id)
+            {
+                Some(builder.add_pass(PASS_GI3D_PROBE_DEBUG, |p| {
+                    p.read(*gi3d_probes_res)
+                        .read_write(hdr_color_res)
+                        .read_write(scene_depth_res)
+                        .after(fwd_id);
                 })?)
             } else {
                 None
@@ -1401,6 +1578,9 @@ impl ForwardPlusPipeline {
                 if let Some((_, bloom_up_res)) = bloom_resources {
                     p.read(bloom_up_res);
                 }
+                if let Some(gi3d_dbg_id) = gi3d_debug_pass_id {
+                    p.after(gi3d_dbg_id);
+                }
             })?;
             let ui_pass_id = if prepared_ui.is_some() {
                 Some(builder.add_pass(PASS_UI_OVERLAY, |p| {
@@ -1474,6 +1654,9 @@ impl ForwardPlusPipeline {
             if let Some((ref rc2d, targets)) = rc2d_targets {
                 rc2d.bind_externals(&mut externals, targets);
             }
+            if let Some((gi3d_probes_res, ref gi3d_probe_buf)) = gi3d_probe_handle {
+                externals.bind_buffer(gi3d_probes_res, gi3d_probe_buf);
+            }
 
             let exposure = self.exposure;
             let cascade_count = cascades.cascade_count;
@@ -1504,6 +1687,7 @@ impl ForwardPlusPipeline {
                 let depth_prepass_pass = &mut self.depth_prepass_pass;
                 let sdsm_pass_cell = RefCell::new(&mut self.sdsm_pass);
                 let rc2d_pass = &self.rc2d_pass;
+                let gi3d_pass = &self.gi3d_pass;
                 let forward_pass = &mut self.forward_pass;
                 let tsr_pass = &self.tsr_pass;
                 let dof_pass_cell = RefCell::new(&mut self.dof_pass);
@@ -1646,8 +1830,17 @@ impl ForwardPlusPipeline {
                     );
                 }
 
+                if let Some(gi3d_update_id) = gi3d_update_pass_id {
+                    callbacks.insert(
+                        gi3d_update_id,
+                        Box::new(move |ctx| gi3d_pass.execute_probe_update_in_graph(ctx)),
+                    );
+                }
+
                 if let Some(fwd_id) = forward_pass_id {
-                    let rc2d_sample_bg = if rc2d_active_for_frame {
+                    let group3_sample_bg = if gi3d_active_for_frame {
+                        gi3d_pass.active_sample_bind_group()
+                    } else if rc2d_active_for_frame {
                         Some(rc2d_pass.active_sample_bind_group())
                     } else {
                         None
@@ -1696,7 +1889,21 @@ impl ForwardPlusPipeline {
                                 ctx,
                                 &params,
                                 depth_load_op,
-                                rc2d_sample_bg,
+                                group3_sample_bg,
+                            )
+                        }),
+                    );
+                }
+
+                if let Some(gi3d_dbg_id) = gi3d_debug_pass_id {
+                    callbacks.insert(
+                        gi3d_dbg_id,
+                        Box::new(move |ctx| {
+                            gi3d_pass.execute_probe_debug_in_graph(
+                                ctx,
+                                hdr_color_res,
+                                scene_depth_res,
+                                render_size,
                             )
                         }),
                     );
@@ -1904,6 +2111,7 @@ impl ForwardPlusPipeline {
             imported_prepass_vram,
             imported_tsr_vram,
             imported_rc2d_vram,
+            imported_gi3d_vram,
         );
         counters.persistent_vram_bytes = counters
             .persistent_vram_bytes
@@ -2125,6 +2333,7 @@ impl ForwardPlusPipeline {
             .saturating_add(self.sdsm_pass.persistent_buffer_vram_bytes())
             .saturating_add(self.rc2d_pass.persistent_buffer_vram_bytes())
             .saturating_add(self.rc2d_pass.persistent_target_vram_bytes())
+            .saturating_add(self.gi3d_pass.persistent_vram_bytes())
             .saturating_add(self.forward_pass.persistent_buffer_vram_bytes())
             .saturating_add(self.tsr_pass.persistent_buffer_vram_bytes())
             .saturating_add(self.tsr_pass.persistent_target_vram_bytes())
@@ -2140,14 +2349,16 @@ impl ForwardPlusPipeline {
         imported_prepass_vram: u64,
         imported_tsr_vram: u64,
         imported_rc2d_vram: u64,
+        imported_gi3d_vram: u64,
     ) -> u64 {
-        // External cluster buffers and imported persistent prepass/TSR/RC2D textures are already
-        // accounted for in `CompiledRenderGraph::persistent_vram_bytes`.
+        // External cluster buffers and imported persistent prepass/TSR/RC2D/GI3D resources are
+        // already accounted for in `CompiledRenderGraph::persistent_vram_bytes`.
         let external_already_counted = CLUSTER_META_BUFFER_BYTES
             .saturating_add(CLUSTER_LIGHT_INDICES_BUFFER_BYTES)
             .saturating_add(imported_prepass_vram)
             .saturating_add(imported_tsr_vram)
-            .saturating_add(imported_rc2d_vram);
+            .saturating_add(imported_rc2d_vram)
+            .saturating_add(imported_gi3d_vram);
         self.persistent_vram_bytes()
             .saturating_sub(external_already_counted)
             .saturating_add(registry.estimated_vram_bytes())

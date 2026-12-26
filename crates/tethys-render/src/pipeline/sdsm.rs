@@ -2147,6 +2147,7 @@ mod tests {
                 receive_shadows: true,
                 mesh_handle,
                 material_handle,
+                sdf_handle: Handle::INVALID,
                 flipbook: None,
                 animation_pose: None,
                 prev_animation_pose: None,
@@ -2187,6 +2188,7 @@ mod tests {
                 scale_factor: 1.0,
                 render_profile: RenderProfile::IndieStandard,
                 debug_view: DebugView::Final,
+                static_colliders_3d: None,
             }
         }
 

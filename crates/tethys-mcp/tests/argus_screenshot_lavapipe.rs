@@ -570,7 +570,7 @@ fn headless_play_and_invalid_screenshot_never_initialize_gpu() {
         );
     }
 
-    for (idx, deferred) in ["overdraw", "gi_probes"].into_iter().enumerate() {
+    for (idx, deferred) in ["overdraw"].into_iter().enumerate() {
         let res = call_rpc_tool_raw(
             &pool,
             20 + idx as i64,

@@ -4,11 +4,12 @@
 //! collider-proxy fallback synthesis.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use tethys_argus::{ColliderShapeSummary, SceneColliderSummary, SceneGeometrySummary};
 use tethys_assets::{
-    AssetCatalog, AssetManifest, CookedAtlas, CookedFlipbook, CookedMesh, TextureColorSpace,
-    decode_ktx2_zstd_to_uncompressed, normalize_and_validate_asset_path,
+    AssetCatalog, AssetManifest, CookedAtlas, CookedFlipbook, CookedMesh, CookedMeshSdf,
+    TextureColorSpace, decode_ktx2_zstd_to_uncompressed, normalize_and_validate_asset_path,
 };
 use tethys_core::Handle;
 use tethys_core::math::{Mat4, Quat, Vec3, canonicalize_zero_f32};
@@ -17,20 +18,20 @@ use tethys_render::{
     AlphaMode, ArgusOverlayInput, ArgusOverlayKind, BillboardMode, CachedGpuTexture,
     CameraProjectionMode, ColliderOverlayCategory, ColliderOverlayItem, ColliderOverlayShape,
     CompiledShaderArtifact, DEFAULT_MAX_CACHED_MATERIALS, DebugView, DirectionalLight,
-    Entity3DBindingInput, ForwardPlusPipeline, FrameCounters, GpuResourceRegistry, MaterialTag,
-    MeshTag, PresentationAuxInputs, PresentationExtractor, RadianceCascades2DConfig, RenderCamera,
-    RenderDevice, RenderEnvironment, RenderMaterial, SetOfMarkTable, SetOfMarkTarget,
-    ShaderPipelineProfile, ShaderTag, Shared3DAssetCache, Shared3DAssetResolver,
-    SpriteCardInstance, TemporalUpscalerMode, TextureTag, TsrConfig, VelocityOverlayItem,
-    WorldCameraPolicy, build_collider_proxy_cooked_mesh, decompose_signed_trs,
-    populate_3d_world_aux_with_shaders, resolve_active_camera_3d, resolve_safe_cooked_path,
-    touch_lru,
+    Entity3DBindingInput, ForwardPlusPipeline, FrameCounters, Gi3dConfig, Gi3dMode, Gi3dPass,
+    Gi3dProbeGrid, GpuResourceRegistry, MaterialTag, MeshTag, PresentationAuxInputs,
+    PresentationExtractor, RadianceCascades2DConfig, RenderCamera, RenderDevice, RenderEnvironment,
+    RenderMaterial, RenderProfile, SdfTag, SetOfMarkTable, SetOfMarkTarget, ShaderPipelineProfile,
+    ShaderTag, Shared3DAssetCache, Shared3DAssetResolver, SpriteCardInstance, TemporalUpscalerMode,
+    TextureTag, TsrConfig, VelocityOverlayItem, WorldCameraPolicy,
+    build_collider_proxy_cooked_mesh, decompose_signed_trs, populate_3d_world_aux_with_shaders,
+    resolve_active_camera_3d, resolve_safe_cooked_path, touch_lru,
 };
 use tethys_scene::{CameraProjection, CameraSpec, EntityAssetBindings, EnvironmentSpec};
 use tethys_sim::{
-    CharacterController2D, CharacterController3D, Collider, ColliderShapeKind, FlipbookState,
-    GlobalTransform3D, PhysicsPlane, RigidBody, SimClock, SimWorld, Transform3D, UiTree,
-    WorldProfile,
+    CharacterController2D, CharacterController3D, Collider, ColliderFlags, ColliderShapeKind,
+    FlipbookState, GlobalTransform3D, PhysicsPlane, RigidBody, SimClock, SimWorld,
+    StaticColliderSet3D, StaticColliderSpec3D, Transform3D, UiTree, WorldProfile,
 };
 
 use crate::error::{PlayerError, PlayerResult};
@@ -40,6 +41,9 @@ pub const MAX_CACHED_GPU_MESHES: usize = 128;
 
 /// Maximum number of content-addressed GPU textures retained in [`SceneRenderBridge`].
 pub const MAX_CACHED_GPU_TEXTURES: usize = 128;
+
+/// Maximum number of content-addressed GPU mesh SDFs retained in [`SceneRenderBridge`].
+pub const MAX_CACHED_GPU_SDFS: usize = 128;
 
 /// Maximum estimated uploaded GPU asset VRAM retained before LRU eviction (`128 MiB`).
 pub const MAX_CACHED_VRAM_BYTES: u64 = 128 * 1024 * 1024;
@@ -356,9 +360,13 @@ pub struct SceneRenderBridge {
 
     mesh_cache: BTreeMap<String, CachedGpuMesh>,
     mesh_lru: VecDeque<String>,
+    mesh_asset_active_key: BTreeMap<String, String>,
     asset_cache: Shared3DAssetCache,
     atlas_cache: BTreeMap<String, CookedAtlas>,
     flipbook_cache: BTreeMap<String, CookedFlipbook>,
+
+    // Optional explicit 3D static collider set override (takes precedence over geometry summary).
+    static_colliders_3d_override: Option<Arc<StaticColliderSet3D>>,
 
     // Lightweight per-frame read-only inspection snapshots.
     last_resolved_camera: Option<RenderCamera>,
@@ -423,6 +431,7 @@ impl SceneRenderBridge {
             mat_proxy_trigger,
             mesh_cache: BTreeMap::new(),
             mesh_lru: VecDeque::new(),
+            mesh_asset_active_key: BTreeMap::new(),
             asset_cache: Shared3DAssetCache::new(
                 MAX_CACHED_GPU_TEXTURES,
                 DEFAULT_MAX_CACHED_MATERIALS,
@@ -431,6 +440,7 @@ impl SceneRenderBridge {
             ),
             atlas_cache: BTreeMap::new(),
             flipbook_cache: BTreeMap::new(),
+            static_colliders_3d_override: None,
             last_resolved_camera: None,
             last_joint_palettes: Vec::new(),
             last_punctual_light_count: 0,
@@ -495,6 +505,94 @@ impl SceneRenderBridge {
         Ok(())
     }
 
+    /// Returns the active [`Gi3dConfig`] currently configured on the underlying
+    /// [`ForwardPlusPipeline`].
+    #[must_use]
+    pub const fn gi3d_config(&self) -> Gi3dConfig {
+        self.pipeline.gi3d_config()
+    }
+
+    /// Updates the validated [`Gi3dConfig`] on the underlying [`ForwardPlusPipeline`].
+    pub fn set_gi3d_config(&mut self, config: Gi3dConfig) -> PlayerResult<()> {
+        self.pipeline.set_gi3d_config(config)?;
+        Ok(())
+    }
+
+    /// Returns the currently placed [`Gi3dProbeGrid`] cached in [`ForwardPlusPipeline`], if any.
+    #[must_use]
+    pub fn gi3d_probe_grid(&self) -> Option<&Gi3dProbeGrid> {
+        self.pipeline.gi3d_probe_grid()
+    }
+
+    /// Returns a read-only reference to the underlying [`Gi3dPass`].
+    #[must_use]
+    pub fn gi3d_pass(&self) -> &Gi3dPass {
+        self.pipeline.gi3d_pass()
+    }
+
+    /// Sets or clears an explicit 3D [`StaticColliderSet3D`] override used for GI3D probe
+    /// placement during [`Self::render_world_to_target`] and [`Self::render_sim_to_target`].
+    pub fn set_static_colliders_3d(&mut self, static_colliders: Option<Arc<StaticColliderSet3D>>) {
+        self.static_colliders_3d_override = static_colliders;
+    }
+
+    /// Returns the number of cached content-addressed GPU mesh SDFs currently resident in the
+    /// global SDF slab.
+    #[must_use]
+    pub fn cached_sdf_count(&self) -> usize {
+        self.asset_cache.cached_sdf_count()
+    }
+
+    /// Returns the active [`Handle<SdfTag>`] currently uploaded for `asset_id`, if any.
+    #[must_use]
+    pub fn cached_sdf_handle(&self, asset_id: &str) -> Option<Handle<SdfTag>> {
+        self.asset_cache.cached_sdf_handle(asset_id)
+    }
+
+    /// Unloads the cached GPU mesh SDF for `asset_id` via
+    /// [`GpuResourceRegistry::unload_mesh_sdf`], reclaiming its global SDF slab VRAM immediately.
+    pub fn unload_mesh_sdf_for_asset(&mut self, asset_id: &str) -> bool {
+        self.asset_cache
+            .unload_mesh_sdf_for_asset(&mut self.registry, asset_id)
+    }
+
+    /// Unloads all cached GPU mesh SDFs whose `asset_id` is absent from `active_asset_ids`,
+    /// returning the number of reclaimed SDF handles.
+    pub fn unload_scene_sdfs(&mut self, active_asset_ids: &BTreeSet<String>) -> usize {
+        self.asset_cache
+            .unload_scene_sdfs(&mut self.registry, active_asset_ids)
+    }
+
+    /// Unloads every cached GPU mesh SDF in this bridge, returning SDF slab VRAM back to baseline.
+    pub fn clear_cached_sdfs(&mut self) -> usize {
+        self.asset_cache.clear_sdfs(&mut self.registry)
+    }
+
+    /// Applies an asynchronous [`CookedMeshSdf`] completion only if `asset_id` is still active in
+    /// `active_scene_assets`, present in `catalog` with matching `expected_content_hash`, and
+    /// advertises a `"sdf"` cooked artifact. Stale completions for evicted, unloaded, or superseded
+    /// assets are cleanly ignored (`Ok(None)`).
+    pub fn apply_async_sdf_completion(
+        &mut self,
+        device: &RenderDevice,
+        catalog: &AssetCatalog,
+        asset_id: &str,
+        expected_content_hash: &str,
+        active_scene_assets: &BTreeSet<String>,
+        sdf: &CookedMeshSdf,
+    ) -> PlayerResult<Option<Handle<SdfTag>>> {
+        Ok(self.asset_cache.apply_async_sdf_completion(
+            device,
+            &mut self.registry,
+            catalog,
+            asset_id,
+            expected_content_hash,
+            active_scene_assets,
+            sdf,
+            self.pipeline.gi3d_config().mode,
+        )?)
+    }
+
     /// Evicts pooled transient render-graph targets on swapchain or viewport resize.
     #[inline]
     pub fn on_surface_resize(&mut self) {
@@ -512,11 +610,13 @@ impl SceneRenderBridge {
         device: &RenderDevice,
         artifact: &CompiledShaderArtifact,
     ) -> PlayerResult<(Handle<ShaderTag>, u32)> {
-        Ok(self.pipeline.stage_and_hot_reload_custom_shader(
+        let reloaded = self.pipeline.stage_and_hot_reload_custom_shader(
             device,
             &mut self.registry,
             artifact,
-        )?)
+        )?;
+        self.pipeline.reset_temporal_history();
+        Ok(reloaded)
     }
 
     /// Synchronizes a map of precompiled [`CompiledShaderArtifact`]s into this bridge, skipping
@@ -553,8 +653,14 @@ impl SceneRenderBridge {
             .filter(|path| !active_keys.contains(*path))
             .cloned()
             .collect();
+        let mut unloaded_any = false;
         for stale_path in stale_paths {
-            let _ = self.registry.unload_custom_shader_by_path(&stale_path);
+            if self.registry.unload_custom_shader_by_path(&stale_path) {
+                unloaded_any = true;
+            }
+        }
+        if unloaded_any {
+            self.pipeline.reset_temporal_history();
         }
 
         Ok(())
@@ -663,6 +769,7 @@ impl SceneRenderBridge {
         format: wgpu::TextureFormat,
     ) -> PlayerResult<(FrameCounters, SetOfMarkTable)> {
         let tick = sim.tick()?;
+        let sim_static_3d = sim.backend_3d().map(|b| Arc::clone(b.static_set()));
         let aux = self.prepare_aux_and_overlays(
             device,
             sim.world(),
@@ -670,6 +777,7 @@ impl SceneRenderBridge {
             scene_ctx,
             [width, height],
             toggles,
+            sim_static_3d,
         )?;
         let mut frame = extractor.extract_with_aux(sim, alpha, &aux)?;
         self.apply_proxy_local_offsets(&mut frame);
@@ -712,6 +820,7 @@ impl SceneRenderBridge {
             scene_ctx,
             [width, height],
             toggles,
+            None,
         )?;
         let mut frame = extractor.extract_from_world(
             world,
@@ -735,6 +844,7 @@ impl SceneRenderBridge {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_aux_and_overlays(
         &mut self,
         device: &RenderDevice,
@@ -743,6 +853,7 @@ impl SceneRenderBridge {
         scene_ctx: &RenderSceneContext<'_>,
         resolution: [u32; 2],
         toggles: &DebugToggles,
+        sim_static_3d: Option<Arc<StaticColliderSet3D>>,
     ) -> PlayerResult<PresentationAuxInputs> {
         let desired_upscaler_mode =
             if toggles.tsr_enabled && scene_ctx.world_profile != WorldProfile::Pure2D {
@@ -778,6 +889,10 @@ impl SceneRenderBridge {
             })
         };
 
+        let explicit_static_3d = self.static_colliders_3d_override.clone().or(sim_static_3d);
+        let build_static_colliders_3d =
+            scene_ctx.world_profile == WorldProfile::Full3D && explicit_static_3d.is_none();
+
         let mut aux = PresentationAuxInputs {
             camera: fallback_camera,
             environment: RenderEnvironment {
@@ -789,11 +904,19 @@ impl SceneRenderBridge {
             render_profile: device.profile(),
             debug_view: toggles.debug_view,
             scale_factor: scene_ctx.scale_factor,
+            static_colliders_3d: explicit_static_3d,
             ..PresentationAuxInputs::default()
         };
 
         self.scratch_protected_meshes.clear();
         self.asset_cache.clear_frame_protections();
+        let gi3d_mode = self.pipeline.gi3d_config().mode;
+        let sdf_gi_enabled = scene_ctx.world_profile == WorldProfile::Full3D
+            && aux.render_profile != RenderProfile::WebLite
+            && gi3d_mode != Gi3dMode::Disabled;
+        if !sdf_gi_enabled && self.asset_cache.cached_sdf_count() > 0 {
+            let _ = self.clear_cached_sdfs();
+        }
         self.scratch_collider_items.clear();
         self.scratch_velocity_items.clear();
         self.scratch_som_targets.clear();
@@ -811,6 +934,8 @@ impl SceneRenderBridge {
         let mut sprite_sort_counter: u64 = 1;
         let mut mesh_3d_bindings: Vec<Entity3DBindingInput<'_>> = Vec::new();
         let mut entity_shader_paths: BTreeMap<EntityId, String> = BTreeMap::new();
+        let mut static_collider_specs_3d: Vec<StaticColliderSpec3D> = Vec::new();
+        let mut world_scale_by_name: BTreeMap<String, Vec3> = BTreeMap::new();
 
         for entity in world.iter_entities() {
             let Some(world_mat) = resolve_entity_world_mat(world, entity)? else {
@@ -832,6 +957,10 @@ impl SceneRenderBridge {
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{}:{}", entity.index, entity.generation));
 
+            if build_static_colliders_3d {
+                world_scale_by_name.insert(label.clone(), world_scale);
+            }
+
             let mut bound_mesh_bounds: Option<([f32; 3], [f32; 3])> = None;
             let mut bound_sprite_bounds: Option<([f32; 3], [f32; 3])> = None;
 
@@ -845,6 +974,16 @@ impl SceneRenderBridge {
                 {
                     aux.mesh_handles.insert(entity, cached.handle);
                     aux.material_handles.insert(entity, self.mat_default);
+                    let sdf_handle = self.asset_cache.try_load_bound_sdf(
+                        device,
+                        &mut self.registry,
+                        scene_ctx.catalog,
+                        mesh_id,
+                        scene_ctx.world_profile,
+                        aux.render_profile,
+                        gi3d_mode,
+                    );
+                    aux.sdf_handles.insert(entity, sdf_handle);
                     bound_mesh_bounds = Some((cached.bounds_min, cached.bounds_max));
                     mesh_3d_bindings.push(Entity3DBindingInput {
                         entity,
@@ -921,6 +1060,17 @@ impl SceneRenderBridge {
                 let local_shape = collider_to_local_overlay_shape(col, shape_kind);
                 let scaled_shape = collider_to_scaled_overlay_shape(col, shape_kind, abs_scale);
                 let world_center = world_mat.transform_point3(Vec3::from_array(col.offset));
+
+                if build_static_colliders_3d && col.is_static() {
+                    static_collider_specs_3d.push(scaled_shape.to_static_spec_3d(
+                        world_center,
+                        world_rot,
+                        Some(entity),
+                        col.flags,
+                        col.collision_groups,
+                        col.collision_mask,
+                    ));
+                }
 
                 self.scratch_collider_items.push(ColliderOverlayItem {
                     world_position: canonical_vec3_arr(world_center),
@@ -1017,14 +1167,43 @@ impl SceneRenderBridge {
             } else {
                 ColliderOverlayCategory::Dynamic
             };
+            let rot = decode_unit_quat(summary.world_rotation);
             let shape = summary_to_overlay_shape(summary);
             self.scratch_collider_items.push(ColliderOverlayItem {
                 world_position: canonical_arr3(summary.world_position),
-                world_rotation: canonical_quat_arr(decode_unit_quat(summary.world_rotation)),
+                world_rotation: canonical_quat_arr(rot),
                 shape,
                 category,
             });
+            if build_static_colliders_3d && summary.is_static {
+                static_collider_specs_3d.push(hydrate_static_collider_spec_from_summary(
+                    summary,
+                    rot,
+                    shape,
+                    scene_ctx.entity_assets.get(&summary.entity_name),
+                    world_scale_by_name
+                        .get(&summary.entity_name)
+                        .copied()
+                        .unwrap_or(Vec3::ONE),
+                    scene_ctx.catalog,
+                ));
+            }
         }
+
+        if build_static_colliders_3d && !static_collider_specs_3d.is_empty() {
+            let mut builder = StaticColliderSet3D::builder();
+            for spec in static_collider_specs_3d {
+                builder.add_collider(spec);
+            }
+            if let Ok(built_set) = builder.build_arc() {
+                aux.static_colliders_3d = Some(built_set);
+            }
+        }
+
+        // Reclaim any cached GPU SDF whose asset was removed from the live `AssetCatalog` or
+        // reverted to a `Preview` manifest lacking `"sdf"`.
+        self.asset_cache
+            .prune_catalog_removed_sdfs(&mut self.registry, scene_ctx.catalog);
 
         {
             let shader_handles = self.registry.custom_shader_paths().clone();
@@ -1172,6 +1351,20 @@ impl SceneRenderBridge {
             bounds_min: cooked.bounds_min,
             bounds_max: cooked.bounds_max,
         };
+        if let Some(old_key) = self
+            .mesh_asset_active_key
+            .insert(manifest.asset_id.clone(), key.clone())
+            && old_key != key
+        {
+            if let Some(pos) = self.mesh_lru.iter().position(|k| k == &old_key) {
+                self.mesh_lru.remove(pos);
+            }
+            if let Some(old_mesh) = self.mesh_cache.remove(&old_key)
+                && old_mesh.handle != handle
+            {
+                let _ = self.registry.unload_mesh(old_mesh.handle);
+            }
+        }
         self.mesh_cache.insert(key.clone(), cached);
         self.mesh_lru.push_back(key.clone());
         self.scratch_protected_meshes.insert(key);
@@ -1386,6 +1579,41 @@ impl SceneRenderBridge {
             }
         }
     }
+}
+
+fn hydrate_static_collider_spec_from_summary(
+    summary: &SceneColliderSummary,
+    rot: Quat,
+    fallback_shape: ColliderOverlayShape,
+    bindings: Option<&EntityAssetBindings>,
+    world_scale: Vec3,
+    catalog: &AssetCatalog,
+) -> StaticColliderSpec3D {
+    let aabb_center = Vec3::from_array(summary.world_position);
+    let entity_pos = aabb_center - Vec3::from_array(summary.local_offset);
+    if let Some(asset_bindings) = bindings
+        && let Some(target_asset) = asset_bindings.collider_mesh.as_deref().or_else(|| {
+            (asset_bindings.use_mesh_collider == Some(true))
+                .then_some(asset_bindings.mesh.as_deref())
+                .flatten()
+        })
+        && let Ok(shared_shape) = catalog.get_or_hydrate_collider(target_asset, world_scale)
+    {
+        return StaticColliderSpec3D::custom_shape(entity_pos, shared_shape)
+            .with_entity(Some(summary.entity_id()))
+            .with_rotation(rot)
+            .with_flags(summary.flags | ColliderFlags::STATIC)
+            .with_groups(summary.collision_groups, summary.collision_mask);
+    }
+
+    fallback_shape.to_static_spec_3d(
+        aabb_center,
+        rot,
+        Some(summary.entity_id()),
+        summary.flags,
+        summary.collision_groups,
+        summary.collision_mask,
+    )
 }
 
 fn quantize_extent_i32(v: f32) -> i32 {
@@ -1686,6 +1914,7 @@ fn canonical_quat_arr(q: Quat) -> [f32; 4] {
 
 #[cfg(test)]
 mod tests {
+    use tethys_assets::CookQuality;
     use tethys_render::{OffscreenTarget, RenderDeviceConfig};
     use tethys_sim::{ColliderFlags, SimClock, WorldProfileConfig, register_sim_defaults};
 
@@ -2748,5 +2977,763 @@ fn fs_forward_opaque() -> @location(0) vec4<f32> {{
             bridge.temporal_upscaler_mode(),
             TemporalUpscalerMode::Passthrough
         );
+    }
+
+    #[test]
+    fn scene_bridge_preview_to_final_sdf_hot_swap_unload_symmetry_and_stale_fence() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tethys_assets::{AssetKind, CookedMeshLod, CookedSubmesh, CookedVertex};
+
+        let _lavapipe_guard = crate::LAVAPIPE_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let device = match RenderDevice::new_offscreen(
+            RenderDeviceConfig::default()
+                .with_preference(tethys_render::AdapterPreference::SoftwareFallback),
+        ) {
+            Ok(d) => d,
+            Err(err) => {
+                if std::env::var("TETHYS_REQUIRE_LAVAPIPE").ok().as_deref() == Some("1") {
+                    panic!("Lavapipe unavailable with TETHYS_REQUIRE_LAVAPIPE=1: {err}");
+                }
+                return;
+            }
+        };
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let n = NONCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("tethys_player_sdf_hotswap_{pid}_{n}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let cooked_dir = root.join(".tethys/cooked/cube");
+        std::fs::create_dir_all(&cooked_dir).expect("create cooked dir");
+
+        // Build a closed unit cube CookedMesh and bake its CookedMeshSdf.
+        let half = 0.5_f32;
+        let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+            (
+                [0.0, 0.0, 1.0],
+                [
+                    [-half, -half, half],
+                    [half, -half, half],
+                    [half, half, half],
+                    [-half, half, half],
+                ],
+            ),
+            (
+                [0.0, 0.0, -1.0],
+                [
+                    [half, -half, -half],
+                    [-half, -half, -half],
+                    [-half, half, -half],
+                    [half, half, -half],
+                ],
+            ),
+            (
+                [1.0, 0.0, 0.0],
+                [
+                    [half, -half, half],
+                    [half, -half, -half],
+                    [half, half, -half],
+                    [half, half, half],
+                ],
+            ),
+            (
+                [-1.0, 0.0, 0.0],
+                [
+                    [-half, -half, -half],
+                    [-half, -half, half],
+                    [-half, half, half],
+                    [-half, half, -half],
+                ],
+            ),
+            (
+                [0.0, 1.0, 0.0],
+                [
+                    [-half, half, half],
+                    [half, half, half],
+                    [half, half, -half],
+                    [-half, half, -half],
+                ],
+            ),
+            (
+                [0.0, -1.0, 0.0],
+                [
+                    [-half, -half, -half],
+                    [half, -half, -half],
+                    [half, -half, half],
+                    [-half, -half, half],
+                ],
+            ),
+        ];
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        for (normal, corners) in faces {
+            let base = vertices.len() as u32;
+            for pos in corners {
+                vertices.push(CookedVertex {
+                    pos,
+                    normal,
+                    tangent: [1.0, 0.0, 0.0, 1.0],
+                    uv0: [0.0, 0.0],
+                    joints: None,
+                    weights: None,
+                });
+            }
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        let cooked_mesh = CookedMesh {
+            lods: vec![CookedMeshLod {
+                level: 0,
+                vertices,
+                indices,
+                submeshes: vec![CookedSubmesh {
+                    material: "default".to_owned(),
+                    first_index: 0,
+                    index_count: 36,
+                }],
+            }],
+            materials: vec!["default".to_owned()],
+            bounds_min: [-half, -half, -half],
+            bounds_max: [half, half, half],
+        };
+        let mesh_rel = ".tethys/cooked/cube/cube.tmesh";
+        cooked_mesh
+            .write_to_file(&root.join(mesh_rel))
+            .expect("write cooked mesh");
+
+        let dims = [16_u32, 16, 16];
+        let bmin = [-0.75_f32, -0.75, -0.75];
+        let bmax = [0.75_f32, 0.75, 0.75];
+        let max_dist = 1.0_f32;
+        let half_v = Vec3::splat(half);
+        let mut voxels_i16 = Vec::with_capacity((dims[0] * dims[1] * dims[2]) as usize);
+        for z in 0..dims[2] {
+            let pz = bmin[2] + ((z as f32 + 0.5) / (dims[2] as f32)) * (bmax[2] - bmin[2]);
+            for y in 0..dims[1] {
+                let py = bmin[1] + ((y as f32 + 0.5) / (dims[1] as f32)) * (bmax[1] - bmin[1]);
+                for x in 0..dims[0] {
+                    let px = bmin[0] + ((x as f32 + 0.5) / (dims[0] as f32)) * (bmax[0] - bmin[0]);
+                    let q = Vec3::new(px.abs(), py.abs(), pz.abs()) - half_v;
+                    let dist = q.max(Vec3::ZERO).length() + q.x.max(q.y.max(q.z)).min(0.0);
+                    let norm = (dist / max_dist).clamp(-1.0, 1.0);
+                    voxels_i16.push((norm * (i16::MAX as f32)).round() as i16);
+                }
+            }
+        }
+        let cooked_sdf = CookedMeshSdf {
+            dims,
+            bounds_min: bmin,
+            bounds_max: bmax,
+            max_distance_m: max_dist,
+            is_closed_manifold: true,
+            voxels_i16,
+        };
+        let sdf_rel = ".tethys/cooked/cube/sdf.tsdf";
+        cooked_sdf
+            .write_to_file(&root.join(sdf_rel))
+            .expect("write cooked sdf");
+
+        let asset_id = "meshes/cube.glb";
+        let hash_v1 = "b3_1111111111111111111111111111111111111111111111111111111111111111";
+        let hash_v2 = "b3_2222222222222222222222222222222222222222222222222222222222222222";
+
+        let preview_manifest = AssetManifest {
+            asset_id: asset_id.to_owned(),
+            content_hash: hash_v1.to_owned(),
+            kind: AssetKind::MeshStatic,
+            cook_quality: CookQuality::Preview,
+            bounds_m: None,
+            pivot: None,
+            lods: Vec::new(),
+            collider: None,
+            materials: vec!["default".to_owned()],
+            skeleton: None,
+            animations: Vec::new(),
+            sprite: None,
+            texture: None,
+            audio: None,
+            cooked_artifacts: BTreeMap::from([("mesh".to_owned(), mesh_rel.to_owned())]),
+            warnings: Vec::new(),
+        };
+
+        let mut catalog = AssetCatalog::new(Some(root.clone()));
+        catalog
+            .upsert(preview_manifest.clone())
+            .expect("upsert preview manifest");
+
+        let mut world = World::with_seed(9);
+        register_sim_defaults(
+            &mut world,
+            SimClock::default(),
+            WorldProfileConfig::full_3d(),
+        )
+        .expect("register defaults");
+        world.seal().expect("seal");
+        let wall = world.spawn_named("wall").expect("spawn wall");
+        world
+            .insert(
+                wall,
+                Transform3D::from_translation(Vec3::new(0.0, 0.0, 0.0)),
+            )
+            .unwrap();
+        world
+            .insert(
+                wall,
+                GlobalTransform3D::from_mat4(Mat4::from_translation(Vec3::ZERO)),
+            )
+            .unwrap();
+
+        let camera_spec = CameraSpec {
+            projection: CameraProjection::Perspective,
+            pos: [0.0, 1.0, 4.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_deg: Some(60.0),
+            ortho_height: None,
+            near: 0.1,
+            far: 50.0,
+        };
+        let environment = EnvironmentSpec::default();
+        let entity_assets = BTreeMap::from([(
+            "wall".to_owned(),
+            EntityAssetBindings {
+                mesh: Some(asset_id.to_owned()),
+                ..EntityAssetBindings::default()
+            },
+        )]);
+        let geometry = SceneGeometrySummary {
+            scene_dir: "scenes/sdf_hotswap".to_owned(),
+            scene_id: "sdf_hotswap".to_owned(),
+            static_colliders: Vec::new(),
+            dynamic_colliders: Vec::new(),
+        };
+
+        let width = 64u32;
+        let height = 64u32;
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let target = OffscreenTarget::new(&device, width, height, format).expect("OffscreenTarget");
+        let mut bridge = SceneRenderBridge::new(&device, format).expect("SceneRenderBridge");
+        let mut extractor = PresentationExtractor::new();
+        let toggles = DebugToggles::default();
+
+        // 1. Render while `Preview` (no `"sdf"` artifact) -> 0 SDFs cached, handle absent.
+        let preview_ctx = RenderSceneContext {
+            camera_spec: &camera_spec,
+            environment: &environment,
+            world_profile: WorldProfile::Full3D,
+            physics_plane: PhysicsPlane::XZ,
+            entity_assets: &entity_assets,
+            geometry: &geometry,
+            catalog: &catalog,
+            ui_tree: None,
+            scale_factor: 1.0,
+        };
+        bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &preview_ctx,
+                &mut extractor,
+                0,
+                1.0,
+                &toggles,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render Preview frame");
+        assert_eq!(bridge.cached_sdf_count(), 0);
+        assert_eq!(bridge.cached_sdf_handle(asset_id), None);
+        let vram_without_sdf = bridge.uploaded_vram_bytes();
+
+        // 2. Publish upgraded `Final` manifest with `cooked_artifacts["sdf"]` -> next frame
+        //    automatically uploads `CookedMeshSdf` and hot-swaps `Handle<SdfTag>`!
+        let mut final_manifest = preview_manifest.clone();
+        final_manifest.cook_quality = CookQuality::Final;
+        final_manifest
+            .cooked_artifacts
+            .insert("sdf".to_owned(), sdf_rel.to_owned());
+        catalog
+            .upsert(final_manifest.clone())
+            .expect("upsert Final manifest");
+
+        let final_ctx = RenderSceneContext {
+            camera_spec: &camera_spec,
+            environment: &environment,
+            world_profile: WorldProfile::Full3D,
+            physics_plane: PhysicsPlane::XZ,
+            entity_assets: &entity_assets,
+            geometry: &geometry,
+            catalog: &catalog,
+            ui_tree: None,
+            scale_factor: 1.0,
+        };
+        bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &final_ctx,
+                &mut extractor,
+                1,
+                1.0,
+                &toggles,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render Final frame");
+        assert_eq!(bridge.cached_sdf_count(), 1);
+        let handle_v1 = bridge
+            .cached_sdf_handle(asset_id)
+            .expect("SDF handle uploaded on Final upgrade");
+        assert!(handle_v1.is_valid());
+        let vram_with_sdf = bridge.uploaded_vram_bytes();
+        assert!(
+            vram_with_sdf > vram_without_sdf,
+            "uploading CookedMeshSdf must increase uploaded_vram_bytes ({vram_with_sdf} > {vram_without_sdf})"
+        );
+
+        // 3. Re-ingesting with a newer `content_hash` hot-swaps to a fresh handle and unloads
+        //    the superseded handle cleanly without leaking VRAM!
+        let mut final_v2 = final_manifest.clone();
+        final_v2.content_hash = hash_v2.to_owned();
+        catalog.upsert(final_v2).expect("upsert Final v2 manifest");
+        let final_v2_ctx = RenderSceneContext {
+            camera_spec: &camera_spec,
+            environment: &environment,
+            world_profile: WorldProfile::Full3D,
+            physics_plane: PhysicsPlane::XZ,
+            entity_assets: &entity_assets,
+            geometry: &geometry,
+            catalog: &catalog,
+            ui_tree: None,
+            scale_factor: 1.0,
+        };
+        bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &final_v2_ctx,
+                &mut extractor,
+                2,
+                1.0,
+                &toggles,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render Final v2 frame");
+        assert_eq!(bridge.cached_sdf_count(), 1);
+        let handle_v2 = bridge
+            .cached_sdf_handle(asset_id)
+            .expect("SDF handle upgraded for v2");
+        assert_ne!(handle_v2, handle_v1);
+        assert_eq!(
+            bridge.uploaded_vram_bytes(),
+            vram_with_sdf,
+            "replacing SDF for same asset must unload superseded handle and keep VRAM flat"
+        );
+
+        // 4. Stale async completion for old `hash_v1` OR for an unloaded/removed scene asset
+        //    must be ignored with zero GPU upload!
+        let active_assets = BTreeSet::from([asset_id.to_owned()]);
+        let stale_hash_res = bridge
+            .apply_async_sdf_completion(
+                &device,
+                &catalog,
+                asset_id,
+                hash_v1,
+                &active_assets,
+                &cooked_sdf,
+            )
+            .expect("stale hash check");
+        assert_eq!(stale_hash_res, None);
+        assert_eq!(bridge.cached_sdf_handle(asset_id), Some(handle_v2));
+
+        let empty_active = BTreeSet::new();
+        let unloaded_scene_res = bridge
+            .apply_async_sdf_completion(
+                &device,
+                &catalog,
+                asset_id,
+                hash_v2,
+                &empty_active,
+                &cooked_sdf,
+            )
+            .expect("unloaded scene check");
+        assert_eq!(unloaded_scene_res, None);
+
+        // 5. Scene unload symmetry (`unload_scene_sdfs` / `unload_mesh_sdf_for_asset`) returns
+        //    `uploaded_vram_bytes()` to exact baseline (`vram_without_sdf`)!
+        assert_eq!(bridge.unload_scene_sdfs(&empty_active), 1);
+        assert_eq!(bridge.cached_sdf_count(), 0);
+        assert_eq!(bridge.cached_sdf_handle(asset_id), None);
+        assert_eq!(
+            bridge.uploaded_vram_bytes(),
+            vram_without_sdf,
+            "unloading scene SDFs must reclaim 100% of SDF slab VRAM back to baseline"
+        );
+
+        // 6. Corrupt `.tsdf` load failure unloads any prior SDF and negative-caches the failed
+        //    `(asset_id, content_hash, sdf_rel_path)` key until the manifest key changes.
+        let mut corrupt_manifest = final_manifest.clone();
+        corrupt_manifest.content_hash =
+            "b3_3333333333333333333333333333333333333333333333333333333333333333".to_owned();
+        let corrupt_sdf_rel = ".tethys/cooked/cube/corrupt.tsdf";
+        std::fs::write(root.join(corrupt_sdf_rel), b"not-a-valid-tsdf").expect("write corrupt sdf");
+        corrupt_manifest
+            .cooked_artifacts
+            .insert("sdf".to_owned(), corrupt_sdf_rel.to_owned());
+        catalog
+            .upsert(corrupt_manifest)
+            .expect("upsert corrupt sdf manifest");
+        let corrupt_ctx = RenderSceneContext {
+            camera_spec: &camera_spec,
+            environment: &environment,
+            world_profile: WorldProfile::Full3D,
+            physics_plane: PhysicsPlane::XZ,
+            entity_assets: &entity_assets,
+            geometry: &geometry,
+            catalog: &catalog,
+            ui_tree: None,
+            scale_factor: 1.0,
+        };
+        bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &corrupt_ctx,
+                &mut extractor,
+                3,
+                1.0,
+                &toggles,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render frame with corrupt .tsdf gracefully falls back");
+        assert_eq!(bridge.cached_sdf_count(), 0);
+        assert_eq!(bridge.uploaded_vram_bytes(), vram_without_sdf);
+        assert!(
+            bridge.asset_cache.has_failed_sdf(
+                asset_id,
+                "b3_3333333333333333333333333333333333333333333333333333333333333333",
+                corrupt_sdf_rel,
+            ),
+            "corrupt .tsdf key must be negative-cached"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scene_bridge_weblite_and_non_full3d_bypass_upload_zero_sdf_vram() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tethys_assets::{AssetKind, CookedMeshLod, CookedSubmesh, CookedVertex};
+
+        let _lavapipe_guard = crate::LAVAPIPE_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let weblite_device = match RenderDevice::new_offscreen(
+            RenderDeviceConfig::default()
+                .with_profile(RenderProfile::WebLite)
+                .with_preference(tethys_render::AdapterPreference::SoftwareFallback),
+        ) {
+            Ok(d) => d,
+            Err(err) => {
+                if std::env::var("TETHYS_REQUIRE_LAVAPIPE").ok().as_deref() == Some("1") {
+                    panic!("Lavapipe unavailable with TETHYS_REQUIRE_LAVAPIPE=1: {err}");
+                }
+                return;
+            }
+        };
+
+        static NONCE: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let n = NONCE.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("tethys_player_weblite_sdf_{pid}_{n}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let cooked_dir = root.join(".tethys/cooked/cube");
+        std::fs::create_dir_all(&cooked_dir).expect("create cooked dir");
+
+        let cooked_mesh = CookedMesh {
+            lods: vec![CookedMeshLod {
+                level: 0,
+                vertices: vec![
+                    CookedVertex {
+                        pos: [-0.5, -0.5, 0.0],
+                        normal: [0.0, 0.0, 1.0],
+                        tangent: [1.0, 0.0, 0.0, 1.0],
+                        uv0: [0.0, 0.0],
+                        joints: None,
+                        weights: None,
+                    },
+                    CookedVertex {
+                        pos: [0.5, -0.5, 0.0],
+                        normal: [0.0, 0.0, 1.0],
+                        tangent: [1.0, 0.0, 0.0, 1.0],
+                        uv0: [1.0, 0.0],
+                        joints: None,
+                        weights: None,
+                    },
+                    CookedVertex {
+                        pos: [0.0, 0.5, 0.0],
+                        normal: [0.0, 0.0, 1.0],
+                        tangent: [1.0, 0.0, 0.0, 1.0],
+                        uv0: [0.5, 1.0],
+                        joints: None,
+                        weights: None,
+                    },
+                ],
+                indices: vec![0, 1, 2],
+                submeshes: vec![CookedSubmesh {
+                    material: "default".to_owned(),
+                    first_index: 0,
+                    index_count: 3,
+                }],
+            }],
+            materials: vec!["default".to_owned()],
+            bounds_min: [-0.5, -0.5, -0.5],
+            bounds_max: [0.5, 0.5, 0.5],
+        };
+        let mesh_rel = ".tethys/cooked/cube/mesh.tmesh";
+        cooked_mesh
+            .write_to_file(&root.join(mesh_rel))
+            .expect("write mesh.tmesh");
+
+        let cooked_sdf = CookedMeshSdf {
+            dims: [8, 8, 8],
+            bounds_min: [-0.75, -0.75, -0.75],
+            bounds_max: [0.75, 0.75, 0.75],
+            max_distance_m: 1.0,
+            is_closed_manifold: true,
+            voxels_i16: vec![1000; 8 * 8 * 8],
+        };
+        let sdf_rel = ".tethys/cooked/cube/sdf.tsdf";
+        cooked_sdf
+            .write_to_file(&root.join(sdf_rel))
+            .expect("write sdf.tsdf");
+
+        let asset_id = "meshes/weblite_cube.glb";
+        let hash = "b3_4444444444444444444444444444444444444444444444444444444444444444";
+
+        let preview_manifest = AssetManifest {
+            asset_id: asset_id.to_owned(),
+            content_hash: hash.to_owned(),
+            kind: AssetKind::MeshStatic,
+            cook_quality: CookQuality::Preview,
+            bounds_m: None,
+            pivot: None,
+            lods: Vec::new(),
+            collider: None,
+            materials: vec!["default".to_owned()],
+            skeleton: None,
+            animations: Vec::new(),
+            sprite: None,
+            texture: None,
+            audio: None,
+            cooked_artifacts: BTreeMap::from([("mesh".to_owned(), mesh_rel.to_owned())]),
+            warnings: Vec::new(),
+        };
+        let mut final_manifest = preview_manifest.clone();
+        final_manifest.cook_quality = CookQuality::Final;
+        final_manifest
+            .cooked_artifacts
+            .insert("sdf".to_owned(), sdf_rel.to_owned());
+
+        let mut preview_catalog = AssetCatalog::new(Some(root.clone()));
+        preview_catalog
+            .upsert(preview_manifest)
+            .expect("upsert preview manifest");
+        let mut final_catalog = AssetCatalog::new(Some(root.clone()));
+        final_catalog
+            .upsert(final_manifest)
+            .expect("upsert final manifest");
+
+        let mut world = World::with_seed(11);
+        register_sim_defaults(
+            &mut world,
+            SimClock::default(),
+            WorldProfileConfig::full_3d(),
+        )
+        .expect("register defaults");
+        world.seal().expect("seal");
+        let ent = world.spawn_named("wall").expect("spawn wall");
+        world.insert(ent, Transform3D::IDENTITY).unwrap();
+        world.insert(ent, GlobalTransform3D::IDENTITY).unwrap();
+
+        let camera_spec = CameraSpec {
+            projection: CameraProjection::Perspective,
+            pos: [0.0, 1.0, 4.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_deg: Some(60.0),
+            ortho_height: None,
+            near: 0.1,
+            far: 50.0,
+        };
+        let environment = EnvironmentSpec::default();
+        let entity_assets = BTreeMap::from([(
+            "wall".to_owned(),
+            EntityAssetBindings {
+                mesh: Some(asset_id.to_owned()),
+                ..EntityAssetBindings::default()
+            },
+        )]);
+        let geometry = SceneGeometrySummary {
+            scene_dir: "scenes/weblite_sdf".to_owned(),
+            scene_id: "weblite_sdf".to_owned(),
+            static_colliders: Vec::new(),
+            dynamic_colliders: Vec::new(),
+        };
+
+        let width = 64u32;
+        let height = 64u32;
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let target =
+            OffscreenTarget::new(&weblite_device, width, height, format).expect("OffscreenTarget");
+        let mut bridge =
+            SceneRenderBridge::new(&weblite_device, format).expect("SceneRenderBridge");
+        let mut extractor = PresentationExtractor::new();
+        let toggles = DebugToggles::default();
+
+        // Render without SDF artifact to establish baseline mesh-only VRAM.
+        let preview_ctx = RenderSceneContext {
+            camera_spec: &camera_spec,
+            environment: &environment,
+            world_profile: WorldProfile::Full3D,
+            physics_plane: PhysicsPlane::XZ,
+            entity_assets: &entity_assets,
+            geometry: &geometry,
+            catalog: &preview_catalog,
+            ui_tree: None,
+            scale_factor: 1.0,
+        };
+        bridge
+            .render_world_to_target(
+                &weblite_device,
+                &world,
+                &preview_ctx,
+                &mut extractor,
+                0,
+                1.0,
+                &toggles,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render WebLite preview");
+        let vram_without_sdf = bridge.uploaded_vram_bytes();
+        assert_eq!(bridge.cached_sdf_count(), 0);
+
+        // Render with Final catalog containing cooked `sdf.tsdf` under `RenderProfile::WebLite`:
+        // MUST upload 0 SDFs and allocate 0 SDF slab VRAM bytes!
+        let final_ctx = RenderSceneContext {
+            catalog: &final_catalog,
+            ..preview_ctx
+        };
+        bridge
+            .render_world_to_target(
+                &weblite_device,
+                &world,
+                &final_ctx,
+                &mut extractor,
+                1,
+                1.0,
+                &toggles,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render WebLite final");
+        assert_eq!(
+            bridge.cached_sdf_count(),
+            0,
+            "WebLite must upload 0 GPU SDFs even when bound meshes have cooked sdf.tsdf"
+        );
+        assert_eq!(bridge.cached_sdf_handle(asset_id), None);
+        assert_eq!(
+            bridge.uploaded_vram_bytes(),
+            vram_without_sdf,
+            "WebLite must allocate 0 SDF slab VRAM bytes"
+        );
+        assert_eq!(bridge.gi3d_pass().persistent_vram_bytes(), 0);
+
+        // Verify switching an IndieStandard bridge from Full3D -> Pure2D immediately frees cached
+        // SDF slab VRAM!
+        let standard_device = RenderDevice::new_offscreen(
+            RenderDeviceConfig::default()
+                .with_profile(RenderProfile::IndieStandard)
+                .with_preference(tethys_render::AdapterPreference::SoftwareFallback),
+        )
+        .expect("IndieStandard Lavapipe device");
+        let std_target =
+            OffscreenTarget::new(&standard_device, width, height, format).expect("OffscreenTarget");
+        let mut std_bridge =
+            SceneRenderBridge::new(&standard_device, format).expect("SceneRenderBridge");
+        let mut std_extractor = PresentationExtractor::new();
+        std_bridge
+            .render_world_to_target(
+                &standard_device,
+                &world,
+                &final_ctx,
+                &mut std_extractor,
+                0,
+                1.0,
+                &toggles,
+                std_target.texture(),
+                std_target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render IndieStandard Full3D with SDF");
+        assert_eq!(std_bridge.cached_sdf_count(), 1);
+        let vram_with_sdf = std_bridge.uploaded_vram_bytes();
+        assert!(vram_with_sdf > vram_without_sdf);
+
+        let pure2d_ctx = RenderSceneContext {
+            world_profile: WorldProfile::Pure2D,
+            physics_plane: PhysicsPlane::XY,
+            ..final_ctx
+        };
+        std_bridge
+            .render_world_to_target(
+                &standard_device,
+                &world,
+                &pure2d_ctx,
+                &mut std_extractor,
+                1,
+                1.0,
+                &toggles,
+                std_target.texture(),
+                std_target.view(),
+                width,
+                height,
+                format,
+            )
+            .expect("render IndieStandard Pure2D frees SDF VRAM");
+        assert_eq!(std_bridge.cached_sdf_count(), 0);
+        assert_eq!(std_bridge.cached_sdf_handle(asset_id), None);
+        assert_eq!(
+            std_bridge.uploaded_vram_bytes(),
+            vram_without_sdf,
+            "switching to Pure2D must immediately release 100% of SDF slab VRAM"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

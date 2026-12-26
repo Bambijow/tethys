@@ -12,6 +12,7 @@ use {bytemuck as _, glam as _, glyphon as _, tethys_assets as _};
 
 pub mod counters;
 pub mod error;
+pub mod gi3d;
 pub mod graph;
 pub mod hooks;
 pub mod overlay;
@@ -39,6 +40,14 @@ pub const fn standalone_runtime_enabled() -> bool {
 
 pub use counters::{FrameBudget, FrameCounters};
 pub use error::{RenderError, RenderErrorCode, RenderResult};
+pub use gi3d::{
+    GI3D_DEFAULT_HYSTERESIS_ALPHA, GI3D_DEFAULT_MAX_TRACE_DISTANCE_M, GI3D_DEFAULT_NORMAL_BIAS_M,
+    GI3D_DEFAULT_PROBE_SPACING_M, GI3D_MAX_PROBE_SPACING_M, GI3D_MAX_PROBES_PER_AXIS,
+    GI3D_MAX_TOTAL_PROBES, GI3D_MIN_PROBE_CLEARANCE_M, GI3D_MIN_PROBE_SPACING_M, Gi3dConfig,
+    Gi3dMode, Gi3dProbe, Gi3dProbeCacheKey, Gi3dProbeGrid, Gi3dProbeGridSpec,
+    StaticClearanceSample, is_point_inside_static_colliders, place_gi_probes_from_static_colliders,
+    query_static_signed_clearance,
+};
 pub use graph::{
     CompiledPass, CompiledRenderGraph, DEFAULT_POOL_TTL_FRAMES, ExternalBindings,
     GraphResourceDesc, GraphResourceNode, PassBuilder, PassCallback, PassExecutionContext, PassId,
@@ -61,6 +70,7 @@ pub use overlay::{
     build_collider_proxy_cooked_mesh, build_collider_proxy_mesh, build_set_of_mark_table,
     clip_segment_to_near_plane, project_world_aabb_to_screen, project_world_segment_to_screen,
 };
+pub use pipeline::uniforms::DEBUG_VIEW_GI_PROBES;
 pub use pipeline::{
     ALPHA_MODE_BLEND, ALPHA_MODE_MASK, ALPHA_MODE_OPAQUE, BILLBOARD_MODE_CYLINDRICAL_Y,
     BILLBOARD_MODE_NONE, BILLBOARD_MODE_SPHERICAL, BLOOM_DOWNSAMPLE_WGSL, BLOOM_TEXTURE_FORMAT,
@@ -76,21 +86,26 @@ pub use pipeline::{
     DOF_WORKGROUP_SIZE, DepthPrepassFrameUniform, DepthPrepassGraphParams, DepthPrepassPass,
     DepthPrepassRenderParams, DofUniform, FORWARD_DEPTH_FORMAT, FORWARD_HDR_COLOR_FORMAT,
     ForwardFrameLightingBuffers, ForwardLightingResources, ForwardPass, ForwardPassGraphParams,
-    ForwardPassRenderParams, ForwardPlusPipeline, FrameUniforms, GROUP3_RC2D_SAMPLE_WGSL,
-    GpuPunctualLight, MAX_LIGHTS_PER_CLUSTER, MAX_PUNCTUAL_LIGHTS, MAX_SHADOW_CASCADES,
-    MIN_SHADOW_CASCADES, MaterialUniform, MeshInstanceUniform, MeshShadowDraw, MitTsrUpscaler,
-    PASS_ARGUS_OVERLAY, PASS_BLOOM_DOWNSAMPLE, PASS_BLOOM_UPSAMPLE, PASS_CLUSTER_LIGHT_CULL,
-    PASS_CSM_SHADOW, PASS_DEPTH_PREPASS, PASS_FORWARD_PLUS, PASS_PREPASS, PASS_RC2D_CASCADE_MERGE,
-    PASS_RC2D_JFA_DISTANCE, PASS_RC2D_SCENE_MAP, PASS_SDSM_BUILD_CASCADES, PASS_SDSM_DEPTH_REDUCE,
-    PASS_TILT_SHIFT_DOF_BOKEH, PASS_TILT_SHIFT_DOF_COC, PASS_TONEMAP_RESOLVE, PASS_TSR_RESOLVE,
-    PASS_TSR_SHARPEN, PASS_UI_OVERLAY, PIXEL_ART_AA_WGSL, POST_TONEMAP_WGSL, PREPASS_DEPTH_FORMAT,
-    PREPASS_MESH_WGSL, PREPASS_MOTION_VECTORS_FORMAT, PREPASS_NORMALS_FORMAT,
-    PREPASS_REACTIVE_MASK_FORMAT, PREPASS_SPRITE_WGSL, PhysicalScissorRect, PostTonemapUniform,
-    PrepassFrameUniforms, PrepassGraphParams, PrepassMeshInstanceUniform, PrepassPass,
-    PrepassSpriteInstanceUniform, PrepassTargets, RC2D_CASCADE_FORMAT, RC2D_DISTANCE_FORMAT,
-    RC2D_JFA_SEED_FORMAT, RC2D_SCENE_DEPTH_FORMAT, RC2D_SCENE_MAP_FORMAT, RC2D_WORKGROUP_SIZE,
-    RadianceCascades2DPass, Rc2dCascadeUniform, Rc2dDisabledResources, Rc2dJfaUniform,
-    Rc2dSampleUniform, Rc2dSceneFrameUniform, SDSM_BOUNDS_BUFFER_BYTES, SDSM_BUILD_CASCADES_WGSL,
+    ForwardPassRenderParams, ForwardPlusPipeline, FrameUniforms, GI3D_DEBUG_SPHERE_LAT_BANDS,
+    GI3D_DEBUG_SPHERE_LON_SLICES, GI3D_DEBUG_SPHERE_VERTEX_COUNT, GI3D_PROBE_DEBUG_WGSL,
+    GI3D_PROBE_UPDATE_WGSL, GI3D_WORKGROUP_SIZE, GPU_SDF_FLAG_CLOSED_SDF, GPU_SDF_FLAG_NONE,
+    GPU_SDF_FLAG_OPEN_SDF, GROUP3_RC2D_SAMPLE_WGSL, Gi3dDebugUniform, Gi3dPass, Gi3dPrepareParams,
+    Gi3dSampleUniform, Gi3dUpdateUniform, GpuGi3dProbe, GpuPunctualLight, GpuSdfInstance,
+    MAX_LIGHTS_PER_CLUSTER, MAX_PUNCTUAL_LIGHTS, MAX_SHADOW_CASCADES, MIN_SHADOW_CASCADES,
+    MaterialUniform, MeshInstanceUniform, MeshShadowDraw, MitTsrUpscaler, PASS_ARGUS_OVERLAY,
+    PASS_BLOOM_DOWNSAMPLE, PASS_BLOOM_UPSAMPLE, PASS_CLUSTER_LIGHT_CULL, PASS_CSM_SHADOW,
+    PASS_DEPTH_PREPASS, PASS_FORWARD_PLUS, PASS_GI3D_PROBE_DEBUG, PASS_GI3D_PROBE_UPDATE,
+    PASS_PREPASS, PASS_RC2D_CASCADE_MERGE, PASS_RC2D_JFA_DISTANCE, PASS_RC2D_SCENE_MAP,
+    PASS_SDSM_BUILD_CASCADES, PASS_SDSM_DEPTH_REDUCE, PASS_TILT_SHIFT_DOF_BOKEH,
+    PASS_TILT_SHIFT_DOF_COC, PASS_TONEMAP_RESOLVE, PASS_TSR_RESOLVE, PASS_TSR_SHARPEN,
+    PASS_UI_OVERLAY, PIXEL_ART_AA_WGSL, POST_TONEMAP_WGSL, PREPASS_DEPTH_FORMAT, PREPASS_MESH_WGSL,
+    PREPASS_MOTION_VECTORS_FORMAT, PREPASS_NORMALS_FORMAT, PREPASS_REACTIVE_MASK_FORMAT,
+    PREPASS_SPRITE_WGSL, PhysicalScissorRect, PostTonemapUniform, PrepassFrameUniforms,
+    PrepassGraphParams, PrepassMeshInstanceUniform, PrepassPass, PrepassSpriteInstanceUniform,
+    PrepassTargets, RC2D_CASCADE_FORMAT, RC2D_DISTANCE_FORMAT, RC2D_JFA_SEED_FORMAT,
+    RC2D_SCENE_DEPTH_FORMAT, RC2D_SCENE_MAP_FORMAT, RC2D_WORKGROUP_SIZE, RadianceCascades2DPass,
+    Rc2dCascadeUniform, Rc2dDisabledResources, Rc2dJfaUniform, Rc2dSampleUniform,
+    Rc2dSceneFrameUniform, SDSM_BOUNDS_BUFFER_BYTES, SDSM_BUILD_CASCADES_WGSL,
     SDSM_DEPTH_REDUCE_WGSL, SDSM_REDUCE_WORKGROUP_SIZE, SHADOW_CASTER_BODY_WGSL, SHARED_ABI_WGSL,
     SPRITE_PIXEL_ART_AA_BIT, SPRITE_QUAD_VERTEX_COUNT, SdsmBuildInputUniform, SdsmPass,
     SdsmReduceUniform, ShadowCascadeData, ShadowCascadePassUniform, ShadowUniforms,
@@ -123,6 +138,7 @@ pub use postprocess::{
     compute_tilt_shift_coc_px, effective_dof_max_radius_px, tonemap_aces_filmic, tonemap_agx,
     tonemap_neutral,
 };
+pub use presentation::frame::SdfTag;
 pub use presentation::{
     AlphaMode, AnimationPoseRef, AnimationPoseTag, AtlasTag, AudioCmd, BillboardMode,
     DirectionalLight, ExtractedEntity, FlipbookRenderState, FlipbookSelectError, FlipbookTag,
@@ -154,6 +170,7 @@ pub use rhi::{
     SurfaceAcquireOutcome, SurfaceExtentState, SurfaceResizeAction, WindowedSurface,
     blake3_rgba8_digest, padded_bytes_per_row, strip_row_padding,
 };
+pub use scene::gpu_assets::GpuMeshSdfEntry;
 pub use scene::{
     AlignedUniformPacker, CachedGpuTexture, CameraMatrices, CameraProjectionMode,
     DEFAULT_MAX_CACHED_MATERIALS, DEFAULT_MAX_CACHED_RIGS, DEFAULT_MAX_CACHED_TEXTURES,

@@ -15,10 +15,13 @@ use tethys_core::Handle;
 use tethys_core::math::Vec3;
 use tethys_sim::WorldProfile;
 
+use bytemuck::Zeroable as _;
+
 use crate::counters::FrameCounters;
 use crate::error::{RenderError, RenderResult};
 use crate::graph::PassExecutionContext;
 use crate::pipeline::forward::{SPRITE_QUAD_VERTEX_COUNT, compute_sprite_model_and_world_center};
+use crate::pipeline::gi3d::{Gi3dSampleUniform, GpuGi3dProbe, GpuSdfInstance};
 use crate::pipeline::uniforms::{
     MAX_SKIN_JOINTS, MaterialUniform, MeshInstanceUniform, SharedPipelineLayouts,
     SkinningPaletteUniform, SpriteCardGpuInstance, canon4, mat4_to_canon_cols,
@@ -294,7 +297,8 @@ impl Rc2dSampleUniform {
 }
 
 /// Canonical WGSL `@group(3)` declarations for built-in `forward_plus.wgsl` and `sprite_card.wgsl`,
-/// matching [`create_rc2d_sample_bind_group_layout`].
+/// matching [`create_rc2d_sample_bind_group_layout`] (unified RC2D Cascade-0 + GI3D probe & global
+/// SDF slab bindings).
 pub const GROUP3_RC2D_SAMPLE_WGSL: &str = r#"
 struct Rc2dSampleUniform {
     flags: vec4<u32>,
@@ -302,17 +306,48 @@ struct Rc2dSampleUniform {
     gi_params: vec4<f32>,
 };
 
+struct Gi3dSampleUniform {
+    flags: vec4<u32>,
+    grid_origin_pad: vec4<f32>,
+    grid_inv_spacing_bias: vec4<f32>,
+    gi_params: vec4<f32>,
+};
+
+struct GpuGi3dProbe {
+    pos_active: vec4<f32>,
+    sh_r: vec4<f32>,
+    sh_g: vec4<f32>,
+    sh_b: vec4<f32>,
+    reflection_ao: vec4<f32>,
+};
+
+struct GpuSdfInstance {
+    world_to_local: mat4x4<f32>,
+    world_aabb_min_scale: vec4<f32>,
+    world_aabb_max_flags: vec4<f32>,
+    local_bounds_min_max_dist: vec4<f32>,
+    local_bounds_max_pad: vec4<f32>,
+    sdf_dims_offset: vec4<u32>,
+    albedo_metallic: vec4<f32>,
+    emissive_pad: vec4<f32>,
+};
+
 @group(3) @binding(0) var<uniform> rc2d: Rc2dSampleUniform;
 @group(3) @binding(1) var rc2d_cascade0_tex: texture_2d<f32>;
 @group(3) @binding(2) var rc2d_linear_sampler: sampler;
+@group(3) @binding(3) var<uniform> gi3d: Gi3dSampleUniform;
+@group(3) @binding(4) var<storage, read> gi3d_probes: array<GpuGi3dProbe>;
+@group(3) @binding(5) var<storage, read> gi3d_sdf_instances: array<GpuSdfInstance>;
+@group(3) @binding(6) var<storage, read> gi3d_sdf_slab: array<u32>;
 "#;
 
-/// Creates the frozen `@group(3)` `wgpu::BindGroupLayout` (`FRAGMENT` visibility) consumed by
-/// built-in `forward_plus.wgsl` and `sprite_card.wgsl` when sampling Cascade 0 GI.
+/// Creates the frozen unified `@group(3)` `wgpu::BindGroupLayout` (`FRAGMENT` visibility) consumed
+/// by built-in `forward_plus.wgsl` and `sprite_card.wgsl` when sampling RC2D Cascade 0 and/or
+/// 3D SDF + irradiance probe GI (3 read-only storage buffers -> `3 + 3 = 6 <= 8` WebGPU Core max).
 pub fn create_rc2d_sample_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     let frag = wgpu::ShaderStages::FRAGMENT;
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("tethys-bgl-rc2d-sample-group3"),
+        label: Some("tethys-bgl-rc2d-gi3d-sample-group3"),
         entries: &[
             wgpu::BindGroupLayoutEntry {
                 binding: 0,
@@ -342,18 +377,66 @@ pub fn create_rc2d_sample_bind_group_layout(device: &wgpu::Device) -> wgpu::Bind
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: frag,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(
+                        core::mem::size_of::<Gi3dSampleUniform>() as u64
+                    ),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: frag,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(core::mem::size_of::<GpuGi3dProbe>() as u64),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 5,
+                visibility: frag,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(
+                        core::mem::size_of::<GpuSdfInstance>() as u64
+                    ),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 6,
+                visibility: frag,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(core::mem::size_of::<u32>() as u64),
+                },
+                count: None,
+            },
         ],
     })
 }
 
-/// Persistent fallback `@group(3)` resources bound whenever 2D Radiance Cascades are bypassed or
-/// disabled (created once at initialization with zero per-frame allocations).
+/// Persistent fallback `@group(3)` resources bound whenever 2D Radiance Cascades and 3D GI are
+/// bypassed or disabled (created once at initialization with zero per-frame allocations).
 #[derive(Debug)]
 pub struct Rc2dDisabledResources {
     uniform_buffer: wgpu::Buffer,
     black_texture: wgpu::Texture,
     black_view: wgpu::TextureView,
     linear_sampler: wgpu::Sampler,
+    gi3d_uniform_buffer: wgpu::Buffer,
+    gi3d_probe_buffer: wgpu::Buffer,
+    gi3d_sdf_instance_buffer: wgpu::Buffer,
+    gi3d_sdf_slab_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     buffer_vram_bytes: u64,
     texture_vram_bytes: u64,
@@ -384,7 +467,31 @@ impl Rc2dDisabledResources {
         &self.linear_sampler
     }
 
-    /// Returns estimated persistent buffer VRAM bytes (`48` B).
+    /// Returns the persistent disabled [`Gi3dSampleUniform`] GPU buffer (`@binding(3)`).
+    #[inline]
+    pub fn gi3d_uniform_buffer(&self) -> &wgpu::Buffer {
+        &self.gi3d_uniform_buffer
+    }
+
+    /// Returns the persistent 1-element dummy [`GpuGi3dProbe`] storage buffer (`@binding(4)`).
+    #[inline]
+    pub fn gi3d_probe_buffer(&self) -> &wgpu::Buffer {
+        &self.gi3d_probe_buffer
+    }
+
+    /// Returns the persistent 1-element dummy [`GpuSdfInstance`] storage buffer (`@binding(5)`).
+    #[inline]
+    pub fn gi3d_sdf_instance_buffer(&self) -> &wgpu::Buffer {
+        &self.gi3d_sdf_instance_buffer
+    }
+
+    /// Returns the persistent 4-byte `[0u32]` dummy SDF slab storage buffer (`@binding(6)`).
+    #[inline]
+    pub fn gi3d_sdf_slab_buffer(&self) -> &wgpu::Buffer {
+        &self.gi3d_sdf_slab_buffer
+    }
+
+    /// Returns estimated persistent fallback buffer VRAM bytes.
     #[inline]
     pub const fn buffer_vram_bytes(&self) -> u64 {
         self.buffer_vram_bytes
@@ -403,15 +510,20 @@ impl Rc2dDisabledResources {
             .saturating_add(self.texture_vram_bytes)
     }
 
-    /// Explicitly destroys the underlying fallback GPU buffer and 1x1 black texture.
+    /// Explicitly destroys all underlying fallback GPU buffers and the 1x1 black texture.
     pub fn destroy(&self) {
         self.uniform_buffer.destroy();
         self.black_texture.destroy();
+        self.gi3d_uniform_buffer.destroy();
+        self.gi3d_probe_buffer.destroy();
+        self.gi3d_sdf_instance_buffer.destroy();
+        self.gi3d_sdf_slab_buffer.destroy();
     }
 }
 
 /// Allocates the persistent 1x1 black fallback texture, linear clamp sampler, disabled
-/// [`Rc2dSampleUniform`] buffer, and pre-built disabled `@group(3)` `BindGroup` once at init.
+/// [`Rc2dSampleUniform`] and [`Gi3dSampleUniform`] buffers, 1-element dummy GI3D storage buffers,
+/// and pre-built disabled `@group(3)` `BindGroup` once at init.
 pub fn create_rc2d_disabled_resources(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -426,6 +538,45 @@ pub fn create_rc2d_disabled_resources(
     });
     let disabled_uniform = Rc2dSampleUniform::disabled();
     queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&disabled_uniform));
+
+    let gi3d_uniform_size = core::mem::size_of::<Gi3dSampleUniform>() as u64;
+    let gi3d_uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("tethys-gi3d-disabled-sample-uniform"),
+        size: gi3d_uniform_size,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let disabled_gi3d = Gi3dSampleUniform::disabled();
+    queue.write_buffer(&gi3d_uniform_buffer, 0, bytemuck::bytes_of(&disabled_gi3d));
+
+    let probe_size = core::mem::size_of::<GpuGi3dProbe>() as u64;
+    let gi3d_probe_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("tethys-gi3d-disabled-dummy-probe"),
+        size: probe_size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let zero_probe = GpuGi3dProbe::zeroed();
+    queue.write_buffer(&gi3d_probe_buffer, 0, bytemuck::bytes_of(&zero_probe));
+
+    let inst_size = core::mem::size_of::<GpuSdfInstance>() as u64;
+    let gi3d_sdf_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("tethys-gi3d-disabled-dummy-sdf-instance"),
+        size: inst_size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let zero_inst = GpuSdfInstance::zeroed();
+    queue.write_buffer(&gi3d_sdf_instance_buffer, 0, bytemuck::bytes_of(&zero_inst));
+
+    let slab_size = core::mem::size_of::<u32>() as u64;
+    let gi3d_sdf_slab_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("tethys-gi3d-disabled-dummy-sdf-slab"),
+        size: slab_size,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&gi3d_sdf_slab_buffer, 0, bytemuck::bytes_of(&0_u32));
 
     let tex_format = wgpu::TextureFormat::Rgba8Unorm;
     let size = wgpu::Extent3d {
@@ -493,18 +644,43 @@ pub fn create_rc2d_disabled_resources(
                 binding: 2,
                 resource: wgpu::BindingResource::Sampler(&linear_sampler),
             },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: gi3d_uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: gi3d_probe_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: gi3d_sdf_instance_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: gi3d_sdf_slab_buffer.as_entire_binding(),
+            },
         ],
     });
 
     let texture_vram_bytes = estimate_texture_bytes(1, 1, 1, 1, 1, tex_format);
+    let buffer_vram_bytes = uniform_size
+        .saturating_add(gi3d_uniform_size)
+        .saturating_add(probe_size)
+        .saturating_add(inst_size)
+        .saturating_add(slab_size);
 
     Rc2dDisabledResources {
         uniform_buffer,
         black_texture,
         black_view,
         linear_sampler,
+        gi3d_uniform_buffer,
+        gi3d_probe_buffer,
+        gi3d_sdf_instance_buffer,
+        gi3d_sdf_slab_buffer,
         bind_group,
-        buffer_vram_bytes: uniform_size,
+        buffer_vram_bytes,
         texture_vram_bytes,
     }
 }
@@ -547,6 +723,10 @@ struct Rc2dTargetBindGroupRefs<'a> {
     cascade_uniform_buffer: &'a wgpu::Buffer,
     active_sample_uniform_buffer: &'a wgpu::Buffer,
     linear_sampler: &'a wgpu::Sampler,
+    gi3d_disabled_uniform_buffer: &'a wgpu::Buffer,
+    gi3d_dummy_probe_buffer: &'a wgpu::Buffer,
+    gi3d_dummy_sdf_instance_buffer: &'a wgpu::Buffer,
+    gi3d_dummy_sdf_slab_buffer: &'a wgpu::Buffer,
 }
 
 impl Rc2dCachedTargets {
@@ -824,6 +1004,22 @@ impl Rc2dCachedTargets {
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::Sampler(refs.linear_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: refs.gi3d_disabled_uniform_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: refs.gi3d_dummy_probe_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: refs.gi3d_dummy_sdf_instance_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: refs.gi3d_dummy_sdf_slab_buffer.as_entire_binding(),
                     },
                 ],
             })
@@ -1788,6 +1984,10 @@ impl RadianceCascades2DPass {
             cascade_uniform_buffer: self.cascade_uniform_buffer.buffer(),
             active_sample_uniform_buffer: &self.active_sample_uniform_buffer,
             linear_sampler: self.disabled_resources.linear_sampler(),
+            gi3d_disabled_uniform_buffer: self.disabled_resources.gi3d_uniform_buffer(),
+            gi3d_dummy_probe_buffer: self.disabled_resources.gi3d_probe_buffer(),
+            gi3d_dummy_sdf_instance_buffer: self.disabled_resources.gi3d_sdf_instance_buffer(),
+            gi3d_dummy_sdf_slab_buffer: self.disabled_resources.gi3d_sdf_slab_buffer(),
         }
     }
 
@@ -1832,10 +2032,46 @@ impl RadianceCascades2DPass {
         self.target_allocation_count
     }
 
+    /// Returns the persistent disabled `@group(3)` fallback resource bundle.
+    #[inline]
+    pub fn disabled_resources(&self) -> &Rc2dDisabledResources {
+        &self.disabled_resources
+    }
+
     /// Returns the pre-built disabled `@group(3)` `wgpu::BindGroup` for bypassed frames.
     #[inline]
     pub fn disabled_sample_bind_group(&self) -> &wgpu::BindGroup {
         self.disabled_resources.bind_group()
+    }
+
+    /// Returns `(rc2d_sample_uniform_buffer, rc2d_cascade0_view, rc2d_linear_sampler)` for the
+    /// currently active Cascade 0 output (or disabled fallback parts when `rc2d_active == false`
+    /// or no targets are allocated), allowing [`crate::pipeline::gi3d::Gi3dPass`] to compose one
+    /// unified `@group(3)` bind group when GI3D is active.
+    #[inline]
+    pub fn rc2d_group3_binding_parts(
+        &self,
+        rc2d_active: bool,
+    ) -> (&wgpu::Buffer, &wgpu::TextureView, &wgpu::Sampler) {
+        if rc2d_active && let Some(targets) = &self.targets {
+            (
+                &self.active_sample_uniform_buffer,
+                &targets.cascade_views[self.active_cascade0_slot & 1],
+                self.disabled_resources.linear_sampler(),
+            )
+        } else {
+            (
+                self.disabled_resources.uniform_buffer(),
+                self.disabled_resources.black_view(),
+                self.disabled_resources.linear_sampler(),
+            )
+        }
+    }
+
+    /// Returns the active Cascade 0 ping-pong slot index (`0` or `1`).
+    #[inline]
+    pub const fn active_cascade0_slot(&self) -> usize {
+        self.active_cascade0_slot & 1
     }
 
     /// Returns the active `@group(3)` `wgpu::BindGroup` pointing to the final Cascade 0 ping-pong
@@ -2264,6 +2500,10 @@ impl RadianceCascades2DPass {
                 cascade_uniform_buffer: self.cascade_uniform_buffer.buffer(),
                 active_sample_uniform_buffer: &self.active_sample_uniform_buffer,
                 linear_sampler: self.disabled_resources.linear_sampler(),
+                gi3d_disabled_uniform_buffer: self.disabled_resources.gi3d_uniform_buffer(),
+                gi3d_dummy_probe_buffer: self.disabled_resources.gi3d_probe_buffer(),
+                gi3d_dummy_sdf_instance_buffer: self.disabled_resources.gi3d_sdf_instance_buffer(),
+                gi3d_dummy_sdf_slab_buffer: self.disabled_resources.gi3d_sdf_slab_buffer(),
             };
             if let Some(targets) = self.targets.as_mut() {
                 targets.rebuild_compute_bind_groups(device, &refs);
@@ -3165,6 +3405,7 @@ mod tests {
                 world_transform: tf,
                 prev_world_transform: tf,
                 mesh_handle: mesh,
+                sdf_handle: Handle::INVALID,
                 material_handle: material,
                 visible: true,
                 cast_shadows,
@@ -3383,6 +3624,7 @@ mod tests {
                 ui_primitives: Vec::new(),
                 ui_visuals: BTreeMap::new(),
                 audio_commands: Vec::new(),
+                static_colliders_3d: None,
             };
 
             let cfg = RadianceCascades2DConfig {
@@ -3658,6 +3900,7 @@ mod tests {
                     ui_primitives: Vec::new(),
                     ui_visuals: BTreeMap::new(),
                     audio_commands: Vec::new(),
+                    static_colliders_3d: None,
                 };
 
                 let params = cfg.effective_params(render_profile);
@@ -3811,6 +4054,7 @@ mod tests {
                 ui_primitives: Vec::new(),
                 ui_visuals: BTreeMap::new(),
                 audio_commands: Vec::new(),
+                static_colliders_3d: None,
             };
 
             let cfg = RadianceCascades2DConfig::default();
@@ -3983,6 +4227,7 @@ mod tests {
                     ui_primitives: Vec::new(),
                     ui_visuals: BTreeMap::new(),
                     audio_commands: Vec::new(),
+                    static_colliders_3d: None,
                 };
                 let prepared = pass
                     .prepare_frame(

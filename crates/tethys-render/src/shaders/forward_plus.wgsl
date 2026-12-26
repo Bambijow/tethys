@@ -5,7 +5,7 @@
 //   - `GROUP0_FRAME_LIGHTING_WGSL` (`@group(0)` frame, shadows, punctual lights, clusters, D2Array CSM)
 //   - `GROUP1_MATERIAL_WGSL` (`@group(1)` MaterialUniform + albedo/normal/emissive textures + sampler)
 //   - `GROUP2_MESH_INSTANCE_WGSL` (`@group(2)` dynamic MeshInstanceUniform + SkinningPaletteUniform)
-//   - `GROUP3_RC2D_SAMPLE_WGSL` (`@group(3)` internal Radiance Cascades 2D Cascade-0 GI sampler)
+//   - `GROUP3_RC2D_SAMPLE_WGSL` (`@group(3)` unified Radiance Cascades 2D + GI3D probe & global SDF slab)
 
 const PI: f32 = 3.141592653589793;
 const INV_PI: f32 = 0.3183098861837907;
@@ -268,6 +268,255 @@ fn sample_rc2d_gi(clip_xy: vec2<f32>, shading_n_ws: vec3<f32>) -> vec3<f32> {
     return gi_acc * rc2d.gi_params.x;
 }
 
+fn evaluate_gi3d_l1_channel(sh: vec4<f32>, n: vec3<f32>) -> f32 {
+    let r0 = max(sh.x, 0.0);
+    if (r0 <= 1e-6) {
+        return 0.0;
+    }
+    let r1 = sh.yzw;
+    let r1_len = length(r1);
+    if (r1_len <= 1e-6) {
+        return r0;
+    }
+    let ratio = clamp(r1_len / r0, 0.0, 0.999);
+    let dir = r1 / r1_len;
+    let q = clamp(0.5 * (1.0 + dot(dir, n)), 0.0, 1.0);
+    let p = 1.0 + 2.0 * ratio;
+    let a = (1.0 - ratio) / (1.0 + ratio);
+    return r0 * (a + (1.0 - a) * (p + 1.0) * pow(max(q, 1e-5), p));
+}
+
+fn evaluate_gi3d_l1_sh(
+    sh_r: vec4<f32>,
+    sh_g: vec4<f32>,
+    sh_b: vec4<f32>,
+    n: vec3<f32>,
+) -> vec3<f32> {
+    return vec3<f32>(
+        evaluate_gi3d_l1_channel(sh_r, n),
+        evaluate_gi3d_l1_channel(sh_g, n),
+        evaluate_gi3d_l1_channel(sh_b, n),
+    );
+}
+
+fn sample_gi3d_sdf_voxel(
+    slab_offset: u32,
+    nx: u32,
+    ny: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    max_dist_m: f32,
+) -> f32 {
+    let linear_idx = x + y * nx + z * nx * ny;
+    let word = gi3d_sdf_slab[slab_offset + (linear_idx >> 1u)];
+    let pair = unpack2x16snorm(word);
+    let unit_val = select(pair.x, pair.y, (linear_idx & 1u) != 0u);
+    return unit_val * max_dist_m;
+}
+
+fn eval_gi3d_instance_sdf_ws(
+    inst: GpuSdfInstance,
+    p_ws: vec3<f32>,
+    sample_origin_ws: vec3<f32>,
+    cone_r: f32,
+) -> f32 {
+    let wmin = inst.world_aabb_min_scale.xyz;
+    let wmax = inst.world_aabb_max_flags.xyz;
+    let q_aabb = max(wmin - p_ws, max(p_ws - wmax, vec3<f32>(0.0)));
+    if (dot(q_aabb, q_aabb) > cone_r * cone_r) {
+        return cone_r + 1.0;
+    }
+
+    let flags = inst.world_aabb_max_flags.w;
+    let has_sdf = flags > 0.5;
+    let is_closed = flags > 2.0;
+    let min_scale = max(inst.world_aabb_min_scale.w, 1e-4);
+
+    if (!has_sdf) {
+        if (all(sample_origin_ws > wmin) && all(sample_origin_ws < wmax)) {
+            return cone_r + 1.0;
+        }
+        let p_local_box = (inst.world_to_local * vec4<f32>(p_ws, 1.0)).xyz;
+        let lmin_b = inst.local_bounds_min_max_dist.xyz;
+        let lmax_b = inst.local_bounds_max_pad.xyz;
+        let center = 0.5 * (lmin_b + lmax_b);
+        let half_ext = max(0.5 * (lmax_b - lmin_b), vec3<f32>(1e-4));
+        let q = abs(p_local_box - center) - half_ext;
+        let box_local = length(max(q, vec3<f32>(0.0))) + min(max(q.x, max(q.y, q.z)), 0.0);
+        return box_local * min_scale;
+    }
+
+    let p_local = (inst.world_to_local * vec4<f32>(p_ws, 1.0)).xyz;
+    let lmin = inst.local_bounds_min_max_dist.xyz;
+    let max_dist = inst.local_bounds_min_max_dist.w;
+    let lmax = inst.local_bounds_max_pad.xyz;
+    let dims = max(inst.sdf_dims_offset.xyz, vec3<u32>(1u));
+    let slab_offset = inst.sdf_dims_offset.w;
+
+    let clamped = clamp(p_local, lmin, lmax);
+    let outside_dist = length(p_local - clamped);
+    let extent = max(lmax - lmin, vec3<f32>(1e-6));
+    let dims_f = vec3<f32>(dims);
+    let max_idx_f = max(dims_f - vec3<f32>(1.0), vec3<f32>(0.0));
+    let u_norm = clamp((clamped - lmin) / extent, vec3<f32>(0.0), vec3<f32>(1.0));
+    let g = clamp(u_norm * dims_f - vec3<f32>(0.5), vec3<f32>(0.0), max_idx_f);
+    let max_u = dims - vec3<u32>(1u);
+    let i0 = min(vec3<u32>(floor(g)), max_u);
+    let i1 = min(i0 + vec3<u32>(1u), max_u);
+    let frac = clamp(g - vec3<f32>(i0), vec3<f32>(0.0), vec3<f32>(1.0));
+
+    let d000 = sample_gi3d_sdf_voxel(slab_offset, dims.x, dims.y, i0.x, i0.y, i0.z, max_dist);
+    let d100 = sample_gi3d_sdf_voxel(slab_offset, dims.x, dims.y, i1.x, i0.y, i0.z, max_dist);
+    let d010 = sample_gi3d_sdf_voxel(slab_offset, dims.x, dims.y, i0.x, i1.y, i0.z, max_dist);
+    let d110 = sample_gi3d_sdf_voxel(slab_offset, dims.x, dims.y, i1.x, i1.y, i0.z, max_dist);
+    let d001 = sample_gi3d_sdf_voxel(slab_offset, dims.x, dims.y, i0.x, i0.y, i1.z, max_dist);
+    let d101 = sample_gi3d_sdf_voxel(slab_offset, dims.x, dims.y, i1.x, i0.y, i1.z, max_dist);
+    let d011 = sample_gi3d_sdf_voxel(slab_offset, dims.x, dims.y, i0.x, i1.y, i1.z, max_dist);
+    let d111 = sample_gi3d_sdf_voxel(slab_offset, dims.x, dims.y, i1.x, i1.y, i1.z, max_dist);
+
+    let c00 = mix(d000, d100, frac.x);
+    let c10 = mix(d010, d110, frac.x);
+    let c01 = mix(d001, d101, frac.x);
+    let c11 = mix(d011, d111, frac.x);
+    let c0 = mix(c00, c10, frac.y);
+    let c1 = mix(c01, c11, frac.y);
+    let inside_dist = mix(c0, c1, frac.z);
+
+    var local_dist = inside_dist;
+    if (outside_dist > 0.0) {
+        let inner = max(inside_dist, 0.0);
+        local_dist = sqrt(outside_dist * outside_dist + inner * inner);
+    }
+    if (!is_closed) {
+        let voxel_size = extent / dims_f;
+        let min_voxel = min(voxel_size.x, min(voxel_size.y, voxel_size.z));
+        local_dist = local_dist - 0.5 * min_voxel;
+    }
+    return local_dist * min_scale;
+}
+
+fn sample_gi3d_cone_ao(
+    sample_pos: vec3<f32>,
+    shading_n: vec3<f32>,
+    probe_ao: f32,
+) -> f32 {
+    let ao_strength = clamp(gi3d.gi_params.y, 0.0, 1.0);
+    if (ao_strength <= 0.0) {
+        return 1.0;
+    }
+    let sdf_count = min(u32(max(gi3d.gi_params.z, 0.0)), 64u);
+    var cone_vis: f32 = 1.0;
+    if (sdf_count > 0u) {
+        let cone_steps = array<f32, 3>(0.25, 0.65, 1.35);
+        for (var s: u32 = 0u; s < 3u; s = s + 1u) {
+            let t = cone_steps[s];
+            let cone_r = 0.35 * t;
+            let p = sample_pos + shading_n * t;
+            var min_d: f32 = cone_r;
+            for (var i: u32 = 0u; i < sdf_count; i = i + 1u) {
+                let d = eval_gi3d_instance_sdf_ws(gi3d_sdf_instances[i], p, sample_pos, cone_r);
+                min_d = min(min_d, d);
+            }
+            let step_vis = clamp(min_d / max(cone_r, 1e-4), 0.0, 1.0);
+            cone_vis = min(cone_vis, step_vis);
+        }
+    }
+    let combined_raw = clamp(min(cone_vis, mix(1.0, probe_ao, 0.35)), 0.15, 1.0);
+    return mix(1.0, combined_raw, ao_strength);
+}
+
+fn sample_gi3d_lighting(
+    world_pos: vec3<f32>,
+    geo_n: vec3<f32>,
+    shading_n: vec3<f32>,
+    ambient_rad: vec3<f32>,
+    gi_diffuse: vec3<f32>,
+    roughness: f32,
+    f0: vec3<f32>,
+) -> vec4<f32> {
+    let sample_pos = world_pos + geo_n * gi3d.grid_inv_spacing_bias.w;
+
+    let dims = max(gi3d.flags.yzw, vec3<u32>(1u));
+    let max_coord_u = dims - vec3<u32>(1u);
+    let max_coord_f = vec3<f32>(max_coord_u);
+    let grid_f = clamp(
+        (sample_pos - gi3d.grid_origin_pad.xyz) * gi3d.grid_inv_spacing_bias.xyz,
+        vec3<f32>(0.0),
+        max_coord_f,
+    );
+    let base_i = min(vec3<u32>(floor(grid_f)), max_coord_u);
+    let top_i = min(base_i + vec3<u32>(1u), max_coord_u);
+    let frac = clamp(grid_f - vec3<f32>(base_i), vec3<f32>(0.0), vec3<f32>(1.0));
+
+    var irradiance_sum = vec3<f32>(0.0);
+    var refl_sum = vec3<f32>(0.0);
+    var probe_ao_sum: f32 = 0.0;
+    var weight_sum: f32 = 0.0;
+
+    for (var dz: u32 = 0u; dz < 2u; dz = dz + 1u) {
+        let iz = select(base_i.z, top_i.z, dz == 1u);
+        let wz = select(1.0 - frac.z, frac.z, dz == 1u);
+        for (var dy: u32 = 0u; dy < 2u; dy = dy + 1u) {
+            let iy = select(base_i.y, top_i.y, dy == 1u);
+            let wy = select(1.0 - frac.y, frac.y, dy == 1u);
+            for (var dx: u32 = 0u; dx < 2u; dx = dx + 1u) {
+                let ix = select(base_i.x, top_i.x, dx == 1u);
+                let wx = select(1.0 - frac.x, frac.x, dx == 1u);
+                let w_tri = wx * wy * wz;
+                if (w_tri <= 0.0) {
+                    continue;
+                }
+
+                let probe_idx = ix + iy * dims.x + iz * dims.x * dims.y;
+                let probe = gi3d_probes[probe_idx];
+                if (probe.pos_active.w < 0.5) {
+                    continue;
+                }
+
+                let p_irr = evaluate_gi3d_l1_sh(probe.sh_r, probe.sh_g, probe.sh_b, shading_n);
+                let p_refl = max(probe.reflection_ao.rgb, vec3<f32>(0.0));
+                let p_ao = clamp(probe.reflection_ao.w, 0.15, 1.0);
+
+                let to_probe = probe.pos_active.xyz - world_pos;
+                let dist_sq = dot(to_probe, to_probe);
+                var w_normal: f32 = 1.0;
+                if (dist_sq > 1e-6) {
+                    let dir_to_probe = to_probe * inverseSqrt(dist_sq);
+                    let vis_gate = smoothstep(-0.05, 0.25, dot(dir_to_probe, geo_n));
+                    w_normal = vis_gate * vis_gate;
+                }
+                let w = w_tri * w_normal;
+                irradiance_sum = irradiance_sum + p_irr * w;
+                refl_sum = refl_sum + p_refl * w;
+                probe_ao_sum = probe_ao_sum + p_ao * w;
+                weight_sum = weight_sum + w;
+            }
+        }
+    }
+
+    var indirect_irradiance: vec3<f32>;
+    var indirect_refl: vec3<f32>;
+    var probe_ao: f32;
+    if (weight_sum > 1e-4) {
+        let inv_w = 1.0 / weight_sum;
+        indirect_irradiance = irradiance_sum * inv_w;
+        indirect_refl = refl_sum * inv_w;
+        probe_ao = probe_ao_sum * inv_w;
+    } else {
+        indirect_irradiance = ambient_rad;
+        indirect_refl = ambient_rad;
+        probe_ao = 1.0;
+    }
+
+    let sdf_ao = sample_gi3d_cone_ao(sample_pos, shading_n, probe_ao);
+    let gi_intensity = max(gi3d.gi_params.x, 0.0);
+    let diffuse_gi = gi_diffuse * indirect_irradiance * (sdf_ao * gi_intensity);
+    let spec_weight = (1.0 - roughness) * 0.22 * min(gi_intensity, 2.0) * sdf_ao;
+    let specular_gi = f0 * indirect_refl * spec_weight;
+    return vec4<f32>(diffuse_gi + specular_gi, sdf_ao);
+}
+
 @vertex
 fn vs_forward_mesh(v: GpuVertexInput) -> MeshVaryings {
     var model_pos = vec4<f32>(v.pos, 1.0);
@@ -385,8 +634,25 @@ fn shade_mesh_surface(
     let is_toon = material.pbr_params.w >= 0.5;
     let f0 = mix(vec3<f32>(0.04), albedo.rgb, metallic);
 
+    let gi_diffuse = albedo.rgb * (1.0 - metallic);
     let ambient_rad = frame.ambient_color_intensity.rgb * frame.ambient_color_intensity.w;
-    var total_lighting = ambient_rad * albedo.rgb;
+    var base_ambient = ambient_rad * albedo.rgb;
+    var gi3d_lighting = vec3<f32>(0.0);
+    if (gi3d.flags.x != 0u) {
+        let gi3d_eval = sample_gi3d_lighting(
+            in.world_pos,
+            geo_n,
+            shading_n,
+            ambient_rad,
+            gi_diffuse,
+            roughness,
+            f0,
+        );
+        let flat_ambient_keep = 1.0 - clamp(gi3d.gi_params.x, 0.0, 1.0);
+        base_ambient = base_ambient * flat_ambient_keep * gi3d_eval.w;
+        gi3d_lighting = gi3d_eval.xyz;
+    }
+    var total_lighting = base_ambient + gi3d_lighting;
 
     let dir_enabled = frame.dir_light_color_enabled.w > 0.5 && frame.dir_light_dir_intensity.w > 0.0;
     let dir_l = safe_normalize_or(-frame.dir_light_dir_intensity.xyz, vec3<f32>(0.0, 1.0, 0.0));
@@ -481,11 +747,14 @@ fn shade_mesh_surface(
     }
 
     let rc2d_gi = sample_rc2d_gi(in.clip_pos.xy, shading_n);
-    let gi_diffuse = albedo.rgb * (1.0 - metallic);
     total_lighting = total_lighting + gi_diffuse * rc2d_gi;
 
     let emissive = material.emissive_color_pad.rgb * emissive_sample;
-    return vec4<f32>(total_lighting + emissive, clamp(albedo.a, 0.0, 1.0));
+    var final_hdr = total_lighting + emissive;
+    if (debug_view == DEBUG_VIEW_GI_PROBES) {
+        final_hdr = final_hdr * 0.55;
+    }
+    return vec4<f32>(final_hdr, clamp(albedo.a, 0.0, 1.0));
 }
 
 @fragment

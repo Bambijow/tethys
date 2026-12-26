@@ -944,6 +944,9 @@ fn persist_cooked_artifacts(project_root: &Path, result: &IngestFormatResult) ->
     if let Some(ref collider) = arts.collider {
         collider.write_to_file(&resolve_role("collider")?)?;
     }
+    if let Some(ref sdf) = arts.sdf {
+        sdf.write_to_file(&resolve_role("sdf")?)?;
+    }
     if let Some(ref atlas) = arts.atlas {
         atlas.write_to_file(&resolve_role("atlas")?)?;
     }
@@ -1649,5 +1652,176 @@ mod tests {
             *seen.lock().unwrap(),
             vec![tex_a.to_owned(), tex_b.to_owned()]
         );
+    }
+
+    fn make_unit_cube_glb() -> Vec<u8> {
+        let positions: [[f32; 3]; 8] = [
+            [-0.5, -0.5, -0.5],
+            [0.5, -0.5, -0.5],
+            [0.5, 0.5, -0.5],
+            [-0.5, 0.5, -0.5],
+            [-0.5, -0.5, 0.5],
+            [0.5, -0.5, 0.5],
+            [0.5, 0.5, 0.5],
+            [-0.5, 0.5, 0.5],
+        ];
+        let indices: [u32; 36] = [
+            4, 5, 6, 4, 6, 7, // +Z
+            1, 0, 3, 1, 3, 2, // -Z
+            5, 1, 2, 5, 2, 6, // +X
+            0, 4, 7, 0, 7, 3, // -X
+            7, 6, 2, 7, 2, 3, // +Y
+            0, 1, 5, 0, 5, 4, // -Y
+        ];
+
+        let mut bin = Vec::new();
+        for p in &positions {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let pos_len = bin.len();
+        let idx_offset = bin.len();
+        for i in &indices {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        let idx_len = bin.len() - idx_offset;
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+
+        let json_doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": pos_len, "target": 34962 },
+                { "buffer": 0, "byteOffset": idx_offset, "byteLength": idx_len, "target": 34963 }
+            ],
+            "accessors": [
+                {
+                    "bufferView": 0,
+                    "componentType": 5126,
+                    "count": positions.len(),
+                    "type": "VEC3",
+                    "min": [-0.5, -0.5, -0.5],
+                    "max": [0.5, 0.5, 0.5]
+                },
+                {
+                    "bufferView": 1,
+                    "componentType": 5125,
+                    "count": indices.len(),
+                    "type": "SCALAR"
+                }
+            ],
+            "materials": [{ "name": "crate_steel" }],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0 },
+                    "indices": 1,
+                    "material": 0
+                }]
+            }],
+            "nodes": [{ "mesh": 0 }],
+            "scenes": [{ "nodes": [0] }],
+            "scene": 0
+        });
+        let mut json_bytes = serde_json::to_vec(&json_doc).unwrap();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2_u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"BIN\0");
+        glb.extend_from_slice(&bin);
+        glb
+    }
+
+    #[test]
+    fn fast_preview_glb_defers_sdf_to_background_final_upgrade_and_catalog_loads_tsdf() {
+        let dir = TempDir::new("fast_preview_glb_sdf");
+        let root = dir.path();
+        let glb_rel = "props/unit_crate.glb";
+        atomic_write_bytes(&root.join(glb_rel), &make_unit_cube_glb()).unwrap();
+
+        let published = Arc::new(Mutex::new(Vec::<(CookQuality, Option<String>)>::new()));
+        let pub_clone = Arc::clone(&published);
+        let pipeline = AssetPipeline::open(root)
+            .unwrap()
+            .with_publish_hook(Arc::new(move |m| {
+                pub_clone
+                    .lock()
+                    .unwrap()
+                    .push((m.cook_quality, m.cooked_artifacts.get("sdf").cloned()));
+            }));
+
+        let preview_opts = IngestOptions {
+            fast_preview: true,
+            ..IngestOptions::default()
+        };
+
+        // 1. Immediate foreground Preview MUST skip SDF baking and omit `"sdf"`.
+        let preview_out = pipeline
+            .ingest_asset_detailed(glb_rel, &preview_opts)
+            .unwrap();
+        assert!(!preview_out.cache_hit);
+        assert!(preview_out.background_upgrade_scheduled);
+        assert_eq!(preview_out.manifest.cook_quality, CookQuality::Preview);
+        assert!(
+            !preview_out.manifest.cooked_artifacts.contains_key("sdf"),
+            "Preview manifest must omit 'sdf' cooked_artifacts entry"
+        );
+
+        // 2. Wait for background Final upgrade to bake and persist `sdf.tsdf`.
+        pipeline.wait_background_jobs();
+        assert_eq!(pipeline.pending_background_jobs(), 0);
+
+        let events = published.lock().unwrap().clone();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, CookQuality::Preview);
+        assert!(events[0].1.is_none());
+        assert_eq!(events[1].0, CookQuality::Final);
+        let sdf_rel = events[1]
+            .1
+            .as_deref()
+            .expect("Final background upgrade must populate cooked_artifacts['sdf']");
+        assert!(sdf_rel.ends_with("/final/sdf.tsdf"));
+        assert!(
+            root.join(sdf_rel).is_file(),
+            "background Final upgrade must write sdf.tsdf to disk"
+        );
+
+        // 3. Load via AssetCatalog::load_from_project_root + AssetCatalog::load_cooked_sdf.
+        let catalog = AssetCatalog::load_from_project_root(root).unwrap();
+        let manifest = catalog
+            .get(glb_rel)
+            .expect("catalog must contain crate manifest");
+        assert_eq!(manifest.cook_quality, CookQuality::Final);
+        assert_eq!(
+            manifest.cooked_artifacts.get("sdf").map(String::as_str),
+            Some(sdf_rel)
+        );
+
+        let sdf_by_path = catalog.load_cooked_sdf(glb_rel).unwrap();
+        let sdf_by_hash = catalog.load_cooked_sdf(&manifest.content_hash).unwrap();
+        let sdf_by_direct_tsdf = catalog.load_cooked_sdf(sdf_rel).unwrap();
+        assert_eq!(sdf_by_path, sdf_by_hash);
+        assert_eq!(sdf_by_path, sdf_by_direct_tsdf);
+        assert!(sdf_by_path.is_closed_manifold);
+        assert!(sdf_by_path.sample_trilinear([0.0, 0.0, 0.0]) < -0.4);
+        assert!(sdf_by_path.sample_trilinear([1.0, 0.0, 0.0]) > 0.4);
+
+        // 4. Verify in-memory SDF helper works cleanly even without project_root.
+        let mut mem_catalog = AssetCatalog::new(None);
+        mem_catalog.upsert(manifest.clone()).unwrap();
+        mem_catalog.insert_in_memory_sdf(manifest.content_hash.clone(), sdf_by_path.clone());
+        assert_eq!(mem_catalog.load_cooked_sdf(glb_rel).unwrap(), sdf_by_path);
     }
 }

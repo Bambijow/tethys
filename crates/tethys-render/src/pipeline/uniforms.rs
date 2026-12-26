@@ -109,6 +109,9 @@ pub const DEBUG_VIEW_MOTION_VECTORS: u32 = 4;
 /// Numeric `DebugView` ABI discriminant: `ReactiveMask` (`5`).
 pub const DEBUG_VIEW_REACTIVE_MASK: u32 = 5;
 
+/// Numeric `DebugView` ABI discriminant: `GiProbes` (`6`).
+pub const DEBUG_VIEW_GI_PROBES: u32 = 6;
+
 #[inline]
 pub(crate) fn canon4(a: [f32; 4]) -> [f32; 4] {
     [
@@ -241,7 +244,7 @@ pub struct FrameUniforms {
     /// `[punctual_light_count, directional_shadow_enabled, output_needs_srgb_encode, cascade_count]` (`16` B).
     pub flags: [u32; 4],
     /// Debug & upscale flags:
-    /// `[debug_view (0..=5), mip_lod_bias.to_bits(), render_to_display_scale_x.to_bits(), render_to_display_scale_y.to_bits()]` (`16` B).
+    /// `[debug_view (0..=6), mip_lod_bias.to_bits(), render_to_display_scale_x.to_bits(), render_to_display_scale_y.to_bits()]` (`16` B).
     pub debug_flags: [u32; 4],
 }
 
@@ -807,7 +810,7 @@ pub struct TonemapUniform {
     pub output_needs_srgb_encode: u32,
     /// Linear scene exposure multiplier prior to filmic tonemapping (`1.0` default; ignored when `is_pure_2d == 1`).
     pub exposure: f32,
-    /// Active [`DebugView`] ABI discriminant (`0 = Final`, `1 = Albedo`, `2 = Normals`, `3 = Depth`).
+    /// Active [`DebugView`] ABI discriminant (`0 = Final`, `1 = Albedo`, `2 = Normals`, `3 = Depth`, `4 = MotionVectors`, `5 = ReactiveMask`, `6 = GiProbes`).
     pub debug_view: u32,
 }
 
@@ -881,6 +884,7 @@ const DEBUG_VIEW_NORMALS: u32 = 2u;
 const DEBUG_VIEW_DEPTH: u32 = 3u;
 const DEBUG_VIEW_MOTION_VECTORS: u32 = 4u;
 const DEBUG_VIEW_REACTIVE_MASK: u32 = 5u;
+const DEBUG_VIEW_GI_PROBES: u32 = 6u;
 
 struct GpuVertexInput {
     @location(0) pos: vec3<f32>,

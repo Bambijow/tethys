@@ -7,6 +7,7 @@
 //! interpolation (`Quat::slerp`) for negative-scale mirrored entities.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use tethys_core::Handle;
 use tethys_core::math::{Mat3, Mat4, Quat, Vec3, canonicalize_zero_f32};
@@ -297,7 +298,7 @@ impl PresentationExtractor {
         let profile_cfg = sim.profile_config()?;
         let profile = profile_cfg.world_profile()?;
         let physics_plane = profile_cfg.plane()?;
-        self.extract_from_world(
+        let mut frame = self.extract_from_world(
             sim.world(),
             tick,
             profile,
@@ -305,7 +306,13 @@ impl PresentationExtractor {
             Some(sim.ui_tree()),
             alpha,
             aux,
-        )
+        )?;
+        if frame.static_colliders_3d.is_none()
+            && let Some(backend_3d) = sim.backend_3d()
+        {
+            frame.static_colliders_3d = Some(Arc::clone(backend_3d.static_set()));
+        }
+        Ok(frame)
     }
 
     /// Extracts an immutable [`PresentationFrame`] directly from a read-only `&tethys_ecs::World`,
@@ -455,6 +462,11 @@ impl PresentationExtractor {
                 .get(&entity)
                 .copied()
                 .unwrap_or(Handle::INVALID);
+            let sdf_handle = aux
+                .sdf_handles
+                .get(&entity)
+                .copied()
+                .unwrap_or(Handle::INVALID);
             let flipbook = aux.flipbooks.get(&entity).copied().map(|mut fb| {
                 if !emit_one_shot_events || is_first_seen {
                     fb.changed_this_frame = false;
@@ -536,6 +548,7 @@ impl PresentationExtractor {
                 receive_shadows,
                 mesh_handle,
                 material_handle,
+                sdf_handle,
                 flipbook,
                 animation_pose,
                 prev_animation_pose,
@@ -708,6 +721,7 @@ impl PresentationExtractor {
             scale_factor,
             render_profile: aux.render_profile,
             debug_view: aux.debug_view,
+            static_colliders_3d: aux.static_colliders_3d.clone(),
         })
     }
 }

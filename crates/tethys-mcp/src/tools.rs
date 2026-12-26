@@ -421,7 +421,8 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                             "normals",
                             "depth",
                             "motion_vectors",
-                            "reactive_mask"
+                            "reactive_mask",
+                            "gi_probes"
                         ],
                         "default": "final"
                     },
@@ -1626,14 +1627,15 @@ fn parse_screenshot_debug_view(raw: Option<&str>) -> McpResult<DebugView> {
         Some("depth") => Ok(DebugView::Depth),
         Some("motion_vectors") => Ok(DebugView::MotionVectors),
         Some("reactive_mask") => Ok(DebugView::ReactiveMask),
-        Some(deferred @ ("overdraw" | "gi_probes")) => Err(McpError::InvalidParams {
+        Some("gi_probes") => Ok(DebugView::GiProbes),
+        Some(deferred @ "overdraw") => Err(McpError::InvalidParams {
             reason: format!(
-                "argus.screenshot debug_view '{deferred}' is deferred and not supported in v1 (expected 'final', 'albedo', 'normals', 'depth', 'motion_vectors', or 'reactive_mask')"
+                "argus.screenshot debug_view '{deferred}' is deferred and not supported in v1 (expected 'final', 'albedo', 'normals', 'depth', 'motion_vectors', 'reactive_mask', or 'gi_probes')"
             ),
         }),
         Some(other) => Err(McpError::InvalidParams {
             reason: format!(
-                "invalid argus.screenshot debug_view '{other}' (expected 'final', 'albedo', 'normals', 'depth', 'motion_vectors', or 'reactive_mask')"
+                "invalid argus.screenshot debug_view '{other}' (expected 'final', 'albedo', 'normals', 'depth', 'motion_vectors', 'reactive_mask', or 'gi_probes')"
             ),
         }),
     }
@@ -3841,7 +3843,8 @@ den = 60
                 "normals",
                 "depth",
                 "motion_vectors",
-                "reactive_mask"
+                "reactive_mask",
+                "gi_probes"
             ]
         );
         let upscalers: Vec<&str> = props["upscaler"]["enum"]
@@ -3854,7 +3857,7 @@ den = 60
         assert_eq!(props["render_scale"]["minimum"], json!(0.5));
         assert_eq!(props["render_scale"]["maximum"], json!(1.0));
 
-        // Parser accepts motion_vectors and reactive_mask; still rejects deferred overdraw/gi_probes.
+        // Parser accepts motion_vectors, reactive_mask, and gi_probes; still rejects deferred overdraw.
         assert_eq!(
             parse_screenshot_debug_view(Some("motion_vectors")).unwrap(),
             DebugView::MotionVectors
@@ -3863,10 +3866,12 @@ den = 60
             parse_screenshot_debug_view(Some("reactive_mask")).unwrap(),
             DebugView::ReactiveMask
         );
-        for deferred in ["overdraw", "gi_probes"] {
-            let err = parse_screenshot_debug_view(Some(deferred)).unwrap_err();
-            assert_eq!(err.code(), "ERR_INVALID_PARAMS");
-        }
+        assert_eq!(
+            parse_screenshot_debug_view(Some("gi_probes")).unwrap(),
+            DebugView::GiProbes
+        );
+        let err = parse_screenshot_debug_view(Some("overdraw")).unwrap_err();
+        assert_eq!(err.code(), "ERR_INVALID_PARAMS");
 
         // Upscaler & render_scale parser validation.
         assert_eq!(
@@ -4276,6 +4281,154 @@ den = 60
         assert_eq!(
             tsr_a.structured["image_blake3"], tsr_b.structured["image_blake3"],
             "MitTsr warmup screenshots must be byte-identical across independent calls"
+        );
+    }
+
+    #[test]
+    fn argus_screenshot_gi_probes_produces_valid_png_and_places_probes_outside_walls() {
+        let _gpu_guard = lock_lavapipe_gpu();
+        let tmp = TempWorkspaceDir::new("gi_probes_screenshot");
+        let root = &tmp.0;
+
+        std::fs::create_dir_all(root.join("scenes/room/layers")).unwrap();
+        let project_toml = r#"
+schema_version = 1
+name = "gi-probes-test"
+profile = "Full3D"
+physics_plane = "XZ"
+gravity = [0.0, -9.81, 0.0]
+entry_scene = "scenes/room/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+"#;
+        std::fs::write(root.join("project.toml"), project_toml).unwrap();
+        std::fs::write(
+            root.join("scenes/room/scene.json"),
+            json!({
+                "schema_version": 1,
+                "id": "room",
+                "layers": ["main"],
+                "camera": {
+                    "projection": "perspective",
+                    "pos": [0.0, 2.0, 5.0],
+                    "target": [0.0, 1.0, 0.0],
+                    "up": [0.0, 1.0, 0.0],
+                    "fov_deg": 60.0,
+                    "near": 0.1,
+                    "far": 100.0
+                },
+                "environment": {
+                    "ambient_color": [0.2, 0.2, 0.25],
+                    "ambient_intensity": 0.2,
+                    "clear_color": [0.05, 0.06, 0.09, 1.0]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("scenes/room/layers/main.layer.json"),
+            json!({
+                "schema_version": 1,
+                "name": "main",
+                "entities": [
+                    {
+                        "id": "floor",
+                        "components": {
+                            "Transform3D": { "pos": [0.0, -0.25, 0.0], "rot": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                            "Collider": { "shape_kind": 0, "half_extents": [4.0, 0.25, 4.0], "flags": 1 }
+                        }
+                    },
+                    {
+                        "id": "back_wall",
+                        "components": {
+                            "Transform3D": { "pos": [0.0, 1.5, -2.5], "rot": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                            "Collider": { "shape_kind": 0, "half_extents": [4.0, 1.5, 0.25], "flags": 1 }
+                        }
+                    },
+                    {
+                        "id": "left_wall",
+                        "components": {
+                            "Transform3D": { "pos": [-3.5, 1.5, 0.0], "rot": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                            "Collider": { "shape_kind": 0, "half_extents": [0.25, 1.5, 3.0], "flags": 1 }
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let base = SharedProjectBase::load_from_dir(root).unwrap();
+        let pool = SessionPool::new(base);
+        let forked = call_tool(&pool, None, "session.fork", json!({})).unwrap();
+        let sid = forked["session_id"].as_str().unwrap().to_owned();
+
+        let play_out = call_tool(
+            &pool,
+            None,
+            "critic.play",
+            json!({
+                "session_id": sid,
+                "scenario": { "kind": "timeline", "entries": [] },
+                "seeds": [1],
+                "max_ticks": 4
+            }),
+        )
+        .unwrap();
+        let run_id = play_out["run_id"].as_str().unwrap().to_owned();
+
+        let gi_shot = match call_tool_with_attachments(
+            &pool,
+            None,
+            "argus.screenshot",
+            json!({
+                "session_id": sid,
+                "run_id": run_id,
+                "tick": 0,
+                "resolution": [96, 64],
+                "debug_view": "gi_probes",
+                "format": "png"
+            }),
+        ) {
+            Ok(out) => out,
+            Err(err) => {
+                if std::env::var("TETHYS_REQUIRE_LAVAPIPE").ok().as_deref() == Some("1") {
+                    panic!(
+                        "argus.screenshot gi_probes failed with TETHYS_REQUIRE_LAVAPIPE=1: {err}"
+                    );
+                }
+                return;
+            }
+        };
+
+        assert_eq!(gi_shot.structured["debug_view"], "gi_probes");
+        assert_eq!(gi_shot.structured["format"], "png");
+        let gi_img = gi_shot.image.expect("gi_probes image attachment");
+        assert_eq!(gi_img.mime_type, "image/png");
+        let (w, h, gi_rgba) = decode_base64_png_rgba8(&gi_img.base64_data);
+        assert_eq!((w, h), (96, 64));
+        assert_eq!(gi_rgba.len(), (96 * 64 * 4) as usize);
+
+        let final_shot = call_tool_with_attachments(
+            &pool,
+            None,
+            "argus.screenshot",
+            json!({
+                "session_id": sid,
+                "run_id": run_id,
+                "tick": 0,
+                "resolution": [96, 64],
+                "debug_view": "final",
+                "format": "png"
+            }),
+        )
+        .unwrap();
+        assert_ne!(
+            gi_shot.structured["image_blake3"], final_shot.structured["image_blake3"],
+            "gi_probes screenshot must render visible probe spheres distinct from final view"
         );
     }
 }
