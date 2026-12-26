@@ -1479,8 +1479,20 @@ fn handle_critic_play(
     let budgets = args.budgets.clone();
     let eval_gpu_budgets = budgets.has_gpu_budgets();
 
+    enum PlayInsertStage {
+        Inserted {
+            run_id: String,
+            report: tethys_argus::PlayReport,
+        },
+        DeferredGpuEval {
+            recorded_run: Box<tethys_argus::RecordedRun>,
+            gpu_requests: Vec<ScreenshotRequestData>,
+            compiled_shaders: BTreeMap<String, Arc<tethys_render::CompiledShaderArtifact>>,
+        },
+    }
+
     let catalog = pool.base().asset_catalog_snapshot();
-    let (run_id, mut report, elapsed_ms, ticks_per_sec, gpu_eval_inputs) =
+    let (stage, elapsed_ms, ticks_per_sec) =
         pool.with_session(&sim_id, transport_id, |session, cancel_flag| {
             let scene_hint = resolve_play_scene_hint(session, &args);
             let shared_static = match scene_hint.as_deref() {
@@ -1528,7 +1540,7 @@ fn handle_critic_play(
                 0.0
             };
 
-            let gpu_eval_inputs = if eval_gpu_budgets {
+            if eval_gpu_budgets {
                 let retained_ticks = outcome
                     .report
                     .seed_results
@@ -1536,28 +1548,43 @@ fn handle_critic_play(
                     .find(|s| s.seed == outcome.report.retained_seed)
                     .map_or(outcome.report.total_ticks, |s| s.ticks_executed);
                 let sampled_ticks = budgets.resolved_gpu_budget_ticks(retained_ticks);
-                let requests = prepare_gpu_budget_tick_requests(
+                let gpu_requests = prepare_gpu_budget_tick_requests(
                     &outcome.recorded_run,
                     &catalog,
                     &sampled_ticks,
                     DEFAULT_SCREENSHOT_WIDTH,
                     DEFAULT_SCREENSHOT_HEIGHT,
                 )?;
-                Some((requests, session.compiled_shaders.clone()))
+                let compiled_shaders = session.compiled_shaders.clone();
+                Ok((
+                    PlayInsertStage::DeferredGpuEval {
+                        recorded_run: Box::new(outcome.recorded_run),
+                        gpu_requests,
+                        compiled_shaders,
+                    },
+                    elapsed_ms,
+                    ticks_per_sec,
+                ))
             } else {
-                None
-            };
-
-            let report = outcome.report;
-            let run_id =
-                session.insert_run_with_catalog(outcome.recorded_run, Arc::clone(&catalog));
-
-            Ok((run_id, report, elapsed_ms, ticks_per_sec, gpu_eval_inputs))
+                let report = outcome.report;
+                let run_id =
+                    session.insert_run_with_catalog(outcome.recorded_run, Arc::clone(&catalog));
+                Ok((
+                    PlayInsertStage::Inserted { run_id, report },
+                    elapsed_ms,
+                    ticks_per_sec,
+                ))
+            }
         })?;
 
     // SimSession lock is now completely released before any optional offscreen GPU budget pass.
-    let gpu_budget_evaluation_json =
-        if let Some((gpu_requests, compiled_shaders)) = gpu_eval_inputs {
+    let (run_id, report, gpu_budget_evaluation_json) = match stage {
+        PlayInsertStage::Inserted { run_id, report } => (run_id, report, None),
+        PlayInsertStage::DeferredGpuEval {
+            mut recorded_run,
+            gpu_requests,
+            compiled_shaders,
+        } => {
             let gpu_eval = pool.with_offscreen_renderer(
                 DEFAULT_SCREENSHOT_WIDTH,
                 DEFAULT_SCREENSHOT_HEIGHT,
@@ -1571,19 +1598,25 @@ fn handle_critic_play(
                 },
             )?;
             if !gpu_eval.violations.is_empty() {
-                if let Some(retained) = report
+                let retained_seed = recorded_run.report.retained_seed;
+                if let Some(retained) = recorded_run
+                    .report
                     .seed_results
                     .iter_mut()
-                    .find(|s| s.seed == report.retained_seed)
+                    .find(|s| s.seed == retained_seed)
                 {
                     retained
                         .budget_violations
                         .extend(gpu_eval.violations.iter().cloned());
                     retained.passed = false;
                 }
-                report.passed = false;
+                recorded_run.report.passed = false;
             }
-            Some(json!({
+            let report = recorded_run.report.clone();
+            let run_id = pool.with_session(&sim_id, transport_id, |session, _| {
+                Ok(session.insert_run_with_catalog(*recorded_run, catalog))
+            })?;
+            let gpu_eval_json = json!({
                 "samples": gpu_eval.samples,
                 "violations": gpu_eval.violations,
                 "adapter": {
@@ -1591,10 +1624,10 @@ fn handle_critic_play(
                     "backend": gpu_eval.adapter_backend,
                     "is_software": gpu_eval.adapter_is_software,
                 }
-            }))
-        } else {
-            None
-        };
+            });
+            (run_id, report, Some(gpu_eval_json))
+        }
+    };
 
     let mut response = json!({
         "run_id": run_id,
@@ -5074,5 +5107,27 @@ den = 60
         assert_eq!(gpu_eval["samples"][0]["tick"], 0);
         assert_eq!(gpu_eval["samples"][1]["tick"], 4);
         assert!(gpu_eval["samples"][0]["observation"]["overdraw_ratio"].is_number());
+
+        // 7. Verify the stored RecordedRun.report inside SimSession matches the failed status
+        //    and GPU budget_violations returned by `critic.play`.
+        let tight_run_id = tight_play["run_id"].as_str().unwrap().to_owned();
+        let expected_violations: Vec<String> = seed_violations
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        pool.with_session(&SimSessionId(sid.clone()), None, |session, _| {
+            let stored = session.get_run(&tight_run_id)?;
+            assert!(!stored.report.passed);
+            let stored_seed = stored
+                .report
+                .seed_results
+                .iter()
+                .find(|s| s.seed == stored.report.retained_seed)
+                .expect("stored retained seed result");
+            assert!(!stored_seed.passed);
+            assert_eq!(stored_seed.budget_violations, expected_violations);
+            Ok(())
+        })
+        .unwrap();
     }
 }

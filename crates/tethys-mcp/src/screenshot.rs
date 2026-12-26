@@ -536,8 +536,8 @@ pub fn prepare_gpu_budget_tick_requests(
 pub fn compute_focus_halo_rect_px(screen_aabb: [u32; 4], width: u32, height: u32) -> [u32; 4] {
     let [x, y, w, h] = screen_aabb;
     let margin = (w.min(h) / 4).clamp(8, 32);
-    let halo_min_x = x.saturating_sub(margin);
-    let halo_min_y = y.saturating_sub(margin);
+    let halo_min_x = x.saturating_sub(margin).min(width);
+    let halo_min_y = y.saturating_sub(margin).min(height);
     let halo_max_x = x.saturating_add(w).saturating_add(margin).min(width);
     let halo_max_y = y.saturating_add(h).saturating_add(margin).min(height);
     [halo_min_x, halo_min_y, halo_max_x, halo_max_y]
@@ -1040,120 +1040,125 @@ impl OffscreenScreenshotEngine {
             .set_temporal_upscaler_mode(effective_upscaler_mode)?;
         self.pipeline.reset_temporal_history();
 
-        let warmup_gpu_tsr = matches!(effective_upscaler_mode, TemporalUpscalerMode::MitTsr(_));
-        let mut extractor = PresentationExtractor::new();
-        if warmup_gpu_tsr {
-            for prefix in &req.temporal_prefix {
-                let prepared_prefix = self.prepare_world_aux_inputs(
-                    &req.scene_snapshot,
-                    &req.geometry,
-                    &req.catalog,
-                    DebugView::Final,
-                    None,
-                    &prefix.world,
-                    prefix.tick,
-                    prefix.camera,
-                    world_profile,
-                    physics_plane,
-                    directional_light,
-                    shader_handles,
-                    explicit_static_colliders_3d.as_ref(),
-                    false,
-                    false,
-                )?;
-                let mut prefix_frame = extractor.extract_from_world(
-                    &prefix.world,
-                    prefix.tick,
-                    world_profile,
-                    physics_plane,
-                    ui_tree.as_ref(),
-                    1.0,
-                    &prepared_prefix.aux,
-                )?;
-                Self::apply_proxy_local_offsets(
-                    &mut prefix_frame,
-                    &prepared_prefix.proxy_local_offsets,
-                );
-                prefix_frame.debug_view = DebugView::Final;
-                let _ = self.pipeline.render_offscreen(
-                    &self.device,
-                    &self.registry,
-                    &prefix_frame,
-                    &self.target,
-                )?;
+        let result: McpResult<LightingAuditCapture> = (|| {
+            let warmup_gpu_tsr =
+                matches!(effective_upscaler_mode, TemporalUpscalerMode::MitTsr(_));
+            let mut extractor = PresentationExtractor::new();
+            if warmup_gpu_tsr {
+                for prefix in &req.temporal_prefix {
+                    let prepared_prefix = self.prepare_world_aux_inputs(
+                        &req.scene_snapshot,
+                        &req.geometry,
+                        &req.catalog,
+                        DebugView::Final,
+                        None,
+                        &prefix.world,
+                        prefix.tick,
+                        prefix.camera,
+                        world_profile,
+                        physics_plane,
+                        directional_light,
+                        shader_handles,
+                        explicit_static_colliders_3d.as_ref(),
+                        false,
+                        false,
+                    )?;
+                    let mut prefix_frame = extractor.extract_from_world(
+                        &prefix.world,
+                        prefix.tick,
+                        world_profile,
+                        physics_plane,
+                        ui_tree.as_ref(),
+                        1.0,
+                        &prepared_prefix.aux,
+                    )?;
+                    Self::apply_proxy_local_offsets(
+                        &mut prefix_frame,
+                        &prepared_prefix.proxy_local_offsets,
+                    );
+                    prefix_frame.debug_view = DebugView::Final;
+                    let _ = self.pipeline.render_offscreen(
+                        &self.device,
+                        &self.registry,
+                        &prefix_frame,
+                        &self.target,
+                    )?;
+                }
             }
-        }
 
-        let prepared = self.prepare_world_aux_inputs(
-            &req.scene_snapshot,
-            &req.geometry,
-            &req.catalog,
-            DebugView::Final,
-            None,
-            &req.world,
-            req.tick,
-            req.camera,
-            world_profile,
-            physics_plane,
-            directional_light,
-            shader_handles,
-            explicit_static_colliders_3d.as_ref(),
-            false,
-            true,
-        )?;
+            let prepared = self.prepare_world_aux_inputs(
+                &req.scene_snapshot,
+                &req.geometry,
+                &req.catalog,
+                DebugView::Final,
+                None,
+                &req.world,
+                req.tick,
+                req.camera,
+                world_profile,
+                physics_plane,
+                directional_light,
+                shader_handles,
+                explicit_static_colliders_3d.as_ref(),
+                false,
+                true,
+            )?;
 
-        let cam_mats = req
-            .camera
-            .compute_camera_matrices([req.width, req.height], world_profile)
-            .map_err(|err| McpError::InvalidParams {
-                reason: format!("invalid lighting audit camera: {err}"),
-            })?;
-        let audit_req = resolve_lighting_audit_focus(
-            &req.world,
-            &req.entity_ids,
-            &prepared.entity_bounds,
-            &prepared.aux.visibility,
-            req.focus_entity.as_deref(),
-            req.camera.target,
-            cam_mats.view_proj,
-            [req.width, req.height],
-            req.overdraw_threshold.max(1),
-        )?;
+            let cam_mats = req
+                .camera
+                .compute_camera_matrices([req.width, req.height], world_profile)
+                .map_err(|err| McpError::InvalidParams {
+                    reason: format!("invalid lighting audit camera: {err}"),
+                })?;
+            let audit_req = resolve_lighting_audit_focus(
+                &req.world,
+                &req.entity_ids,
+                &prepared.entity_bounds,
+                &prepared.aux.visibility,
+                req.focus_entity.as_deref(),
+                req.camera.target,
+                cam_mats.view_proj,
+                [req.width, req.height],
+                req.overdraw_threshold.max(1),
+            )?;
 
-        let mut frame = extractor.extract_from_world(
-            &req.world,
-            req.tick,
-            world_profile,
-            physics_plane,
-            ui_tree.as_ref(),
-            1.0,
-            &prepared.aux,
-        )?;
-        Self::apply_proxy_local_offsets(&mut frame, &prepared.proxy_local_offsets);
-        frame.debug_view = DebugView::Final;
+            let mut frame = extractor.extract_from_world(
+                &req.world,
+                req.tick,
+                world_profile,
+                physics_plane,
+                ui_tree.as_ref(),
+                1.0,
+                &prepared.aux,
+            )?;
+            Self::apply_proxy_local_offsets(&mut frame, &prepared.proxy_local_offsets);
+            frame.debug_view = DebugView::Final;
 
-        let (frame_counters, report) = self.pipeline.render_offscreen_with_lighting_audit(
-            &self.device,
-            &self.registry,
-            &frame,
-            &self.target,
-            &audit_req,
-        )?;
+            let (frame_counters, report) = self.pipeline.render_offscreen_with_lighting_audit(
+                &self.device,
+                &self.registry,
+                &frame,
+                &self.target,
+                &audit_req,
+            )?;
 
-        // Restore neutral Passthrough state & clean history after audit.
+            let adapter_info = self.device.adapter_info();
+            Ok(LightingAuditCapture {
+                report,
+                frame_counters,
+                adapter_name: adapter_info.name.clone(),
+                adapter_backend: adapter_info.backend.to_str().to_owned(),
+                adapter_is_software: adapter_info.is_software,
+            })
+        })();
+
+        // Restore neutral Passthrough state & clean history after audit, even on error.
         let _ = self
             .pipeline
             .set_temporal_upscaler_mode(TemporalUpscalerMode::Passthrough);
         self.pipeline.reset_temporal_history();
 
-        let adapter_info = self.device.adapter_info();
-        Ok(LightingAuditCapture {
-            report,
-            frame_counters,
-            adapter_name: adapter_info.name.clone(),
-            adapter_backend: adapter_info.backend.to_str().to_owned(),
-            adapter_is_software: adapter_info.is_software,
-        })
+        result
     }
 
     /// Synchronizes `compiled_shaders` for the calling session and runs
@@ -1212,56 +1217,61 @@ impl OffscreenScreenshotEngine {
             .set_temporal_upscaler_mode(TemporalUpscalerMode::Passthrough)?;
         self.pipeline.reset_temporal_history();
 
-        let prepared = self.prepare_world_aux_inputs(
-            &req.scene_snapshot,
-            &req.geometry,
-            &req.catalog,
-            DebugView::Final,
-            None,
-            &req.world,
-            req.tick,
-            req.camera,
-            world_profile,
-            physics_plane,
-            directional_light,
-            shader_handles,
-            explicit_static_colliders_3d.as_ref(),
-            false,
-            false,
-        )?;
+        let result: McpResult<GpuBudgetObservation> = (|| {
+            let prepared = self.prepare_world_aux_inputs(
+                &req.scene_snapshot,
+                &req.geometry,
+                &req.catalog,
+                DebugView::Final,
+                None,
+                &req.world,
+                req.tick,
+                req.camera,
+                world_profile,
+                physics_plane,
+                directional_light,
+                shader_handles,
+                explicit_static_colliders_3d.as_ref(),
+                false,
+                false,
+            )?;
 
-        let mut extractor = PresentationExtractor::new();
-        let mut frame = extractor.extract_from_world(
-            &req.world,
-            req.tick,
-            world_profile,
-            physics_plane,
-            ui_tree.as_ref(),
-            1.0,
-            &prepared.aux,
-        )?;
-        Self::apply_proxy_local_offsets(&mut frame, &prepared.proxy_local_offsets);
-        frame.debug_view = DebugView::Final;
+            let mut extractor = PresentationExtractor::new();
+            let mut frame = extractor.extract_from_world(
+                &req.world,
+                req.tick,
+                world_profile,
+                physics_plane,
+                ui_tree.as_ref(),
+                1.0,
+                &prepared.aux,
+            )?;
+            Self::apply_proxy_local_offsets(&mut frame, &prepared.proxy_local_offsets);
+            frame.debug_view = DebugView::Final;
 
-        let counters = self.pipeline.render_offscreen_with_overdraw_counters(
-            &self.device,
-            &self.registry,
-            &frame,
-            &self.target,
-            measure_overdraw,
-        )?;
+            let counters = self.pipeline.render_offscreen_with_overdraw_counters(
+                &self.device,
+                &self.registry,
+                &frame,
+                &self.target,
+                measure_overdraw,
+            )?;
 
+            Ok(GpuBudgetObservation {
+                draw_calls: counters.draw_calls,
+                triangles: counters.triangles,
+                overdraw_ratio: counters.overdraw_ratio,
+                vram_estimate_bytes: counters.vram_estimate_bytes,
+            })
+        })();
+
+        // Restore neutral Passthrough state & clean history after measurement, even on error.
         let _ = self
             .pipeline
             .set_temporal_upscaler_mode(TemporalUpscalerMode::Passthrough);
         self.pipeline.reset_temporal_history();
 
-        Ok(GpuBudgetObservation {
-            draw_calls: counters.draw_calls,
-            triangles: counters.triangles,
-            overdraw_ratio: counters.overdraw_ratio,
-            vram_estimate_bytes: counters.vram_estimate_bytes,
-        })
+        result
     }
 
     /// Evaluates architectural GPU budgets across a pre-reconstructed slice of tick snapshots
@@ -2208,14 +2218,10 @@ fn resolve_lighting_audit_focus(
     let [width, height] = viewport;
 
     if let Some(name) = explicit_focus_name {
-        let entity_id = entity_ids
-            .get(name)
-            .copied()
-            .or_else(|| {
-                world
-                    .iter_entities()
-                    .find(|&e| world.stable_name(e) == Some(name))
-            })
+        let entity_id = world
+            .iter_entities()
+            .find(|&e| world.stable_name(e) == Some(name))
+            .or_else(|| entity_ids.get(name).copied())
             .ok_or_else(|| McpError::InvalidParams {
                 reason: format!("unknown focus_entity '{name}' in recorded run"),
             })?;
@@ -2870,6 +2876,174 @@ mod tests {
         assert_eq!(
             compute_focus_halo_rect_px([2, 3, 95, 95], 100, 100),
             [0, 0, 100, 100]
+        );
+        // Out-of-bounds box -> clamps min to width/height so min <= max always holds.
+        let oob = compute_focus_halo_rect_px([200, 150, 20, 20], 100, 100);
+        assert_eq!(oob, [100, 100, 100, 100]);
+        assert!(oob[0] <= oob[2] && oob[1] <= oob[3]);
+    }
+
+    fn test_lighting_audit_view_proj(viewport: [u32; 2]) -> (Mat4, [f32; 3]) {
+        let target = [0.0, 0.0, 0.0];
+        let camera = RenderCamera {
+            projection: CameraProjectionMode::Perspective {
+                fov_y_rad: 60.0_f32.to_radians(),
+            },
+            position: [0.0, 1.0, 6.0],
+            target,
+            up: [0.0, 1.0, 0.0],
+            near: 0.1,
+            far: 100.0,
+        };
+        let mats = camera
+            .compute_camera_matrices(viewport, WorldProfile::Full3D)
+            .expect("valid test camera");
+        (mats.view_proj, target)
+    }
+
+    #[test]
+    fn resolve_lighting_audit_focus_priority_and_offscreen_exclusion() {
+        let viewport = [128, 128];
+        let (view_proj, target) = test_lighting_audit_view_proj(viewport);
+
+        let mut world = World::with_seed(0);
+        world
+            .register_component::<CharacterController3D>()
+            .expect("register CharacterController3D");
+
+        let e_controller = world.spawn_named("npc_actor").unwrap();
+        world
+            .insert(e_controller, CharacterController3D::default())
+            .unwrap();
+        let e_hero = world.spawn_named("hero").unwrap();
+        let e_close = world.spawn_named("crate_near").unwrap();
+        let e_far = world.spawn_named("crate_far").unwrap();
+        let e_offscreen = world.spawn_named("player").unwrap();
+        world
+            .insert(e_offscreen, CharacterController3D::default())
+            .unwrap();
+
+        let make_bounds = |entity: EntityId, name: &str, center: [f32; 3]| EntityRenderBounds {
+            entity,
+            stable_name: name.to_owned(),
+            world_aabb_min: [center[0] - 0.5, center[1] - 0.5, center[2] - 0.5],
+            world_aabb_max: [center[0] + 0.5, center[1] + 0.5, center[2] + 0.5],
+            renderable: true,
+        };
+
+        let bounds_all = vec![
+            // Off-screen behind the camera (z = 20.0 > camera z = 6.0) despite controller + "player".
+            make_bounds(e_offscreen, "player", [0.0, 0.0, 20.0]),
+            make_bounds(e_controller, "npc_actor", [1.5, 0.0, 0.0]),
+            make_bounds(e_hero, "hero", [1.0, 0.0, 0.0]),
+            make_bounds(e_close, "crate_near", [0.0, 0.0, 0.0]),
+            make_bounds(e_far, "crate_far", [-2.0, 0.0, 0.0]),
+        ];
+        let visibility = BTreeMap::new();
+        let entity_ids = BTreeMap::new();
+
+        // Priority 1: on-screen CharacterController beats "hero" and closer crate, while off-screen
+        // controller ("player") is excluded.
+        let req1 = resolve_lighting_audit_focus(
+            &world,
+            &entity_ids,
+            &bounds_all,
+            &visibility,
+            None,
+            target,
+            view_proj,
+            viewport,
+            4,
+        )
+        .unwrap();
+        assert_eq!(req1.focus_entity, Some(e_controller));
+        assert_eq!(req1.focus_entity_name.as_deref(), Some("npc_actor"));
+        assert!(req1.focus_halo_rect_px.is_some());
+
+        // Priority 2: without on-screen controller, exact "hero" beats closer generic entity.
+        let bounds_no_ctrl = vec![
+            make_bounds(e_offscreen, "player", [0.0, 0.0, 20.0]),
+            make_bounds(e_hero, "hero", [1.0, 0.0, 0.0]),
+            make_bounds(e_close, "crate_near", [0.0, 0.0, 0.0]),
+            make_bounds(e_far, "crate_far", [-2.0, 0.0, 0.0]),
+        ];
+        let req2 = resolve_lighting_audit_focus(
+            &world,
+            &entity_ids,
+            &bounds_no_ctrl,
+            &visibility,
+            None,
+            target,
+            view_proj,
+            viewport,
+            4,
+        )
+        .unwrap();
+        assert_eq!(req2.focus_entity, Some(e_hero));
+        assert_eq!(req2.focus_entity_name.as_deref(), Some("hero"));
+
+        // Priority 3: among generic entities, closest world-space AABB center to camera.target wins.
+        let bounds_generic = vec![
+            make_bounds(e_far, "crate_far", [-2.0, 0.0, 0.0]),
+            make_bounds(e_close, "crate_near", [0.0, 0.0, 0.0]),
+        ];
+        let req3 = resolve_lighting_audit_focus(
+            &world,
+            &entity_ids,
+            &bounds_generic,
+            &visibility,
+            None,
+            target,
+            view_proj,
+            viewport,
+            4,
+        )
+        .unwrap();
+        assert_eq!(req3.focus_entity, Some(e_close));
+        assert_eq!(req3.focus_entity_name.as_deref(), Some("crate_near"));
+    }
+
+    #[test]
+    fn resolve_lighting_audit_focus_explicit_prefers_live_respawned_entity_over_stale_frame0_id() {
+        let viewport = [128, 128];
+        let (view_proj, target) = test_lighting_audit_view_proj(viewport);
+
+        let mut world = World::with_seed(0);
+        let stale_frame0_id = world.spawn_named("hero").unwrap();
+        let mut entity_ids = BTreeMap::new();
+        entity_ids.insert("hero".to_owned(), stale_frame0_id);
+
+        // Despawn the frame-0 entity and respawn a new live entity with the same stable_name.
+        world.despawn(stale_frame0_id).unwrap();
+        let live_respawned_id = world.spawn_named("hero").unwrap();
+        assert_ne!(live_respawned_id, stale_frame0_id);
+
+        let entity_bounds = vec![EntityRenderBounds {
+            entity: live_respawned_id,
+            stable_name: "hero".to_owned(),
+            world_aabb_min: [-0.5, -0.5, -0.5],
+            world_aabb_max: [0.5, 0.5, 0.5],
+            renderable: true,
+        }];
+        let visibility = BTreeMap::new();
+
+        let req = resolve_lighting_audit_focus(
+            &world,
+            &entity_ids,
+            &entity_bounds,
+            &visibility,
+            Some("hero"),
+            target,
+            view_proj,
+            viewport,
+            4,
+        )
+        .unwrap();
+        assert_eq!(req.focus_entity, Some(live_respawned_id));
+        assert_eq!(req.focus_entity_name.as_deref(), Some("hero"));
+        assert!(
+            req.focus_halo_rect_px.is_some(),
+            "live respawned entity must resolve its screen-space focus halo"
         );
     }
 }
