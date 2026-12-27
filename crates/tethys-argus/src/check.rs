@@ -23,9 +23,10 @@ use tethys_core::math::{Mat3, Quat, Vec3, canonicalize_zero_f32};
 use tethys_ecs::{EntityId, SimComponent, World};
 use tethys_scene::{
     ComponentTypeRegistry, EntityAssetBindings, LAYER_SCHEMA_VERSION, LayerDocument, LoadedScene,
-    MAX_HIERARCHY_DEPTH, PREFAB_SCHEMA_VERSION, ProjectWorkspace, ResolvedPrefab, SceneError,
-    is_valid_semantic_id, join_json_pointer_index, looks_like_material_path, resolve_all_prefabs,
-    resolve_entity_at_path, validate_relative_path, validate_shader_path,
+    MAX_HIERARCHY_DEPTH, NATIVE_SIM_COMPONENT_COUNT, PREFAB_SCHEMA_VERSION, ProjectWorkspace,
+    ResolvedPrefab, SceneError, is_valid_semantic_id, join_json_pointer_index,
+    looks_like_material_path, resolve_all_prefabs, resolve_entity_at_path, validate_relative_path,
+    validate_shader_path,
 };
 use tethys_script::{
     ComponentCatalog, DiagnosticSeverity, ScriptDiagnostic, ScriptError, ValidatorConfig,
@@ -682,7 +683,7 @@ fn can_borrow_workspace_registry(workspace: &ProjectWorkspace) -> bool {
         .component_schema
         .as_ref()
         .map_or(0, |s| s.components.len());
-    if workspace.registry.len() != 7 + custom_count {
+    if workspace.registry.len() != NATIVE_SIM_COMPONENT_COUNT + custom_count {
         return false;
     }
     if let Some(ref schema) = workspace.component_schema {

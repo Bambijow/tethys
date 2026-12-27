@@ -3,12 +3,15 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rapier3d::geometry::SharedShape as SharedShape3D;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tethys_assets::AssetCatalog;
+use tethys_assets::{
+    AssetCatalog, CookedAnimSet, CookedSkeleton, normalize_and_validate_asset_path,
+};
 use tethys_core::math::{
     Quat, Vec2, Vec3, canonicalize_zero_f32, ensure_finite_f32, ensure_finite_vec3,
     ensure_unit_quat,
@@ -24,10 +27,13 @@ use tethys_script::{
     register_script_events,
 };
 use tethys_sim::{
-    Camera3D, Collider, ColliderFlags, ColliderShapeKind, GlobalTransform3D, Parent, PhysicsPlane,
-    PointLight, RigidBody, RigidBodyType, Rotation2D, SimClock, SimError, SimResult, SimWorld,
-    SimWorldBuilder, StaticColliderSet2D, StaticColliderSet3D, StaticColliderSpec2D,
-    StaticColliderSpec3D, StaticColliders, Transform3D, WorldProfile, WorldProfileConfig,
+    AnimClip, AnimLibrary, Camera3D, Collider, ColliderFlags, ColliderShapeKind, FixedMainSchedule,
+    GlobalTransform3D, NavAgent, NavGrid2D, NavGrid2DConfig, NavMesh3D, NavMesh3DConfig,
+    NavQueryConfig, NavWorld, Parent, PhysicsPlane, PointLight, RigidBody, RigidBodyType,
+    Rotation2D, SimAnimChannel, SimAnimInterpolation, SimAnimMarker, SimAnimProperty, SimClock,
+    SimError, SimJointIbmInput, SimResult, SimSkeleton, SimWorld, SimWorldBuilder,
+    StaticColliderSet2D, StaticColliderSet3D, StaticColliderSpec2D, StaticColliderSpec3D,
+    StaticColliders, Transform3D, WorldProfile, WorldProfileConfig, anim_clip_id,
     decompose_quat_2d, register_sim_defaults,
 };
 
@@ -1829,6 +1835,322 @@ impl BootstrappedSim {
     }
 }
 
+/// Optional pre-built simulation-plane runtime resources injected into [`SimWorld`] during scene
+/// bootstrap.
+#[derive(Clone, Debug, Default)]
+pub struct BootstrapRuntimeResources {
+    /// Optional pre-built immutable [`AnimLibrary`]. When `Some`, skips decoding `.tskel`/`.tanim`
+    /// artifacts from [`AssetCatalog`].
+    pub anim_library: Option<Arc<AnimLibrary>>,
+    /// Optional pre-built immutable [`NavWorld`] (`NavGrid2D` or `NavMesh3D`) attached to
+    /// [`SimWorld`]. When `None`, a default navigation world is constructed from static colliders
+    /// only when the scene declares a [`NavAgent`] component or loaded scripts reference
+    /// `tethys.nav`.
+    pub nav_world: Option<NavWorld>,
+    /// Optional [`NavQueryConfig`] applied to [`SimWorld`].
+    pub nav_query_config: Option<NavQueryConfig>,
+}
+
+/// Decodes all cooked `.tskel` ([`CookedSkeleton`]) and `.tanim` ([`CookedAnimSet`]) artifacts
+/// referenced by resolved scene entities (and workspace prefabs) in `scene_path` from `assets`
+/// into an immutable, `Arc`-shareable simulation-plane [`AnimLibrary`].
+///
+/// Preserves every `is_socket` bone flag via [`SimSkeleton::from_joint_ibms`], preserves clip
+/// markers and joint channels, and computes `duration_ticks = clip.ticks_60hz.max(max_marker_tick)`
+/// so marker-only clips hydrate cleanly without a renderer.
+pub fn build_anim_library_with_assets(
+    workspace: &ProjectWorkspace,
+    scene_path: &str,
+    assets: &AssetCatalog,
+) -> ArgusResult<Arc<AnimLibrary>> {
+    let (scene_dir_ref, _) =
+        workspace
+            .lookup_scene(scene_path)
+            .ok_or_else(|| ArgusError::SceneNotFound {
+                scene: scene_path.to_owned(),
+            })?;
+    let scene_dir = scene_dir_ref.to_owned();
+
+    let mut mesh_refs: Vec<String> = Vec::new();
+    for resolved in workspace.resolve_scene_entities(&scene_dir)? {
+        if let Some(mesh) = resolved.assets.mesh {
+            mesh_refs.push(mesh);
+        }
+    }
+    for prefab in workspace.resolved_prefabs.values() {
+        if let Some(ref mesh) = prefab.assets.mesh {
+            mesh_refs.push(mesh.clone());
+        }
+    }
+
+    let mut builder = AnimLibrary::builder();
+    let mut seen_hashes: BTreeSet<String> = BTreeSet::new();
+    let mut used_skeleton_ids: BTreeSet<u32> = BTreeSet::new();
+    let mut seen_global_clip_handles: BTreeSet<u32> = BTreeSet::new();
+
+    for mesh_ref in &mesh_refs {
+        let Some(entry) = assets.get_entry(mesh_ref) else {
+            continue;
+        };
+        if !seen_hashes.insert(entry.manifest.content_hash.clone()) {
+            continue;
+        }
+
+        let skel_rel = entry.manifest.cooked_artifacts.get("skeleton");
+        let anim_rel = entry.manifest.cooked_artifacts.get("animations");
+        if skel_rel.is_none() && anim_rel.is_none() {
+            continue;
+        }
+
+        let root = assets.project_root().ok_or_else(|| ArgusError::InvalidConfig {
+            reason: format!(
+                "cannot decode cooked skeleton/animation artifacts for asset '{}' because AssetCatalog has no project_root",
+                entry.manifest.asset_id
+            ),
+        })?;
+
+        let mut skel_id_opt: Option<u32> = None;
+        if let Some(rel) = skel_rel {
+            let full_path = resolve_cooked_artifact_path(root, rel, &entry.manifest.asset_id)?;
+            let cooked_skel = CookedSkeleton::read_from_file(&full_path).map_err(|err| {
+                ArgusError::InvalidConfig {
+                    reason: format!(
+                        "failed to decode cooked skeleton '{}' for asset '{}': {err}",
+                        rel, entry.manifest.asset_id
+                    ),
+                }
+            })?;
+
+            let mut skel_id = deterministic_skeleton_id(&entry.manifest.content_hash);
+            while !used_skeleton_ids.insert(skel_id) {
+                skel_id = skel_id.wrapping_add(1);
+                if skel_id == 0 {
+                    skel_id = 1;
+                }
+            }
+
+            let socket_names: BTreeSet<&str> =
+                cooked_skel.sockets.iter().map(String::as_str).collect();
+            let joint_inputs: Vec<SimJointIbmInput> = cooked_skel
+                .joints
+                .iter()
+                .map(|j| SimJointIbmInput {
+                    name: j.name.clone(),
+                    parent: j.parent,
+                    inverse_bind_matrix: j.inverse_bind_matrix,
+                    is_socket: j.is_socket || socket_names.contains(j.name.as_str()),
+                })
+                .collect();
+
+            let sim_skel = SimSkeleton::from_joint_ibms(
+                skel_id,
+                entry.manifest.asset_id.clone(),
+                &joint_inputs,
+            )?;
+            builder.add_skeleton(sim_skel)?;
+            skel_id_opt = Some(skel_id);
+        }
+
+        if let Some(rel) = anim_rel {
+            let full_path = resolve_cooked_artifact_path(root, rel, &entry.manifest.asset_id)?;
+            let cooked_anims = CookedAnimSet::read_from_file(&full_path).map_err(|err| {
+                ArgusError::InvalidConfig {
+                    reason: format!(
+                        "failed to decode cooked animations '{}' for asset '{}': {err}",
+                        rel, entry.manifest.asset_id
+                    ),
+                }
+            })?;
+
+            let mut seen_local_clip_handles: BTreeSet<u32> = BTreeSet::new();
+            for cooked_clip in &cooked_anims.clips {
+                let handle = anim_clip_id(&cooked_clip.name);
+                if !seen_local_clip_handles.insert(handle) {
+                    return Err(ArgusError::Sim(SimError::InvalidAnimation {
+                        reason: format!(
+                            "duplicate AnimClip '{}' (handle 0x{handle:08x}) inside '{}'",
+                            cooked_clip.name, rel
+                        ),
+                    }));
+                }
+                if !seen_global_clip_handles.insert(handle) {
+                    // Another asset in the same scene already registered this clip handle.
+                    continue;
+                }
+
+                let markers: Vec<SimAnimMarker> = cooked_clip
+                    .markers
+                    .iter()
+                    .map(|m| SimAnimMarker::new(m.tick, m.name.clone()))
+                    .collect();
+                let max_marker_tick = markers.iter().map(|m| m.tick).max().unwrap_or(0);
+                let duration_ticks = cooked_clip.ticks_60hz.max(max_marker_tick);
+
+                let mut channels = Vec::with_capacity(cooked_clip.channels.len());
+                for ch in &cooked_clip.channels {
+                    if ch.times_s.is_empty() {
+                        continue;
+                    }
+                    let property = match ch.property {
+                        tethys_assets::AnimTargetProperty::Translation => {
+                            SimAnimProperty::Translation
+                        }
+                        tethys_assets::AnimTargetProperty::Rotation => SimAnimProperty::Rotation,
+                        tethys_assets::AnimTargetProperty::Scale => SimAnimProperty::Scale,
+                    };
+                    let interpolation = match ch.interpolation {
+                        tethys_assets::AnimInterpolation::Linear => SimAnimInterpolation::Linear,
+                        tethys_assets::AnimInterpolation::Step => SimAnimInterpolation::Step,
+                        tethys_assets::AnimInterpolation::CubicSpline => {
+                            SimAnimInterpolation::CubicSpline
+                        }
+                    };
+                    channels.push(SimAnimChannel {
+                        joint_index: ch.joint_index,
+                        property,
+                        interpolation,
+                        times_s: ch.times_s.clone(),
+                        values: ch.values.clone(),
+                    });
+                }
+
+                let sim_clip = AnimClip::new(
+                    cooked_clip.name.clone(),
+                    duration_ticks,
+                    cooked_clip.duration_s,
+                    cooked_clip.looping,
+                    skel_id_opt,
+                    markers,
+                    channels,
+                )?;
+                builder.add_clip(sim_clip)?;
+            }
+        }
+    }
+
+    Ok(builder.build_arc()?)
+}
+
+fn deterministic_skeleton_id(content_hash: &str) -> u32 {
+    let digest = blake3::hash(content_hash.as_bytes());
+    let b = digest.as_bytes();
+    let raw = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    if raw == 0 { 1 } else { raw }
+}
+
+fn resolve_cooked_artifact_path(
+    root: &Path,
+    rel_path: &str,
+    asset_id: &str,
+) -> ArgusResult<PathBuf> {
+    let norm =
+        normalize_and_validate_asset_path(rel_path).map_err(|err| ArgusError::InvalidConfig {
+            reason: format!(
+                "invalid cooked artifact path '{rel_path}' on asset '{asset_id}': {err}"
+            ),
+        })?;
+    let mut cur = root.to_path_buf();
+    for comp in Path::new(&norm).components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                let meta = std::fs::symlink_metadata(&cur).map_err(|err| {
+                    ArgusError::InvalidConfig {
+                        reason: format!(
+                            "cooked artifact '{}' for asset '{asset_id}' could not be accessed: {err}",
+                            norm
+                        ),
+                    }
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(ArgusError::InvalidConfig {
+                        reason: format!(
+                            "cooked artifact '{}' for asset '{asset_id}' traverses a symlink",
+                            norm
+                        ),
+                    });
+                }
+            }
+            _ => {
+                return Err(ArgusError::InvalidConfig {
+                    reason: format!(
+                        "cooked artifact '{}' for asset '{asset_id}' contains non-normal path component",
+                        norm
+                    ),
+                });
+            }
+        }
+    }
+    Ok(cur)
+}
+
+/// Builds a default deterministic [`NavWorld`] matching `profile` from `static_colliders`.
+///
+/// - 2D profiles (`Pure2D`, `Side25D`, `Hd2D`) construct a [`NavGrid2D`] on `profile.plane()`.
+/// - `Full3D` constructs a [`NavMesh3D`].
+/// - Returns [`NavWorld::None`] when `static_colliders` is [`StaticColliders::None`].
+pub fn build_default_nav_world(
+    static_colliders: &StaticColliders,
+    profile: WorldProfileConfig,
+) -> ArgusResult<NavWorld> {
+    match profile.world_profile()? {
+        WorldProfile::Pure2D | WorldProfile::Side25D | WorldProfile::Hd2D => {
+            let plane = profile.plane()?;
+            let StaticColliders::Dim2(set2) = static_colliders else {
+                return Ok(NavWorld::None);
+            };
+            let cfg = NavGrid2DConfig {
+                plane,
+                ..NavGrid2DConfig::default()
+            };
+            let grid = NavGrid2D::from_static_colliders(set2, cfg)?;
+            Ok(NavWorld::Grid2D(Arc::new(grid)))
+        }
+        WorldProfile::Full3D => {
+            let StaticColliders::Dim3(set3) = static_colliders else {
+                return Ok(NavWorld::None);
+            };
+            let mesh = NavMesh3D::from_static_colliders(set3, NavMesh3DConfig::default())?;
+            Ok(NavWorld::Mesh3D(Arc::new(mesh)))
+        }
+    }
+}
+
+/// Returns `true` when any loaded workspace script references `tethys.nav` or any entity/prefab in
+/// `scene_dir` declares a [`NavAgent`] component, indicating that a default [`NavWorld`] should be
+/// automatically attached when none was explicitly injected.
+pub(crate) fn scene_needs_default_nav(
+    workspace: &ProjectWorkspace,
+    scene_dir: &str,
+    scripts_map: &BTreeMap<String, String>,
+) -> bool {
+    let script_uses_nav = workspace
+        .config
+        .scripts
+        .pre_physics
+        .iter()
+        .chain(workspace.config.scripts.post_physics.iter())
+        .any(|path| {
+            scripts_map
+                .get(path)
+                .is_some_and(|src| src.contains("tethys.nav"))
+        });
+    if script_uses_nav {
+        return true;
+    }
+    if let Ok(resolved) = workspace.resolve_scene_entities(scene_dir)
+        && resolved
+            .iter()
+            .any(|ent| ent.components.contains_key(NavAgent::NAME))
+    {
+        return true;
+    }
+    workspace
+        .resolved_prefabs
+        .values()
+        .any(|p| p.components.contains_key(NavAgent::NAME))
+}
+
 /// Bootstraps a complete Frame-0 [`BootstrappedSim`] from `workspace`, `scripts_map`, and
 /// `scene_path`.
 ///
@@ -1861,8 +2183,8 @@ pub fn build_scene_sim(
 }
 
 /// Bootstraps a complete Frame-0 [`BootstrappedSim`] from `workspace`, `scripts_map`, and
-/// `scene_path`, hydrating bound cooked `.tcol` static colliders from `assets` when
-/// `shared_static` is `None`.
+/// `scene_path`, hydrating bound cooked `.tcol` static colliders and `.tskel`/`.tanim` animation
+/// libraries from `assets` when provided.
 #[allow(clippy::too_many_arguments)]
 pub fn build_scene_sim_with_assets(
     workspace: &ProjectWorkspace,
@@ -1871,6 +2193,61 @@ pub fn build_scene_sim_with_assets(
     seed: u64,
     shared_static: Option<Arc<StaticColliders>>,
     assets: Option<&AssetCatalog>,
+    checkpoint_slots: usize,
+    vm_config: Option<ScriptVmConfig>,
+) -> ArgusResult<BootstrappedSim> {
+    build_scene_sim_with_resources(
+        workspace,
+        scripts_map,
+        scene_path,
+        seed,
+        shared_static,
+        assets,
+        &BootstrapRuntimeResources::default(),
+        checkpoint_slots,
+        vm_config,
+    )
+}
+
+/// Bootstraps a complete Frame-0 [`BootstrappedSim`] from `workspace`, `scripts_map`, and
+/// `scene_path`, allowing optional pre-built [`AnimLibrary`], [`NavWorld`], and [`NavQueryConfig`]
+/// injection via [`BootstrapRuntimeResources`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_scene_sim_with_resources(
+    workspace: &ProjectWorkspace,
+    scripts_map: &BTreeMap<String, String>,
+    scene_path: &str,
+    seed: u64,
+    shared_static: Option<Arc<StaticColliders>>,
+    assets: Option<&AssetCatalog>,
+    resources: &BootstrapRuntimeResources,
+    checkpoint_slots: usize,
+    vm_config: Option<ScriptVmConfig>,
+) -> ArgusResult<BootstrappedSim> {
+    build_scene_sim_internal(
+        workspace,
+        scripts_map,
+        scene_path,
+        seed,
+        shared_static,
+        assets,
+        resources,
+        None,
+        checkpoint_slots,
+        vm_config,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_scene_sim_internal(
+    workspace: &ProjectWorkspace,
+    scripts_map: &BTreeMap<String, String>,
+    scene_path: &str,
+    seed: u64,
+    shared_static: Option<Arc<StaticColliders>>,
+    assets: Option<&AssetCatalog>,
+    resources: &BootstrapRuntimeResources,
+    schedule: Option<FixedMainSchedule>,
     checkpoint_slots: usize,
     vm_config: Option<ScriptVmConfig>,
 ) -> ArgusResult<BootstrappedSim> {
@@ -1891,13 +2268,43 @@ pub fn build_scene_sim_with_assets(
     let profile: WorldProfileConfig = workspace.config.to_world_profile_config()?;
     let action_map = workspace.config.to_input_action_map()?;
 
+    let anim_library = match &resources.anim_library {
+        Some(lib) => Some(Arc::clone(lib)),
+        None => match assets {
+            Some(catalog) => {
+                let hydrated_lib = build_anim_library_with_assets(workspace, &scene_dir, catalog)?;
+                (!hydrated_lib.is_empty()).then_some(hydrated_lib)
+            }
+            None => None,
+        },
+    };
+
+    let nav_world = match &resources.nav_world {
+        Some(nw) => nw.clone(),
+        None if scene_needs_default_nav(workspace, &scene_dir, scripts_map) => {
+            build_default_nav_world(&static_colliders, profile)?
+        }
+        None => NavWorld::None,
+    };
+
     let mut builder = SimWorldBuilder::new()
         .seed(seed)
         .clock(SimClock::from_fixed_tick(fixed_tick)?)
         .profile(profile)
         .input_action_map(action_map)
         .static_colliders((*static_colliders).clone())
+        .nav_world(nav_world)
         .checkpoint_slots(checkpoint_slots);
+
+    if let Some(lib) = anim_library {
+        builder = builder.anim_library(lib);
+    }
+    if let Some(cfg) = resources.nav_query_config {
+        builder = builder.nav_query_config(cfg);
+    }
+    if let Some(sched) = schedule {
+        builder = builder.schedule(sched);
+    }
 
     if let Some(first_ui_path) = loaded_scene.scene.ui.first() {
         let ui_doc = workspace.ui_docs.get(first_ui_path).ok_or_else(|| {
@@ -1930,6 +2337,7 @@ pub fn build_scene_sim_with_assets(
 
     let mut scripts = ScriptRuntime::new(catalog.clone(), vm_config.unwrap_or_default())?;
     scripts.set_prefab_spawner(Box::new(workspace.prefab_spawner()));
+    scripts.sync_nav_from_sim(&sim);
 
     for script_path in &workspace.config.scripts.pre_physics {
         let source = scripts_map

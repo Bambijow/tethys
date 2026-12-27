@@ -20,10 +20,12 @@ pub mod recorder;
 pub mod replay;
 
 pub use bootstrap::{
-    BootstrappedSim, ColliderShapeSummary, SceneColliderSummary, SceneGeometrySummary,
-    StaticCollidersCache, build_scene_sim, build_scene_sim_with_assets, build_static_colliders,
-    build_static_colliders_and_geometry, build_static_colliders_and_geometry_with_assets,
-    build_static_colliders_with_assets, extract_scene_geometry, extract_scene_geometry_with_assets,
+    BootstrapRuntimeResources, BootstrappedSim, ColliderShapeSummary, SceneColliderSummary,
+    SceneGeometrySummary, StaticCollidersCache, build_anim_library_with_assets,
+    build_default_nav_world, build_scene_sim, build_scene_sim_with_assets,
+    build_scene_sim_with_resources, build_static_colliders, build_static_colliders_and_geometry,
+    build_static_colliders_and_geometry_with_assets, build_static_colliders_with_assets,
+    extract_scene_geometry, extract_scene_geometry_with_assets,
 };
 pub use check::{
     CheckDiagnostic, CheckOptions, CheckReport, CheckSeverity, DEFAULT_RESTING_CONTACT_SLOP_M,
@@ -44,10 +46,10 @@ pub use diagnostics::{
 pub use error::{ArgusError, ArgusResult, validate_and_canonicalize_input_frame};
 pub use play::{
     Aabb3, AssertionResult, CompareOp, DEFAULT_CANCEL_CHECK_INTERVAL, DEFAULT_MAX_SEEDS_LIMIT,
-    DEFAULT_MAX_TICKS_LIMIT, DEFAULT_ROLLBACK_EVERY_N_TICKS, PlayBudgets, PlayInvariant,
-    PlayLimits, PlayOutcome, PlayReport, PlayRequest, PlayScenario, PredicateMode,
-    REACH_CONTACT_TOLERANCE_M, RecordedRun, RecordedSceneSnapshot, SeedRunReport, TimelineEntry,
-    critic_play, critic_play_with_assets,
+    DEFAULT_MAX_TICKS_LIMIT, DEFAULT_ROLLBACK_EVERY_N_TICKS, NavBotActionMapping, NavBotScenario,
+    PlayBudgets, PlayInvariant, PlayLimits, PlayOutcome, PlayReport, PlayRequest, PlayScenario,
+    PredicateMode, REACH_CONTACT_TOLERANCE_M, RecordedRun, RecordedSceneSnapshot, SeedRunReport,
+    TimelineEntry, critic_play, critic_play_with_assets, critic_play_with_resources,
 };
 pub use recorder::{
     CausalRing, DEFAULT_KEYFRAME_INTERVAL, DEFAULT_MAX_BYTES, DEFAULT_MAX_TICKS,
