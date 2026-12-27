@@ -89,7 +89,7 @@ OPTIONS:
     --max-outbound-bytes-per-peer <N>      Outbound byte budget per peer [default: {DEFAULT_MAX_OUTBOUND_BYTES_PER_PEER}]
     --max-outbound-msgs-per-peer <N>       Outbound frame queue capacity per peer [default: {DEFAULT_MAX_OUTBOUND_MSGS_PER_PEER}]
     --max-inbound-msgs-per-sec <N>         Inbound message rate cap per peer [default: {DEFAULT_MAX_INBOUND_MSGS_PER_SEC}]
-    --max-inbound-bytes-per-sec <N>        Inbound byte rate cap per peer [default: {DEFAULT_MAX_INBOUND_BYTES_PER_SEC}]
+    --max-inbound-bytes-per-sec <N>        Inbound forwarded byte rate cap per peer (16 MiB/s) [default: {DEFAULT_MAX_INBOUND_BYTES_PER_SEC}]
     --idle-timeout-secs <N>                QUIC idle timeout in seconds [default: {DEFAULT_IDLE_TIMEOUT_SECS}]
     --write-timeout-ms <N>                 Per-frame outbound write timeout in ms [default: {DEFAULT_WRITE_TIMEOUT_MS}]
     --cert-der <PATH>                      Path to DER-encoded X.509 certificate
@@ -389,6 +389,16 @@ mod tests {
         assert_eq!(opts.idle_timeout_secs, 15);
         assert_eq!(opts.write_timeout_ms, 750);
         assert!(opts.ephemeral_self_signed);
+    }
+
+    #[test]
+    fn cli_defaults_match_relay_defaults() {
+        let opts = CliOptions::default();
+        assert_eq!(
+            opts.max_inbound_bytes_per_sec,
+            DEFAULT_MAX_INBOUND_BYTES_PER_SEC
+        );
+        assert_eq!(opts.max_inbound_bytes_per_sec, 16 * 1024 * 1024);
     }
 
     #[test]

@@ -61,8 +61,8 @@ pub const DEFAULT_MAX_OUTBOUND_BYTES_PER_PEER: usize = 2 * 1024 * 1024;
 pub const DEFAULT_MAX_OUTBOUND_MSGS_PER_PEER: usize = 256;
 /// Default maximum inbound messages per second accepted from a single peer.
 pub const DEFAULT_MAX_INBOUND_MSGS_PER_SEC: u32 = 2_000;
-/// Default maximum inbound forwarded bytes per second accepted from a single peer (`4 MiB/s`).
-pub const DEFAULT_MAX_INBOUND_BYTES_PER_SEC: usize = 4 * 1024 * 1024;
+/// Default maximum inbound forwarded bytes per second accepted from a single peer (`16 MiB/s`).
+pub const DEFAULT_MAX_INBOUND_BYTES_PER_SEC: usize = 16 * 1024 * 1024;
 /// Default QUIC idle timeout in seconds.
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 30;
 /// Default per-frame outbound write timeout in milliseconds.
@@ -140,7 +140,8 @@ pub struct RelayConfig {
     pub max_outbound_msgs_per_peer: usize,
     /// Maximum inbound messages (frames + datagrams) per second per peer (`>= 1`).
     pub max_inbound_msgs_per_sec: u32,
-    /// Maximum inbound forwarded bytes per second per peer (`>= max_reliable_bytes + 25`).
+    /// Maximum inbound forwarded bytes per second per peer
+    /// (`>= max(max_reliable_bytes * max(max_peers_per_room - 1, 1), max_reliable_bytes + 25)`).
     ///
     /// Broadcasts are charged `payload.len() * recipient_count.max(1)` so fan-out amplification
     /// cannot bypass the sender byte cap to evict healthy recipients.
@@ -221,9 +222,15 @@ impl RelayConfig {
                 "RelayConfig::max_inbound_msgs_per_sec must be >= 1".to_owned(),
             ));
         }
-        if self.max_inbound_bytes_per_sec < min_outbound_bytes {
+        let min_inbound_bytes = self
+            .max_reliable_bytes
+            .saturating_mul(usize::from(
+                self.max_peers_per_room.saturating_sub(1).max(1),
+            ))
+            .max(min_outbound_bytes);
+        if self.max_inbound_bytes_per_sec < min_inbound_bytes {
             return Err(NetError::InvalidConfig(format!(
-                "RelayConfig::max_inbound_bytes_per_sec ({}) must be >= max_reliable_bytes + {RELAY_RELIABLE_FRAME_OVERHEAD} ({min_outbound_bytes})",
+                "RelayConfig::max_inbound_bytes_per_sec ({}) must be >= {min_inbound_bytes} (max_reliable_bytes * max(max_peers_per_room - 1, 1) and >= max_reliable_bytes + {RELAY_RELIABLE_FRAME_OVERHEAD})",
                 self.max_inbound_bytes_per_sec
             )));
         }
@@ -1822,20 +1829,60 @@ mod tests {
             "max_outbound_bytes_per_peer == max_reliable_bytes + 25 must pass validation"
         );
 
-        let mut bad_in_bytes = valid.clone();
-        bad_in_bytes.max_reliable_bytes = 64 * 1024;
-        bad_in_bytes.max_inbound_bytes_per_sec = bad_in_bytes.max_reliable_bytes + 24;
+        let mut bad_in_bytes_small_room = valid.clone();
+        bad_in_bytes_small_room.max_peers_per_room = 2;
+        bad_in_bytes_small_room.max_reliable_bytes = 64 * 1024;
+        bad_in_bytes_small_room.max_inbound_bytes_per_sec =
+            bad_in_bytes_small_room.max_reliable_bytes + 24;
         assert!(
-            bad_in_bytes.validate().is_err(),
+            matches!(
+                bad_in_bytes_small_room.validate(),
+                Err(NetError::InvalidConfig(_))
+            ),
             "max_inbound_bytes_per_sec < max_reliable_bytes + 25 must fail validation"
         );
 
-        let mut exact_in_bytes = valid;
-        exact_in_bytes.max_reliable_bytes = 64 * 1024;
-        exact_in_bytes.max_inbound_bytes_per_sec = exact_in_bytes.max_reliable_bytes + 25;
+        let mut exact_in_bytes_small_room = valid.clone();
+        exact_in_bytes_small_room.max_peers_per_room = 2;
+        exact_in_bytes_small_room.max_reliable_bytes = 64 * 1024;
+        exact_in_bytes_small_room.max_inbound_bytes_per_sec =
+            exact_in_bytes_small_room.max_reliable_bytes + 25;
         assert!(
-            exact_in_bytes.validate().is_ok(),
-            "max_inbound_bytes_per_sec == max_reliable_bytes + 25 must pass validation"
+            exact_in_bytes_small_room.validate().is_ok(),
+            "max_inbound_bytes_per_sec == max_reliable_bytes + 25 must pass validation for 2-peer room"
+        );
+
+        let mut exact_in_bytes_single_peer = valid.clone();
+        exact_in_bytes_single_peer.max_peers_per_room = 1;
+        exact_in_bytes_single_peer.max_reliable_bytes = 64 * 1024;
+        exact_in_bytes_single_peer.max_inbound_bytes_per_sec =
+            exact_in_bytes_single_peer.max_reliable_bytes + 25;
+        assert!(
+            exact_in_bytes_single_peer.validate().is_ok(),
+            "max_inbound_bytes_per_sec == max_reliable_bytes + 25 must pass validation for 1-peer room"
+        );
+
+        let mut bad_in_bytes_fanout = valid.clone();
+        bad_in_bytes_fanout.max_peers_per_room = 6;
+        bad_in_bytes_fanout.max_reliable_bytes = 64 * 1024;
+        bad_in_bytes_fanout.max_inbound_bytes_per_sec =
+            5 * bad_in_bytes_fanout.max_reliable_bytes - 1;
+        assert!(
+            matches!(
+                bad_in_bytes_fanout.validate(),
+                Err(NetError::InvalidConfig(_))
+            ),
+            "max_inbound_bytes_per_sec < max_reliable_bytes * (max_peers_per_room - 1) must fail validation"
+        );
+
+        let mut exact_in_bytes_fanout = valid;
+        exact_in_bytes_fanout.max_peers_per_room = 6;
+        exact_in_bytes_fanout.max_reliable_bytes = 64 * 1024;
+        exact_in_bytes_fanout.max_inbound_bytes_per_sec =
+            5 * exact_in_bytes_fanout.max_reliable_bytes;
+        assert!(
+            exact_in_bytes_fanout.validate().is_ok(),
+            "max_inbound_bytes_per_sec == max_reliable_bytes * (max_peers_per_room - 1) must pass validation"
         );
     }
 

@@ -902,6 +902,7 @@ fn inbound_byte_rate_limit_evicts_abusive_broadcaster_without_impacting_healthy_
     let cert = make_cert();
 
     let mut cfg = RelayConfig::new(cert.clone());
+    cfg.max_peers_per_room = 3;
     cfg.max_reliable_bytes = 64 * 1024;
     // Allow 256 KiB/s forwarded per sender while keeping the message cap high so only the
     // byte-rate limiter fires. With 2 healthy recipients, each 64 KiB broadcast charges 128 KiB.
@@ -1090,6 +1091,177 @@ fn inbound_byte_rate_limit_evicts_abusive_broadcaster_without_impacting_healthy_
     abuser.shutdown();
     healthy_a.shutdown();
     healthy_b.shutdown();
+    rt.block_on(server.shutdown());
+}
+
+#[test]
+fn max_size_broadcast_in_six_peer_room_delivers_to_all_recipients_without_evicting_sender() {
+    let rt = make_runtime();
+    let cert = make_cert();
+
+    let cfg = RelayConfig::new(cert.clone());
+    let max_reliable_bytes = cfg.max_reliable_bytes;
+    let server =
+        RelayServer::bind(loopback_addr(), cfg, rt.handle().clone()).expect("bind relay server");
+    let addr = server.local_addr();
+
+    let mut sender = QuicRelayClient::connect(
+        addr,
+        "six-peer-max-broadcast",
+        6,
+        None,
+        client_config(&cert),
+        rt.handle().clone(),
+    )
+    .expect("connect sender");
+
+    let mut recipients: Vec<QuicRelayClient> = (0..5)
+        .map(|i| {
+            QuicRelayClient::connect(
+                addr,
+                "six-peer-max-broadcast",
+                6,
+                None,
+                client_config(&cert),
+                rt.handle().clone(),
+            )
+            .unwrap_or_else(|err| panic!("connect recipient {i}: {err}"))
+        })
+        .collect();
+
+    let mut sender_events = Vec::new();
+    let mut recipient_events: Vec<Vec<NetEvent>> = (0..5).map(|_| Vec::new()).collect();
+    let mut connected_buf = Vec::new();
+
+    drive_until(&rt, 400, || {
+        sender.poll(&mut sender_events).expect("poll sender");
+        for (idx, client) in recipients.iter_mut().enumerate() {
+            client
+                .poll(&mut recipient_events[idx])
+                .expect("poll recipient");
+        }
+        connected_buf.clear();
+        sender.connected_peers(&mut connected_buf);
+        sender.is_joined()
+            && connected_buf.len() == 5
+            && recipients.iter().all(|c| {
+                let mut peers = Vec::new();
+                c.connected_peers(&mut peers);
+                c.is_joined() && peers.len() == 5
+            })
+    });
+
+    let sender_id = sender.local_peer_id();
+    sender_events.clear();
+    for evs in &mut recipient_events {
+        evs.clear();
+    }
+
+    // Broadcast a single max-size reliable frame (`max_reliable_bytes`) to all 5 recipients.
+    let mut raw_payload = vec![0x5Au8; max_reliable_bytes];
+    raw_payload[..4].copy_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
+    raw_payload[max_reliable_bytes - 4..].copy_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+    let expected_payload = Bytes::from(raw_payload);
+
+    sender
+        .send_reliable(PeerId::NONE, ChannelId::GAMEPLAY, expected_payload.clone())
+        .expect("send max-size broadcast");
+
+    let mut delivered = [false; 5];
+    drive_until(&rt, 500, || {
+        sender.poll(&mut sender_events).expect("poll sender");
+        for ev in sender_events.drain(..) {
+            if let NetEvent::PeerDisconnected { peer, reason } = ev {
+                panic!("sender unexpectedly observed disconnect for {peer}: {reason}");
+            }
+        }
+        for (idx, client) in recipients.iter_mut().enumerate() {
+            client
+                .poll(&mut recipient_events[idx])
+                .expect("poll recipient");
+            for ev in recipient_events[idx].drain(..) {
+                match ev {
+                    NetEvent::Reliable {
+                        from,
+                        channel,
+                        payload,
+                    } => {
+                        assert_eq!(from, sender_id);
+                        assert_eq!(channel, ChannelId::GAMEPLAY);
+                        assert_eq!(payload.len(), max_reliable_bytes);
+                        assert_eq!(payload, expected_payload);
+                        delivered[idx] = true;
+                    }
+                    NetEvent::PeerDisconnected { peer, reason } => {
+                        panic!(
+                            "recipient {idx} unexpectedly observed disconnect for {peer}: {reason}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        delivered.iter().all(|&ok| ok)
+    });
+
+    // Send a follow-up control broadcast to confirm the sender remains connected and healthy.
+    sender
+        .send_reliable(
+            PeerId::NONE,
+            ChannelId::CONTROL,
+            Bytes::from_static(b"sender-still-alive"),
+        )
+        .expect("send follow-up control broadcast");
+
+    let mut acked = [false; 5];
+    drive_until(&rt, 300, || {
+        sender.poll(&mut sender_events).expect("poll sender");
+        for ev in sender_events.drain(..) {
+            if let NetEvent::PeerDisconnected { peer, reason } = ev {
+                panic!("sender unexpectedly disconnected during follow-up ({peer}): {reason}");
+            }
+        }
+        for (idx, client) in recipients.iter_mut().enumerate() {
+            client
+                .poll(&mut recipient_events[idx])
+                .expect("poll recipient");
+            for ev in recipient_events[idx].drain(..) {
+                match ev {
+                    NetEvent::Reliable {
+                        from,
+                        channel,
+                        payload,
+                    } if from == sender_id
+                        && channel == ChannelId::CONTROL
+                        && payload.as_ref() == b"sender-still-alive" =>
+                    {
+                        acked[idx] = true;
+                    }
+                    NetEvent::PeerDisconnected { peer, reason } => {
+                        panic!(
+                            "recipient {idx} unexpectedly observed disconnect during follow-up ({peer}): {reason}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        acked.iter().all(|&ok| ok)
+    });
+
+    let stats = server.stats();
+    assert_eq!(server.peer_count(), 6);
+    assert_eq!(server.room_count(), 1);
+    assert_eq!(
+        stats.total_peers_evicted_rate_limit, 0,
+        "sender must not be rate-limit evicted for a single max-size broadcast"
+    );
+    assert_eq!(stats.total_peers_evicted_slow, 0);
+
+    sender.shutdown();
+    for mut r in recipients {
+        r.shutdown();
+    }
     rt.block_on(server.shutdown());
 }
 
