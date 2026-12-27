@@ -33,7 +33,7 @@ use crate::model::{
     CameraSpec, ComponentMap, EntityAssetBindings, EntitySpec, EnvironmentSpec,
     LAYER_SCHEMA_VERSION, LayerDocument, PrefabDocument, SceneDocument,
 };
-use crate::prefab::{ResolvedPrefab, lookup_resolved_prefab, resolve_all_prefabs};
+use crate::prefab::{ResolvedPrefab, lookup_resolved_prefab, resolve_all_prefabs, resolve_prefab};
 use crate::project::{ActionBindingSpec, ProjectConfig, ProjectInputConfig, ProjectScriptsConfig};
 use crate::registry::ComponentTypeRegistry;
 use crate::schema::SchemaRegistry;
@@ -118,14 +118,12 @@ pub fn three_way_merge_workspaces(
 ) -> SceneResult<Result<WorkspaceMergeOutcome, Vec<FieldConflict>>> {
     let mut ctx = MergeCtx::default();
 
-    // Ensure we have up-to-date resolved prefabs for `base` when checking inherited components.
-    let base_resolved_owned;
-    let base_resolved = if base.resolved_prefabs.len() == base.prefabs.len() {
-        &base.resolved_prefabs
-    } else {
-        base_resolved_owned = resolve_all_prefabs(&base.prefabs, &base.registry)?;
-        &base_resolved_owned
-    };
+    // Resolve prefabs and registries freshly per input side so simultaneous prefab + instance
+    // edits (including in-memory mutations without a prior `rebuild_resolved_prefabs` call)
+    // always evaluate inheritance against each side's own parent prefabs.
+    let (base_reg, base_resolved) = resolve_side_prefabs(base)?;
+    let (head_reg, head_resolved) = resolve_side_prefabs(head)?;
+    let (incoming_reg, incoming_resolved) = resolve_side_prefabs(incoming)?;
 
     // 1. Merge `project.toml` (`ProjectConfig`).
     let merged_config =
@@ -139,17 +137,36 @@ pub fn three_way_merge_workspaces(
         &mut ctx,
     )?;
 
-    // 3. Merge `prefabs/**/*.prefab.json`.
-    let merged_prefabs = merge_prefabs(
+    let merged_registry_res = ComponentTypeRegistry::new(merged_component_schema.as_ref())
+        .map_err(|e| e.with_file_if_absent("schemas/components.json"));
+    let merged_reg_for_prefabs = match &merged_registry_res {
+        Ok(reg) => reg,
+        Err(_) if !ctx.conflicts.is_empty() => &head_reg,
+        Err(_) => return Err(merged_registry_res.unwrap_err()),
+    };
+
+    // 3. Merge `prefabs/**/*.prefab.json` in topological parent-before-child order and
+    //    incrementally resolve merged prefabs for downstream derived-prefab & instance checks.
+    let (merged_prefabs, merged_resolved) = merge_prefabs(
         &base.prefabs,
         &head.prefabs,
         &incoming.prefabs,
-        base_resolved,
-        &base.registry,
-        &head.registry,
-        &incoming.registry,
+        &base_resolved,
+        &head_resolved,
+        &incoming_resolved,
+        &base_reg,
+        &head_reg,
+        &incoming_reg,
+        merged_reg_for_prefabs,
         &mut ctx,
     )?;
+
+    let resolved_views = ResolvedPrefabViews {
+        base: &base_resolved,
+        head: &head_resolved,
+        incoming: &incoming_resolved,
+        merged: &merged_resolved,
+    };
 
     // 4. Merge `ui/**/*.ui.json`.
     let merged_ui_docs = merge_ui_docs(&base.ui_docs, &head.ui_docs, &incoming.ui_docs, &mut ctx)?;
@@ -159,10 +176,10 @@ pub fn three_way_merge_workspaces(
         &base.scenes,
         &head.scenes,
         &incoming.scenes,
-        base_resolved,
-        &base.registry,
-        &head.registry,
-        &incoming.registry,
+        resolved_views,
+        &base_reg,
+        &head_reg,
+        &incoming_reg,
         &mut ctx,
     )?;
 
@@ -174,8 +191,7 @@ pub fn three_way_merge_workspaces(
     // Build registry/schemas from merged component schema and run full workspace validation &
     // canonicalization (prefab resolution, re-minimization, hierarchy cycles, dangling parents,
     // prefab blast-radius, input bindings, and entity sorting).
-    let registry = ComponentTypeRegistry::new(merged_component_schema.as_ref())
-        .map_err(|e| e.with_file_if_absent("schemas/components.json"))?;
+    let registry = merged_registry_res?;
     let schemas = SchemaRegistry::new(registry.clone());
 
     let mut merged = ProjectWorkspace {
@@ -200,6 +216,15 @@ pub fn three_way_merge_workspaces(
             merged_paths,
         },
     }))
+}
+
+fn resolve_side_prefabs(
+    ws: &ProjectWorkspace,
+) -> SceneResult<(ComponentTypeRegistry, BTreeMap<String, ResolvedPrefab>)> {
+    let reg = ComponentTypeRegistry::new(ws.component_schema.as_ref())
+        .map_err(|e| e.with_file_if_absent("schemas/components.json"))?;
+    let resolved = resolve_all_prefabs(&ws.prefabs, &reg)?;
+    Ok((reg, resolved))
 }
 
 /// Performs a deterministic 3-way merge over UTF-8 text file maps (`scripts/**/*.luau`,
@@ -1380,16 +1405,52 @@ fn canonicalize_field_map(
     Ok(out)
 }
 
-fn lookup_default_component_fields(
+#[derive(Clone, Copy)]
+struct ResolvedPrefabViews<'a> {
+    base: &'a BTreeMap<String, ResolvedPrefab>,
+    head: &'a BTreeMap<String, ResolvedPrefab>,
+    incoming: &'a BTreeMap<String, ResolvedPrefab>,
+    merged: &'a BTreeMap<String, ResolvedPrefab>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ParentComponentViews<'a> {
+    base: Option<&'a ComponentMap>,
+    head: Option<&'a ComponentMap>,
+    incoming: Option<&'a ComponentMap>,
+    merged: Option<&'a ComponentMap>,
+}
+
+impl<'a> ResolvedPrefabViews<'a> {
+    fn parent_components_for(&self, prefab_ref: &str) -> ParentComponentViews<'a> {
+        let base = lookup_resolved_prefab(prefab_ref, self.base).map(|r| &r.components);
+        let head = lookup_resolved_prefab(prefab_ref, self.head).map(|r| &r.components);
+        let incoming = lookup_resolved_prefab(prefab_ref, self.incoming).map(|r| &r.components);
+        // If the parent prefab itself failed to resolve in `merged` (e.g. missing/cyclic),
+        // fall back to `base` so we don't emit spurious per-component conflicts before
+        // `validate_and_canonicalize()` reports the structural prefab error.
+        let merged = lookup_resolved_prefab(prefab_ref, self.merged)
+            .map(|r| &r.components)
+            .or(base);
+        ParentComponentViews {
+            base,
+            head,
+            incoming,
+            merged,
+        }
+    }
+}
+
+fn lookup_side_default_component_fields(
     comp_name: &str,
-    base_reg: &ComponentTypeRegistry,
-    head_reg: &ComponentTypeRegistry,
-    incoming_reg: &ComponentTypeRegistry,
+    primary_reg: &ComponentTypeRegistry,
+    fallback_a: &ComponentTypeRegistry,
+    fallback_b: &ComponentTypeRegistry,
 ) -> BTreeMap<String, Value> {
-    base_reg
+    primary_reg
         .default_component_json(comp_name)
-        .or_else(|_| head_reg.default_component_json(comp_name))
-        .or_else(|_| incoming_reg.default_component_json(comp_name))
+        .or_else(|_| fallback_a.default_component_json(comp_name))
+        .or_else(|_| fallback_b.default_component_json(comp_name))
         .unwrap_or_default()
 }
 
@@ -1412,16 +1473,98 @@ fn field_map_to_json(fields: &BTreeMap<String, Value>) -> Value {
     Value::Object(map)
 }
 
-enum CompPresence {
-    NotPresent,
-    Present {
-        raw: BTreeMap<String, Value>,
-        eff: BTreeMap<String, Value>,
-    },
+struct CompPresent {
+    raw: BTreeMap<String, Value>,
+    eff: BTreeMap<String, Value>,
+    baseline: BTreeMap<String, Value>,
+    inherited: bool,
+    explicitly_authored: bool,
 }
 
-/// 3-way merge of `(components_or_overrides, removed_components)` with strict component
-/// remove-vs-mutate conflict detection and inheritance-aware field merging.
+enum CompPresence {
+    NotPresent { explicitly_removed: bool },
+    Present(CompPresent),
+}
+
+/// Returns `true` when `side` did NOT semantically modify this instance's component relative to
+/// `base`: either its raw overrides are identical to `base` (e.g. only the parent prefab changed),
+/// or its effective fields match `base` and every raw override key is unchanged from `base` or
+/// merely matches `side`'s own baseline (pure minimization / unminimized-default drift, never a
+/// deliberate pin against a changed parent).
+fn instance_comp_unchanged(base: &CompPresent, side: &CompPresent) -> bool {
+    side.raw == base.raw
+        || (side.eff == base.eff
+            && side
+                .raw
+                .iter()
+                .all(|(k, v)| base.raw.get(k) == Some(v) || side.baseline.get(k) == Some(v)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_side_comp_presence(
+    comp_name: &str,
+    map: &ComponentMap,
+    removed: &BTreeSet<String>,
+    parent_fields: Option<&BTreeMap<String, Value>>,
+    primary_reg: &ComponentTypeRegistry,
+    fallback_a: &ComponentTypeRegistry,
+    fallback_b: &ComponentTypeRegistry,
+    file: &str,
+) -> SceneResult<CompPresence> {
+    let is_inherited = parent_fields.is_some();
+    let baseline = match parent_fields {
+        Some(pf) => canonicalize_field_map(pf, file)?,
+        None => {
+            lookup_side_default_component_fields(comp_name, primary_reg, fallback_a, fallback_b)
+        }
+    };
+
+    let in_removed = removed.contains(comp_name);
+    if in_removed && !map.contains_key(comp_name) {
+        Ok(CompPresence::NotPresent {
+            explicitly_removed: true,
+        })
+    } else if let Some(raw_fields) = map.get(comp_name) {
+        let raw = canonicalize_field_map(raw_fields, file)?;
+        let (eff_baseline, inherited) = if in_removed {
+            (
+                lookup_side_default_component_fields(
+                    comp_name,
+                    primary_reg,
+                    fallback_a,
+                    fallback_b,
+                ),
+                false,
+            )
+        } else {
+            (baseline, is_inherited)
+        };
+        let eff = overlay_fields(&eff_baseline, &raw);
+        Ok(CompPresence::Present(CompPresent {
+            raw,
+            eff,
+            baseline: eff_baseline,
+            inherited,
+            explicitly_authored: true,
+        }))
+    } else if is_inherited {
+        Ok(CompPresence::Present(CompPresent {
+            raw: BTreeMap::new(),
+            eff: baseline.clone(),
+            baseline,
+            inherited: true,
+            explicitly_authored: false,
+        }))
+    } else {
+        Ok(CompPresence::NotPresent {
+            explicitly_removed: false,
+        })
+    }
+}
+
+/// 3-way merge of `(components_or_overrides, removed_components)` with per-side parent prefab
+/// resolution, cross-prefab delete-vs-override conflict detection, convergent removal cleanup,
+/// and raw-override-first pin preservation.
 #[allow(clippy::too_many_arguments)]
 fn merge_component_maps(
     base_map: &ComponentMap,
@@ -1430,7 +1573,7 @@ fn merge_component_maps(
     head_removed: &BTreeSet<String>,
     incoming_map: &ComponentMap,
     incoming_removed: &BTreeSet<String>,
-    inherited_parent_components: Option<&ComponentMap>,
+    parent_views: ParentComponentViews<'_>,
     base_reg: &ComponentTypeRegistry,
     head_reg: &ComponentTypeRegistry,
     incoming_reg: &ComponentTypeRegistry,
@@ -1450,69 +1593,178 @@ fn merge_component_maps(
     let mut out_removed = BTreeSet::new();
 
     for comp_name in all_comps {
-        let parent_fields = inherited_parent_components.and_then(|p| p.get(comp_name));
-        let is_inherited = parent_fields.is_some();
-        let baseline = match parent_fields {
-            Some(pf) => canonicalize_field_map(pf, file)?,
-            None => lookup_default_component_fields(comp_name, base_reg, head_reg, incoming_reg),
-        };
+        let b_parent_fields = parent_views.base.and_then(|p| p.get(comp_name));
+        let h_parent_fields = parent_views.head.and_then(|p| p.get(comp_name));
+        let i_parent_fields = parent_views.incoming.and_then(|p| p.get(comp_name));
+        let m_is_inherited = parent_views
+            .merged
+            .is_some_and(|p| p.contains_key(comp_name));
 
-        let make_presence =
-            |map: &ComponentMap, removed: &BTreeSet<String>| -> SceneResult<CompPresence> {
-                if removed.contains(comp_name) {
-                    Ok(CompPresence::NotPresent)
-                } else if let Some(raw_fields) = map.get(comp_name) {
-                    let raw = canonicalize_field_map(raw_fields, file)?;
-                    let eff = overlay_fields(&baseline, &raw);
-                    Ok(CompPresence::Present { raw, eff })
-                } else if is_inherited {
-                    Ok(CompPresence::Present {
-                        raw: BTreeMap::new(),
-                        eff: baseline.clone(),
-                    })
-                } else {
-                    Ok(CompPresence::NotPresent)
-                }
-            };
-
-        let bp = make_presence(base_map, base_removed)?;
-        let hp = make_presence(head_map, head_removed)?;
-        let ip = make_presence(incoming_map, incoming_removed)?;
+        let bp = build_side_comp_presence(
+            comp_name,
+            base_map,
+            base_removed,
+            b_parent_fields,
+            base_reg,
+            head_reg,
+            incoming_reg,
+            file,
+        )?;
+        let hp = build_side_comp_presence(
+            comp_name,
+            head_map,
+            head_removed,
+            h_parent_fields,
+            head_reg,
+            base_reg,
+            incoming_reg,
+            file,
+        )?;
+        let ip = build_side_comp_presence(
+            comp_name,
+            incoming_map,
+            incoming_removed,
+            i_parent_fields,
+            incoming_reg,
+            base_reg,
+            head_reg,
+            file,
+        )?;
 
         match (bp, hp, ip) {
-            (CompPresence::NotPresent, CompPresence::NotPresent, CompPresence::NotPresent) => {
-                if is_inherited {
+            (
+                CompPresence::NotPresent {
+                    explicitly_removed: b_rem,
+                },
+                CompPresence::NotPresent { .. },
+                CompPresence::NotPresent {
+                    explicitly_removed: i_rem,
+                },
+            ) => {
+                if i_rem != b_rem {
+                    ctx.record_merged(file, entity_id, Some(comp_name), None);
+                }
+                if m_is_inherited {
                     out_removed.insert(comp_name.to_owned());
                 }
             }
             (
-                CompPresence::NotPresent,
-                CompPresence::Present { raw: hr, .. },
-                CompPresence::NotPresent,
+                CompPresence::NotPresent {
+                    explicitly_removed: b_rem,
+                },
+                CompPresence::Present(h),
+                CompPresence::NotPresent {
+                    explicitly_removed: i_rem,
+                },
             ) => {
-                if !is_inherited || !hr.is_empty() {
-                    out_map.insert(comp_name.to_owned(), hr);
+                if i_rem && !b_rem {
+                    // `incoming` newly excluded this component via `removed_components` while
+                    // `head` has it present.
+                    if !h.explicitly_authored || (h.inherited && h.raw.is_empty()) {
+                        ctx.record_merged(file, entity_id, Some(comp_name), None);
+                        if m_is_inherited {
+                            out_removed.insert(comp_name.to_owned());
+                        }
+                    } else {
+                        ctx.push_conflict(
+                            file,
+                            entity_id,
+                            Some(comp_name),
+                            None,
+                            Value::Null,
+                            field_map_to_json(&h.eff),
+                            Value::Null,
+                        );
+                    }
+                } else if h.inherited && !m_is_inherited {
+                    // `head` restored/relied on an inherited component that `incoming` removed
+                    // from the parent prefab -> conflict instead of silent resurrection.
+                    ctx.push_conflict(
+                        file,
+                        entity_id,
+                        Some(comp_name),
+                        None,
+                        Value::Null,
+                        field_map_to_json(&h.eff),
+                        Value::Null,
+                    );
+                } else if !m_is_inherited || !h.raw.is_empty() {
+                    out_map.insert(comp_name.to_owned(), h.raw);
                 }
             }
             (
-                CompPresence::NotPresent,
-                CompPresence::NotPresent,
-                CompPresence::Present { raw: ir, .. },
+                CompPresence::NotPresent {
+                    explicitly_removed: b_rem,
+                },
+                CompPresence::NotPresent {
+                    explicitly_removed: h_rem,
+                },
+                CompPresence::Present(i),
             ) => {
-                ctx.record_merged(file, entity_id, Some(comp_name), None);
-                if !is_inherited || !ir.is_empty() {
-                    out_map.insert(comp_name.to_owned(), ir);
-                }
-            }
-            (
-                CompPresence::NotPresent,
-                CompPresence::Present { raw: hr, eff: he },
-                CompPresence::Present { eff: ie, .. },
-            ) => {
-                if he == ie {
+                if h_rem && !b_rem {
+                    // `head` newly excluded this component via `removed_components` while
+                    // `incoming` has it present.
+                    if !i.explicitly_authored || (i.inherited && i.raw.is_empty()) {
+                        if m_is_inherited {
+                            out_removed.insert(comp_name.to_owned());
+                        }
+                    } else {
+                        ctx.push_conflict(
+                            file,
+                            entity_id,
+                            Some(comp_name),
+                            None,
+                            Value::Null,
+                            Value::Null,
+                            field_map_to_json(&i.eff),
+                        );
+                    }
+                } else if i.inherited && !m_is_inherited {
+                    // `incoming` restored/relied on an inherited component that `head` removed
+                    // from the parent prefab -> conflict instead of silent resurrection.
+                    ctx.push_conflict(
+                        file,
+                        entity_id,
+                        Some(comp_name),
+                        None,
+                        Value::Null,
+                        Value::Null,
+                        field_map_to_json(&i.eff),
+                    );
+                } else {
                     ctx.record_merged(file, entity_id, Some(comp_name), None);
-                    if !is_inherited || !hr.is_empty() {
-                        out_map.insert(comp_name.to_owned(), hr);
+                    if !m_is_inherited || !i.raw.is_empty() {
+                        out_map.insert(comp_name.to_owned(), i.raw);
+                    }
+                }
+            }
+            (
+                CompPresence::NotPresent { .. },
+                CompPresence::Present(h),
+                CompPresence::Present(i),
+            ) => {
+                if h.inherited && i.inherited && m_is_inherited && h.raw == i.raw {
+                    ctx.record_merged(file, entity_id, Some(comp_name), None);
+                    if !h.raw.is_empty() {
+                        out_map.insert(comp_name.to_owned(), h.raw);
+                    }
+                } else if h.inherited && !h.explicitly_authored && i.inherited && m_is_inherited {
+                    // `head` only passively inherited the new parent component while `incoming`
+                    // explicitly added overrides on this instance.
+                    ctx.record_merged(file, entity_id, Some(comp_name), None);
+                    if !i.raw.is_empty() {
+                        out_map.insert(comp_name.to_owned(), i.raw);
+                    }
+                } else if i.inherited && !i.explicitly_authored && h.inherited && m_is_inherited {
+                    // `incoming` only passively inherited the new parent component while `head`
+                    // explicitly added overrides on this instance.
+                    if !h.raw.is_empty() {
+                        out_map.insert(comp_name.to_owned(), h.raw);
+                    }
+                } else if h.eff == i.eff {
+                    ctx.record_merged(file, entity_id, Some(comp_name), None);
+                    if !m_is_inherited || !h.raw.is_empty() {
+                        out_map.insert(comp_name.to_owned(), h.raw);
                     }
                 } else {
                     ctx.push_conflict(
@@ -1521,26 +1773,32 @@ fn merge_component_maps(
                         Some(comp_name),
                         None,
                         Value::Null,
-                        field_map_to_json(&he),
-                        field_map_to_json(&ie),
+                        field_map_to_json(&h.eff),
+                        field_map_to_json(&i.eff),
                     );
                 }
             }
-            (CompPresence::Present { .. }, CompPresence::NotPresent, CompPresence::NotPresent) => {
-                // Both sides removed this component -> converges cleanly to removed.
+            (
+                CompPresence::Present(_),
+                CompPresence::NotPresent { .. },
+                CompPresence::NotPresent { .. },
+            ) => {
+                // Both sides removed this component (either directly or via parent prefab removal)
+                // -> converges cleanly; drop from `removed_components` if parent no longer has it.
                 ctx.record_merged(file, entity_id, Some(comp_name), None);
-                if is_inherited {
+                if m_is_inherited {
                     out_removed.insert(comp_name.to_owned());
                 }
             }
             (
-                CompPresence::Present { eff: be, .. },
-                CompPresence::NotPresent,
-                CompPresence::Present { eff: ie, .. },
+                CompPresence::Present(b),
+                CompPresence::NotPresent { .. },
+                CompPresence::Present(i),
             ) => {
-                // `head` removed this component; conflict if `incoming` mutated any field.
-                if be == ie {
-                    if is_inherited {
+                // `head` removed this component (directly or via parent prefab removal); conflict
+                // if `incoming` newly added/changed any override/field on this instance.
+                if instance_comp_unchanged(&b, &i) {
+                    if m_is_inherited {
                         out_removed.insert(comp_name.to_owned());
                     }
                 } else {
@@ -1549,21 +1807,22 @@ fn merge_component_maps(
                         entity_id,
                         Some(comp_name),
                         None,
-                        field_map_to_json(&be),
+                        field_map_to_json(&b.eff),
                         Value::Null,
-                        field_map_to_json(&ie),
+                        field_map_to_json(&i.eff),
                     );
                 }
             }
             (
-                CompPresence::Present { eff: be, .. },
-                CompPresence::Present { eff: he, .. },
-                CompPresence::NotPresent,
+                CompPresence::Present(b),
+                CompPresence::Present(h),
+                CompPresence::NotPresent { .. },
             ) => {
-                // `incoming` removed this component; conflict if `head` mutated any field.
-                if be == he {
+                // `incoming` removed this component (directly or via parent prefab removal);
+                // conflict if `head` newly added/changed any override/field on this instance.
+                if instance_comp_unchanged(&b, &h) {
                     ctx.record_merged(file, entity_id, Some(comp_name), None);
-                    if is_inherited {
+                    if m_is_inherited {
                         out_removed.insert(comp_name.to_owned());
                     }
                 } else {
@@ -1572,27 +1831,23 @@ fn merge_component_maps(
                         entity_id,
                         Some(comp_name),
                         None,
-                        field_map_to_json(&be),
-                        field_map_to_json(&he),
+                        field_map_to_json(&b.eff),
+                        field_map_to_json(&h.eff),
                         Value::Null,
                     );
                 }
             }
-            (
-                CompPresence::Present { raw: br, eff: be },
-                CompPresence::Present { raw: hr, eff: he },
-                CompPresence::Present { raw: ir, eff: ie },
-            ) => {
+            (CompPresence::Present(b), CompPresence::Present(h), CompPresence::Present(i)) => {
                 let mut field_names: BTreeSet<&str> = BTreeSet::new();
-                field_names.extend(br.keys().map(String::as_str));
-                field_names.extend(hr.keys().map(String::as_str));
-                field_names.extend(ir.keys().map(String::as_str));
+                field_names.extend(b.raw.keys().map(String::as_str));
+                field_names.extend(h.raw.keys().map(String::as_str));
+                field_names.extend(i.raw.keys().map(String::as_str));
 
                 let mut merged_raw = BTreeMap::new();
                 for field_name in field_names {
-                    let b_raw = br.get(field_name);
-                    let h_raw = hr.get(field_name);
-                    let i_raw = ir.get(field_name);
+                    let b_raw = b.raw.get(field_name);
+                    let h_raw = h.raw.get(field_name);
+                    let i_raw = i.raw.get(field_name);
 
                     if h_raw == b_raw && i_raw == b_raw {
                         if let Some(v) = b_raw {
@@ -1601,17 +1856,47 @@ fn merge_component_maps(
                         continue;
                     }
 
-                    let b_eff = be.get(field_name).unwrap_or(&Value::Null);
-                    let h_eff = he.get(field_name).unwrap_or(&Value::Null);
-                    let i_eff = ie.get(field_name).unwrap_or(&Value::Null);
-
-                    if i_eff == b_eff {
-                        // Only `head` semantically modified this field.
+                    // Evaluate raw override changes first so an explicit pin against a parent
+                    // prefab update on one side is never silently dropped.
+                    if i_raw == b_raw {
                         if let Some(v) = h_raw {
                             merged_raw.insert(field_name.to_owned(), v.clone());
                         }
-                    } else if h_eff == b_eff {
-                        // Only `incoming` semantically modified this field.
+                        continue;
+                    }
+                    if h_raw == b_raw {
+                        ctx.record_merged(file, entity_id, Some(comp_name), Some(field_name));
+                        if let Some(v) = i_raw {
+                            merged_raw.insert(field_name.to_owned(), v.clone());
+                        }
+                        continue;
+                    }
+                    if h_raw == i_raw {
+                        ctx.record_merged(file, entity_id, Some(comp_name), Some(field_name));
+                        if let Some(v) = h_raw {
+                            merged_raw.insert(field_name.to_owned(), v.clone());
+                        }
+                        continue;
+                    }
+
+                    // Both sides modified raw overrides differently: compare effective values
+                    // computed against each side's own resolved parent prefab.
+                    let b_eff = b.eff.get(field_name).unwrap_or(&Value::Null);
+                    let h_eff = h.eff.get(field_name).unwrap_or(&Value::Null);
+                    let i_eff = i.eff.get(field_name).unwrap_or(&Value::Null);
+
+                    let h_is_no_op = h_eff == b_eff
+                        && (h_raw.is_none() || h.baseline.get(field_name) == Some(h_eff));
+                    let i_is_no_op = i_eff == b_eff
+                        && (i_raw.is_none() || i.baseline.get(field_name) == Some(i_eff));
+
+                    if i_is_no_op {
+                        // `incoming` only drifted via minimization or redundant default; keep `head`.
+                        if let Some(v) = h_raw {
+                            merged_raw.insert(field_name.to_owned(), v.clone());
+                        }
+                    } else if h_is_no_op {
+                        // `head` only drifted via minimization or redundant default; take `incoming`.
                         ctx.record_merged(file, entity_id, Some(comp_name), Some(field_name));
                         if let Some(v) = i_raw {
                             merged_raw.insert(field_name.to_owned(), v.clone());
@@ -1620,6 +1905,21 @@ fn merge_component_maps(
                         // Identical convergent edit.
                         ctx.record_merged(file, entity_id, Some(comp_name), Some(field_name));
                         if let Some(v) = h_raw.or(i_raw) {
+                            merged_raw.insert(field_name.to_owned(), v.clone());
+                        }
+                    } else if h_eff == b_eff || i_eff == b_eff {
+                        // One side deliberately pinned `b_eff` against a changed parent while the
+                        // other side explicitly set a different value -> conflict.
+                        ctx.push_conflict(
+                            file,
+                            entity_id,
+                            Some(comp_name),
+                            Some(field_name),
+                            b_eff.clone(),
+                            h_eff.clone(),
+                            i_eff.clone(),
+                        );
+                        if let Some(v) = h_raw {
                             merged_raw.insert(field_name.to_owned(), v.clone());
                         }
                     } else {
@@ -1641,7 +1941,7 @@ fn merge_component_maps(
 
                 // Preserve empty `{}` map for non-inherited components so component presence is
                 // retained; for inherited components, empty overrides cleanly inherit from parent.
-                if !is_inherited || !merged_raw.is_empty() {
+                if !m_is_inherited || !merged_raw.is_empty() {
                     out_map.insert(comp_name.to_owned(), merged_raw);
                 }
             }
@@ -1651,9 +1951,162 @@ fn merge_component_maps(
     Ok((out_map, out_removed))
 }
 
+/// Reconciles a child prefab or prefab-instantiated entity taken wholesale from one side (`head`
+/// or `incoming`) against the merged parent prefab: drops now-redundant `removed_components`
+/// entries on convergent removal, and emits a deterministic `FieldConflict` if the child overrode
+/// an inherited component that the other side removed from the parent prefab.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_whole_child_against_merged_parent(
+    child_components: &ComponentMap,
+    child_removed: &mut BTreeSet<String>,
+    parent_ref: &str,
+    from_head: bool,
+    side_resolved: &BTreeMap<String, ResolvedPrefab>,
+    merged_resolved: &BTreeMap<String, ResolvedPrefab>,
+    file: &str,
+    entity_id: Option<&str>,
+    ctx: &mut MergeCtx,
+) -> SceneResult<()> {
+    let Some(side_parent) = lookup_resolved_prefab(parent_ref, side_resolved) else {
+        return Ok(());
+    };
+    let Some(merged_parent) = lookup_resolved_prefab(parent_ref, merged_resolved) else {
+        return Ok(());
+    };
+
+    let stale_removed: Vec<String> = child_removed
+        .iter()
+        .filter(|comp| {
+            side_parent.components.contains_key(*comp)
+                && !merged_parent.components.contains_key(*comp)
+        })
+        .cloned()
+        .collect();
+    for comp in stale_removed {
+        child_removed.remove(&comp);
+        ctx.record_merged(file, entity_id, Some(&comp), None);
+    }
+
+    for (comp_name, raw_fields) in child_components {
+        if let Some(parent_fields) = side_parent.components.get(comp_name)
+            && !merged_parent.components.contains_key(comp_name)
+        {
+            let baseline = canonicalize_field_map(parent_fields, file)?;
+            let raw = canonicalize_field_map(raw_fields, file)?;
+            let eff = overlay_fields(&baseline, &raw);
+            let eff_json = field_map_to_json(&eff);
+            let (head_val, incoming_val) = if from_head {
+                (eff_json, Value::Null)
+            } else {
+                (Value::Null, eff_json)
+            };
+            ctx.push_conflict(
+                file,
+                entity_id,
+                Some(comp_name),
+                None,
+                Value::Null,
+                head_val,
+                incoming_val,
+            );
+        }
+    }
+
+    Ok(())
+}
+
 // -----------------------------------------------------------------------------
 // 4. `prefabs/**/*.prefab.json` 3-Way Merge
 // -----------------------------------------------------------------------------
+
+fn resolve_prefab_ref_to_path<'a>(
+    parent_ref: &str,
+    prefabs: &'a BTreeMap<String, PrefabDocument>,
+) -> Option<&'a str> {
+    if let Some((path, _)) = prefabs.get_key_value(parent_ref) {
+        return Some(path.as_str());
+    }
+    let mut matched: Option<&'a str> = None;
+    for (path, doc) in prefabs {
+        if doc.id == parent_ref {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(path.as_str());
+        }
+    }
+    matched
+}
+
+fn topological_prefab_paths(
+    base: &BTreeMap<String, PrefabDocument>,
+    head: &BTreeMap<String, PrefabDocument>,
+    incoming: &BTreeMap<String, PrefabDocument>,
+) -> Vec<String> {
+    let mut all_paths: BTreeSet<String> = BTreeSet::new();
+    all_paths.extend(base.keys().cloned());
+    all_paths.extend(head.keys().cloned());
+    all_paths.extend(incoming.keys().cloned());
+
+    let mut dependents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut in_degree: BTreeMap<String, usize> =
+        all_paths.iter().map(|p| (p.clone(), 0usize)).collect();
+
+    for path in &all_paths {
+        let mut parents: BTreeSet<String> = BTreeSet::new();
+        for map in [base, head, incoming] {
+            if let Some(parent_ref) = map.get(path).and_then(|d| d.extends.as_deref())
+                && let Some(parent_path) = resolve_prefab_ref_to_path(parent_ref, map)
+                && parent_path != path
+                && all_paths.contains(parent_path)
+            {
+                parents.insert(parent_path.to_owned());
+            }
+        }
+        for parent_path in parents {
+            if dependents
+                .entry(parent_path)
+                .or_default()
+                .insert(path.clone())
+                && let Some(deg) = in_degree.get_mut(path)
+            {
+                *deg += 1;
+            }
+        }
+    }
+
+    let mut ready: BTreeSet<String> = in_degree
+        .iter()
+        .filter(|&(_, &deg)| deg == 0)
+        .map(|(p, _)| p.clone())
+        .collect();
+
+    let mut ordered = Vec::with_capacity(all_paths.len());
+    while let Some(path) = ready.pop_first() {
+        ordered.push(path.clone());
+        if let Some(children) = dependents.get(&path) {
+            for child in children {
+                if let Some(deg) = in_degree.get_mut(child) {
+                    *deg -= 1;
+                    if *deg == 0 {
+                        ready.insert(child.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if ordered.len() < all_paths.len() {
+        let seen: BTreeSet<String> = ordered.iter().cloned().collect();
+        for path in &all_paths {
+            if !seen.contains(path) {
+                ordered.push(path.clone());
+            }
+        }
+    }
+
+    ordered
+}
 
 #[allow(clippy::too_many_arguments)]
 fn merge_prefabs(
@@ -1661,73 +2114,128 @@ fn merge_prefabs(
     head: &BTreeMap<String, PrefabDocument>,
     incoming: &BTreeMap<String, PrefabDocument>,
     base_resolved: &BTreeMap<String, ResolvedPrefab>,
+    head_resolved: &BTreeMap<String, ResolvedPrefab>,
+    incoming_resolved: &BTreeMap<String, ResolvedPrefab>,
     base_reg: &ComponentTypeRegistry,
     head_reg: &ComponentTypeRegistry,
     incoming_reg: &ComponentTypeRegistry,
+    merged_reg: &ComponentTypeRegistry,
     ctx: &mut MergeCtx,
-) -> SceneResult<BTreeMap<String, PrefabDocument>> {
-    let mut all_paths: BTreeSet<&str> = BTreeSet::new();
-    all_paths.extend(base.keys().map(String::as_str));
-    all_paths.extend(head.keys().map(String::as_str));
-    all_paths.extend(incoming.keys().map(String::as_str));
+) -> SceneResult<(
+    BTreeMap<String, PrefabDocument>,
+    BTreeMap<String, ResolvedPrefab>,
+)> {
+    let ordered_paths = topological_prefab_paths(base, head, incoming);
 
     let mut out = BTreeMap::new();
-    for path in all_paths {
-        match (base.get(path), head.get(path), incoming.get(path)) {
-            (None, None, None) => {}
+    let mut merged_resolved = BTreeMap::new();
+
+    for path in &ordered_paths {
+        let path_str = path.as_str();
+        let inserted = match (
+            base.get(path_str),
+            head.get(path_str),
+            incoming.get(path_str),
+        ) {
+            (None, None, None) => None,
             (None, Some(h), None) => {
-                out.insert(path.to_owned(), h.clone());
+                let mut doc = h.clone();
+                if let Some(parent_ref) = doc.extends.as_deref() {
+                    reconcile_whole_child_against_merged_parent(
+                        &doc.components,
+                        &mut doc.removed_components,
+                        parent_ref,
+                        true,
+                        head_resolved,
+                        &merged_resolved,
+                        path_str,
+                        None,
+                        ctx,
+                    )?;
+                }
+                Some(doc)
             }
             (None, None, Some(i)) => {
-                out.insert(path.to_owned(), i.clone());
-                ctx.record_merged(path, None, None, None);
+                let mut doc = i.clone();
+                ctx.record_merged(path_str, None, None, None);
+                if let Some(parent_ref) = doc.extends.as_deref() {
+                    reconcile_whole_child_against_merged_parent(
+                        &doc.components,
+                        &mut doc.removed_components,
+                        parent_ref,
+                        false,
+                        incoming_resolved,
+                        &merged_resolved,
+                        path_str,
+                        None,
+                        ctx,
+                    )?;
+                }
+                Some(doc)
             }
             (None, Some(h), Some(i)) => {
-                let hv = canonical_prefab_value(h, path)?;
-                let iv = canonical_prefab_value(i, path)?;
+                let hv = canonical_prefab_value(h, path_str)?;
+                let iv = canonical_prefab_value(i, path_str)?;
                 if hv == iv {
-                    out.insert(path.to_owned(), h.clone());
-                    ctx.record_merged(path, None, None, None);
+                    ctx.record_merged(path_str, None, None, None);
+                    Some(h.clone())
                 } else {
-                    ctx.push_conflict(path, None, None, None, Value::Null, hv, iv);
+                    ctx.push_conflict(path_str, None, None, None, Value::Null, hv, iv);
+                    None
                 }
             }
             (Some(_), None, None) => {
-                ctx.record_merged(path, None, None, None);
+                ctx.record_merged(path_str, None, None, None);
+                None
             }
             (Some(b), None, Some(i)) => {
-                let bv = canonical_prefab_value(b, path)?;
-                let iv = canonical_prefab_value(i, path)?;
+                let bv = canonical_prefab_value(b, path_str)?;
+                let iv = canonical_prefab_value(i, path_str)?;
                 if bv != iv {
-                    ctx.push_conflict(path, None, None, None, bv, Value::Null, iv);
+                    ctx.push_conflict(path_str, None, None, None, bv, Value::Null, iv);
                 }
+                None
             }
             (Some(b), Some(h), None) => {
-                let bv = canonical_prefab_value(b, path)?;
-                let hv = canonical_prefab_value(h, path)?;
+                let bv = canonical_prefab_value(b, path_str)?;
+                let hv = canonical_prefab_value(h, path_str)?;
                 if bv == hv {
-                    ctx.record_merged(path, None, None, None);
+                    ctx.record_merged(path_str, None, None, None);
                 } else {
-                    ctx.push_conflict(path, None, None, None, bv, hv, Value::Null);
+                    ctx.push_conflict(path_str, None, None, None, bv, hv, Value::Null);
                 }
+                None
             }
             (Some(b), Some(h), Some(i)) => {
+                let views = ResolvedPrefabViews {
+                    base: base_resolved,
+                    head: head_resolved,
+                    incoming: incoming_resolved,
+                    merged: &merged_resolved,
+                };
                 let merged = merge_single_prefab(
                     b,
                     h,
                     i,
-                    path,
-                    base_resolved,
+                    path_str,
+                    views,
                     base_reg,
                     head_reg,
                     incoming_reg,
                     ctx,
                 )?;
-                out.insert(path.to_owned(), merged);
+                Some(merged)
+            }
+        };
+
+        if let Some(doc) = inserted {
+            out.insert(path.clone(), doc);
+            if let Ok(resolved) = resolve_prefab(path_str, &out, merged_reg) {
+                merged_resolved.insert(path.clone(), resolved);
             }
         }
     }
-    Ok(out)
+    Ok((out, merged_resolved))
 }
 
 fn canonical_prefab_value(doc: &PrefabDocument, file: &str) -> SceneResult<Value> {
@@ -1742,7 +2250,7 @@ fn merge_single_prefab(
     h: &PrefabDocument,
     i: &PrefabDocument,
     file: &str,
-    base_resolved: &BTreeMap<String, ResolvedPrefab>,
+    resolved_views: ResolvedPrefabViews<'_>,
     base_reg: &ComponentTypeRegistry,
     head_reg: &ComponentTypeRegistry,
     incoming_reg: &ComponentTypeRegistry,
@@ -1771,21 +2279,49 @@ fn merge_single_prefab(
             return Ok(h.clone());
         }
         if iv == bv {
-            return Ok(h.clone());
+            let mut doc = h.clone();
+            if let Some(parent_ref) = doc.extends.as_deref() {
+                reconcile_whole_child_against_merged_parent(
+                    &doc.components,
+                    &mut doc.removed_components,
+                    parent_ref,
+                    true,
+                    resolved_views.head,
+                    resolved_views.merged,
+                    file,
+                    None,
+                    ctx,
+                )?;
+            }
+            return Ok(doc);
         }
         if hv == bv {
             ctx.record_merged(file, None, None, Some("extends"));
-            return Ok(i.clone());
+            let mut doc = i.clone();
+            if let Some(parent_ref) = doc.extends.as_deref() {
+                reconcile_whole_child_against_merged_parent(
+                    &doc.components,
+                    &mut doc.removed_components,
+                    parent_ref,
+                    false,
+                    resolved_views.incoming,
+                    resolved_views.merged,
+                    file,
+                    None,
+                    ctx,
+                )?;
+            }
+            return Ok(doc);
         }
         ctx.push_conflict(file, None, None, Some("extends"), bv, hv, iv);
         return Ok(h.clone());
     }
 
-    let inherited_parent_comps = b
+    let parent_views = b
         .extends
         .as_deref()
-        .and_then(|parent_ref| lookup_resolved_prefab(parent_ref, base_resolved))
-        .map(|resolved| &resolved.components);
+        .map(|parent_ref| resolved_views.parent_components_for(parent_ref))
+        .unwrap_or_default();
 
     let (components, removed_components) = merge_component_maps(
         &b.components,
@@ -1794,7 +2330,7 @@ fn merge_single_prefab(
         &h.removed_components,
         &i.components,
         &i.removed_components,
-        inherited_parent_comps,
+        parent_views,
         base_reg,
         head_reg,
         incoming_reg,
@@ -1824,7 +2360,7 @@ fn merge_scenes(
     base: &BTreeMap<String, LoadedScene>,
     head: &BTreeMap<String, LoadedScene>,
     incoming: &BTreeMap<String, LoadedScene>,
-    base_resolved: &BTreeMap<String, ResolvedPrefab>,
+    resolved_views: ResolvedPrefabViews<'_>,
     base_reg: &ComponentTypeRegistry,
     head_reg: &ComponentTypeRegistry,
     incoming_reg: &ComponentTypeRegistry,
@@ -1886,7 +2422,7 @@ fn merge_scenes(
                     b,
                     h,
                     i,
-                    base_resolved,
+                    resolved_views,
                     base_reg,
                     head_reg,
                     incoming_reg,
@@ -1906,7 +2442,7 @@ fn merge_single_scene(
     b: &LoadedScene,
     h: &LoadedScene,
     i: &LoadedScene,
-    base_resolved: &BTreeMap<String, ResolvedPrefab>,
+    resolved_views: ResolvedPrefabViews<'_>,
     base_reg: &ComponentTypeRegistry,
     head_reg: &ComponentTypeRegistry,
     incoming_reg: &ComponentTypeRegistry,
@@ -1949,11 +2485,26 @@ fn merge_single_scene(
         ) {
             (None, None, None) => {}
             (None, Some((hl, he)), None) => {
+                let mut entity = he.clone();
+                if let Some(prefab_ref) = entity.prefab.as_deref() {
+                    let layer_file = format!("{scene_dir}/layers/{hl}.layer.json");
+                    reconcile_whole_child_against_merged_parent(
+                        &entity.overrides,
+                        &mut entity.removed_components,
+                        prefab_ref,
+                        true,
+                        resolved_views.head,
+                        resolved_views.merged,
+                        &layer_file,
+                        Some(entity_id),
+                        ctx,
+                    )?;
+                }
                 insert_entity_into_layer(
                     scene_dir,
                     &mut merged_layers,
                     hl,
-                    he.clone(),
+                    entity,
                     Value::Null,
                     true,
                     ctx,
@@ -1962,11 +2513,25 @@ fn merge_single_scene(
             (None, None, Some((il, ie))) => {
                 let layer_file = format!("{scene_dir}/layers/{il}.layer.json");
                 ctx.record_merged(&layer_file, Some(entity_id), None, None);
+                let mut entity = ie.clone();
+                if let Some(prefab_ref) = entity.prefab.as_deref() {
+                    reconcile_whole_child_against_merged_parent(
+                        &entity.overrides,
+                        &mut entity.removed_components,
+                        prefab_ref,
+                        false,
+                        resolved_views.incoming,
+                        resolved_views.merged,
+                        &layer_file,
+                        Some(entity_id),
+                        ctx,
+                    )?;
+                }
                 insert_entity_into_layer(
                     scene_dir,
                     &mut merged_layers,
                     il,
-                    ie.clone(),
+                    entity,
                     Value::Null,
                     false,
                     ctx,
@@ -2051,7 +2616,7 @@ fn merge_single_scene(
                     he,
                     il,
                     ie,
-                    base_resolved,
+                    resolved_views,
                     base_reg,
                     head_reg,
                     incoming_reg,
@@ -2350,7 +2915,7 @@ fn merge_single_entity(
     he: &EntitySpec,
     il: &str,
     ie: &EntitySpec,
-    base_resolved: &BTreeMap<String, ResolvedPrefab>,
+    resolved_views: ResolvedPrefabViews<'_>,
     base_reg: &ComponentTypeRegistry,
     head_reg: &ComponentTypeRegistry,
     incoming_reg: &ComponentTypeRegistry,
@@ -2406,6 +2971,19 @@ fn merge_single_entity(
         if i_body == b_body {
             let mut merged = he.clone();
             merged.parent = merged_parent;
+            if let Some(prefab_ref) = merged.prefab.as_deref() {
+                reconcile_whole_child_against_merged_parent(
+                    &merged.overrides,
+                    &mut merged.removed_components,
+                    prefab_ref,
+                    true,
+                    resolved_views.head,
+                    resolved_views.merged,
+                    &layer_file,
+                    Some(entity_id),
+                    ctx,
+                )?;
+            }
             return Ok((merged_layer, merged));
         }
         if h_body == b_body {
@@ -2417,6 +2995,19 @@ fn merge_single_entity(
             );
             let mut merged = ie.clone();
             merged.parent = merged_parent;
+            if let Some(prefab_ref) = merged.prefab.as_deref() {
+                reconcile_whole_child_against_merged_parent(
+                    &merged.overrides,
+                    &mut merged.removed_components,
+                    prefab_ref,
+                    false,
+                    resolved_views.incoming,
+                    resolved_views.merged,
+                    &layer_file,
+                    Some(entity_id),
+                    ctx,
+                )?;
+            }
             return Ok((merged_layer, merged));
         }
 
@@ -2437,8 +3028,7 @@ fn merge_single_entity(
     // 4. `prefab` is identical across `base`, `head`, and `incoming`: merge components/overrides,
     //    `removed_components`, and `assets` at full granularity.
     let (components, overrides, removed_components) = if let Some(prefab_ref) = &be.prefab {
-        let inherited_parent_comps =
-            lookup_resolved_prefab(prefab_ref, base_resolved).map(|resolved| &resolved.components);
+        let parent_views = resolved_views.parent_components_for(prefab_ref);
         let (merged_overrides, merged_removed) = merge_component_maps(
             &be.overrides,
             &be.removed_components,
@@ -2446,7 +3036,7 @@ fn merge_single_entity(
             &he.removed_components,
             &ie.overrides,
             &ie.removed_components,
-            inherited_parent_comps,
+            parent_views,
             base_reg,
             head_reg,
             incoming_reg,
@@ -2464,7 +3054,7 @@ fn merge_single_entity(
             &empty_removed,
             &ie.components,
             &empty_removed,
-            None,
+            ParentComponentViews::default(),
             base_reg,
             head_reg,
             incoming_reg,
@@ -3459,6 +4049,37 @@ fn merge_ui_style_spec(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ChildAnchor<'a> {
+    Start,
+    After(&'a str),
+}
+
+fn collect_anchored_inserts<'a>(
+    side_kids: &[&'a str],
+    surviving: &BTreeSet<&str>,
+    b_surv_set: &BTreeSet<&str>,
+) -> (
+    BTreeMap<ChildAnchor<'a>, Vec<&'a str>>,
+    BTreeMap<&'a str, ChildAnchor<'a>>,
+) {
+    let mut by_anchor: BTreeMap<ChildAnchor<'a>, Vec<&'a str>> = BTreeMap::new();
+    let mut id_anchor: BTreeMap<&'a str, ChildAnchor<'a>> = BTreeMap::new();
+    let mut anchor = ChildAnchor::Start;
+    for &id in side_kids {
+        if !surviving.contains(id) {
+            continue;
+        }
+        if b_surv_set.contains(id) {
+            anchor = ChildAnchor::After(id);
+        } else {
+            by_anchor.entry(anchor).or_default().push(id);
+            id_anchor.insert(id, anchor);
+        }
+    }
+    (by_anchor, id_anchor)
+}
+
 fn merge_ui_child_order(
     parent_id: &str,
     surviving: &BTreeSet<&str>,
@@ -3479,35 +4100,19 @@ fn merge_ui_child_order(
     let h_surv = filter_surv(h_kids);
     let i_surv = filter_surv(i_kids);
 
-    if h_kids == b_kids {
-        return append_missing_surviving(i_surv, surviving);
-    }
     if i_kids == b_kids {
         return append_missing_surviving(h_surv, surviving);
     }
+    if h_kids == b_kids {
+        ctx.record_merged(ui_path, Some(parent_id), None, Some("children"));
+        return append_missing_surviving(i_surv, surviving);
+    }
     if h_kids == i_kids {
+        ctx.record_merged(ui_path, Some(parent_id), None, Some("children"));
         return append_missing_surviving(h_surv, surviving);
     }
 
-    // Check if both sides reordered surviving base children differently.
-    let b_surv: Vec<&str> = b_kids
-        .iter()
-        .copied()
-        .filter(|id| surviving.contains(id))
-        .collect();
-    let b_surv_set: BTreeSet<&str> = b_surv.iter().copied().collect();
-    let h_common: Vec<&str> = h_kids
-        .iter()
-        .copied()
-        .filter(|id| b_surv_set.contains(id))
-        .collect();
-    let i_common: Vec<&str> = i_kids
-        .iter()
-        .copied()
-        .filter(|id| b_surv_set.contains(id))
-        .collect();
-
-    if h_common != b_surv && i_common != b_surv && h_common != i_common {
+    let push_children_conflict = |ctx: &mut MergeCtx| {
         ctx.push_conflict(
             ui_path,
             Some(parent_id),
@@ -3532,30 +4137,92 @@ fn merge_ui_child_order(
                     .collect(),
             ),
         );
+    };
+
+    // Check if both sides reordered surviving base children differently.
+    let b_surv: Vec<&str> = b_kids
+        .iter()
+        .copied()
+        .filter(|id| surviving.contains(id))
+        .collect();
+    let b_surv_set: BTreeSet<&str> = b_surv.iter().copied().collect();
+    let h_common: Vec<&str> = h_kids
+        .iter()
+        .copied()
+        .filter(|id| b_surv_set.contains(id))
+        .collect();
+    let i_common: Vec<&str> = i_kids
+        .iter()
+        .copied()
+        .filter(|id| b_surv_set.contains(id))
+        .collect();
+
+    if h_common != b_surv && i_common != b_surv && h_common != i_common {
+        push_children_conflict(ctx);
         return append_missing_surviving(h_surv, surviving);
     }
 
-    // Combine non-conflicting sibling order: start from whichever side reordered common children
-    // (defaulting to `head`), then append any newly added surviving children from the other side.
-    let primary = if i_common != b_surv { i_surv } else { h_surv };
-    let secondary = if i_common != b_surv {
-        filter_surv(h_kids)
+    let base_order: Vec<&str> = if i_common != b_surv {
+        i_common
     } else {
-        filter_surv(i_kids)
+        h_common
     };
 
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    // Anchor each newly inserted surviving child ID on each side to its nearest surviving
+    // predecessor in `base` (or `Start` if before all surviving base children).
+    let (h_inserts, h_id_anchor) = collect_anchored_inserts(h_kids, surviving, &b_surv_set);
+    let (i_inserts, i_id_anchor) = collect_anchored_inserts(i_kids, surviving, &b_surv_set);
+
+    // If the same new child ID was placed at different anchors on `head` vs `incoming`, conflict.
+    for (&id, &h_anc) in &h_id_anchor {
+        if let Some(&i_anc) = i_id_anchor.get(id)
+            && h_anc != i_anc
+        {
+            push_children_conflict(ctx);
+            return append_missing_surviving(h_surv, surviving);
+        }
+    }
+
+    // Assemble merged child order anchor-by-anchor; divergent insertions at the exact same anchor
+    // emit a deterministic `FieldConflict` on `children`.
     let mut out = Vec::with_capacity(surviving.len());
-    for id in primary {
-        if seen.insert(id.clone()) {
-            out.push(id);
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+
+    let emit_anchor =
+        |anchor: ChildAnchor<'_>, out: &mut Vec<String>, seen: &mut BTreeSet<String>| -> bool {
+            let h_slice = h_inserts.get(&anchor).map(Vec::as_slice).unwrap_or(&[]);
+            let i_slice = i_inserts.get(&anchor).map(Vec::as_slice).unwrap_or(&[]);
+            if !h_slice.is_empty() && !i_slice.is_empty() && h_slice != i_slice {
+                return false;
+            }
+            let chosen = if !h_slice.is_empty() {
+                h_slice
+            } else {
+                i_slice
+            };
+            for &id in chosen {
+                if seen.insert(id.to_owned()) {
+                    out.push(id.to_owned());
+                }
+            }
+            true
+        };
+
+    if !emit_anchor(ChildAnchor::Start, &mut out, &mut seen) {
+        push_children_conflict(ctx);
+        return append_missing_surviving(h_surv, surviving);
+    }
+    for &base_id in &base_order {
+        if seen.insert(base_id.to_owned()) {
+            out.push(base_id.to_owned());
+        }
+        if !emit_anchor(ChildAnchor::After(base_id), &mut out, &mut seen) {
+            push_children_conflict(ctx);
+            return append_missing_surviving(h_surv, surviving);
         }
     }
-    for id in secondary {
-        if seen.insert(id.clone()) {
-            out.push(id);
-        }
-    }
+
+    ctx.record_merged(ui_path, Some(parent_id), None, Some("children"));
     append_missing_surviving(out, surviving)
 }
 
@@ -4896,5 +5563,715 @@ den = 60
             .expect("convergent file deletion must succeed");
         assert!(outcome.files.is_empty());
         assert_eq!(outcome.merged_paths, vec!["shaders/water.slang"]);
+    }
+
+    fn build_workspace_with_derived_prefab() -> ProjectWorkspace {
+        let mut ws = build_base_workspace();
+        ws.prefabs.insert(
+            "prefabs/boss.prefab.json".to_owned(),
+            PrefabDocument {
+                schema_version: 1,
+                id: "boss".to_owned(),
+                extends: Some("prefabs/enemy.prefab.json".to_owned()),
+                components: BTreeMap::from([(
+                    "Health".to_owned(),
+                    BTreeMap::from([("max_hp".to_owned(), json!(500))]),
+                )]),
+                removed_components: BTreeSet::new(),
+                assets: EntityAssetBindings::default(),
+            },
+        );
+        ws.validate_and_canonicalize().unwrap();
+        ws
+    }
+
+    fn make_ui_label(id: &str) -> UiNodeSpec {
+        let mut node = UiNodeSpec::new(id);
+        node.text = Some(UiTextSpec {
+            content: id.to_owned(),
+            font_size: 16.0,
+            ..UiTextSpec::default()
+        });
+        node
+    }
+
+    #[test]
+    fn finding1_per_side_prefab_resolution_preserves_removed_components_identity_laws() {
+        // Case 1: Entity instance — one side adds `Collider` to `enemy.prefab` AND adds
+        // `Collider` to `goblin_01.removed_components` while the other side == `base`.
+        let base = build_base_workspace();
+        let mut edited = base.clone();
+        edited
+            .prefabs
+            .get_mut("prefabs/enemy.prefab.json")
+            .unwrap()
+            .components
+            .insert(
+                "Collider".to_owned(),
+                BTreeMap::from([("friction".to_owned(), json!(0.3))]),
+            );
+        find_entity_mut(&mut edited, "gameplay", "goblin_01")
+            .removed_components
+            .insert("Collider".to_owned());
+        edited.validate_and_canonicalize().unwrap();
+
+        // Identity law 1: merge(base, edited, base) == edited
+        let merged_h = three_way_merge_workspaces(&base, &edited, &base)
+            .unwrap()
+            .expect("merge(base, head, base) must succeed");
+        assert_eq!(
+            merged_h.workspace.serialize_canonical_files().unwrap(),
+            edited.serialize_canonical_files().unwrap()
+        );
+        assert!(
+            find_entity(&merged_h.workspace, "gameplay", "goblin_01")
+                .removed_components
+                .contains("Collider")
+        );
+        let resolved_h = merged_h
+            .workspace
+            .resolve_scene_entities("scenes/level_01")
+            .unwrap();
+        let goblin_h = resolved_h.iter().find(|e| e.id == "goblin_01").unwrap();
+        assert!(!goblin_h.components.contains_key("Collider"));
+
+        // Identity law 2: merge(base, base, edited) == edited
+        let merged_i = three_way_merge_workspaces(&base, &base, &edited)
+            .unwrap()
+            .expect("merge(base, base, incoming) must succeed");
+        assert_eq!(
+            merged_i.workspace.serialize_canonical_files().unwrap(),
+            edited.serialize_canonical_files().unwrap()
+        );
+        assert!(
+            find_entity(&merged_i.workspace, "gameplay", "goblin_01")
+                .removed_components
+                .contains("Collider")
+        );
+
+        // Case 2: Derived prefab (`boss.prefab` extends `enemy.prefab`, alphabetically earlier!)
+        // — one side adds `Collider` to `enemy.prefab` AND adds `Collider` to
+        // `boss.prefab.removed_components`.
+        let base_derived = build_workspace_with_derived_prefab();
+        let mut edited_derived = base_derived.clone();
+        edited_derived
+            .prefabs
+            .get_mut("prefabs/enemy.prefab.json")
+            .unwrap()
+            .components
+            .insert(
+                "Collider".to_owned(),
+                BTreeMap::from([("friction".to_owned(), json!(0.4))]),
+            );
+        edited_derived
+            .prefabs
+            .get_mut("prefabs/boss.prefab.json")
+            .unwrap()
+            .removed_components
+            .insert("Collider".to_owned());
+        edited_derived.validate_and_canonicalize().unwrap();
+
+        let merged_dh = three_way_merge_workspaces(&base_derived, &edited_derived, &base_derived)
+            .unwrap()
+            .expect("derived prefab merge(base, head, base) must succeed");
+        assert_eq!(
+            merged_dh.workspace.serialize_canonical_files().unwrap(),
+            edited_derived.serialize_canonical_files().unwrap()
+        );
+        assert!(
+            merged_dh.workspace.prefabs["prefabs/boss.prefab.json"]
+                .removed_components
+                .contains("Collider")
+        );
+        assert!(
+            !merged_dh.workspace.resolved_prefabs["prefabs/boss.prefab.json"]
+                .components
+                .contains_key("Collider")
+        );
+
+        let merged_di = three_way_merge_workspaces(&base_derived, &base_derived, &edited_derived)
+            .unwrap()
+            .expect("derived prefab merge(base, base, incoming) must succeed");
+        assert_eq!(
+            merged_di.workspace.serialize_canonical_files().unwrap(),
+            edited_derived.serialize_canonical_files().unwrap()
+        );
+
+        // Case 3: Both sides add identical `Collider` to `enemy.prefab`; `head` excludes it on
+        // `goblin_01` while `incoming` leaves `goblin_01` untouched -> exclusion preserved.
+        let mut inc_only_prefab = base.clone();
+        inc_only_prefab
+            .prefabs
+            .get_mut("prefabs/enemy.prefab.json")
+            .unwrap()
+            .components
+            .insert(
+                "Collider".to_owned(),
+                BTreeMap::from([("friction".to_owned(), json!(0.3))]),
+            );
+        inc_only_prefab.validate_and_canonicalize().unwrap();
+
+        let merged_both = three_way_merge_workspaces(&base, &edited, &inc_only_prefab)
+            .unwrap()
+            .expect("convergent prefab component add + single-side instance exclusion must merge");
+        assert!(
+            find_entity(&merged_both.workspace, "gameplay", "goblin_01")
+                .removed_components
+                .contains("Collider")
+        );
+    }
+
+    #[test]
+    fn finding2_cross_prefab_delete_vs_override_conflicts_and_convergent_removal_succeeds() {
+        // Part A: Entity instance delete-vs-override conflict (both directions).
+        let base = build_base_workspace();
+        let mut side_remove_prefab_health = base.clone();
+        side_remove_prefab_health
+            .prefabs
+            .get_mut("prefabs/enemy.prefab.json")
+            .unwrap()
+            .components
+            .remove("Health");
+        side_remove_prefab_health
+            .validate_and_canonicalize()
+            .unwrap();
+
+        let mut side_override_goblin_health = base.clone();
+        find_entity_mut(&mut side_override_goblin_health, "gameplay", "goblin_01")
+            .overrides
+            .insert(
+                "Health".to_owned(),
+                BTreeMap::from([("hp".to_owned(), json!(40))]),
+            );
+        side_override_goblin_health
+            .validate_and_canonicalize()
+            .unwrap();
+
+        // head removes Health from enemy.prefab, incoming overrides goblin_01.Health.hp = 40 -> FieldConflict.
+        let conflicts = three_way_merge_workspaces(
+            &base,
+            &side_remove_prefab_health,
+            &side_override_goblin_health,
+        )
+        .unwrap()
+        .expect_err("prefab component removal vs instance override must emit FieldConflict");
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(
+            conflicts[0].path,
+            "scenes/level_01/layers/gameplay.layer.json::goblin_01.Health"
+        );
+        assert_eq!(conflicts[0].head, Value::Null);
+        assert_eq!(conflicts[0].incoming["hp"], json!(40));
+
+        // Symmetric: head overrides goblin_01.Health.hp = 40, incoming removes Health from enemy.prefab.
+        let conflicts_sym = three_way_merge_workspaces(
+            &base,
+            &side_override_goblin_health,
+            &side_remove_prefab_health,
+        )
+        .unwrap()
+        .expect_err("instance override vs prefab component removal must emit FieldConflict");
+        assert_eq!(conflicts_sym.len(), 1);
+        assert_eq!(
+            conflicts_sym[0].path,
+            "scenes/level_01/layers/gameplay.layer.json::goblin_01.Health"
+        );
+        assert_eq!(conflicts_sym[0].incoming, Value::Null);
+        assert_eq!(conflicts_sym[0].head["hp"], json!(40));
+
+        // Part B: Convergent removal — head removes Health from enemy.prefab AND incoming adds
+        // Health to goblin_01.removed_components -> merges cleanly and drops stale entry!
+        let mut side_remove_goblin_health = base.clone();
+        find_entity_mut(&mut side_remove_goblin_health, "gameplay", "goblin_01")
+            .removed_components
+            .insert("Health".to_owned());
+        side_remove_goblin_health
+            .validate_and_canonicalize()
+            .unwrap();
+
+        let outcome_conv = three_way_merge_workspaces(
+            &base,
+            &side_remove_prefab_health,
+            &side_remove_goblin_health,
+        )
+        .unwrap()
+        .expect("prefab removal + instance removed_components must converge cleanly");
+        assert!(
+            !outcome_conv.workspace.prefabs["prefabs/enemy.prefab.json"]
+                .components
+                .contains_key("Health")
+        );
+        assert!(
+            find_entity(&outcome_conv.workspace, "gameplay", "goblin_01")
+                .removed_components
+                .is_empty()
+        );
+        let resolved_conv = outcome_conv
+            .workspace
+            .resolve_scene_entities("scenes/level_01")
+            .unwrap();
+        assert!(
+            !resolved_conv
+                .iter()
+                .find(|e| e.id == "goblin_01")
+                .unwrap()
+                .components
+                .contains_key("Health")
+        );
+
+        // Symmetric convergent removal.
+        let outcome_conv_sym = three_way_merge_workspaces(
+            &base,
+            &side_remove_goblin_health,
+            &side_remove_prefab_health,
+        )
+        .unwrap()
+        .expect("instance removed_components + prefab removal must converge cleanly");
+        assert!(
+            find_entity(&outcome_conv_sym.workspace, "gameplay", "goblin_01")
+                .removed_components
+                .is_empty()
+        );
+
+        // Part C: Derived prefab (`boss.prefab` extends `enemy.prefab`) — parent removal vs
+        // child prefab override MUST conflict, and parent removal + child `removed_components`
+        // MUST converge cleanly.
+        let mut base_derived = build_base_workspace();
+        base_derived.prefabs.insert(
+            "prefabs/boss.prefab.json".to_owned(),
+            PrefabDocument {
+                schema_version: 1,
+                id: "boss".to_owned(),
+                extends: Some("prefabs/enemy.prefab.json".to_owned()),
+                components: BTreeMap::new(),
+                removed_components: BTreeSet::new(),
+                assets: EntityAssetBindings::default(),
+            },
+        );
+        base_derived.validate_and_canonicalize().unwrap();
+
+        let mut head_del_parent_health = base_derived.clone();
+        head_del_parent_health
+            .prefabs
+            .get_mut("prefabs/enemy.prefab.json")
+            .unwrap()
+            .components
+            .remove("Health");
+        head_del_parent_health.validate_and_canonicalize().unwrap();
+
+        let mut inc_override_boss_health = base_derived.clone();
+        inc_override_boss_health
+            .prefabs
+            .get_mut("prefabs/boss.prefab.json")
+            .unwrap()
+            .components
+            .insert(
+                "Health".to_owned(),
+                BTreeMap::from([("hp".to_owned(), json!(250))]),
+            );
+        inc_override_boss_health
+            .validate_and_canonicalize()
+            .unwrap();
+
+        let derived_conflicts = three_way_merge_workspaces(
+            &base_derived,
+            &head_del_parent_health,
+            &inc_override_boss_health,
+        )
+        .unwrap()
+        .expect_err("parent prefab removal vs derived prefab override must emit FieldConflict");
+        assert_eq!(derived_conflicts.len(), 1);
+        assert_eq!(
+            derived_conflicts[0].path,
+            "prefabs/boss.prefab.json::Health"
+        );
+        assert_eq!(derived_conflicts[0].head, Value::Null);
+        assert_eq!(derived_conflicts[0].incoming["hp"], json!(250));
+
+        let mut inc_remove_boss_health = base_derived.clone();
+        inc_remove_boss_health
+            .prefabs
+            .get_mut("prefabs/boss.prefab.json")
+            .unwrap()
+            .removed_components
+            .insert("Health".to_owned());
+        inc_remove_boss_health.validate_and_canonicalize().unwrap();
+
+        let derived_conv = three_way_merge_workspaces(
+            &base_derived,
+            &head_del_parent_health,
+            &inc_remove_boss_health,
+        )
+        .unwrap()
+        .expect("parent prefab removal + derived prefab removed_components must converge cleanly");
+        assert!(
+            derived_conv.workspace.prefabs["prefabs/boss.prefab.json"]
+                .removed_components
+                .is_empty()
+        );
+        assert!(
+            !derived_conv.workspace.resolved_prefabs["prefabs/boss.prefab.json"]
+                .components
+                .contains_key("Health")
+        );
+
+        // Part D: Newly spawned prefab instance on `incoming` overriding `Health` vs `head`
+        // removing `Health` from `enemy.prefab` -> FieldConflict; newly spawned instance with
+        // `removed_components: ["Health"]` -> convergent removal.
+        let mut inc_spawn_override = base.clone();
+        inc_spawn_override
+            .scenes
+            .get_mut("scenes/level_01")
+            .unwrap()
+            .layers
+            .get_mut("gameplay")
+            .unwrap()
+            .entities
+            .push(EntitySpec {
+                id: "goblin_02".to_owned(),
+                parent: None,
+                prefab: Some("prefabs/enemy.prefab.json".to_owned()),
+                components: BTreeMap::new(),
+                overrides: BTreeMap::from([(
+                    "Health".to_owned(),
+                    BTreeMap::from([("hp".to_owned(), json!(40))]),
+                )]),
+                removed_components: BTreeSet::new(),
+                assets: EntityAssetBindings::default(),
+            });
+        inc_spawn_override.validate_and_canonicalize().unwrap();
+
+        let spawn_conflicts =
+            three_way_merge_workspaces(&base, &side_remove_prefab_health, &inc_spawn_override)
+                .unwrap()
+                .expect_err(
+                    "new prefab instance overriding parent-deleted component must conflict",
+                );
+        assert_eq!(spawn_conflicts.len(), 1);
+        assert_eq!(
+            spawn_conflicts[0].path,
+            "scenes/level_01/layers/gameplay.layer.json::goblin_02.Health"
+        );
+
+        let mut inc_spawn_removed = base.clone();
+        inc_spawn_removed
+            .scenes
+            .get_mut("scenes/level_01")
+            .unwrap()
+            .layers
+            .get_mut("gameplay")
+            .unwrap()
+            .entities
+            .push(EntitySpec {
+                id: "goblin_02".to_owned(),
+                parent: None,
+                prefab: Some("prefabs/enemy.prefab.json".to_owned()),
+                components: BTreeMap::new(),
+                overrides: BTreeMap::new(),
+                removed_components: BTreeSet::from(["Health".to_owned()]),
+                assets: EntityAssetBindings::default(),
+            });
+        inc_spawn_removed.validate_and_canonicalize().unwrap();
+
+        let spawn_conv = three_way_merge_workspaces(
+            &base,
+            &side_remove_prefab_health,
+            &inc_spawn_removed,
+        )
+        .unwrap()
+        .expect(
+            "new prefab instance with removed_components matching parent deletion must converge",
+        );
+        assert!(
+            find_entity(&spawn_conv.workspace, "gameplay", "goblin_02")
+                .removed_components
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn finding3_incoming_and_head_override_pins_preserved_and_no_spurious_conflicts() {
+        let base = build_base_workspace();
+
+        // One side updates `enemy.prefab` Health.max_hp = 150 AND explicitly pins
+        // `goblin_01.overrides.Health.max_hp = 100`.
+        let mut pinned = base.clone();
+        pinned
+            .prefabs
+            .get_mut("prefabs/enemy.prefab.json")
+            .unwrap()
+            .components
+            .get_mut("Health")
+            .unwrap()
+            .insert("max_hp".to_owned(), json!(150));
+        find_entity_mut(&mut pinned, "gameplay", "goblin_01")
+            .overrides
+            .insert(
+                "Health".to_owned(),
+                BTreeMap::from([("max_hp".to_owned(), json!(100))]),
+            );
+        pinned.validate_and_canonicalize().unwrap();
+
+        // 1. merge(base, base, incoming) == incoming (incoming pin MUST be preserved!)
+        let outcome_inc = three_way_merge_workspaces(&base, &base, &pinned)
+            .unwrap()
+            .expect("incoming prefab update + instance pin must merge cleanly");
+        assert_eq!(
+            outcome_inc.workspace.serialize_canonical_files().unwrap(),
+            pinned.serialize_canonical_files().unwrap()
+        );
+        assert_eq!(
+            outcome_inc.workspace.prefabs["prefabs/enemy.prefab.json"].components["Health"]["max_hp"],
+            json!(150)
+        );
+        assert_eq!(
+            find_entity(&outcome_inc.workspace, "gameplay", "goblin_01").overrides["Health"]["max_hp"],
+            json!(100)
+        );
+        let resolved_inc = outcome_inc
+            .workspace
+            .resolve_scene_entities("scenes/level_01")
+            .unwrap();
+        assert_eq!(
+            resolved_inc
+                .iter()
+                .find(|e| e.id == "goblin_01")
+                .unwrap()
+                .components["Health"]["max_hp"],
+            json!(100)
+        );
+
+        // 2. Symmetric: merge(base, head, base) == head
+        let outcome_head = three_way_merge_workspaces(&base, &pinned, &base)
+            .unwrap()
+            .expect("head prefab update + instance pin must merge cleanly");
+        assert_eq!(
+            outcome_head.workspace.serialize_canonical_files().unwrap(),
+            pinned.serialize_canonical_files().unwrap()
+        );
+
+        // 3. Explicit pin vs divergent override on the other side -> FieldConflict!
+        let mut other_override = base.clone();
+        find_entity_mut(&mut other_override, "gameplay", "goblin_01")
+            .overrides
+            .insert(
+                "Health".to_owned(),
+                BTreeMap::from([("max_hp".to_owned(), json!(200))]),
+            );
+        other_override.validate_and_canonicalize().unwrap();
+
+        let pin_conflicts = three_way_merge_workspaces(&base, &pinned, &other_override)
+            .unwrap()
+            .expect_err("explicit pin vs divergent override on same field must conflict");
+        assert_eq!(pin_conflicts.len(), 1);
+        assert_eq!(
+            pin_conflicts[0].path,
+            "scenes/level_01/layers/gameplay.layer.json::goblin_01.Health.max_hp"
+        );
+
+        // 4. Untouched instance while parent prefab changes on `head` vs `goblin_01` removing
+        //    `Health` on `incoming` -> NO spurious conflict!
+        let mut head_prefab_only = base.clone();
+        head_prefab_only
+            .prefabs
+            .get_mut("prefabs/enemy.prefab.json")
+            .unwrap()
+            .components
+            .get_mut("Health")
+            .unwrap()
+            .insert("max_hp".to_owned(), json!(150));
+        head_prefab_only.validate_and_canonicalize().unwrap();
+
+        let mut inc_remove_health = base.clone();
+        find_entity_mut(&mut inc_remove_health, "gameplay", "goblin_01")
+            .removed_components
+            .insert("Health".to_owned());
+        inc_remove_health.validate_and_canonicalize().unwrap();
+
+        let outcome_no_spurious = three_way_merge_workspaces(
+            &base,
+            &head_prefab_only,
+            &inc_remove_health,
+        )
+        .unwrap()
+        .expect(
+            "parent prefab field edit vs instance removed_components must not spuriously conflict",
+        );
+        assert_eq!(
+            outcome_no_spurious.workspace.prefabs["prefabs/enemy.prefab.json"].components["Health"]
+                ["max_hp"],
+            json!(150)
+        );
+        assert!(
+            find_entity(&outcome_no_spurious.workspace, "gameplay", "goblin_01")
+                .removed_components
+                .contains("Health")
+        );
+
+        // 5. Minimization drift on `head` (`base` had goblin override `hp: 80`, `head` changed
+        //    parent `hp: 80` so minimization dropped raw override) vs `incoming` removing `Health`
+        //    from `goblin_01` -> NO spurious conflict!
+        let mut base_with_ovr = base.clone();
+        find_entity_mut(&mut base_with_ovr, "gameplay", "goblin_01")
+            .overrides
+            .insert(
+                "Health".to_owned(),
+                BTreeMap::from([("hp".to_owned(), json!(80))]),
+            );
+        base_with_ovr.validate_and_canonicalize().unwrap();
+
+        let mut head_minimized = base_with_ovr.clone();
+        head_minimized
+            .prefabs
+            .get_mut("prefabs/enemy.prefab.json")
+            .unwrap()
+            .components
+            .get_mut("Health")
+            .unwrap()
+            .insert("hp".to_owned(), json!(80));
+        head_minimized.validate_and_canonicalize().unwrap();
+        assert!(
+            find_entity(&head_minimized, "gameplay", "goblin_01")
+                .overrides
+                .is_empty()
+        );
+
+        let mut inc_rem_ovr = base_with_ovr.clone();
+        let gob = find_entity_mut(&mut inc_rem_ovr, "gameplay", "goblin_01");
+        gob.overrides.remove("Health");
+        gob.removed_components.insert("Health".to_owned());
+        inc_rem_ovr.validate_and_canonicalize().unwrap();
+
+        let outcome_min = three_way_merge_workspaces(&base_with_ovr, &head_minimized, &inc_rem_ovr)
+            .unwrap()
+            .expect("minimization drift must not trigger spurious delete-vs-modify conflict");
+        assert!(
+            find_entity(&outcome_min.workspace, "gameplay", "goblin_01")
+                .removed_components
+                .contains("Health")
+        );
+    }
+
+    #[test]
+    fn finding4_ui_sibling_anchored_inserts_conflict_and_layer_move_with_component_edit() {
+        let base = build_base_workspace();
+        // `ui/hud.ui.json` base root children are ["hp_label", "score_label"] (i.e. [A, B]).
+
+        // 1. Disjoint anchors: base = [A, B], head = [X, A, B], incoming = [A, Y, B]
+        //    -> merges cleanly to [X, A, Y, B]!
+        let mut head_disjoint = base.clone();
+        head_disjoint
+            .ui_docs
+            .get_mut("ui/hud.ui.json")
+            .unwrap()
+            .root
+            .children
+            .insert(0, make_ui_label("banner_x"));
+
+        let mut inc_disjoint = base.clone();
+        inc_disjoint
+            .ui_docs
+            .get_mut("ui/hud.ui.json")
+            .unwrap()
+            .root
+            .children
+            .insert(1, make_ui_label("ammo_y"));
+
+        let outcome = three_way_merge_workspaces(&base, &head_disjoint, &inc_disjoint)
+            .unwrap()
+            .expect("concurrent UI sibling inserts at distinct anchors must auto-merge");
+        let child_ids: Vec<&str> = outcome.workspace.ui_docs["ui/hud.ui.json"]
+            .root
+            .children
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(
+            child_ids,
+            vec!["banner_x", "hp_label", "ammo_y", "score_label"]
+        );
+
+        // 2. Same anchor after `A`: base = [A, B], head = [A, X, B], incoming = [A, Y, B]
+        //    -> emits deterministic FieldConflict on `children`!
+        let mut head_same_anchor = base.clone();
+        head_same_anchor
+            .ui_docs
+            .get_mut("ui/hud.ui.json")
+            .unwrap()
+            .root
+            .children
+            .insert(1, make_ui_label("shield_x"));
+
+        let conflicts = three_way_merge_workspaces(&base, &head_same_anchor, &inc_disjoint)
+            .unwrap()
+            .expect_err("divergent UI sibling inserts at exact same anchor must conflict");
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].path, "ui/hud.ui.json::hud_root.children");
+        assert_eq!(conflicts[0].entity_id.as_deref(), Some("hud_root"));
+        assert_eq!(conflicts[0].field_path.as_deref(), Some("children"));
+        assert_eq!(conflicts[0].base, json!(["hp_label", "score_label"]));
+        assert_eq!(
+            conflicts[0].head,
+            json!(["hp_label", "shield_x", "score_label"])
+        );
+        assert_eq!(
+            conflicts[0].incoming,
+            json!(["hp_label", "ammo_y", "score_label"])
+        );
+
+        // 3. Layer move on one side + component field edit on the other -> merges into the new
+        //    layer with the updated component field (tested in both directions).
+        let mut head_layer_move = base.clone();
+        let moved = remove_entity(&mut head_layer_move, "gameplay", "door_14");
+        head_layer_move
+            .scenes
+            .get_mut("scenes/level_01")
+            .unwrap()
+            .layers
+            .get_mut("props")
+            .unwrap()
+            .entities
+            .push(moved);
+        head_layer_move.validate_and_canonicalize().unwrap();
+
+        let mut inc_field_edit = base.clone();
+        find_entity_mut(&mut inc_field_edit, "gameplay", "door_14")
+            .components
+            .get_mut("Transform3D")
+            .unwrap()
+            .insert("pos".to_owned(), json!([9.0, 2.0, -3.0]));
+        inc_field_edit.validate_and_canonicalize().unwrap();
+
+        // Direction A: head moves layer, incoming edits component field.
+        let merged_a = three_way_merge_workspaces(&base, &head_layer_move, &inc_field_edit)
+            .unwrap()
+            .expect("layer move on head + component edit on incoming must auto-merge");
+        assert!(
+            merged_a.workspace.scenes["scenes/level_01"].layers["gameplay"]
+                .entities
+                .iter()
+                .all(|e| e.id != "door_14")
+        );
+        let door_a = find_entity(&merged_a.workspace, "props", "door_14");
+        assert_eq!(
+            door_a.components["Transform3D"]["pos"],
+            json!([9.0, 2.0, -3.0])
+        );
+
+        // Direction B: head edits component field, incoming moves layer.
+        let merged_b = three_way_merge_workspaces(&base, &inc_field_edit, &head_layer_move)
+            .unwrap()
+            .expect("component edit on head + layer move on incoming must auto-merge");
+        assert!(
+            merged_b.workspace.scenes["scenes/level_01"].layers["gameplay"]
+                .entities
+                .iter()
+                .all(|e| e.id != "door_14")
+        );
+        let door_b = find_entity(&merged_b.workspace, "props", "door_14");
+        assert_eq!(
+            door_b.components["Transform3D"]["pos"],
+            json!([9.0, 2.0, -3.0])
+        );
     }
 }
