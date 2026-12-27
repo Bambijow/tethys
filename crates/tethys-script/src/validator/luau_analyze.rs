@@ -37,9 +37,7 @@ pub fn generate_tethys_definitions(catalog: Option<&ComponentCatalog>) -> String
          }\n\
          \n\
          export type AnimHelpers = {\n\
-         \tFLAG_FINISHED: number,\n\
-         \tFLAG_LOOP: number,\n\
-         \tFLAG_PLAYING: number,\n\
+         \tFLAG_LOOP: number, -- legacy SkeletalAnimState.flags loop bit\n\
          \tPLAYER_FLAG_FINISHED: number,\n\
          \tPLAYER_FLAG_LOOP: number,\n\
          \tPLAYER_FLAG_PLAYING: number,\n\

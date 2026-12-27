@@ -549,6 +549,14 @@ impl ScriptRuntime {
         self.vm.nav_query_config()
     }
 
+    /// Synchronizes both the active [`NavWorld`] and [`NavQueryConfig`] from `sim` into the
+    /// script VM host context, clamping `max_expanded_nodes` to the tighter of
+    /// `sim.nav_query_config().max_expanded_nodes` and [`ScriptVmConfig::nav_max_expanded_nodes`].
+    pub fn sync_nav_from_sim(&mut self, sim: &SimWorld) {
+        self.vm.set_nav_world(sim.nav_world().clone());
+        self.vm.sync_nav_query_config(sim.nav_query_config());
+    }
+
     /// Returns `true` if guard recording is currently enabled.
     #[inline]
     pub fn guards_enabled(&self) -> bool {
@@ -1297,7 +1305,7 @@ impl ScriptRuntime {
     /// during [`SimPhase::ScriptPrePhysics`] and [`ScriptPhase::PostPhysics`] scripts during
     /// [`SimPhase::ScriptPostPhysics`] with two-phase transactional UI command flushing.
     pub fn step_sim_world(&mut self, sim: &mut SimWorld) -> ScriptResult<u64> {
-        self.set_nav_world(sim.nav_world().clone());
+        self.sync_nav_from_sim(sim);
         let mut captured_script_err: Option<ScriptError> = None;
         let step_result = sim.step_with_phase_hook(|phase, world, ui_tree, ui_router| {
             let phase_res = match phase {
@@ -3269,5 +3277,94 @@ return M
             matches!(err, ScriptError::FuelExhausted(_)),
             "expected FuelExhausted on tight budget, got {err:?}"
         );
+    }
+
+    #[test]
+    fn step_sim_world_syncs_and_clamps_nav_query_config_from_sim_world() {
+        use tethys_sim::{
+            NavGrid2D, NavGrid2DConfig, NavQueryConfig, PhysicsPlane, SimWorldBuilder,
+            StaticColliderSet2DBuilder, WorldProfileConfig,
+        };
+
+        // Wall forces a multi-cell A* detour so a tight `max_expanded_nodes` aborts pathfinding.
+        let mut wall_builder = StaticColliderSet2DBuilder::new();
+        wall_builder.add_cuboid([5.0, -0.5].into(), [0.5, 3.5].into());
+        let static_cols = wall_builder.build().unwrap();
+        let grid = NavGrid2D::from_static_colliders(
+            &static_cols,
+            NavGrid2DConfig {
+                cell_size: 0.5,
+                agent_radius: 0.25,
+                plane: PhysicsPlane::XY,
+                bounds_min: Some([0.0, -6.0]),
+                bounds_max: Some([12.0, 6.0]),
+                ..NavGrid2DConfig::default()
+            },
+        )
+        .unwrap();
+
+        let mut sim = SimWorldBuilder::new()
+            .clock(SimClock::HZ_60)
+            .profile(WorldProfileConfig::pure_2d(PhysicsPlane::XY))
+            .nav_world(grid)
+            .nav_query_config(NavQueryConfig {
+                max_expanded_nodes: 4,
+                ..NavQueryConfig::default()
+            })
+            .build()
+            .unwrap();
+
+        let src = r#"--!strict
+local M = {}
+
+function M.on_pre_physics(world, cmd)
+    local path = tethys.nav.find_path(1.0, -2.0, 0.0, 10.0, -2.0, 0.0)
+    cmd:guard("path_found", path ~= nil)
+end
+
+return M
+"#;
+
+        let catalog = ComponentCatalog::from_sealed_world(sim.world(), None).unwrap();
+        let mut rt = ScriptRuntime::new(catalog.clone(), ScriptVmConfig::default()).unwrap();
+        rt.load_script("nav_budget_sync.luau", ScriptPhase::PrePhysics, src)
+            .unwrap();
+
+        // Tighter `SimWorld::nav_query_config()` (4 nodes) bounds `tethys.nav.find_path` inside
+        // `step_sim_world` so the long detour returns `nil`.
+        rt.step_sim_world(&mut sim).unwrap();
+        assert_eq!(rt.nav_query_config().max_expanded_nodes, 4);
+        assert_eq!(rt.guards().entries().len(), 1);
+        assert!(!rt.guards().entries()[0].passed);
+
+        // Relaxing `SimWorld`'s ceiling allows `tethys.nav.find_path` to succeed without the VM
+        // ceiling having been permanently lowered.
+        rt.clear_guards();
+        sim.set_nav_query_config(NavQueryConfig::default());
+        rt.step_sim_world(&mut sim).unwrap();
+        assert_eq!(
+            rt.nav_query_config().max_expanded_nodes,
+            ScriptVmConfig::default().nav_max_expanded_nodes
+        );
+        assert_eq!(rt.guards().entries().len(), 1);
+        assert!(rt.guards().entries()[0].passed);
+
+        // Conversely, a tighter `ScriptVmConfig::nav_max_expanded_nodes` ceiling is never weakened
+        // by a looser `SimWorld::nav_query_config()`.
+        let mut rt_tight_vm = ScriptRuntime::new(
+            catalog,
+            ScriptVmConfig {
+                nav_max_expanded_nodes: 4,
+                ..ScriptVmConfig::default()
+            },
+        )
+        .unwrap();
+        rt_tight_vm
+            .load_script("nav_budget_vm.luau", ScriptPhase::PrePhysics, src)
+            .unwrap();
+        rt_tight_vm.step_sim_world(&mut sim).unwrap();
+        assert_eq!(rt_tight_vm.nav_query_config().max_expanded_nodes, 4);
+        assert_eq!(rt_tight_vm.guards().entries().len(), 1);
+        assert!(!rt_tight_vm.guards().entries()[0].passed);
     }
 }

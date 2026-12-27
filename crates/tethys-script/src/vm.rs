@@ -1149,10 +1149,8 @@ impl ScriptVm {
     }
 
     fn build_tethys_anim_table(lua: &mlua::Lua) -> mlua::Result<mlua::Table> {
-        let anim_tbl = lua.create_table_with_capacity(0, 9)?;
-        anim_tbl.set("FLAG_FINISHED", tethys_sim::ANIM_PLAYER_FLAG_FINISHED)?;
+        let anim_tbl = lua.create_table_with_capacity(0, 7)?;
         anim_tbl.set("FLAG_LOOP", tethys_sim::SKELETAL_ANIM_FLAG_LOOP)?;
-        anim_tbl.set("FLAG_PLAYING", tethys_sim::ANIM_PLAYER_FLAG_PLAYING)?;
         anim_tbl.set(
             "PLAYER_FLAG_FINISHED",
             tethys_sim::ANIM_PLAYER_FLAG_FINISHED,
@@ -1798,6 +1796,20 @@ impl ScriptVm {
             .nav_query_config
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = cfg;
+    }
+
+    /// Synchronizes the active [`NavQueryConfig`] from a [`tethys_sim::SimWorld`], clamping
+    /// `max_expanded_nodes` to `sim_cfg.max_expanded_nodes.min(self.config.nav_max_expanded_nodes)`
+    /// without mutating the VM's configured ceiling.
+    pub(crate) fn sync_nav_query_config(&mut self, mut sim_cfg: NavQueryConfig) {
+        sim_cfg.max_expanded_nodes = sim_cfg
+            .max_expanded_nodes
+            .min(self.config.nav_max_expanded_nodes);
+        *self
+            .host_ctx
+            .nav_query_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = sim_cfg;
     }
 
     /// Returns the active [`NavQueryConfig`] used by `tethys.nav.find_path`.

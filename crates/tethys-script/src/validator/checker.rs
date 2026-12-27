@@ -2080,8 +2080,6 @@ impl<'a> Checker<'a> {
                 if matches!(
                     field,
                     "FLAG_LOOP"
-                        | "FLAG_PLAYING"
-                        | "FLAG_FINISHED"
                         | "PLAYER_FLAG_PLAYING"
                         | "PLAYER_FLAG_LOOP"
                         | "PLAYER_FLAG_FINISHED"
@@ -2095,10 +2093,10 @@ impl<'a> Checker<'a> {
                     "FORBIDDEN_API",
                     line,
                     format!(
-                        "unknown member 'tethys.anim.{field}'; expected clip_id, event_id, socket_id, FLAG_LOOP, FLAG_PLAYING, FLAG_FINISHED, PLAYER_FLAG_PLAYING, PLAYER_FLAG_LOOP, or PLAYER_FLAG_FINISHED"
+                        "unknown member 'tethys.anim.{field}'; expected clip_id, event_id, socket_id, FLAG_LOOP, PLAYER_FLAG_PLAYING, PLAYER_FLAG_LOOP, or PLAYER_FLAG_FINISHED"
                     ),
                     Some(
-                        "use tethys.anim.clip_id/event_id/socket_id or tethys.anim.PLAYER_FLAG_* / FLAG_*",
+                        "use tethys.anim.clip_id/event_id/socket_id, tethys.anim.PLAYER_FLAG_*, or legacy tethys.anim.FLAG_LOOP",
                     ),
                 );
                 return InferredType::Unknown;
@@ -2883,15 +2881,18 @@ impl<'a> Checker<'a> {
                 | InferredType::Unknown
                 | InferredType::Named(_) => InferredType::Number,
                 InferredType::Union(variants)
-                    if variants.iter().any(|v| {
-                        matches!(
-                            v,
-                            InferredType::String
-                                | InferredType::Table
-                                | InferredType::Unknown
-                                | InferredType::Named(_)
-                        )
-                    }) =>
+                    if !variants.is_empty()
+                        && variants.iter().all(|v| {
+                            matches!(
+                                v,
+                                InferredType::Nil
+                                    | InferredType::String
+                                    | InferredType::Table
+                                    | InferredType::Unknown
+                                    | InferredType::Named(_)
+                            )
+                        })
+                        && variants.iter().any(|v| !matches!(v, InferredType::Nil)) =>
                 {
                     InferredType::Number
                 }
@@ -3248,12 +3249,7 @@ fn is_pure_tethys_constant(expr: &Expr) -> bool {
             (ns.as_str(), field.as_str()),
             (
                 "anim",
-                "FLAG_LOOP"
-                    | "FLAG_PLAYING"
-                    | "FLAG_FINISHED"
-                    | "PLAYER_FLAG_PLAYING"
-                    | "PLAYER_FLAG_LOOP"
-                    | "PLAYER_FLAG_FINISHED"
+                "FLAG_LOOP" | "PLAYER_FLAG_PLAYING" | "PLAYER_FLAG_LOOP" | "PLAYER_FLAG_FINISHED"
             )
         )
 }
