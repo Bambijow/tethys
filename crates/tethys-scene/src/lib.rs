@@ -13,7 +13,7 @@
 //! - Declarative document models ([`SceneDocument`], [`LayerDocument`], [`EntitySpec`],
 //!   [`PrefabDocument`], [`CameraSpec`], [`CameraProjection`], [`EnvironmentSpec`]) and strict
 //!   semantic ID / safe relative-path validators.
-//! - Single-source [`ComponentTypeRegistry`] covering all 7 native `tethys-sim` components and
+//! - Single-source [`ComponentTypeRegistry`] covering all 14 native `tethys-sim` components and
 //!   custom gameplay components from `schemas/components.json`.
 //! - Duplicate-key-rejecting JSON parsing ([`parse_json_no_duplicate_keys`]) and embedded Draft
 //!   2020-12 JSON Schema validation ([`SchemaRegistry`], [`SchemaKind`]).
@@ -70,7 +70,9 @@ pub use project::{
     ActionBindingSpec, FixedDtConfig, PROJECT_SCHEMA_VERSION, PhysicsPlaneConfig, ProjectConfig,
     ProjectInputConfig, ProjectProfile, ProjectScriptsConfig,
 };
-pub use registry::{ComponentFieldSpec, ComponentTypeRegistry, ComponentTypeSpec};
+pub use registry::{
+    ComponentFieldSpec, ComponentTypeRegistry, ComponentTypeSpec, NATIVE_SIM_COMPONENT_COUNT,
+};
 pub use schema::{
     DRAFT_2020_12_SCHEMA_URI, MAX_JSON_BRACKET_DEPTH, SchemaKind, SchemaRegistry,
     parse_json_no_duplicate_keys,

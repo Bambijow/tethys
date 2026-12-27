@@ -10,8 +10,8 @@ use tethys_core::math::canonicalize_zero_f32;
 use tethys_core::{StateHash, StateHasher};
 use tethys_ecs::World;
 use tethys_sim::{
-    GameplayInputFrame, InputButtonState, InputEvent, SimClock, SimError, SimPhase, SimResult,
-    SimSystem, SimWorld, UiInputRouter, UiTree,
+    GameplayInputFrame, InputButtonState, InputEvent, NavQueryConfig, NavWorld, SimClock, SimError,
+    SimPhase, SimResult, SimSystem, SimWorld, UiInputRouter, UiTree,
 };
 
 use crate::batch::{ActivePhaseState, BatchBufferCache, SharedPhaseBridge, StagedCommitQueue};
@@ -532,6 +532,21 @@ impl ScriptRuntime {
     pub fn set_guards_enabled(&mut self, enabled: bool) {
         self.vm.set_guards_enabled(enabled);
         self.guards.set_enabled(enabled);
+    }
+
+    /// Installs the active [`NavWorld`] queried by `tethys.nav.*` during script execution.
+    pub fn set_nav_world(&mut self, nav_world: NavWorld) {
+        self.vm.set_nav_world(nav_world);
+    }
+
+    /// Updates the [`NavQueryConfig`] used by `tethys.nav.find_path`.
+    pub fn set_nav_query_config(&mut self, cfg: NavQueryConfig) {
+        self.vm.set_nav_query_config(cfg);
+    }
+
+    /// Returns the active [`NavQueryConfig`] used by `tethys.nav.find_path`.
+    pub fn nav_query_config(&self) -> NavQueryConfig {
+        self.vm.nav_query_config()
     }
 
     /// Returns `true` if guard recording is currently enabled.
@@ -1282,6 +1297,7 @@ impl ScriptRuntime {
     /// during [`SimPhase::ScriptPrePhysics`] and [`ScriptPhase::PostPhysics`] scripts during
     /// [`SimPhase::ScriptPostPhysics`] with two-phase transactional UI command flushing.
     pub fn step_sim_world(&mut self, sim: &mut SimWorld) -> ScriptResult<u64> {
+        self.set_nav_world(sim.nav_world().clone());
         let mut captured_script_err: Option<ScriptError> = None;
         let step_result = sim.step_with_phase_hook(|phase, world, ui_tree, ui_router| {
             let phase_res = match phase {
@@ -3113,5 +3129,145 @@ return M
         assert_eq!(rollbacks, 50);
         assert_eq!(sim_rb.state_hash(), sim_ref.state_hash());
         assert_eq!(sim_rb.world().state_hash(), sim_ref.world().state_hash());
+    }
+
+    #[test]
+    fn tethys_nav_strict_luau_api_returns_native_vectors_and_meters_astar_fuel() {
+        use tethys_sim::{
+            NavGrid2D, NavGrid2DConfig, PhysicsPlane, SimWorldBuilder, StaticColliderSet2DBuilder,
+            WorldProfileConfig,
+        };
+
+        // Build a 20m x 12m 2D grid with a vertical wall at x = 5.0 spanning y in [-4.0, 3.0],
+        // forcing A* to detour around the top gap (y > 3.0).
+        let mut wall_builder = StaticColliderSet2DBuilder::new();
+        wall_builder.add_cuboid([5.0, -0.5].into(), [0.5, 3.5].into());
+        let static_cols = wall_builder.build().unwrap();
+        let grid = NavGrid2D::from_static_colliders(
+            &static_cols,
+            NavGrid2DConfig {
+                cell_size: 0.5,
+                agent_radius: 0.25,
+                plane: PhysicsPlane::XY,
+                bounds_min: Some([0.0, -6.0]),
+                bounds_max: Some([12.0, 6.0]),
+                ..NavGrid2DConfig::default()
+            },
+        )
+        .unwrap();
+
+        let mut sim = SimWorldBuilder::new()
+            .clock(SimClock::HZ_60)
+            .profile(WorldProfileConfig::pure_2d(PhysicsPlane::XY))
+            .nav_world(grid)
+            .build()
+            .unwrap();
+
+        // 1. Validate module-scope `tethys.nav` access is rejected by static validator.
+        let bad_module_scope = r#"--!strict
+local W: boolean = tethys.nav.is_walkable(1.0, 0.0, 0.0)
+local M = {}
+function M.on_pre_physics(world, cmd)
+    assert(W == true)
+end
+return M
+"#;
+        let bad_val = validate_script(
+            "bad_nav_scope.luau",
+            bad_module_scope,
+            None,
+            &crate::validator::ValidatorConfig::default(),
+        );
+        assert!(bad_val.is_err(), "module-scope tethys.nav must be rejected");
+
+        // 2. Valid `--!strict` script verifying native Luau `vector` waypoints, `is_walkable`,
+        //    `nearest_point`, unreachable/non-finite `nil`, and `tethys.nav` frozen table.
+        let nav_src = r#"--!strict
+local M = {}
+
+function M.on_pre_physics(world, cmd)
+    assert(table.isfrozen(tethys.nav))
+    assert(tethys.nav.is_walkable(1.0, 0.0, 0.0) == true)
+    assert(tethys.nav.is_walkable(4.4, 0.0, 0.0) == false)
+    assert(tethys.nav.is_walkable(0 / 0, 0.0, 0.0) == false)
+
+    local snapped = tethys.nav.nearest_point(4.4, 0.0, 0.0)
+    assert(snapped ~= nil)
+    assert(type(snapped) == "vector")
+    assert(tethys.nav.is_walkable(snapped.x, snapped.y, snapped.z) == true)
+    assert(tethys.nav.nearest_point(0 / 0, 0.0, 0.0) == nil)
+
+    local path = tethys.nav.find_path(1.0, -2.0, 0.0, 10.0, -2.0, 0.0)
+    assert(path ~= nil)
+    assert(#path >= 2)
+    for i = 1, #path do
+        local wp = path[i]
+        assert(type(wp) == "vector")
+        assert(wp.z == 0)
+    end
+    -- Non-finite inputs return nil cleanly.
+    assert(tethys.nav.find_path(0 / 0, 0.0, 0.0, 10.0, 0.0, 0.0) == nil)
+
+    cmd:guard("nav_ok", true, { waypoints = #path })
+end
+
+return M
+"#;
+
+        let catalog = ComponentCatalog::from_sealed_world(sim.world(), None).unwrap();
+        let mut rt = ScriptRuntime::new(catalog.clone(), ScriptVmConfig::default()).unwrap();
+        rt.load_script("nav_test.luau", ScriptPhase::PrePhysics, nav_src)
+            .unwrap();
+
+        // `step_sim_world` automatically syncs `sim.nav_world()` into `ScriptRuntime`!
+        rt.step_sim_world(&mut sim).unwrap();
+        assert_eq!(rt.guards().entries().len(), 1);
+        assert_eq!(rt.guards().entries()[0].guard, "nav_ok");
+
+        // 3. Dynamic proportional fuel metering: longer detour query charges strictly more fuel
+        //    than a trivial same-cell query, and a tight fuel budget trips `FuelExhausted`.
+        let short_src = r#"--!strict
+local M = {}
+function M.on_pre_physics(world, cmd)
+    local p = tethys.nav.find_path(1.0, 0.0, 0.0, 1.1, 0.0, 0.0)
+    assert(p ~= nil)
+end
+return M
+"#;
+        let long_src = r#"--!strict
+local M = {}
+function M.on_pre_physics(world, cmd)
+    local p = tethys.nav.find_path(1.0, -2.0, 0.0, 10.0, -2.0, 0.0)
+    assert(p ~= nil)
+end
+return M
+"#;
+        let mut rt_short = ScriptRuntime::new(catalog.clone(), ScriptVmConfig::default()).unwrap();
+        rt_short
+            .load_script("nav_short.luau", ScriptPhase::PrePhysics, short_src)
+            .unwrap();
+        rt_short.step_sim_world(&mut sim).unwrap();
+        let short_fuel = rt_short.vm().last_fuel_used();
+
+        let mut rt_long = ScriptRuntime::new(catalog.clone(), ScriptVmConfig::default()).unwrap();
+        rt_long
+            .load_script("nav_long.luau", ScriptPhase::PrePhysics, long_src)
+            .unwrap();
+        rt_long.step_sim_world(&mut sim).unwrap();
+        let long_fuel = rt_long.vm().last_fuel_used();
+
+        assert!(
+            long_fuel > short_fuel,
+            "long detour A* query ({long_fuel} fuel) must charge strictly more fuel than trivial query ({short_fuel} fuel)"
+        );
+
+        // Set budget strictly below `long_fuel` (but above `BASE_NAV_CALL_FUEL`) so proportional
+        // node-expansion charging trips `ScriptError::FuelExhausted` cleanly!
+        rt_long.set_fuel_budget(short_fuel.max(crate::BASE_NAV_CALL_FUEL + 8));
+        let err = rt_long.step_sim_world(&mut sim).unwrap_err();
+        assert!(
+            matches!(err, ScriptError::FuelExhausted(_)),
+            "expected FuelExhausted on tight budget, got {err:?}"
+        );
     }
 }

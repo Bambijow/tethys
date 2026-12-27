@@ -6,11 +6,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use tethys_core::math::canonicalize_zero_f32;
 use tethys_core::{SimRng, SimRngState};
 use tethys_ecs::EntityId;
+use tethys_sim::{DEFAULT_MAX_EXPANDED_NODES, NavQueryConfig, NavWorld};
 
 use crate::batch::{
-    BatchBufferCache, SharedPhaseBridge, execute_bridged_collisions, execute_bridged_query,
+    BatchBufferCache, SharedPhaseBridge, execute_bridged_anim_events, execute_bridged_collisions,
+    execute_bridged_query,
 };
 use crate::command_buffer::{
     CommandBuffer, caller_line, lua_table_to_component_overrides, lua_table_to_guard_metrics,
@@ -29,6 +32,12 @@ pub const DEFAULT_FUEL_COST_PER_INTERRUPT: u64 = 16;
 
 /// Default maximum Luau VM heap memory limit in bytes (`64 MiB`).
 pub const DEFAULT_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Base instruction-fuel units charged for every `tethys.nav.*` query call.
+pub const BASE_NAV_CALL_FUEL: u64 = 32;
+
+/// Instruction-fuel units charged per expanded A* graph node during `tethys.nav.find_path`.
+pub const FUEL_PER_EXPANDED_NODE: u64 = 4;
 
 /// Minimum fuel budget granted when evaluating a pure module initialization chunk so tiny
 /// per-system test budgets still allow loading pure module headers while cutting off top-level
@@ -110,6 +119,9 @@ pub struct ScriptVmConfig {
     pub validator: ValidatorConfig,
     /// Whether `tethys.guard` and `cmd:guard` evaluations are recorded.
     pub guards_enabled: bool,
+    /// Maximum A* graph nodes expanded per `tethys.nav.find_path` call (defaults to
+    /// [`DEFAULT_MAX_EXPANDED_NODES`] = `16_384`).
+    pub nav_max_expanded_nodes: u32,
 }
 
 impl Default for ScriptVmConfig {
@@ -122,6 +134,7 @@ impl Default for ScriptVmConfig {
             debug_level: 1,
             validator: ValidatorConfig::default(),
             guards_enabled: true,
+            nav_max_expanded_nodes: DEFAULT_MAX_EXPANDED_NODES,
         }
     }
 }
@@ -396,11 +409,13 @@ pub(crate) struct HostContext {
     pub(crate) host_dirty: AtomicBool,
     pub(crate) input_state: Mutex<ScriptInputState>,
     pub(crate) ui_state: Mutex<ScriptUiSnapshot>,
+    pub(crate) nav_world: Mutex<NavWorld>,
+    pub(crate) nav_query_config: Mutex<NavQueryConfig>,
     pub(crate) staged: Mutex<StagedHostData>,
 }
 
 impl HostContext {
-    fn new(guards_enabled: bool) -> Self {
+    fn new(guards_enabled: bool, nav_max_expanded_nodes: u32) -> Self {
         let init_rng = SimRng::from_seed_u64(0);
         let base_rng_state = init_rng.snapshot();
         Self {
@@ -411,6 +426,11 @@ impl HostContext {
             host_dirty: AtomicBool::new(false),
             input_state: Mutex::new(ScriptInputState::new()),
             ui_state: Mutex::new(ScriptUiSnapshot::new()),
+            nav_world: Mutex::new(NavWorld::None),
+            nav_query_config: Mutex::new(NavQueryConfig {
+                max_expanded_nodes: nav_max_expanded_nodes,
+                ..NavQueryConfig::default()
+            }),
             staged: Mutex::new(StagedHostData {
                 active: false,
                 active_script: String::new(),
@@ -566,7 +586,10 @@ impl ScriptVm {
             config.fuel_budget,
             config.fuel_cost_per_interrupt,
         ));
-        let host_ctx = Arc::new(HostContext::new(config.guards_enabled));
+        let host_ctx = Arc::new(HostContext::new(
+            config.guards_enabled,
+            config.nav_max_expanded_nodes,
+        ));
         let phase_bridge = Arc::new(SharedPhaseBridge::new());
 
         let compiler = Self::build_compiler(&config);
@@ -832,8 +855,9 @@ impl ScriptVm {
         })?;
         globals.set("xpcall", safe_xpcall)?;
 
-        // 5. Pre-build frozen `tethys` global (`rng`, `guard`, `tick`, `dt`) once at VM init.
-        let tethys_tbl = Self::build_tethys_global(lua, host_ctx)?;
+        // 5. Pre-build frozen `tethys` global (`anim`, `audio`, `dt`, `guard`, `input`, `nav`,
+        //    `rng`, `tick`, `ui`) once at VM init.
+        let tethys_tbl = Self::build_tethys_global(lua, fuel_state, host_ctx)?;
         globals.set("tethys", tethys_tbl)?;
 
         // 6. Enable Luau sandbox mode, freeze the thread global table against runtime writes, and
@@ -857,6 +881,7 @@ impl ScriptVm {
 
     fn build_tethys_global(
         lua: &mlua::Lua,
+        fuel_state: &Arc<FuelState>,
         host_ctx: &Arc<HostContext>,
     ) -> mlua::Result<mlua::Table> {
         let rng_tbl = lua.create_table_with_capacity(0, 9)?;
@@ -1053,9 +1078,10 @@ impl ScriptVm {
         let anim_tbl = Self::build_tethys_anim_table(lua)?;
         let audio_tbl = Self::build_tethys_audio_table(lua)?;
         let input_tbl = Self::build_tethys_input_table(lua, host_ctx)?;
+        let nav_tbl = Self::build_tethys_nav_table(lua, fuel_state, host_ctx)?;
         let ui_tbl = Self::build_tethys_ui_table(lua, host_ctx)?;
 
-        let tethys_tbl = lua.create_table_with_capacity(0, 8)?;
+        let tethys_tbl = lua.create_table_with_capacity(0, 9)?;
         tethys_tbl.set("anim", anim_tbl)?;
         tethys_tbl.set("audio", audio_tbl)?;
         {
@@ -1108,6 +1134,7 @@ impl ScriptVm {
             )?;
         }
         tethys_tbl.set("input", input_tbl)?;
+        tethys_tbl.set("nav", nav_tbl)?;
         tethys_tbl.set("rng", rng_tbl)?;
         {
             let ctx = Arc::clone(host_ctx);
@@ -1122,8 +1149,16 @@ impl ScriptVm {
     }
 
     fn build_tethys_anim_table(lua: &mlua::Lua) -> mlua::Result<mlua::Table> {
-        let anim_tbl = lua.create_table_with_capacity(0, 2)?;
+        let anim_tbl = lua.create_table_with_capacity(0, 9)?;
+        anim_tbl.set("FLAG_FINISHED", tethys_sim::ANIM_PLAYER_FLAG_FINISHED)?;
         anim_tbl.set("FLAG_LOOP", tethys_sim::SKELETAL_ANIM_FLAG_LOOP)?;
+        anim_tbl.set("FLAG_PLAYING", tethys_sim::ANIM_PLAYER_FLAG_PLAYING)?;
+        anim_tbl.set(
+            "PLAYER_FLAG_FINISHED",
+            tethys_sim::ANIM_PLAYER_FLAG_FINISHED,
+        )?;
+        anim_tbl.set("PLAYER_FLAG_LOOP", tethys_sim::ANIM_PLAYER_FLAG_LOOP)?;
+        anim_tbl.set("PLAYER_FLAG_PLAYING", tethys_sim::ANIM_PLAYER_FLAG_PLAYING)?;
         anim_tbl.set(
             "clip_id",
             lua.create_function(move |_lua, args: mlua::MultiValue| {
@@ -1132,8 +1167,166 @@ impl ScriptVm {
                 Ok(tethys_sim::anim_clip_id(&tag_str))
             })?,
         )?;
+        anim_tbl.set(
+            "event_id",
+            lua.create_function(move |_lua, args: mlua::MultiValue| {
+                let name = parse_single_string_arg(&args, "tethys.anim.event_id", "name")?;
+                let name_str = name.to_str()?;
+                Ok(tethys_sim::anim_event_id(&name_str))
+            })?,
+        )?;
+        anim_tbl.set(
+            "socket_id",
+            lua.create_function(move |_lua, args: mlua::MultiValue| {
+                let name = parse_single_string_arg(&args, "tethys.anim.socket_id", "name")?;
+                let name_str = name.to_str()?;
+                Ok(tethys_sim::anim_socket_id(&name_str))
+            })?,
+        )?;
         anim_tbl.set_readonly(true);
         Ok(anim_tbl)
+    }
+
+    fn build_tethys_nav_table(
+        lua: &mlua::Lua,
+        fuel_state: &Arc<FuelState>,
+        host_ctx: &Arc<HostContext>,
+    ) -> mlua::Result<mlua::Table> {
+        let nav_tbl = lua.create_table_with_capacity(0, 3)?;
+        {
+            let ctx = Arc::clone(host_ctx);
+            let fuel = Arc::clone(fuel_state);
+            nav_tbl.set(
+                "find_path",
+                lua.create_function(move |lua, args: mlua::MultiValue| {
+                    if !ctx.phase_active.load(Ordering::Relaxed) {
+                        return Err(mlua::Error::RuntimeError(
+                            "tethys.nav.find_path cannot be called outside system execution"
+                                .to_owned(),
+                        ));
+                    }
+                    let coords = parse_nav_f32_args::<6>(
+                        &args,
+                        "tethys.nav.find_path",
+                        "sx: number, sy: number, sz: number, gx: number, gy: number, gz: number",
+                    )?;
+                    fuel.charge(lua, BASE_NAV_CALL_FUEL)?;
+                    if coords.iter().any(|c| !c.is_finite()) {
+                        return Ok(mlua::Value::Nil);
+                    }
+                    let nav_world = ctx
+                        .nav_world
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if nav_world.is_none() {
+                        return Ok(mlua::Value::Nil);
+                    }
+                    let query_cfg = *ctx
+                        .nav_query_config
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let res = nav_world.find_path_with_config(
+                        [coords[0], coords[1], coords[2]],
+                        [coords[3], coords[4], coords[5]],
+                        query_cfg,
+                    );
+                    let node_cost =
+                        u64::from(res.nodes_expanded).saturating_mul(FUEL_PER_EXPANDED_NODE);
+                    if node_cost > 0 {
+                        fuel.charge(lua, node_cost)?;
+                    }
+                    if res.waypoints.is_empty() {
+                        return Ok(mlua::Value::Nil);
+                    }
+                    let tbl = lua.create_table_with_capacity(res.waypoints.len(), 0)?;
+                    for (idx, w) in res.waypoints.iter().enumerate() {
+                        let vec = mlua::Vector::new(
+                            canonicalize_zero_f32(w[0]),
+                            canonicalize_zero_f32(w[1]),
+                            canonicalize_zero_f32(w[2]),
+                        );
+                        tbl.raw_set(idx + 1, vec)?;
+                    }
+                    Ok(mlua::Value::Table(tbl))
+                })?,
+            )?;
+        }
+        {
+            let ctx = Arc::clone(host_ctx);
+            let fuel = Arc::clone(fuel_state);
+            nav_tbl.set(
+                "is_walkable",
+                lua.create_function(move |lua, args: mlua::MultiValue| {
+                    if !ctx.phase_active.load(Ordering::Relaxed) {
+                        return Err(mlua::Error::RuntimeError(
+                            "tethys.nav.is_walkable cannot be called outside system execution"
+                                .to_owned(),
+                        ));
+                    }
+                    let coords = parse_nav_f32_args::<3>(
+                        &args,
+                        "tethys.nav.is_walkable",
+                        "x: number, y: number, z: number",
+                    )?;
+                    fuel.charge(lua, BASE_NAV_CALL_FUEL)?;
+                    if coords.iter().any(|c| !c.is_finite()) {
+                        return Ok(false);
+                    }
+                    let nav_world = ctx
+                        .nav_world
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if nav_world.is_none() {
+                        return Ok(false);
+                    }
+                    Ok(nav_world.is_walkable(coords))
+                })?,
+            )?;
+        }
+        {
+            let ctx = Arc::clone(host_ctx);
+            let fuel = Arc::clone(fuel_state);
+            nav_tbl.set(
+                "nearest_point",
+                lua.create_function(move |lua, args: mlua::MultiValue| {
+                    if !ctx.phase_active.load(Ordering::Relaxed) {
+                        return Err(mlua::Error::RuntimeError(
+                            "tethys.nav.nearest_point cannot be called outside system execution"
+                                .to_owned(),
+                        ));
+                    }
+                    let coords = parse_nav_f32_args::<3>(
+                        &args,
+                        "tethys.nav.nearest_point",
+                        "x: number, y: number, z: number",
+                    )?;
+                    fuel.charge(lua, BASE_NAV_CALL_FUEL)?;
+                    if coords.iter().any(|c| !c.is_finite()) {
+                        return Ok(mlua::Value::Nil);
+                    }
+                    let nav_world = ctx
+                        .nav_world
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if nav_world.is_none() {
+                        return Ok(mlua::Value::Nil);
+                    }
+                    match nav_world.nearest_point(coords) {
+                        Some(p) => Ok(mlua::Value::Vector(mlua::Vector::new(
+                            canonicalize_zero_f32(p[0]),
+                            canonicalize_zero_f32(p[1]),
+                            canonicalize_zero_f32(p[2]),
+                        ))),
+                        None => Ok(mlua::Value::Nil),
+                    }
+                })?,
+            )?;
+        }
+        nav_tbl.set_readonly(true);
+        Ok(nav_tbl)
     }
 
     fn build_tethys_audio_table(lua: &mlua::Lua) -> mlua::Result<mlua::Table> {
@@ -1334,7 +1527,25 @@ impl ScriptVm {
         fuel_state: &Arc<FuelState>,
         phase_bridge: &Arc<SharedPhaseBridge>,
     ) -> mlua::Result<mlua::RegistryKey> {
-        let world_tbl = lua.create_table_with_capacity(0, 2)?;
+        let world_tbl = lua.create_table_with_capacity(0, 3)?;
+        {
+            let bridge = Arc::clone(phase_bridge);
+            world_tbl.raw_set(
+                "anim_events",
+                lua.create_function(move |lua, _self_world: mlua::Value| {
+                    execute_bridged_anim_events(lua, &bridge)
+                })?,
+            )?;
+        }
+        {
+            let bridge = Arc::clone(phase_bridge);
+            world_tbl.raw_set(
+                "collisions",
+                lua.create_function(move |lua, _self_world: mlua::Value| {
+                    execute_bridged_collisions(lua, &bridge)
+                })?,
+            )?;
+        }
         {
             let bridge = Arc::clone(phase_bridge);
             let fuel = Arc::clone(fuel_state);
@@ -1350,15 +1561,6 @@ impl ScriptVm {
                         execute_bridged_query(lua, &bridge, &fuel, &comps_tbl, &callback)
                     },
                 )?,
-            )?;
-        }
-        {
-            let bridge = Arc::clone(phase_bridge);
-            world_tbl.raw_set(
-                "collisions",
-                lua.create_function(move |lua, _self_world: mlua::Value| {
-                    execute_bridged_collisions(lua, &bridge)
-                })?,
             )?;
         }
         world_tbl.set_readonly(true);
@@ -1577,6 +1779,34 @@ impl ScriptVm {
         self.host_ctx
             .guards_enabled
             .store(enabled, Ordering::Relaxed);
+    }
+
+    /// Installs the active [`NavWorld`] queried by `tethys.nav.*`.
+    pub fn set_nav_world(&mut self, nav_world: NavWorld) {
+        *self
+            .host_ctx
+            .nav_world
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = nav_world;
+    }
+
+    /// Updates the [`NavQueryConfig`] used by `tethys.nav.find_path`.
+    pub fn set_nav_query_config(&mut self, cfg: NavQueryConfig) {
+        self.config.nav_max_expanded_nodes = cfg.max_expanded_nodes;
+        *self
+            .host_ctx
+            .nav_query_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cfg;
+    }
+
+    /// Returns the active [`NavQueryConfig`] used by `tethys.nav.find_path`.
+    pub fn nav_query_config(&self) -> NavQueryConfig {
+        *self
+            .host_ctx
+            .nav_query_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Returns the shared [`FuelState`] metered by the VM interrupt hook.
@@ -1808,6 +2038,41 @@ fn parse_single_string_arg(
 
 fn parse_input_action_arg(args: &mlua::MultiValue, fn_name: &str) -> mlua::Result<mlua::String> {
     parse_single_string_arg(args, fn_name, "action")
+}
+
+#[inline]
+fn parse_nav_f32_args<const N: usize>(
+    args: &mlua::MultiValue,
+    fn_name: &str,
+    signature: &str,
+) -> mlua::Result<[f32; N]> {
+    let offset = if args.len() == N + 1 && matches!(args.front(), Some(mlua::Value::Table(_))) {
+        1
+    } else if args.len() == N {
+        0
+    } else {
+        return Err(mlua::Error::RuntimeError(format!(
+            "{fn_name} expects ({signature})"
+        )));
+    };
+    let mut out = [0.0f32; N];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let Some(val) = args.get(offset + i) else {
+            return Err(mlua::Error::RuntimeError(format!(
+                "{fn_name} expects ({signature})"
+            )));
+        };
+        *slot = match val {
+            mlua::Value::Number(n) => *n as f32,
+            mlua::Value::Integer(n) => *n as f32,
+            _ => {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "{fn_name} expects ({signature})"
+                )));
+            }
+        };
+    }
+    Ok(out)
 }
 
 #[inline]

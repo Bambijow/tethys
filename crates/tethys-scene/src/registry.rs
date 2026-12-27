@@ -1,4 +1,4 @@
-//! Single-source [`ComponentTypeRegistry`] covering all 11 native `tethys-sim` components and
+//! Single-source [`ComponentTypeRegistry`] covering all 14 native `tethys-sim` components and
 //! optional custom gameplay components from `schemas/components.json`.
 
 use std::collections::BTreeMap;
@@ -8,8 +8,9 @@ use tethys_core::math::canonicalize_zero_f32;
 use tethys_ecs::SimComponent;
 use tethys_script::{ComponentSchemaFile, PodFieldType};
 use tethys_sim::{
-    Camera3D, CharacterController2D, CharacterController3D, Collider, FlipbookState,
-    GlobalTransform3D, Parent, PointLight, RigidBody, SkeletalAnimState, Transform3D,
+    AnimPlayer, Camera3D, CharacterController2D, CharacterController3D, Collider, FlipbookState,
+    GlobalTransform3D, NavAgent, Parent, PointLight, RigidBody, SkeletalAnimState, SocketAttach,
+    Transform3D,
 };
 
 use crate::error::{
@@ -17,6 +18,9 @@ use crate::error::{
     join_json_pointer_index,
 };
 use crate::model::ComponentMap;
+
+/// Total number of native `tethys-sim` components registered in [`ComponentTypeRegistry`].
+pub const NATIVE_SIM_COMPONENT_COUNT: usize = 14;
 
 /// Exact integer boundary (`2^53`) up to which IEEE 754 `f64` represents integers losslessly.
 const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0;
@@ -37,7 +41,7 @@ pub struct ComponentFieldSpec {
 pub struct ComponentTypeSpec {
     /// Canonical component name.
     pub name: String,
-    /// `true` for the 11 native `tethys-sim` components; `false` for custom gameplay components.
+    /// `true` for the 14 native `tethys-sim` components; `false` for custom gameplay components.
     pub is_native: bool,
     /// Deterministic map of field names to their POD type and canonical JSON default.
     pub fields: BTreeMap<String, ComponentFieldSpec>,
@@ -53,7 +57,7 @@ pub struct ComponentTypeRegistry {
 }
 
 impl ComponentTypeRegistry {
-    /// Constructs a [`ComponentTypeRegistry`] populated with all 11 native `tethys-sim` components
+    /// Constructs a [`ComponentTypeRegistry`] populated with all 14 native `tethys-sim` components
     /// and any custom gameplay components declared in `custom_schema`.
     pub fn new(custom_schema: Option<&ComponentSchemaFile>) -> SceneResult<Self> {
         let mut components = BTreeMap::new();
@@ -871,6 +875,51 @@ fn validate_native_field_domain(
                 ));
             }
         }
+        ("AnimPlayer", "speed") => {
+            let v = canonical.as_f64().unwrap_or(0.0) as f32;
+            if v < 0.0 {
+                return Err(SceneError::new(
+                    SceneErrorCode::ErrInvalidFieldValue,
+                    json_path,
+                    format!("component 'AnimPlayer' field 'speed' ({v}) must be non-negative"),
+                ));
+            }
+        }
+        ("AnimPlayer", "sub_tick_q16") => {
+            let v = canonical.as_u64().unwrap_or(0);
+            if v >= tethys_sim::Q16_ONE {
+                return Err(SceneError::new(
+                    SceneErrorCode::ErrInvalidFieldValue,
+                    json_path,
+                    format!(
+                        "component 'AnimPlayer' field 'sub_tick_q16' ({v}) must be less than {}",
+                        tethys_sim::Q16_ONE
+                    ),
+                ));
+            }
+        }
+        ("NavAgent", "max_speed") => {
+            let v = canonical.as_f64().unwrap_or(0.0) as f32;
+            if v < 0.0 {
+                return Err(SceneError::new(
+                    SceneErrorCode::ErrInvalidFieldValue,
+                    json_path,
+                    format!("component 'NavAgent' field 'max_speed' ({v}) must be non-negative"),
+                ));
+            }
+        }
+        ("NavAgent", "arrival_radius") => {
+            let v = canonical.as_f64().unwrap_or(0.0) as f32;
+            if v < 0.0 {
+                return Err(SceneError::new(
+                    SceneErrorCode::ErrInvalidFieldValue,
+                    json_path,
+                    format!(
+                        "component 'NavAgent' field 'arrival_radius' ({v}) must be non-negative"
+                    ),
+                ));
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -917,6 +966,44 @@ fn apply_native_field_schema_metadata(comp_name: &str, field_name: &str, field_s
                 "description".to_owned(),
                 Value::String(
                     "Bitflag mask for PointLight (POINT_LIGHT_FLAG_ACTIVE = 1).".to_owned(),
+                ),
+            );
+        }
+        ("AnimPlayer", "speed") => {
+            obj.insert("minimum".to_owned(), json!(0));
+        }
+        ("AnimPlayer", "sub_tick_q16") => {
+            obj.insert("maximum".to_owned(), json!(tethys_sim::Q16_ONE - 1));
+        }
+        ("AnimPlayer", "flags") => {
+            obj.insert(
+                "description".to_owned(),
+                Value::String(
+                    "Bitflag mask for AnimPlayer (ANIM_PLAYER_FLAG_PLAYING = 1, ANIM_PLAYER_FLAG_LOOP = 2, ANIM_PLAYER_FLAG_FINISHED = 4)."
+                        .to_owned(),
+                ),
+            );
+        }
+        ("SocketAttach", "flags") => {
+            obj.insert(
+                "description".to_owned(),
+                Value::String(
+                    "Bitflag mask for SocketAttach (SOCKET_ATTACH_FLAG_ACTIVE = 1).".to_owned(),
+                ),
+            );
+        }
+        ("NavAgent", "max_speed") => {
+            obj.insert("minimum".to_owned(), json!(0));
+        }
+        ("NavAgent", "arrival_radius") => {
+            obj.insert("minimum".to_owned(), json!(0));
+        }
+        ("NavAgent", "flags") => {
+            obj.insert(
+                "description".to_owned(),
+                Value::String(
+                    "Bitflag mask for NavAgent (ACTIVE = 1, HAS_TARGET = 2, HAS_PATH = 4, ARRIVED = 8, UNREACHABLE = 16, DIRTY_PATH = 32)."
+                        .to_owned(),
                 ),
             );
         }
@@ -1004,7 +1091,7 @@ fn field_spec(
     )
 }
 
-fn build_native_component_specs() -> [ComponentTypeSpec; 11] {
+fn build_native_component_specs() -> [ComponentTypeSpec; NATIVE_SIM_COMPONENT_COUNT] {
     let tf = Transform3D::default();
     let transform = ComponentTypeSpec {
         name: Transform3D::NAME.to_owned(),
@@ -1311,6 +1398,70 @@ fn build_native_component_specs() -> [ComponentTypeSpec; 11] {
         ]),
     };
 
+    let ap = AnimPlayer::default();
+    let anim_player = ComponentTypeSpec {
+        name: AnimPlayer::NAME.to_owned(),
+        is_native: true,
+        fields: BTreeMap::from([
+            field_spec("clip_handle", PodFieldType::U32, json!(ap.clip_handle)),
+            field_spec("time_ticks", PodFieldType::U32, json!(ap.time_ticks)),
+            field_spec("speed", PodFieldType::F32, f32_to_canonical_json(ap.speed)),
+            field_spec("sub_tick_q16", PodFieldType::U32, json!(ap.sub_tick_q16)),
+            field_spec("flags", PodFieldType::U32, json!(ap.flags)),
+        ]),
+    };
+
+    let sa = SocketAttach::default();
+    let socket_target_json = if sa.target_entity.is_valid() {
+        json!([sa.target_entity.index, sa.target_entity.generation])
+    } else {
+        Value::Null
+    };
+    let socket_attach = ComponentTypeSpec {
+        name: SocketAttach::NAME.to_owned(),
+        is_native: true,
+        fields: BTreeMap::from([
+            field_spec("target_entity", PodFieldType::Entity, socket_target_json),
+            field_spec("socket_id", PodFieldType::U32, json!(sa.socket_id)),
+            field_spec("flags", PodFieldType::U32, json!(sa.flags)),
+        ]),
+    };
+
+    let na = NavAgent::default();
+    let nav_agent = ComponentTypeSpec {
+        name: NavAgent::NAME.to_owned(),
+        is_native: true,
+        fields: BTreeMap::from([
+            field_spec("target", PodFieldType::Vec3, f32_array_to_json(na.target)),
+            field_spec(
+                "desired_velocity",
+                PodFieldType::Vec3,
+                f32_array_to_json(na.desired_velocity),
+            ),
+            field_spec(
+                "max_speed",
+                PodFieldType::F32,
+                f32_to_canonical_json(na.max_speed),
+            ),
+            field_spec(
+                "arrival_radius",
+                PodFieldType::F32,
+                f32_to_canonical_json(na.arrival_radius),
+            ),
+            field_spec(
+                "repath_interval_ticks",
+                PodFieldType::U16,
+                json!(na.repath_interval_ticks),
+            ),
+            field_spec(
+                "ticks_until_repath",
+                PodFieldType::U16,
+                json!(na.ticks_until_repath),
+            ),
+            field_spec("flags", PodFieldType::U32, json!(na.flags)),
+        ]),
+    };
+
     [
         transform,
         global_transform,
@@ -1323,6 +1474,9 @@ fn build_native_component_specs() -> [ComponentTypeSpec; 11] {
         camera_3d,
         skeletal_anim_state,
         point_light,
+        anim_player,
+        socket_attach,
+        nav_agent,
     ]
 }
 
@@ -1366,7 +1520,7 @@ mod tests {
         let catalog = ComponentCatalog::from_sealed_world(&world, Some(&schema)).unwrap();
 
         assert_eq!(registry.len(), catalog.len());
-        assert_eq!(registry.len(), 11 + 2);
+        assert_eq!(registry.len(), NATIVE_SIM_COMPONENT_COUNT + 2);
 
         for layout in catalog.iter() {
             let spec = registry
@@ -1495,15 +1649,36 @@ mod tests {
         assert_eq!(map_schema["type"], "object");
         assert_eq!(map_schema["additionalProperties"], false);
         let props = map_schema["properties"].as_object().unwrap();
-        assert_eq!(props.len(), 13);
+        assert_eq!(props.len(), NATIVE_SIM_COMPONENT_COUNT + 2);
         assert!(props.contains_key("Transform3D"));
         assert!(props.contains_key("CharacterController3D"));
         assert!(props.contains_key("FlipbookState"));
         assert!(props.contains_key("Camera3D"));
         assert!(props.contains_key("SkeletalAnimState"));
         assert!(props.contains_key("PointLight"));
+        assert!(props.contains_key("AnimPlayer"));
+        assert!(props.contains_key("SocketAttach"));
+        assert!(props.contains_key("NavAgent"));
         assert!(props.contains_key("Health"));
         assert!(props.contains_key("TargetLink"));
+        assert!(
+            props["AnimPlayer"]["properties"]["flags"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("ANIM_PLAYER_FLAG_PLAYING = 1")
+        );
+        assert!(
+            props["SocketAttach"]["properties"]["flags"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("SOCKET_ATTACH_FLAG_ACTIVE = 1")
+        );
+        assert!(
+            props["NavAgent"]["properties"]["flags"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("ACTIVE = 1")
+        );
         assert!(
             props["Camera3D"]["properties"]["flags"]["description"]
                 .as_str()
@@ -1756,6 +1931,140 @@ mod tests {
         ] {
             let mut bad_map = ComponentMap::new();
             bad_map.insert("PointLight".to_owned(), bad_fields);
+            let err = registry
+                .validate_and_canonicalize_component_map(&bad_map, "/components")
+                .unwrap_err();
+            assert_eq!(err.code, SceneErrorCode::ErrInvalidFieldValue);
+            assert_eq!(err.json_path, expected_path);
+        }
+    }
+
+    #[test]
+    fn anim_player_socket_attach_and_nav_agent_validate_canonicalize_and_hydrate() {
+        let registry = ComponentTypeRegistry::new(None).unwrap();
+        assert_eq!(registry.len(), NATIVE_SIM_COMPONENT_COUNT);
+
+        let clip = tethys_sim::anim_clip_id("attack");
+        let socket = tethys_sim::anim_socket_id("hand_r");
+        let mut comp_map = ComponentMap::new();
+        comp_map.insert(
+            "AnimPlayer".to_owned(),
+            BTreeMap::from([
+                ("clip_handle".to_owned(), json!(clip)),
+                ("time_ticks".to_owned(), json!(9)),
+                ("speed".to_owned(), json!(-0.0)),
+                ("sub_tick_q16".to_owned(), json!(16384)),
+                (
+                    "flags".to_owned(),
+                    json!(tethys_sim::ANIM_PLAYER_FLAG_PLAYING | tethys_sim::ANIM_PLAYER_FLAG_LOOP),
+                ),
+            ]),
+        );
+        comp_map.insert(
+            "SocketAttach".to_owned(),
+            BTreeMap::from([
+                ("target_entity".to_owned(), Value::Null),
+                ("socket_id".to_owned(), json!(socket)),
+                (
+                    "flags".to_owned(),
+                    json!(tethys_sim::SOCKET_ATTACH_FLAG_ACTIVE),
+                ),
+            ]),
+        );
+        comp_map.insert(
+            "NavAgent".to_owned(),
+            BTreeMap::from([
+                ("target".to_owned(), json!([-0.0, 2.5, -0.0])),
+                ("desired_velocity".to_owned(), json!([-0.0, -0.0, 1.25])),
+                ("max_speed".to_owned(), json!(6.5)),
+                ("arrival_radius".to_owned(), json!(-0.0)),
+                ("repath_interval_ticks".to_owned(), json!(20)),
+                ("ticks_until_repath".to_owned(), json!(5)),
+                (
+                    "flags".to_owned(),
+                    json!(
+                        tethys_sim::NavAgentFlags::ACTIVE | tethys_sim::NavAgentFlags::HAS_TARGET
+                    ),
+                ),
+            ]),
+        );
+
+        let canonical = registry
+            .validate_and_canonicalize_component_map(&comp_map, "/components")
+            .unwrap();
+        assert_eq!(canonical["AnimPlayer"]["speed"].to_string(), "0.0");
+        assert_eq!(canonical["NavAgent"]["target"].to_string(), "[0.0,2.5,0.0]");
+        assert_eq!(
+            canonical["NavAgent"]["desired_velocity"].to_string(),
+            "[0.0,0.0,1.25]"
+        );
+        assert_eq!(canonical["NavAgent"]["arrival_radius"].to_string(), "0.0");
+
+        let mut world = World::new();
+        register_sim_defaults(&mut world, SimClock::HZ_60, WorldProfileConfig::full_3d()).unwrap();
+        world.seal().unwrap();
+        let catalog = ComponentCatalog::from_sealed_world(&world, None).unwrap();
+
+        let ent = world.spawn();
+        for name in ["AnimPlayer", "SocketAttach", "NavAgent"] {
+            let layout = catalog.by_name(name).unwrap();
+            let mut row = layout.default_bytes.clone();
+            catalog
+                .encode_field_overrides(layout.id, &mut row, &canonical[name])
+                .unwrap();
+            world.insert_raw(ent, layout.id, &row).unwrap();
+        }
+
+        let ap = *world.get::<AnimPlayer>(ent).unwrap().unwrap();
+        assert_eq!(ap.clip_handle, clip);
+        assert_eq!(ap.time_ticks, 9);
+        assert_eq!(ap.speed.to_bits(), 0);
+        assert_eq!(ap.sub_tick_q16, 16384);
+        assert!(ap.is_playing());
+        assert!(ap.is_looping());
+
+        let sa = *world.get::<SocketAttach>(ent).unwrap().unwrap();
+        assert!(!sa.target_entity.is_valid());
+        assert_eq!(sa.socket_id, socket);
+        assert!(sa.is_active());
+
+        let na = *world.get::<NavAgent>(ent).unwrap().unwrap();
+        assert_eq!(na.target[0].to_bits(), 0);
+        assert_eq!(na.target[1], 2.5);
+        assert_eq!(na.target[2].to_bits(), 0);
+        assert_eq!(na.desired_velocity[0].to_bits(), 0);
+        assert_eq!(na.desired_velocity[1].to_bits(), 0);
+        assert_eq!(na.desired_velocity[2], 1.25);
+        assert_eq!(na.max_speed, 6.5);
+        assert_eq!(na.arrival_radius.to_bits(), 0);
+        assert_eq!(na.repath_interval_ticks, 20);
+        assert_eq!(na.ticks_until_repath, 5);
+
+        // Domain validation rejections for new native components.
+        for (comp_name, bad_fields, expected_path) in [
+            (
+                "AnimPlayer",
+                BTreeMap::from([("speed".to_owned(), json!(-1.0))]),
+                "/components/AnimPlayer/speed",
+            ),
+            (
+                "AnimPlayer",
+                BTreeMap::from([("sub_tick_q16".to_owned(), json!(65536))]),
+                "/components/AnimPlayer/sub_tick_q16",
+            ),
+            (
+                "NavAgent",
+                BTreeMap::from([("max_speed".to_owned(), json!(-0.1))]),
+                "/components/NavAgent/max_speed",
+            ),
+            (
+                "NavAgent",
+                BTreeMap::from([("arrival_radius".to_owned(), json!(-0.05))]),
+                "/components/NavAgent/arrival_radius",
+            ),
+        ] {
+            let mut bad_map = ComponentMap::new();
+            bad_map.insert(comp_name.to_owned(), bad_fields);
             let err = registry
                 .validate_and_canonicalize_component_map(&bad_map, "/components")
                 .unwrap_err();

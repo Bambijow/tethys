@@ -2,7 +2,7 @@
 //!
 //! [`ComponentSchemaFile`] parses and validates `schemas/components.json` files into deterministic
 //! C-style plain-old-data layouts for gameplay components (`ComponentId >= 1024`).
-//! [`ComponentCatalog`] combines exact `offset_of!`-verified layouts for all 11 native `tethys-sim`
+//! [`ComponentCatalog`] combines exact `offset_of!`-verified layouts for all 14 native `tethys-sim`
 //! components with sealed gameplay component layouts, exposing zero-`unsafe` float canonicalization
 //! (`-0.0 -> +0.0`, canonical `NaN`) and padding zeroing.
 
@@ -17,8 +17,9 @@ use tethys_ecs::{
     MAX_COMPONENT_SIZE, SimComponent, World, validate_component_layout,
 };
 use tethys_sim::{
-    Camera3D, CharacterController2D, CharacterController3D, Collider, FlipbookState,
-    GlobalTransform3D, Parent, PointLight, RigidBody, SkeletalAnimState, Transform3D,
+    AnimPlayer, Camera3D, CharacterController2D, CharacterController3D, Collider, FlipbookState,
+    GlobalTransform3D, NavAgent, Parent, PointLight, RigidBody, SkeletalAnimState, SocketAttach,
+    Transform3D,
 };
 
 use crate::error::{ScriptError, ScriptResult};
@@ -54,6 +55,9 @@ const NATIVE_SIM_COMPONENT_NAMES: &[&str] = &[
     Camera3D::NAME,
     SkeletalAnimState::NAME,
     PointLight::NAME,
+    AnimPlayer::NAME,
+    SocketAttach::NAME,
+    NavAgent::NAME,
 ];
 
 /// Supported plain-old-data field types for gameplay and native component schemas.
@@ -467,7 +471,7 @@ impl ComponentCatalog {
     /// Populates `offset_of!`-verified layouts for all registered native `tethys-sim` components
     /// (`Transform3D`, `GlobalTransform3D`, `Parent`, `RigidBody`, `Collider`,
     /// `CharacterController2D`, `CharacterController3D`, `FlipbookState`, `Camera3D`,
-    /// `SkeletalAnimState`, `PointLight`) and resolves all gameplay schema
+    /// `SkeletalAnimState`, `PointLight`, `AnimPlayer`, `SocketAttach`, `NavAgent`) and resolves all gameplay schema
     /// components (`ComponentId >= 1024`), verifying every layout against the world's registry.
     pub fn from_sealed_world(
         world: &World,
@@ -1202,7 +1206,7 @@ fn native_field(name: &str, field_type: PodFieldType, offset: usize) -> FieldLay
     }
 }
 
-fn native_sim_layouts() -> [ComponentLayout; 11] {
+fn native_sim_layouts() -> [ComponentLayout; 14] {
     let transform = build_native_layout::<Transform3D>(
         vec![
             native_field("pos", PodFieldType::Vec3, offset_of!(Transform3D, pos)),
@@ -1506,6 +1510,79 @@ fn native_sim_layouts() -> [ComponentLayout; 11] {
         Vec::new(),
     );
 
+    let anim_player = build_native_layout::<AnimPlayer>(
+        vec![
+            native_field(
+                "clip_handle",
+                PodFieldType::U32,
+                offset_of!(AnimPlayer, clip_handle),
+            ),
+            native_field(
+                "time_ticks",
+                PodFieldType::U32,
+                offset_of!(AnimPlayer, time_ticks),
+            ),
+            native_field("speed", PodFieldType::F32, offset_of!(AnimPlayer, speed)),
+            native_field(
+                "sub_tick_q16",
+                PodFieldType::U32,
+                offset_of!(AnimPlayer, sub_tick_q16),
+            ),
+            native_field("flags", PodFieldType::U32, offset_of!(AnimPlayer, flags)),
+        ],
+        Vec::new(),
+    );
+
+    let socket_attach = build_native_layout::<SocketAttach>(
+        vec![
+            native_field(
+                "target_entity",
+                PodFieldType::Entity,
+                offset_of!(SocketAttach, target_entity),
+            ),
+            native_field(
+                "socket_id",
+                PodFieldType::U32,
+                offset_of!(SocketAttach, socket_id),
+            ),
+            native_field("flags", PodFieldType::U32, offset_of!(SocketAttach, flags)),
+        ],
+        Vec::new(),
+    );
+
+    let nav_agent = build_native_layout::<NavAgent>(
+        vec![
+            native_field("target", PodFieldType::Vec3, offset_of!(NavAgent, target)),
+            native_field(
+                "desired_velocity",
+                PodFieldType::Vec3,
+                offset_of!(NavAgent, desired_velocity),
+            ),
+            native_field(
+                "max_speed",
+                PodFieldType::F32,
+                offset_of!(NavAgent, max_speed),
+            ),
+            native_field(
+                "arrival_radius",
+                PodFieldType::F32,
+                offset_of!(NavAgent, arrival_radius),
+            ),
+            native_field(
+                "repath_interval_ticks",
+                PodFieldType::U16,
+                offset_of!(NavAgent, repath_interval_ticks),
+            ),
+            native_field(
+                "ticks_until_repath",
+                PodFieldType::U16,
+                offset_of!(NavAgent, ticks_until_repath),
+            ),
+            native_field("flags", PodFieldType::U32, offset_of!(NavAgent, flags)),
+        ],
+        Vec::new(),
+    );
+
     [
         transform,
         global_transform,
@@ -1518,6 +1595,9 @@ fn native_sim_layouts() -> [ComponentLayout; 11] {
         camera_3d,
         skeletal_anim_state,
         point_light,
+        anim_player,
+        socket_attach,
+        nav_agent,
     ]
 }
 
@@ -1568,8 +1648,8 @@ mod tests {
         world.seal().unwrap();
         let catalog = ComponentCatalog::from_sealed_world(&world, Some(&schema)).unwrap();
 
-        // 11 native + 3 gameplay = 14 catalog entries.
-        assert_eq!(catalog.len(), 14);
+        // 14 native + 3 gameplay = 17 catalog entries.
+        assert_eq!(catalog.len(), 17);
         assert!(!catalog.is_empty());
 
         // Lexicographical gameplay ComponentId >= 1024 assignment.
@@ -1851,13 +1931,13 @@ mod tests {
     }
 
     #[test]
-    fn all_eleven_native_components_match_exact_sizes_and_float_counts() {
+    fn all_fourteen_native_components_match_exact_sizes_and_float_counts() {
         let mut world = World::new();
         register_sim_defaults(&mut world, SimClock::HZ_60, WorldProfileConfig::full_3d()).unwrap();
         world.seal().unwrap();
 
         let catalog = ComponentCatalog::from_sealed_world(&world, None).unwrap();
-        assert_eq!(catalog.len(), 11);
+        assert_eq!(catalog.len(), 14);
 
         let expected: &[(&str, ComponentId, usize, usize, usize, usize)] = &[
             ("Transform3D", Transform3D::COMPONENT_ID, 40, 4, 10, 0),
@@ -1899,6 +1979,9 @@ mod tests {
                 0,
             ),
             ("PointLight", PointLight::COMPONENT_ID, 24, 4, 5, 0),
+            ("AnimPlayer", AnimPlayer::COMPONENT_ID, 20, 4, 1, 0),
+            ("SocketAttach", SocketAttach::COMPONENT_ID, 16, 4, 0, 0),
+            ("NavAgent", NavAgent::COMPONENT_ID, 40, 4, 8, 0),
         ];
 
         for &(name, id, size, align, float_count, pad_count) in expected {

@@ -12,7 +12,7 @@ use crate::validator::LuauAnalyzeMode;
 
 /// Generates deterministic `tethys.d.luau` Luau `--!strict` type definitions for the Tethys
 /// Simulation Plane runtime globals (`tethys.input`, `tethys.rng`, `tethys.guard`, `tethys.tick`,
-/// `tethys.dt`, `tethys.audio`, `tethys.anim`, `tethys.ui`), core handles (`World`,
+/// `tethys.dt`, `tethys.audio`, `tethys.anim`, `tethys.nav`, `tethys.ui`), core handles (`World`,
 /// `CommandBuffer`, `EntityId`, `Handle`, math vectors), and all components registered in
 /// `catalog`.
 pub fn generate_tethys_definitions(catalog: Option<&ComponentCatalog>) -> String {
@@ -37,8 +37,37 @@ pub fn generate_tethys_definitions(catalog: Option<&ComponentCatalog>) -> String
          }\n\
          \n\
          export type AnimHelpers = {\n\
+         \tFLAG_FINISHED: number,\n\
          \tFLAG_LOOP: number,\n\
+         \tFLAG_PLAYING: number,\n\
+         \tPLAYER_FLAG_FINISHED: number,\n\
+         \tPLAYER_FLAG_LOOP: number,\n\
+         \tPLAYER_FLAG_PLAYING: number,\n\
          \tclip_id: (tag_name: string) -> number,\n\
+         \tevent_id: (name: string) -> number,\n\
+         \tsocket_id: (name: string) -> number,\n\
+         }\n\
+         \n\
+         export type NavReader = {\n\
+         \tfind_path: (sx: number, sy: number, sz: number, gx: number, gy: number, gz: number) -> { vector }?,\n\
+         \tis_walkable: (x: number, y: number, z: number) -> boolean,\n\
+         \tnearest_point: (x: number, y: number, z: number) -> vector?,\n\
+         }\n\
+         \n\
+         export type AnimEventsView = {\n\
+         \tcount: number,\n\
+         \tstride: number,\n\
+         \tbuffer: buffer,\n\
+         \toffsets: {\n\
+         \t\tanim_tick: number,\n\
+         \t\tclip_handle: number,\n\
+         \t\tentity: number,\n\
+         \t\tentity_generation: number,\n\
+         \t\tentity_index: number,\n\
+         \t\tevent_id: number,\n\
+         \t\tflags: number,\n\
+         \t\tsim_tick: number,\n\
+         \t},\n\
          }\n\
          \n\
          export type UiReader = {\n\
@@ -73,6 +102,7 @@ pub fn generate_tethys_definitions(catalog: Option<&ComponentCatalog>) -> String
          export type World = {\n\
          \tquery: (self: World, components: { string }, callback: (...any) -> ()) -> (),\n\
          \tcollisions: (self: World) -> (buffer, number),\n\
+         \tanim_events: (self: World) -> AnimEventsView,\n\
          }\n\
          \n\
          declare tethys: {\n\
@@ -81,6 +111,7 @@ pub fn generate_tethys_definitions(catalog: Option<&ComponentCatalog>) -> String
          \tdt: () -> number,\n\
          \tguard: GuardRecorder,\n\
          \tinput: InputReader,\n\
+         \tnav: NavReader,\n\
          \trng: DeterministicRng,\n\
          \ttick: () -> number,\n\
          \tui: UiReader,\n\

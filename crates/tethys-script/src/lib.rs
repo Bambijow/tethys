@@ -36,8 +36,8 @@ pub mod validator;
 pub mod vm;
 
 pub use batch::{
-    BatchBufferCache, COLLISION_EVENT_STRIDE, ENTITY_BATCH_STRIDE, StagedBatchWrite,
-    StagedCommitQueue,
+    ANIM_EVENT_STRIDE, BatchBufferCache, COLLISION_EVENT_STRIDE, ENTITY_BATCH_STRIDE,
+    StagedBatchWrite, StagedCommitQueue,
 };
 pub use command_buffer::{
     CommandBuffer, ComponentOverrideMap, DefaultPrefabSpawner, PrefabSpawner, PreparedSpawn,
@@ -59,8 +59,9 @@ pub use validator::{
     LuauAnalyzeMode, ValidatedScript, ValidatorConfig, generate_tethys_definitions, validate_script,
 };
 pub use vm::{
-    DEFAULT_FUEL_BUDGET, DEFAULT_FUEL_COST_PER_INTERRUPT, DEFAULT_MEMORY_LIMIT_BYTES, FuelState,
-    ScriptVm, ScriptVmConfig, freeze_table_recursive,
+    BASE_NAV_CALL_FUEL, DEFAULT_FUEL_BUDGET, DEFAULT_FUEL_COST_PER_INTERRUPT,
+    DEFAULT_MEMORY_LIMIT_BYTES, FUEL_PER_EXPANDED_NODE, FuelState, ScriptVm, ScriptVmConfig,
+    freeze_table_recursive,
 };
 
 #[cfg(test)]
