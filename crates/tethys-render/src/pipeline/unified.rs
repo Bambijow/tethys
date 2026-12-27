@@ -69,6 +69,13 @@ use crate::pipeline::forward::{
 use crate::pipeline::gi3d::{
     Gi3dPass, Gi3dPrepareParams, PASS_GI3D_PROBE_DEBUG, PASS_GI3D_PROBE_UPDATE,
 };
+use crate::pipeline::lighting_audit::{
+    DEFAULT_OVERDRAW_THRESHOLD, DIAGNOSTIC_DEPTH_STENCIL_FORMAT, FOCUS_SILHOUETTE_FORMAT,
+    LIGHTING_AUDIT_BUFFER_BYTES, LIGHTING_AUDIT_OFFSET_STENCIL_HIST, LIGHTING_AUDIT_STENCIL_BINS,
+    LightingAuditPass, LightingAuditReport, LightingAuditRequest, LightingAuditUniform,
+    PASS_FOCUS_SILHOUETTE, PASS_LIGHTING_AUDIT, PASS_OVERDRAW_STENCIL,
+    reduce_overdraw_metrics_from_stencil_hist, resolve_focus_halo_rect_px,
+};
 use crate::pipeline::prepass::{
     PASS_PREPASS, PREPASS_DEPTH_FORMAT, PREPASS_MOTION_VECTORS_FORMAT, PREPASS_NORMALS_FORMAT,
     PREPASS_REACTIVE_MASK_FORMAT, PrepassGraphParams, PrepassPass,
@@ -94,6 +101,7 @@ use crate::pipeline::tsr::{
 use crate::pipeline::ui::UiPassRenderer;
 use crate::pipeline::uniforms::{
     FrameUniforms, MIN_SHADOW_CASCADES, ShadowUniforms, SharedPipelineLayouts,
+    output_needs_srgb_encode_flag,
 };
 use crate::postprocess::{PostProcessConfig, SdsmConfig, ShadowBiasMode};
 use crate::presentation::{PresentationFrame, RenderEnvironment, RenderMaterial, ShaderTag};
@@ -228,6 +236,34 @@ impl ImportedRc2dHandles {
     }
 }
 
+#[derive(Copy, Clone, Debug)]
+enum DiagnosticRenderMode<'a> {
+    None,
+    OverdrawDebugView,
+    OverdrawCountersOnly,
+    FullLightingAudit(&'a LightingAuditRequest),
+}
+
+impl DiagnosticRenderMode<'_> {
+    #[inline]
+    const fn uses_depth_stencil(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    #[inline]
+    const fn runs_audit_compute(self) -> bool {
+        matches!(
+            self,
+            Self::OverdrawCountersOnly | Self::FullLightingAudit(_)
+        )
+    }
+
+    #[inline]
+    const fn suppress_overlays(self) -> bool {
+        matches!(self, Self::FullLightingAudit(_))
+    }
+}
+
 /// Unified Clustered Forward+ v1 rendering pipeline orchestrating clustered light culling,
 /// directional Cascaded Shadow Maps, 2D Radiance Cascades global illumination, PBR/Toon 3D meshes,
 /// 2D/HD-2D Sprite-Cards, format-aware tonemapping/`Pure2D` resolve, and Z-interleaved `taffy` +
@@ -243,6 +279,8 @@ pub struct ForwardPlusPipeline {
     rc2d_pass: RadianceCascades2DPass,
     gi3d_pass: Gi3dPass,
     forward_pass: ForwardPass,
+    depth_stencil_forward_pass: Option<ForwardPass>,
+    lighting_audit_pass: Option<LightingAuditPass>,
     tsr_pass: TsrComputePass,
     dof_pass: TiltShiftDofPass,
     bloom_pass: BloomPass,
@@ -339,6 +377,8 @@ impl ForwardPlusPipeline {
             rc2d_pass,
             gi3d_pass,
             forward_pass,
+            depth_stencil_forward_pass: None,
+            lighting_audit_pass: None,
             tsr_pass,
             dof_pass,
             bloom_pass,
@@ -597,6 +637,136 @@ impl ForwardPlusPipeline {
         )
     }
 
+    /// Opt-in async offscreen render with hardware stencil overdraw counting, optional focus
+    /// entity silhouette contrast, and Slang-Core `lighting_audit.slang` luminance reduction.
+    ///
+    /// Suppresses UI and Argus overlays so post-tonemap luminance reflects unpolluted scene
+    /// lighting, reads back only the compact 7,240-byte atomic reduction buffer, populates
+    /// `counters.overdraw_ratio`, and returns `(FrameCounters, LightingAuditReport)`.
+    ///
+    /// Returns [`RenderError::invalid_resource_desc`] before any GPU work when `frame.debug_view`
+    /// is incompatible with the diagnostic forward depth-stencil audit pass
+    /// (`DebugView::MotionVectors`, `DebugView::ReactiveMask`, or `DebugView::GiProbes`).
+    pub async fn render_offscreen_with_lighting_audit_async(
+        &mut self,
+        device: &RenderDevice,
+        registry: &GpuResourceRegistry,
+        frame: &PresentationFrame,
+        target: &OffscreenTarget,
+        audit: &LightingAuditRequest,
+    ) -> RenderResult<(FrameCounters, LightingAuditReport)> {
+        let (mut counters, _, internal_size) = self.render_frame_internal(
+            device,
+            registry,
+            frame,
+            target.texture(),
+            target.view(),
+            target.width(),
+            target.height(),
+            target.format(),
+            None,
+            DiagnosticRenderMode::FullLightingAudit(audit),
+        )?;
+        let audit_pass = self.lighting_audit_pass.as_ref().ok_or_else(|| {
+            RenderError::pipeline("lighting audit pass was not initialized during audit frame")
+        })?;
+        let raw_bins = audit_pass.read_staged_audit_bins_async(device).await?;
+        let report = LightingAuditReport::from_raw_bins(
+            &raw_bins,
+            [target.width(), target.height()],
+            internal_size,
+            audit,
+        )?;
+        counters.set_overdraw_ratio(Some(report.overdraw.overdraw_ratio));
+        Ok((counters, report))
+    }
+
+    /// Opt-in synchronous offscreen render with full lighting, overdraw, and optional focus
+    /// silhouette audit (native targets only; uses `pollster::block_on`).
+    ///
+    /// Strictly opt-in: normal live frame entry points never invoke `map_async` or `device.poll`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn render_offscreen_with_lighting_audit(
+        &mut self,
+        device: &RenderDevice,
+        registry: &GpuResourceRegistry,
+        frame: &PresentationFrame,
+        target: &OffscreenTarget,
+        audit: &LightingAuditRequest,
+    ) -> RenderResult<(FrameCounters, LightingAuditReport)> {
+        pollster::block_on(
+            self.render_offscreen_with_lighting_audit_async(device, registry, frame, target, audit),
+        )
+    }
+
+    /// Opt-in async offscreen render that optionally measures hardware stencil overdraw and
+    /// populates `counters.overdraw_ratio` without polluting `draw_calls` or `triangles`.
+    ///
+    /// When `measure_overdraw == false`, executes the standard non-blocking `render_offscreen`
+    /// path with zero stencil pass and zero GPU readback. When `measure_overdraw == true`, returns
+    /// [`RenderError::invalid_resource_desc`] before any GPU work for incompatible debug views
+    /// (`DebugView::MotionVectors`, `DebugView::ReactiveMask`, or `DebugView::GiProbes`).
+    pub async fn render_offscreen_with_overdraw_counters_async(
+        &mut self,
+        device: &RenderDevice,
+        registry: &GpuResourceRegistry,
+        frame: &PresentationFrame,
+        target: &OffscreenTarget,
+        measure_overdraw: bool,
+    ) -> RenderResult<FrameCounters> {
+        if !measure_overdraw {
+            return self.render_offscreen(device, registry, frame, target);
+        }
+        let (mut counters, _, internal_size) = self.render_frame_internal(
+            device,
+            registry,
+            frame,
+            target.texture(),
+            target.view(),
+            target.width(),
+            target.height(),
+            target.format(),
+            None,
+            DiagnosticRenderMode::OverdrawCountersOnly,
+        )?;
+        let audit_pass = self.lighting_audit_pass.as_ref().ok_or_else(|| {
+            RenderError::pipeline("lighting audit pass was not initialized during overdraw frame")
+        })?;
+        let raw_bins = audit_pass.read_staged_audit_bins_async(device).await?;
+        let stencil_slice = &raw_bins[LIGHTING_AUDIT_OFFSET_STENCIL_HIST
+            ..LIGHTING_AUDIT_OFFSET_STENCIL_HIST + LIGHTING_AUDIT_STENCIL_BINS];
+        let overdraw = reduce_overdraw_metrics_from_stencil_hist(
+            stencil_slice,
+            internal_size,
+            DEFAULT_OVERDRAW_THRESHOLD,
+        )?;
+        counters.set_overdraw_ratio(Some(overdraw.overdraw_ratio));
+        Ok(counters)
+    }
+
+    /// Opt-in synchronous offscreen render that optionally measures hardware stencil overdraw and
+    /// populates `counters.overdraw_ratio` (native targets only; uses `pollster::block_on`).
+    ///
+    /// When `measure_overdraw == false`, runs the standard non-blocking `render_offscreen` path
+    /// with zero stencil pass and zero GPU readback.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn render_offscreen_with_overdraw_counters(
+        &mut self,
+        device: &RenderDevice,
+        registry: &GpuResourceRegistry,
+        frame: &PresentationFrame,
+        target: &OffscreenTarget,
+        measure_overdraw: bool,
+    ) -> RenderResult<FrameCounters> {
+        pollster::block_on(self.render_offscreen_with_overdraw_counters_async(
+            device,
+            registry,
+            frame,
+            target,
+            measure_overdraw,
+        ))
+    }
+
     /// Renders immutable `frame` into the externally managed `target_texture` / `target_view`
     /// through T-10's declarative `RenderGraphBuilder -> CompiledRenderGraph -> RenderGraphExecutor`
     /// runtime and returns deterministic [`FrameCounters`].
@@ -651,11 +821,70 @@ impl ForwardPlusPipeline {
         target_format: wgpu::TextureFormat,
         overlays: Option<&ArgusOverlayInput>,
     ) -> RenderResult<(FrameCounters, SetOfMarkTable)> {
+        let diag_mode = if frame.debug_view == DebugView::Overdraw {
+            DiagnosticRenderMode::OverdrawDebugView
+        } else {
+            DiagnosticRenderMode::None
+        };
+        let (counters, som_table, _) = self.render_frame_internal(
+            device,
+            registry,
+            frame,
+            target_texture,
+            target_view,
+            target_width,
+            target_height,
+            target_format,
+            overlays,
+            diag_mode,
+        )?;
+        Ok((counters, som_table))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_frame_internal(
+        &mut self,
+        device: &RenderDevice,
+        registry: &GpuResourceRegistry,
+        frame: &PresentationFrame,
+        target_texture: &wgpu::Texture,
+        target_view: &wgpu::TextureView,
+        target_width: u32,
+        target_height: u32,
+        target_format: wgpu::TextureFormat,
+        overlays: Option<&ArgusOverlayInput>,
+        diag_mode: DiagnosticRenderMode<'_>,
+    ) -> RenderResult<(FrameCounters, SetOfMarkTable, [u32; 2])> {
         if target_width == 0 || target_height == 0 {
             return Err(RenderError::invalid_resource_desc(format!(
                 "render target dimensions must be non-zero (got {target_width}x{target_height})"
             )));
         }
+
+        let diagnostic_depth_stencil_active = diag_mode.uses_depth_stencil();
+        let audit_compute_active = diag_mode.runs_audit_compute();
+        if audit_compute_active {
+            if frame.debug_view.requires_prepass() {
+                return Err(RenderError::invalid_resource_desc(format!(
+                    "overdraw and lighting audit require an active forward scene view (unsupported DebugView::{:?})",
+                    frame.debug_view
+                )));
+            }
+            if frame.debug_view == DebugView::GiProbes {
+                return Err(RenderError::invalid_resource_desc(
+                    "overdraw and lighting audit do not support DebugView::GiProbes because probe debug overlay spheres are incompatible with the diagnostic Depth24PlusStencil8 audit pass",
+                ));
+            }
+        }
+        let audit_request = match diag_mode {
+            DiagnosticRenderMode::FullLightingAudit(req) => Some(req),
+            _ => None,
+        };
+        let effective_overlays = if diag_mode.suppress_overlays() {
+            None
+        } else {
+            overlays
+        };
 
         let display_size = [target_width, target_height];
         let is_pure_2d = frame.profile == WorldProfile::Pure2D;
@@ -916,9 +1145,26 @@ impl ForwardPlusPipeline {
             None
         };
 
-        // Ensure cached dummy-shadow `@group(0)` bind group is fresh when shadows are disabled.
-        if forward_active && !shadows_active {
+        // Ensure cached dummy-shadow `@group(0)` bind group is fresh when shadows are disabled or
+        // when diagnostic stencil/silhouette passes reuse `@group(0)` frame uniforms.
+        if forward_active && (!shadows_active || diagnostic_depth_stencil_active) {
             self.ensure_dummy_group0_bind_group(raw_device, registry);
+        }
+
+        // Lazily initialize diagnostic Depth24PlusStencil8 ForwardPass & LightingAuditPass ONLY
+        // when an overdraw view or opt-in audit frame is requested (zero normal-frame overhead).
+        if diagnostic_depth_stencil_active {
+            if self.depth_stencil_forward_pass.is_none() {
+                self.depth_stencil_forward_pass = Some(ForwardPass::with_formats(
+                    raw_device,
+                    &self.layouts,
+                    FORWARD_HDR_COLOR_FORMAT,
+                    DIAGNOSTIC_DEPTH_STENCIL_FORMAT,
+                ));
+            }
+            if self.lighting_audit_pass.is_none() {
+                self.lighting_audit_pass = Some(LightingAuditPass::new(raw_device, &self.layouts));
+            }
         }
 
         // Ensure persistent prepass & TSR targets when active (zero VRAM allocated during bypass).
@@ -979,11 +1225,13 @@ impl ForwardPlusPipeline {
             )?;
         }
 
-        // Pre-pass preparation of BOTH `PASS_UI_OVERLAY` (strictly gated on `DebugView::Final`)
-        // and `PASS_ARGUS_OVERLAY` (dedicated `glyphon::TextRenderer` sharing `ui_pass`'s bundled
-        // Noto Mono font/atlas) BEFORE opening any `RenderPass` and WITHOUT calling `trim()` until
-        // after command submission so neither pass ever clobbers or evicts the other's glyphs.
-        let ui_requested = frame.debug_view == DebugView::Final && !frame.ui_primitives.is_empty();
+        // Pre-pass preparation of BOTH `PASS_UI_OVERLAY` (strictly gated on `DebugView::Final`
+        // and suppressed during lighting audit) and `PASS_ARGUS_OVERLAY` (dedicated
+        // `glyphon::TextRenderer` sharing `ui_pass`'s bundled Noto Mono font/atlas) BEFORE opening
+        // any `RenderPass` and WITHOUT calling `trim()` until after command submission.
+        let ui_requested = !diag_mode.suppress_overlays()
+            && frame.debug_view == DebugView::Final
+            && !frame.ui_primitives.is_empty();
         let prepared_ui = if ui_requested {
             self.ui_pass.prepare_ui_pass(
                 raw_device,
@@ -1000,7 +1248,7 @@ impl ForwardPlusPipeline {
             None
         };
 
-        let som_table = if let Some(overlay_input) = overlays {
+        let som_table = if let Some(overlay_input) = effective_overlays {
             match self.argus_overlay_pass.prepare(
                 raw_device,
                 raw_queue,
@@ -1020,7 +1268,7 @@ impl ForwardPlusPipeline {
         } else {
             SetOfMarkTable::default()
         };
-        let overlay_active = overlays.is_some() && self.argus_overlay_pass.has_draws();
+        let overlay_active = effective_overlays.is_some() && self.argus_overlay_pass.has_draws();
         let needs_atlas_trim = prepared_ui.is_some()
             || (overlay_active && self.argus_overlay_pass.prepared_text_count() > 0);
 
@@ -1028,6 +1276,7 @@ impl ForwardPlusPipeline {
         let mut imported_tsr_vram = 0_u64;
         let mut imported_rc2d_vram = 0_u64;
         let mut imported_gi3d_vram = 0_u64;
+        let mut imported_audit_vram = 0_u64;
 
         // Wrap render-graph construction, compilation, and execution in a fallible closure so
         // `self.ui_pass.trim_text_atlas()` ALWAYS runs on both success and every early-return
@@ -1065,12 +1314,17 @@ impl ForwardPlusPipeline {
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             ))?;
 
+            let final_output_usage = if audit_request.is_some() {
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING
+            } else {
+                wgpu::TextureUsages::RENDER_ATTACHMENT
+            };
             let final_output_res = builder.import_external_texture(TextureDesc::new_2d(
                 "tethys-final-output",
                 target_width,
                 target_height,
                 target_format,
-                wgpu::TextureUsages::RENDER_ATTACHMENT,
+                final_output_usage,
             ))?;
             builder.pin_output(final_output_res)?;
 
@@ -1152,6 +1406,56 @@ impl ForwardPlusPipeline {
                     FORWARD_DEPTH_FORMAT,
                     depth_usage,
                 ))?
+            };
+
+            let diag_depth_stencil_res = if diagnostic_depth_stencil_active && forward_active {
+                Some(builder.create_transient_texture(TextureDesc::new_2d(
+                    "tethys-diagnostic-depth24-stencil8",
+                    render_size[0],
+                    render_size[1],
+                    DIAGNOSTIC_DEPTH_STENCIL_FORMAT,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_SRC,
+                ))?)
+            } else {
+                None
+            };
+            let forward_depth_res = diag_depth_stencil_res.unwrap_or(scene_depth_res);
+
+            let focus_mask_res = if diag_depth_stencil_res.is_some()
+                && audit_request.is_some_and(|req| req.focus_entity.is_some())
+            {
+                Some(builder.create_transient_texture(TextureDesc::new_2d(
+                    "tethys-focus-silhouette-mask",
+                    render_size[0],
+                    render_size[1],
+                    FOCUS_SILHOUETTE_FORMAT,
+                    wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                ))?)
+            } else {
+                None
+            };
+
+            let audit_bins_handle = if audit_compute_active && diag_depth_stencil_res.is_some() {
+                let audit_buf = self
+                    .lighting_audit_pass
+                    .as_ref()
+                    .ok_or_else(|| RenderError::pipeline("lighting audit pass missing"))?
+                    .audit_bins_buffer()
+                    .clone();
+                imported_audit_vram = LIGHTING_AUDIT_BUFFER_BYTES;
+                let audit_res = builder.import_external_buffer(BufferDesc::new(
+                    "tethys-lighting-audit-bins-storage",
+                    LIGHTING_AUDIT_BUFFER_BYTES,
+                    wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_SRC
+                        | wgpu::BufferUsages::COPY_DST,
+                ))?;
+                builder.pin_output(audit_res)?;
+                Some((audit_res, audit_buf))
+            } else {
+                None
             };
 
             self.lighting_backend.prepare_frame(&LightingFrameInputs {
@@ -1422,14 +1726,19 @@ impl ForwardPlusPipeline {
                 None
             };
 
-            // 5. Unified Forward+ HDR scene pass (reuses prepass/depth-prepass depth with LoadOp::Load).
+            // 5. Unified Forward+ HDR scene pass (reuses prepass/depth-prepass depth with LoadOp::Load
+            //    on normal frames, or writes shared `Depth24PlusStencil8` on diagnostic frames).
+            let forward_reuses_prepass_depth =
+                diag_depth_stencil_res.is_none() && depth_producer_id.is_some();
             let forward_pass_id = if forward_active {
                 Some(builder.add_pass(PASS_FORWARD_PLUS, |p| {
                     p.write(hdr_color_res);
-                    if let Some(dp_id) = depth_producer_id {
-                        p.read_write(scene_depth_res).after(dp_id);
+                    if forward_reuses_prepass_depth {
+                        let dp_id =
+                            depth_producer_id.expect("reusing prepass depth requires dp_id");
+                        p.read_write(forward_depth_res).after(dp_id);
                     } else {
-                        p.write(scene_depth_res);
+                        p.write(forward_depth_res);
                     }
                     if cluster_cull_active {
                         p.read(cluster_meta_res).read(cluster_indices_res);
@@ -1452,8 +1761,32 @@ impl ForwardPlusPipeline {
                 None
             };
 
+            // 5a. Diagnostic stencil overdraw pass (`PASS_OVERDRAW_STENCIL`) and optional focus
+            //     entity silhouette pass (`PASS_FOCUS_SILHOUETTE`) sharing `Depth24PlusStencil8`.
+            let overdraw_stencil_pass_id =
+                if let (Some(ds_res), Some(fwd_id)) = (diag_depth_stencil_res, forward_pass_id) {
+                    Some(builder.add_pass(PASS_OVERDRAW_STENCIL, |p| {
+                        p.read_write(ds_res).after(fwd_id);
+                    })?)
+                } else {
+                    None
+                };
+
+            let focus_silhouette_pass_id = if let (Some(ds_res), Some(mask_res), Some(ov_id)) = (
+                diag_depth_stencil_res,
+                focus_mask_res,
+                overdraw_stencil_pass_id,
+            ) {
+                Some(builder.add_pass(PASS_FOCUS_SILHOUETTE, |p| {
+                    p.read(ds_res).write(mask_res).after(ov_id);
+                })?)
+            } else {
+                None
+            };
+
             // 5b. Procedural instanced L1 SH sphere visualization (`DebugView::GiProbes`).
             let gi3d_debug_pass_id = if gi3d_active_for_frame
+                && diag_depth_stencil_res.is_none()
                 && frame.debug_view == DebugView::GiProbes
                 && let (Some((gi3d_probes_res, _)), Some(fwd_id)) =
                     (gi3d_probe_handle.as_ref(), forward_pass_id)
@@ -1461,7 +1794,7 @@ impl ForwardPlusPipeline {
                 Some(builder.add_pass(PASS_GI3D_PROBE_DEBUG, |p| {
                     p.read(*gi3d_probes_res)
                         .read_write(hdr_color_res)
-                        .read_write(scene_depth_res)
+                        .read_write(forward_depth_res)
                         .after(fwd_id);
                 })?)
             } else {
@@ -1511,12 +1844,13 @@ impl ForwardPlusPipeline {
                 {
                     (*resolved_out_res, *hist_depth_write_res)
                 } else {
-                    (hdr_color_res, scene_depth_res)
+                    (hdr_color_res, forward_depth_res)
                 };
 
             let (dof_coc_pass_id, dof_bokeh_pass_id) =
                 if let Some((dof_coc_res, dof_out_res)) = dof_resources {
-                    let dof_pred = tsr_sharpen_pass_id
+                    let dof_pred = overdraw_stencil_pass_id
+                        .or(tsr_sharpen_pass_id)
                         .or(forward_pass_id)
                         .expect("dof_active requires forward_pass_id or tsr_sharpen_pass_id");
                     let coc_id = builder.add_pass(PASS_TILT_SHIFT_DOF_COC, |p| {
@@ -1573,15 +1907,49 @@ impl ForwardPlusPipeline {
                 hdr_color_res
             };
 
+            let tonemap_overdraw_ds_res = if frame.debug_view == DebugView::Overdraw {
+                diag_depth_stencil_res
+            } else {
+                None
+            };
             let tonemap_pass_id = builder.add_pass(PASS_TONEMAP_RESOLVE, |p| {
                 p.read(tonemap_input_res).write(final_output_res);
                 if let Some((_, bloom_up_res)) = bloom_resources {
                     p.read(bloom_up_res);
                 }
+                if let (Some(ds_res), Some(ov_id)) =
+                    (tonemap_overdraw_ds_res, overdraw_stencil_pass_id)
+                {
+                    p.read(ds_res).after(ov_id);
+                }
                 if let Some(gi3d_dbg_id) = gi3d_debug_pass_id {
                     p.after(gi3d_dbg_id);
                 }
             })?;
+
+            // 9b. Slang-Core `PASS_LIGHTING_AUDIT` compute reduction reading post-tonemap scene
+            //     color (BEFORE UI/Argus overlays), internal `StencilOnly`, and optional focus mask.
+            let lighting_audit_pass_id =
+                if let (Some((audit_bins_res, _)), Some(ds_res), Some(ov_id)) = (
+                    audit_bins_handle.as_ref(),
+                    diag_depth_stencil_res,
+                    overdraw_stencil_pass_id,
+                ) {
+                    Some(builder.add_pass(PASS_LIGHTING_AUDIT, |p| {
+                        p.read(ds_res).write(*audit_bins_res).after(ov_id);
+                        if audit_request.is_some() {
+                            p.read(final_output_res).after(tonemap_pass_id);
+                        }
+                        if let Some(mask_res) = focus_mask_res {
+                            p.read(mask_res);
+                        }
+                        if let Some(sil_id) = focus_silhouette_pass_id {
+                            p.after(sil_id);
+                        }
+                    })?)
+                } else {
+                    None
+                };
             let ui_pass_id = if prepared_ui.is_some() {
                 Some(builder.add_pass(PASS_UI_OVERLAY, |p| {
                     p.read_write(final_output_res).after(tonemap_pass_id);
@@ -1657,10 +2025,13 @@ impl ForwardPlusPipeline {
             if let Some((gi3d_probes_res, ref gi3d_probe_buf)) = gi3d_probe_handle {
                 externals.bind_buffer(gi3d_probes_res, gi3d_probe_buf);
             }
+            if let Some((audit_bins_res, ref audit_bins_buf)) = audit_bins_handle {
+                externals.bind_buffer(audit_bins_res, audit_bins_buf);
+            }
 
             let exposure = self.exposure;
             let cascade_count = cascades.cascade_count;
-            let depth_load_op = if depth_producer_id.is_some() {
+            let depth_load_op = if forward_reuses_prepass_depth {
                 wgpu::LoadOp::Load
             } else {
                 wgpu::LoadOp::Clear(1.0)
@@ -1673,6 +2044,49 @@ impl ForwardPlusPipeline {
                 0.0
             };
             let bloom_up_opt = bloom_resources.map(|(_, up)| up);
+            let lighting_audit_uniform = if lighting_audit_pass_id.is_some() {
+                if let Some(req) = audit_request {
+                    let halo = resolve_focus_halo_rect_px(
+                        frame,
+                        registry,
+                        &camera_matrices,
+                        render_size,
+                        display_size,
+                        req,
+                    );
+                    Some(LightingAuditUniform {
+                        output_width: display_size[0],
+                        output_height: display_size[1],
+                        internal_width: render_size[0],
+                        internal_height: render_size[1],
+                        halo_min_x: halo[0],
+                        halo_min_y: halo[1],
+                        halo_max_x: halo[2],
+                        halo_max_y: halo[3],
+                        has_focus: u32::from(focus_mask_res.is_some()),
+                        input_is_srgb_encoded: output_needs_srgb_encode_flag(target_format),
+                        has_stencil: 1,
+                        skip_color: 0,
+                    })
+                } else {
+                    Some(LightingAuditUniform {
+                        output_width: display_size[0],
+                        output_height: display_size[1],
+                        internal_width: render_size[0],
+                        internal_height: render_size[1],
+                        halo_min_x: 0,
+                        halo_min_y: 0,
+                        halo_max_x: 0,
+                        halo_max_y: 0,
+                        has_focus: 0,
+                        input_is_srgb_encoded: 0,
+                        has_stencil: 1,
+                        skip_color: 1,
+                    })
+                }
+            } else {
+                None
+            };
 
             let counters = {
                 let layouts = &self.layouts;
@@ -1688,7 +2102,14 @@ impl ForwardPlusPipeline {
                 let sdsm_pass_cell = RefCell::new(&mut self.sdsm_pass);
                 let rc2d_pass = &self.rc2d_pass;
                 let gi3d_pass = &self.gi3d_pass;
-                let forward_pass = &mut self.forward_pass;
+                let active_forward_pass = if diag_depth_stencil_res.is_some() {
+                    self.depth_stencil_forward_pass
+                        .as_mut()
+                        .ok_or_else(|| RenderError::pipeline("diagnostic ForwardPass missing"))?
+                } else {
+                    &mut self.forward_pass
+                };
+                let lighting_audit_cell = self.lighting_audit_pass.as_mut().map(RefCell::new);
                 let tsr_pass = &self.tsr_pass;
                 let dof_pass_cell = RefCell::new(&mut self.dof_pass);
                 let bloom_pass_cell = RefCell::new(&mut self.bloom_pass);
@@ -1883,14 +2304,82 @@ impl ForwardPlusPipeline {
                                 layouts,
                                 frame_lighting_bind_group,
                                 hdr_color_resource: hdr_color_res,
-                                scene_depth_resource: scene_depth_res,
+                                scene_depth_resource: forward_depth_res,
                             };
-                            forward_pass.execute_pass_with_depth_load_and_rc2d(
+                            active_forward_pass.execute_pass_with_depth_load_and_rc2d(
                                 ctx,
                                 &params,
                                 depth_load_op,
                                 group3_sample_bg,
                             )
+                        }),
+                    );
+                }
+
+                if let (Some(ov_id), Some(ds_res), Some(audit_cell)) = (
+                    overdraw_stencil_pass_id,
+                    diag_depth_stencil_res,
+                    lighting_audit_cell.as_ref(),
+                ) {
+                    callbacks.insert(
+                        ov_id,
+                        Box::new(move |ctx| {
+                            let group0 = dummy_group0.ok_or_else(|| {
+                                RenderError::pipeline(
+                                    "dummy-shadow @group(0) bind group missing for overdraw stencil",
+                                )
+                            })?;
+                            audit_cell
+                                .borrow_mut()
+                                .execute_overdraw_stencil_in_graph(
+                                    ctx,
+                                    frame,
+                                    &camera_matrices,
+                                    render_size,
+                                    registry,
+                                    layouts,
+                                    group0,
+                                    ds_res,
+                                )
+                        }),
+                    );
+                }
+
+                if let (
+                    Some(sil_id),
+                    Some(ds_res),
+                    Some(mask_res),
+                    Some(focus_id),
+                    Some(audit_cell),
+                ) = (
+                    focus_silhouette_pass_id,
+                    diag_depth_stencil_res,
+                    focus_mask_res,
+                    audit_request.and_then(|r| r.focus_entity),
+                    lighting_audit_cell.as_ref(),
+                ) {
+                    callbacks.insert(
+                        sil_id,
+                        Box::new(move |ctx| {
+                            let group0 = dummy_group0.ok_or_else(|| {
+                                RenderError::pipeline(
+                                    "dummy-shadow @group(0) bind group missing for focus silhouette",
+                                )
+                            })?;
+                            audit_cell
+                                .borrow_mut()
+                                .execute_focus_silhouette_in_graph(
+                                    ctx,
+                                    frame,
+                                    &camera_matrices,
+                                    render_size,
+                                    registry,
+                                    layouts,
+                                    group0,
+                                    ds_res,
+                                    mask_res,
+                                    focus_id,
+                                )
                         }),
                     );
                 }
@@ -1967,16 +2456,42 @@ impl ForwardPlusPipeline {
                     dof_uniform_ref,
                 ) {
                     let dof_cell_ref = &dof_pass_cell;
+                    let dof_depth_is_depth_stencil =
+                        diag_depth_stencil_res.is_some() && !tsr_active;
                     callbacks.insert(
                         coc_id,
                         Box::new(move |ctx| {
-                            dof_cell_ref.borrow_mut().execute_coc_pass(
-                                ctx,
-                                dof_color_in_res,
-                                dof_depth_in_res,
-                                dof_coc_res,
-                                dof_u,
-                            )
+                            if dof_depth_is_depth_stencil {
+                                let hdr_view = ctx.texture_view(dof_color_in_res)?;
+                                let ds_tex = ctx.texture(dof_depth_in_res)?;
+                                let depth_only_view =
+                                    ds_tex.create_view(&wgpu::TextureViewDescriptor {
+                                        label: Some("tethys-dof-depth-only-view"),
+                                        aspect: wgpu::TextureAspect::DepthOnly,
+                                        ..Default::default()
+                                    });
+                                let coc_out_view = ctx.texture_view(dof_coc_res)?;
+                                let device = ctx.device();
+                                let queue = ctx.queue();
+                                dof_cell_ref.borrow_mut().record_coc_pass(
+                                    device,
+                                    queue,
+                                    ctx.encoder(),
+                                    hdr_view,
+                                    &depth_only_view,
+                                    coc_out_view,
+                                    dof_u,
+                                );
+                                Ok(())
+                            } else {
+                                dof_cell_ref.borrow_mut().execute_coc_pass(
+                                    ctx,
+                                    dof_color_in_res,
+                                    dof_depth_in_res,
+                                    dof_coc_res,
+                                    dof_u,
+                                )
+                            }
                         }),
                     );
                     let dof_cell_ref2 = &dof_pass_cell;
@@ -2027,12 +2542,15 @@ impl ForwardPlusPipeline {
                 callbacks.insert(
                     tonemap_pass_id,
                     Box::new(move |ctx| {
-                        tonemap_pass.execute_pass_postprocess(
+                        tonemap_pass.execute_pass_postprocess_with_overdraw(
                             ctx,
                             layouts,
                             registry,
                             tonemap_input_res,
                             bloom_up_opt,
+                            tonemap_overdraw_ds_res,
+                            render_size,
+                            display_size,
                             final_output_res,
                             target_format,
                             frame.profile,
@@ -2043,6 +2561,27 @@ impl ForwardPlusPipeline {
                         )
                     }),
                 );
+
+                if let (Some(audit_id), Some(ds_res), Some(audit_u), Some(audit_cell)) = (
+                    lighting_audit_pass_id,
+                    diag_depth_stencil_res,
+                    lighting_audit_uniform,
+                    lighting_audit_cell.as_ref(),
+                ) {
+                    let audit_color_res = audit_request.map(|_| final_output_res);
+                    callbacks.insert(
+                        audit_id,
+                        Box::new(move |ctx| {
+                            audit_cell.borrow_mut().execute_audit_in_graph(
+                                ctx,
+                                audit_color_res,
+                                ds_res,
+                                focus_mask_res,
+                                &audit_u,
+                            )
+                        }),
+                    );
+                }
 
                 if let (Some(ui_id), Some(prepared)) = (ui_pass_id, prepared_ui_ref) {
                     callbacks.insert(
@@ -2112,6 +2651,7 @@ impl ForwardPlusPipeline {
             imported_tsr_vram,
             imported_rc2d_vram,
             imported_gi3d_vram,
+            imported_audit_vram,
         );
         counters.persistent_vram_bytes = counters
             .persistent_vram_bytes
@@ -2128,7 +2668,7 @@ impl ForwardPlusPipeline {
         self.last_shadow_cascade_count = if shadows_active { cascade_count } else { 0 };
         self.last_active_punctual_light_count = active_punctual_count;
 
-        Ok((counters, som_table))
+        Ok((counters, som_table, render_size))
     }
 
     /// Opt-in cross-target async diagnostic helper reading back the 4-byte GPU `atomic<u32>`
@@ -2221,6 +2761,9 @@ impl ForwardPlusPipeline {
     #[inline]
     pub fn evict_custom_shader(&mut self, handle: Handle<ShaderTag>) {
         self.forward_pass.evict_custom_shader(handle);
+        if let Some(ds_fwd) = &mut self.depth_stencil_forward_pass {
+            ds_fwd.evict_custom_shader(handle);
+        }
     }
 
     /// Asynchronously validates and transactionally hot-reloads `artifact` into `registry` and
@@ -2335,6 +2878,16 @@ impl ForwardPlusPipeline {
             .saturating_add(self.rc2d_pass.persistent_target_vram_bytes())
             .saturating_add(self.gi3d_pass.persistent_vram_bytes())
             .saturating_add(self.forward_pass.persistent_buffer_vram_bytes())
+            .saturating_add(
+                self.depth_stencil_forward_pass
+                    .as_ref()
+                    .map_or(0, ForwardPass::persistent_buffer_vram_bytes),
+            )
+            .saturating_add(
+                self.lighting_audit_pass
+                    .as_ref()
+                    .map_or(0, LightingAuditPass::persistent_vram_bytes),
+            )
             .saturating_add(self.tsr_pass.persistent_buffer_vram_bytes())
             .saturating_add(self.tsr_pass.persistent_target_vram_bytes())
             .saturating_add(self.dof_pass.persistent_buffer_vram_bytes())
@@ -2350,15 +2903,17 @@ impl ForwardPlusPipeline {
         imported_tsr_vram: u64,
         imported_rc2d_vram: u64,
         imported_gi3d_vram: u64,
+        imported_audit_vram: u64,
     ) -> u64 {
-        // External cluster buffers and imported persistent prepass/TSR/RC2D/GI3D resources are
-        // already accounted for in `CompiledRenderGraph::persistent_vram_bytes`.
+        // External cluster buffers and imported persistent prepass/TSR/RC2D/GI3D/audit resources
+        // are already accounted for in `CompiledRenderGraph::persistent_vram_bytes`.
         let external_already_counted = CLUSTER_META_BUFFER_BYTES
             .saturating_add(CLUSTER_LIGHT_INDICES_BUFFER_BYTES)
             .saturating_add(imported_prepass_vram)
             .saturating_add(imported_tsr_vram)
             .saturating_add(imported_rc2d_vram)
-            .saturating_add(imported_gi3d_vram);
+            .saturating_add(imported_gi3d_vram)
+            .saturating_add(imported_audit_vram);
         self.persistent_vram_bytes()
             .saturating_sub(external_already_counted)
             .saturating_add(registry.estimated_vram_bytes())

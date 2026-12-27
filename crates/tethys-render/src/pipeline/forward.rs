@@ -1995,7 +1995,13 @@ impl ForwardPass {
                     load: depth_load_op,
                     store: wgpu::StoreOp::Store,
                 }),
-                stencil_ops: None,
+                stencil_ops: self
+                    .depth_format
+                    .has_stencil_aspect()
+                    .then_some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0),
+                        store: wgpu::StoreOp::Store,
+                    }),
             }),
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -2329,8 +2335,8 @@ pub fn compute_sprite_model_and_world_center(
     (model, world_center)
 }
 
-/// Internal 32-byte post-process tonemapping & Bloom composite uniform (`post_tonemap.slang`
-/// `@group(0) @binding(0)`).
+/// Internal 48-byte post-process tonemapping, Bloom composite, and Overdraw heatmap uniform
+/// (`post_tonemap.slang` `@group(0) @binding(0)`).
 ///
 /// Separate from the frozen 16-byte [`TonemapUniform`] so custom `ShaderPipelineProfile::PostProcess`
 /// Slang shaders retain full ABI compatibility with [`SharedPipelineLayouts::tonemap_layout`].
@@ -2343,7 +2349,7 @@ pub struct PostTonemapUniform {
     pub output_needs_srgb_encode: u32,
     /// Linear scene exposure multiplier prior to filmic tonemapping (`1.0` default).
     pub exposure: f32,
-    /// Active [`DebugView`] ABI discriminant (`0..=5`).
+    /// Active [`DebugView`] ABI discriminant (`0..=7`).
     pub debug_view: u32,
     /// Active [`TonemapOperator`] ABI discriminant (`0 = AgX`, `1 = AcesFilmic`, `2 = Neutral`).
     pub tonemap_operator: u32,
@@ -2352,11 +2358,19 @@ pub struct PostTonemapUniform {
     /// `1` when a Bloom mip-0 texture is bound and active, else `0`.
     pub bloom_enabled: u32,
     /// 16-byte alignment padding (`0`).
-    pub _pad: u32,
+    pub _pad0: u32,
+    /// Internal render / stencil attachment width in pixels (`0` falls back to HDR texture width).
+    pub internal_width: u32,
+    /// Internal render / stencil attachment height in pixels (`0` falls back to HDR texture height).
+    pub internal_height: u32,
+    /// Display output width in pixels (`0` falls back to HDR texture width).
+    pub output_width: u32,
+    /// Display output height in pixels (`0` falls back to HDR texture height).
+    pub output_height: u32,
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<PostTonemapUniform>() == 32);
+    assert!(core::mem::size_of::<PostTonemapUniform>() == 48);
     assert!(core::mem::size_of::<PostTonemapUniform>() % 16 == 0);
 };
 
@@ -2387,13 +2401,29 @@ impl PostTonemapUniform {
             tonemap_operator: tonemap_operator.as_u32(),
             bloom_intensity: safe_intensity,
             bloom_enabled: u32::from(bloom_enabled && safe_intensity > 0.0),
-            _pad: 0,
+            _pad0: 0,
+            internal_width: 0,
+            internal_height: 0,
+            output_width: 0,
+            output_height: 0,
         }
+    }
+
+    /// Sets the internal render / stencil dimensions and display output dimensions used to remap
+    /// display pixels to internal stencil texels when `debug_view == DebugView::Overdraw`.
+    #[inline]
+    pub const fn with_dimensions(mut self, internal_dims: [u32; 2], output_dims: [u32; 2]) -> Self {
+        self.internal_width = internal_dims[0];
+        self.internal_height = internal_dims[1];
+        self.output_width = output_dims[0];
+        self.output_height = output_dims[1];
+        self
     }
 }
 
 /// Format-aware HDR-to-display filmic tonemapping (`AgX`, `AcesFilmic`, `Neutral`), additive
-/// Bloom composite, and `Pure2D` exact-palette resolve pass (`post_tonemap.slang`).
+/// Bloom composite, stencil overdraw heatmap, and `Pure2D` exact-palette resolve pass
+/// (`post_tonemap.slang`).
 ///
 /// Automatically caches compiled `wgpu::RenderPipeline`s per output `wgpu::TextureFormat`
 /// (`Rgba8Unorm`, `Rgba8UnormSrgb`, `Bgra8Unorm`, `Bgra8UnormSrgb`, etc.) so a single pipeline
@@ -2407,13 +2437,15 @@ pub struct TonemapPass {
     uniform_buffer: GrowableGpuBuffer,
     fallback_bloom_texture: wgpu::Texture,
     fallback_bloom_view: wgpu::TextureView,
+    fallback_stencil_texture: wgpu::Texture,
+    fallback_stencil_view: wgpu::TextureView,
 }
 
 impl TonemapPass {
     /// Compiles `post_tonemap.wgsl`, creates the internal post-tonemap bind group layout and
     /// initial render pipeline for `initial_target_format`, allocates the persistent
-    /// [`PostTonemapUniform`] GPU buffer, and creates the persistent 1x1 black `Rgba16Float`
-    /// fallback Bloom texture.
+    /// [`PostTonemapUniform`] GPU buffer, and creates the persistent 1x1 fallback Bloom and
+    /// `Depth24PlusStencil8` stencil textures.
     pub fn new(
         device: &wgpu::Device,
         _layouts: &SharedPipelineLayouts,
@@ -2466,6 +2498,16 @@ impl TonemapPass {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: frag,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Uint,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
                 ],
             });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2503,6 +2545,28 @@ impl TonemapPass {
         let fallback_bloom_view =
             fallback_bloom_texture.create_view(&wgpu::TextureViewDescriptor::default());
 
+        // Zero-initialized 1x1 Depth24PlusStencil8 dummy texture bound whenever Overdraw is inactive.
+        let fallback_stencil_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("tethys-tonemap-fallback-stencil-1x1"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth24PlusStencil8,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let fallback_stencil_view =
+            fallback_stencil_texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("tethys-tonemap-fallback-stencil-1x1-view"),
+                aspect: wgpu::TextureAspect::StencilOnly,
+                ..Default::default()
+            });
+
         Self {
             shader_module,
             post_tonemap_layout,
@@ -2511,6 +2575,8 @@ impl TonemapPass {
             uniform_buffer,
             fallback_bloom_texture,
             fallback_bloom_view,
+            fallback_stencil_texture,
+            fallback_stencil_view,
         }
     }
 
@@ -2534,10 +2600,11 @@ impl TonemapPass {
         self.uniform_buffer.capacity()
     }
 
-    /// Explicitly destroys the persistent tonemap uniform buffer and fallback bloom texture.
+    /// Explicitly destroys the persistent tonemap uniform buffer and fallback textures.
     pub fn destroy(&self) {
         self.uniform_buffer.destroy();
         self.fallback_bloom_texture.destroy();
+        self.fallback_stencil_texture.destroy();
     }
 
     /// Executes `tonemap_pass` inside a [`PassExecutionContext`] callback, reading
@@ -2621,6 +2688,47 @@ impl TonemapPass {
         tonemap_operator: TonemapOperator,
         bloom_intensity: f32,
     ) -> RenderResult<()> {
+        self.execute_pass_postprocess_with_overdraw(
+            ctx,
+            layouts,
+            registry,
+            hdr_color_resource,
+            bloom_resource,
+            None,
+            [0, 0],
+            [0, 0],
+            target_resource,
+            target_format,
+            world_profile,
+            exposure,
+            debug_view,
+            tonemap_operator,
+            bloom_intensity,
+        )
+    }
+
+    /// Executes `tonemap_pass` inside a [`PassExecutionContext`] callback with selectable
+    /// [`TonemapOperator`], optional additive Bloom mip-0 composite, and optional
+    /// `Depth24PlusStencil8` resource for `DebugView::Overdraw` heatmap visualization.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_pass_postprocess_with_overdraw(
+        &mut self,
+        ctx: &mut PassExecutionContext<'_, '_>,
+        layouts: &SharedPipelineLayouts,
+        registry: &GpuResourceRegistry,
+        hdr_color_resource: ResourceId,
+        bloom_resource: Option<ResourceId>,
+        overdraw_depth_stencil_resource: Option<ResourceId>,
+        internal_dims: [u32; 2],
+        output_dims: [u32; 2],
+        target_resource: ResourceId,
+        target_format: wgpu::TextureFormat,
+        world_profile: WorldProfile,
+        exposure: f32,
+        debug_view: DebugView,
+        tonemap_operator: TonemapOperator,
+        bloom_intensity: f32,
+    ) -> RenderResult<()> {
         let hdr_view = ctx.texture_view(hdr_color_resource)?;
         let bloom_mip0_view = bloom_resource
             .map(|res_id| -> RenderResult<wgpu::TextureView> {
@@ -2634,11 +2742,22 @@ impl TonemapPass {
                     }))
             })
             .transpose()?;
+        let overdraw_stencil_view = overdraw_depth_stencil_resource
+            .map(|res_id| -> RenderResult<wgpu::TextureView> {
+                Ok(ctx
+                    .texture(res_id)?
+                    .create_view(&wgpu::TextureViewDescriptor {
+                        label: Some("tethys-tonemap-overdraw-stencil-only-view"),
+                        aspect: wgpu::TextureAspect::StencilOnly,
+                        ..Default::default()
+                    }))
+            })
+            .transpose()?;
         let target_view = ctx.texture_view(target_resource)?;
         let device = ctx.device();
         let queue = ctx.queue();
         let mut local_counters = FrameCounters::default();
-        self.render_postprocess(
+        self.render_postprocess_with_overdraw(
             device,
             queue,
             ctx.encoder(),
@@ -2654,6 +2773,9 @@ impl TonemapPass {
             tonemap_operator,
             bloom_mip0_view.as_ref(),
             bloom_intensity,
+            overdraw_stencil_view.as_ref(),
+            internal_dims,
+            output_dims,
         );
         ctx.counters.draw_calls = ctx
             .counters
@@ -2757,7 +2879,7 @@ impl TonemapPass {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         counters: &mut FrameCounters,
-        _layouts: &SharedPipelineLayouts,
+        layouts: &SharedPipelineLayouts,
         registry: &GpuResourceRegistry,
         hdr_color_view: &wgpu::TextureView,
         target_view: &wgpu::TextureView,
@@ -2769,6 +2891,53 @@ impl TonemapPass {
         bloom_view: Option<&wgpu::TextureView>,
         bloom_intensity: f32,
     ) {
+        self.render_postprocess_with_overdraw(
+            device,
+            queue,
+            encoder,
+            counters,
+            layouts,
+            registry,
+            hdr_color_view,
+            target_view,
+            target_format,
+            world_profile,
+            exposure,
+            debug_view,
+            tonemap_operator,
+            bloom_view,
+            bloom_intensity,
+            None,
+            [0, 0],
+            [0, 0],
+        );
+    }
+
+    /// Uploads [`PostTonemapUniform`] with selectable [`TonemapOperator`], optional additive
+    /// Bloom mip-0 texture view, and optional `TextureAspect::StencilOnly` overdraw stencil view,
+    /// then records the full-screen triangle resolve pass from `hdr_color_view` to `target_view`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_postprocess_with_overdraw(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        counters: &mut FrameCounters,
+        _layouts: &SharedPipelineLayouts,
+        registry: &GpuResourceRegistry,
+        hdr_color_view: &wgpu::TextureView,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        world_profile: WorldProfile,
+        exposure: f32,
+        debug_view: DebugView,
+        tonemap_operator: TonemapOperator,
+        bloom_view: Option<&wgpu::TextureView>,
+        bloom_intensity: f32,
+        overdraw_stencil_view: Option<&wgpu::TextureView>,
+        internal_dims: [u32; 2],
+        output_dims: [u32; 2],
+    ) {
         self.ensure_format(device, target_format);
         let uniform = PostTonemapUniform::new(
             world_profile,
@@ -2778,11 +2947,13 @@ impl TonemapPass {
             tonemap_operator,
             bloom_view.is_some(),
             bloom_intensity,
-        );
+        )
+        .with_dimensions(internal_dims, output_dims);
         self.uniform_buffer
             .write_contiguous(device, queue, bytemuck::bytes_of(&uniform));
 
         let active_bloom_view = bloom_view.unwrap_or(&self.fallback_bloom_view);
+        let active_stencil_view = overdraw_stencil_view.unwrap_or(&self.fallback_stencil_view);
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tethys-bg-post-tonemap-group0"),
             layout: &self.post_tonemap_layout,
@@ -2806,6 +2977,10 @@ impl TonemapPass {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::TextureView(active_bloom_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(active_stencil_view),
                 },
             ],
         });

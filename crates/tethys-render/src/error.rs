@@ -186,6 +186,15 @@ pub enum RenderError {
         limit: u64,
     },
 
+    /// Floating-point or missing architectural frame counter violated a configured [`crate::counters::FrameBudget`].
+    #[error("[ERR_RENDER_BUDGET_EXCEEDED] frame budget exceeded for {metric}: {detail}")]
+    BudgetExceededDetail {
+        /// Name of the exceeded or missing metric (e.g. `"overdraw_ratio"`).
+        metric: &'static str,
+        /// Human-readable comparison or missing-measurement diagnostic.
+        detail: String,
+    },
+
     /// Upstream simulation error bubbled up during presentation extraction.
     #[error("[ERR_RENDER_SIM_ERROR] simulation error: {0}")]
     SimError(#[from] tethys_sim::SimError),
@@ -243,7 +252,9 @@ impl RenderError {
             Self::GraphDuplicateWrite { .. } => RenderErrorCode::ErrRenderGraphDuplicateWrite,
             Self::GraphInvalidPass { .. } => RenderErrorCode::ErrRenderGraphInvalidPass,
             Self::ReadbackFailed { .. } => RenderErrorCode::ErrRenderReadbackFailed,
-            Self::BudgetExceeded { .. } => RenderErrorCode::ErrRenderBudgetExceeded,
+            Self::BudgetExceeded { .. } | Self::BudgetExceededDetail { .. } => {
+                RenderErrorCode::ErrRenderBudgetExceeded
+            }
             Self::SimError(_) => RenderErrorCode::ErrRenderSimError,
             Self::InvalidCamera { .. } => RenderErrorCode::ErrRenderInvalidCamera,
             Self::AssetUpload { .. } => RenderErrorCode::ErrRenderAssetUpload,
@@ -349,6 +360,24 @@ impl RenderError {
             metric,
             actual,
             limit,
+        }
+    }
+
+    /// Constructs a [`RenderError::BudgetExceededDetail`] (`ERR_RENDER_BUDGET_EXCEEDED`) with a
+    /// descriptive diagnostic message.
+    pub fn budget_exceeded_detail(metric: &'static str, detail: impl Into<String>) -> Self {
+        Self::BudgetExceededDetail {
+            metric,
+            detail: detail.into(),
+        }
+    }
+
+    /// Constructs a [`RenderError::BudgetExceededDetail`] (`ERR_RENDER_BUDGET_EXCEEDED`) for a
+    /// floating-point metric whose `actual` value exceeded `limit`.
+    pub fn budget_exceeded_f32(metric: &'static str, actual: f32, limit: f32) -> Self {
+        Self::BudgetExceededDetail {
+            metric,
+            detail: format!("actual {actual:.4} > limit {limit:.4}"),
         }
     }
 

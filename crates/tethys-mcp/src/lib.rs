@@ -29,9 +29,11 @@ pub use protocol::{
     build_error_response, build_success_response, dispatch_json_rpc_str, dispatch_json_rpc_value,
 };
 pub use screenshot::{
-    DEFAULT_SCREENSHOT_HEIGHT, DEFAULT_SCREENSHOT_WIDTH, MAX_CACHED_GPU_MESHES,
-    MAX_CACHED_GPU_TEXTURES, MAX_CACHED_VRAM_BYTES, MAX_SCREENSHOT_DIMENSION,
-    OffscreenScreenshotEngine, ScreenshotCameraOverride, ScreenshotCapture,
+    DEFAULT_SCREENSHOT_HEIGHT, DEFAULT_SCREENSHOT_WIDTH, GpuBudgetEvaluation, GpuBudgetTickSample,
+    LightingAuditCapture, LightingAuditRequestData, MAX_CACHED_GPU_MESHES, MAX_CACHED_GPU_TEXTURES,
+    MAX_CACHED_VRAM_BYTES, MAX_SCREENSHOT_DIMENSION, OffscreenScreenshotEngine,
+    ScreenshotCameraOverride, ScreenshotCapture, compute_focus_halo_rect_px,
+    prepare_gpu_budget_tick_requests,
 };
 pub use session::{
     AssetStore, DEFAULT_MAX_RUNS_PER_SESSION, DEFAULT_MAX_SESSIONS, DynamicSlangBackend,
