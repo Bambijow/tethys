@@ -30,8 +30,8 @@
 //!   cross-scene prefab blast-radius verification, and atomic rollback ([`ScenePatch`],
 //!   [`PatchOp`], [`PatchReceipt`]).
 //! - Shared versioned ChangeSet wire model ([`PendingChangeSet`], [`ChangeSetStatus`],
-//!   [`CriticCheckSummary`], [`CriticPlaySummary`], [`blake3_scripts_digest`],
-//!   [`blake3_shaders_digest`], [`normalize_text_lf`]).
+//!   [`CriticCheckSummary`], [`CriticPlaySummary`], [`WorkspaceCommitLock`],
+//!   [`blake3_scripts_digest`], [`blake3_shaders_digest`], [`normalize_text_lf`]).
 //! - Deterministic 3-way semantic workspace and text merge engine ([`three_way_merge_workspaces`],
 //!   [`three_way_merge_text_files`], [`FieldConflict`], [`MergeReport`],
 //!   [`WorkspaceMergeOutcome`], [`TextMergeOutcome`]).
@@ -58,7 +58,8 @@ pub use canonical::{
 };
 pub use changeset::{
     CHANGESET_SCHEMA_VERSION, ChangeSetStatus, CriticCheckSummary, CriticPlaySummary,
-    DEFAULT_CHANGESETS_DIR, PendingChangeSet, blake3_scripts_digest, blake3_shaders_digest,
+    DEFAULT_CHANGESETS_DIR, DEFAULT_COMMIT_LOCK_PATH, DEFAULT_COMMIT_LOCK_TIMEOUT_MS,
+    PendingChangeSet, WorkspaceCommitLock, blake3_scripts_digest, blake3_shaders_digest,
     normalize_text_lf,
 };
 pub use error::{

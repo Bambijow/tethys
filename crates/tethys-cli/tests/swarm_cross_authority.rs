@@ -875,3 +875,249 @@ fn cross_authority_mcp_and_player_interleaving_zero_clobber_and_spool_resilience
         check.diagnostics
     );
 }
+
+fn write_concurrent_lock_test_project(root: &Path) {
+    let project_toml = r#"
+schema_version = 1
+name = "swarm_concurrent_lock_test"
+profile = "Pure2D"
+physics_plane = "XY"
+gravity = [0.0, -9.81, 0.0]
+entry_scene = "scenes/arena/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+
+[input]
+include_default_ui_bindings = true
+
+[input.actions.jump]
+keys = ["space"]
+
+[scripts]
+pre_physics = ["scripts/controller.luau"]
+"#;
+
+    let scene_json = r#"{
+        "schema_version": 1,
+        "id": "arena",
+        "camera": {
+            "projection": "orthographic",
+            "pos": [0.0, 2.0, 10.0],
+            "target": [0.0, 2.0, 0.0],
+            "ortho_height": 10.0
+        },
+        "layers": ["gameplay"],
+        "ui": []
+    }"#;
+
+    let mut entities = vec![json!({
+        "id": "floor",
+        "components": {
+            "Transform3D": { "pos": [0.0, -10.0, 0.0] },
+            "Collider": {
+                "shape_kind": 0,
+                "flags": 1,
+                "half_extents": [200.0, 0.5, 1.0]
+            }
+        }
+    })];
+
+    for i in 0..4usize {
+        let x = -40.0 + (i as f64) * 10.0;
+        entities.push(json!({
+            "id": format!("entity_mcp_{i}"),
+            "components": {
+                "Transform3D": { "pos": [x, 1.0, 0.0] },
+                "Collider": {
+                    "shape_kind": 0,
+                    "flags": 1,
+                    "half_extents": [0.5, 0.5, 0.5]
+                }
+            }
+        }));
+    }
+
+    for i in 0..4usize {
+        let x = 10.0 + (i as f64) * 10.0;
+        entities.push(json!({
+            "id": format!("entity_player_{i}"),
+            "components": {
+                "Transform3D": { "pos": [x, 1.0, 0.0] },
+                "Collider": {
+                    "shape_kind": 0,
+                    "flags": 1,
+                    "half_extents": [0.5, 0.5, 0.5]
+                }
+            }
+        }));
+    }
+
+    let gameplay_layer = serde_json::to_string_pretty(&json!({
+        "schema_version": 1,
+        "name": "gameplay",
+        "entities": entities
+    }))
+    .expect("serialize concurrent gameplay layer");
+
+    fs::create_dir_all(root.join("scenes/arena/layers")).expect("create layers dir");
+    fs::create_dir_all(root.join("scripts")).expect("create scripts dir");
+    fs::write(root.join("project.toml"), project_toml).expect("write project.toml");
+    fs::write(root.join("scenes/arena/scene.json"), scene_json).expect("write scene.json");
+    fs::write(
+        root.join("scenes/arena/layers/gameplay.layer.json"),
+        gameplay_layer,
+    )
+    .expect("write gameplay.layer.json");
+    fs::write(root.join("scripts/controller.luau"), INITIAL_SCRIPT).expect("write controller.luau");
+}
+
+#[test]
+fn concurrent_mcp_commit_and_player_approve_serialize_via_commit_lock() {
+    let tmp = TempWorkspaceDir::new("concurrent_commit_lock");
+    write_concurrent_lock_test_project(tmp.path());
+
+    let base = SharedProjectBase::load_from_dir(tmp.path()).expect("SharedProjectBase::load");
+    let pool = Arc::new(SessionPool::with_limits(
+        base,
+        DEFAULT_MAX_SESSIONS,
+        DEFAULT_MAX_RUNS_PER_SESSION,
+    ));
+
+    // Pre-propose 4 disjoint MCP ChangeSets (`mcp_0..3`) and 4 disjoint Player-approved
+    // ChangeSets (`player_0..3`), all forked from `rev_0` via MCP `changeset.propose`.
+    let mut mcp_cs_ids = Vec::with_capacity(4);
+    for i in 0..4usize {
+        let x = -40.0 + (i as f64) * 10.0;
+        let y = 5.0 + (i as f64);
+        let id = mcp_fork_and_propose(
+            &pool,
+            vec![json!({
+                "op": "update_component",
+                "layer": "gameplay",
+                "entity": format!("entity_mcp_{i}"),
+                "component": "Transform3D",
+                "fields": { "pos": [x, y, 0.0] }
+            })],
+            None,
+            &format!("mcp_{i}: raise entity_mcp_{i} to y={y}"),
+            &format!("agent_mcp_{i}"),
+        );
+        mcp_cs_ids.push(id);
+    }
+
+    let mut player_cs_ids = Vec::with_capacity(4);
+    for i in 0..4usize {
+        let x = 10.0 + (i as f64) * 10.0;
+        let y = 15.0 + (i as f64);
+        let id = mcp_fork_and_propose(
+            &pool,
+            vec![json!({
+                "op": "update_component",
+                "layer": "gameplay",
+                "entity": format!("entity_player_{i}"),
+                "component": "Transform3D",
+                "fields": { "pos": [x, y, 0.0] }
+            })],
+            None,
+            &format!("player_{i}: raise entity_player_{i} to y={y}"),
+            &format!("agent_player_{i}"),
+        );
+        player_cs_ids.push(id);
+    }
+
+    // Discover all 8 pending ChangeSets in `tethys-player` while disk is still at `rev_0`
+    // so `ChangeSetQueue` records `rev_0` in `known_bases`.
+    let mut queue = ChangeSetQueue::discover_all(tmp.path()).expect("ChangeSetQueue::discover_all");
+    assert_eq!(queue.len(), 8);
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let root_path = tmp.path();
+
+    // Run MCP commits and Player approvals truly concurrently against the SAME workspace dir!
+    std::thread::scope(|s| {
+        let pool_a = Arc::clone(&pool);
+        let barrier_a = Arc::clone(&barrier);
+        let mcp_ids = &mcp_cs_ids;
+        let thread_a = s.spawn(move || {
+            barrier_a.wait();
+            for cs_id in mcp_ids {
+                let res = call_tool(
+                    &pool_a,
+                    None,
+                    "workspace.commit_changeset",
+                    json!({
+                        "changeset_id": cs_id,
+                        "persist_to_disk": true,
+                    }),
+                )
+                .unwrap_or_else(|err| panic!("MCP commit failed for {cs_id}: {err}"));
+                assert_eq!(res["status"], "approved");
+                assert_eq!(res["persisted_to_disk"], true);
+            }
+        });
+
+        let barrier_b = Arc::clone(&barrier);
+        let player_ids = &player_cs_ids;
+        let thread_b = s.spawn(move || {
+            barrier_b.wait();
+            for cs_id in player_ids {
+                let receipt = queue
+                    .approve_by_id(cs_id, root_path)
+                    .unwrap_or_else(|err| panic!("Player approve failed for {cs_id}: {err}"));
+                assert_eq!(receipt.changeset_id, *cs_id);
+                assert_ne!(receipt.approved_rev, receipt.base_rev);
+            }
+        });
+
+        thread_a.join().expect("MCP commit thread panicked");
+        thread_b.join().expect("Player approve thread panicked");
+    });
+
+    assert!(
+        !tmp.path().join(".tethys/commit.lock").exists(),
+        "no lingering .tethys/commit.lock may remain after concurrent commits complete"
+    );
+
+    // Reload final workspace from disk and verify ALL 8 disjoint mutations survived with zero
+    // clobbering and pass `critic.check`!
+    let final_ws = ProjectWorkspace::load_from_dir(tmp.path()).expect("reload final workspace");
+    let final_scripts = load_project_scripts(tmp.path()).expect("reload final scripts");
+    let final_shaders = load_project_shaders(tmp.path()).expect("reload final shaders");
+
+    for i in 0..4usize {
+        let expected_x = -40.0 + (i as f64) * 10.0;
+        let expected_y = 5.0 + (i as f64);
+        assert_eq!(
+            entity_pos_in_workspace(&final_ws, &format!("entity_mcp_{i}")),
+            [expected_x, expected_y, 0.0],
+            "MCP mutation for entity_mcp_{i} was lost or clobbered"
+        );
+    }
+
+    for i in 0..4usize {
+        let expected_x = 10.0 + (i as f64) * 10.0;
+        let expected_y = 15.0 + (i as f64);
+        assert_eq!(
+            entity_pos_in_workspace(&final_ws, &format!("entity_player_{i}")),
+            [expected_x, expected_y, 0.0],
+            "Player mutation for entity_player_{i} was lost or clobbered"
+        );
+    }
+
+    let catalog = AssetCatalog::load_from_project_root(tmp.path()).expect("load final catalog");
+    let check = critic_check_with_assets_and_shaders(
+        &final_ws,
+        &final_scripts,
+        &final_shaders,
+        &CheckOptions::default(),
+        Some(&catalog),
+        None,
+    );
+    assert!(
+        check.ok,
+        "final concurrently merged workspace must pass critic.check: {:?}",
+        check.diagnostics
+    );
+}

@@ -14,8 +14,9 @@ use serde_json::Value;
 use tethys_argus::{CheckOptions, CheckSeverity, critic_check_with_assets_and_shaders};
 use tethys_assets::AssetCatalog;
 use tethys_scene::{
-    ProjectWorkspace, ResolvedEntity, SceneErrorCode, parse_json_no_duplicate_keys,
-    three_way_merge_text_files, three_way_merge_workspaces,
+    DEFAULT_COMMIT_LOCK_PATH, ProjectWorkspace, ResolvedEntity, SceneErrorCode,
+    WorkspaceCommitLock, parse_json_no_duplicate_keys, three_way_merge_text_files,
+    three_way_merge_workspaces,
 };
 
 pub use tethys_scene::{
@@ -48,6 +49,24 @@ const WORKSPACE_AND_SCRIPTS_REV_DOMAIN: &[u8] = b"tethys.player.workspace_script
 
 /// Process-local monotonic counter for disambiguating same-directory atomic temp files.
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Acquires the shared cross-process `<canonical_root>/.tethys/commit.lock` guard, mapping
+/// symlink/containment rejections into [`PlayerError::PathEscape`].
+fn acquire_workspace_commit_lock(canonical_root: &Path) -> PlayerResult<WorkspaceCommitLock> {
+    WorkspaceCommitLock::acquire(canonical_root).map_err(|err| {
+        if err.code == SceneErrorCode::ErrInvalidPath {
+            PlayerError::PathEscape {
+                path: err
+                    .file
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_COMMIT_LOCK_PATH.to_owned()),
+                reason: err.message,
+            }
+        } else {
+            PlayerError::Scene(err)
+        }
+    })
+}
 
 /// Validates a [`PendingChangeSet`]'s structural invariants and path syntax, mapping upstream
 /// `tethys-scene` diagnostics into `tethys-player` error codes (`PLAYER_PATH_ESCAPE` for path
@@ -444,6 +463,7 @@ impl ChangeSetReviewManager {
 
         // Upfront path & symlink containment validation across ALL referenced paths BEFORE any I/O.
         self.validate_all_disk_paths(&canonical_root)?;
+        let _commit_lock = acquire_workspace_commit_lock(&canonical_root)?;
         if let Some(ref sp) = self.source_path {
             ensure_path_not_symlink(sp)?;
         }
@@ -604,7 +624,16 @@ impl ChangeSetReviewManager {
     ///   scripts, and shaders digests match the approved state; if any differs, it aborts cleanly
     ///   with [`PlayerError::StaleRevision`] without mutating disk.
     pub fn revert_atomic(&mut self, project_root: &Path) -> PlayerResult<RevertReceipt> {
-        self.revert_atomic_internal(project_root, false, true)
+        let needs_disk_lock = self.changeset.status == ChangeSetStatus::Approved
+            || (self.changeset.status == ChangeSetStatus::PendingReview
+                && self.source_path.is_some());
+        let commit_lock = if needs_disk_lock {
+            let canonical_root = canonicalize_project_root(project_root)?;
+            Some(acquire_workspace_commit_lock(&canonical_root)?)
+        } else {
+            None
+        };
+        self.revert_atomic_internal(project_root, false, true, commit_lock.as_ref())
     }
 
     fn revert_atomic_internal(
@@ -612,6 +641,7 @@ impl ChangeSetReviewManager {
         project_root: &Path,
         allow_conflict_reject: bool,
         persist_source_file: bool,
+        _commit_lock: Option<&WorkspaceCommitLock>,
     ) -> PlayerResult<RevertReceipt> {
         match self.changeset.status {
             ChangeSetStatus::PendingReview => self.discard_without_disk_writes(persist_source_file),
@@ -1646,6 +1676,9 @@ impl ChangeSetQueue {
         if let Some(entry) = self.entries.get(changeset_id) {
             entry.validate_all_disk_paths(&canonical_root)?;
         }
+        // Acquire cross-process workspace commit lock BEFORE verifying `source_path` and reading
+        // fresh disk state, holding the guard across merge, `critic.check`, and atomic writes.
+        let _commit_lock = acquire_workspace_commit_lock(&canonical_root)?;
         if let Some(ref sp) = source_path {
             ensure_path_not_symlink(sp)?;
             // Re-read and parse the on-disk ChangeSet file BEFORE touching any workspace files so
@@ -1990,6 +2023,14 @@ impl ChangeSetQueue {
             )
         };
 
+        let needs_disk_lock = cs.status == ChangeSetStatus::Approved || source_path.is_some();
+        let commit_lock = if needs_disk_lock {
+            let canonical_root = canonicalize_project_root(project_root)?;
+            Some(acquire_workspace_commit_lock(&canonical_root)?)
+        } else {
+            None
+        };
+
         let mut persist_source_file = true;
         if let Some(ref sp) = source_path {
             ensure_path_not_symlink(sp)?;
@@ -2046,7 +2087,12 @@ impl ChangeSetQueue {
                     .ok_or_else(|| PlayerError::ChangeSetState {
                         reason: format!("changeset '{changeset_id}' not found in ChangeSetQueue"),
                     })?;
-            entry.revert_atomic_internal(project_root, true, persist_source_file)?
+            entry.revert_atomic_internal(
+                project_root,
+                true,
+                persist_source_file,
+                commit_lock.as_ref(),
+            )?
         };
 
         if persist_source_file

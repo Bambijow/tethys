@@ -5,6 +5,10 @@
 //! wire-compatible definition without crate cycles.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +27,253 @@ pub const CHANGESET_SCHEMA_VERSION: u32 = 1;
 
 /// Default workspace-relative directory where staged `*.changeset.json` files reside.
 pub const DEFAULT_CHANGESETS_DIR: &str = ".tethys/changesets";
+
+/// Default workspace-relative path of the cross-process workspace commit lockfile.
+pub const DEFAULT_COMMIT_LOCK_PATH: &str = ".tethys/commit.lock";
+
+/// Default maximum time (in milliseconds) that [`WorkspaceCommitLock::acquire`] waits before
+/// returning a timeout [`SceneErrorCode::ErrIo`] error (`10_000` ms).
+pub const DEFAULT_COMMIT_LOCK_TIMEOUT_MS: u64 = 10_000;
+
+/// Deterministic sleep interval (in milliseconds) between lockfile acquisition retries.
+const COMMIT_LOCK_POLL_INTERVAL_MS: u64 = 5;
+
+/// Cross-process RAII lockfile guard serializing workspace commits, approvals, and reverts
+/// across `tethys-mcp` and `tethys-player` on `<canonical_root>/.tethys/commit.lock`.
+///
+/// Uses atomic `O_CREAT | O_EXCL` / `CREATE_NEW` file creation ([`OpenOptions::create_new`]) so it
+/// requires zero `unsafe` code, zero external crates, and remains compatible with Rust MSRV
+/// `1.85.0`. On [`Drop`], the lockfile is removed on a best-effort basis so normal returns, error
+/// returns, and panic unwinds all release the lock deterministically.
+#[derive(Debug)]
+pub struct WorkspaceCommitLock {
+    lock_path: PathBuf,
+}
+
+impl WorkspaceCommitLock {
+    /// Atomically acquires `<canonical_root>/.tethys/commit.lock`, retrying with a bounded
+    /// deterministic backoff up to [`DEFAULT_COMMIT_LOCK_TIMEOUT_MS`].
+    pub fn acquire(project_root: &Path) -> SceneResult<Self> {
+        Self::acquire_with_timeout_ms(project_root, DEFAULT_COMMIT_LOCK_TIMEOUT_MS)
+    }
+
+    /// Atomically acquires `<canonical_root>/.tethys/commit.lock`, retrying every 5ms up to
+    /// `timeout_ms` before returning a [`SceneErrorCode::ErrIo`] timeout diagnostic.
+    pub fn acquire_with_timeout_ms(project_root: &Path, timeout_ms: u64) -> SceneResult<Self> {
+        let canonical_root = std::fs::canonicalize(project_root).map_err(|err| {
+            SceneError::new(
+                SceneErrorCode::ErrIo,
+                "/commit_lock",
+                format!(
+                    "failed to canonicalize workspace root '{}' for commit lock: {err}",
+                    project_root.display()
+                ),
+            )
+            .with_file(DEFAULT_COMMIT_LOCK_PATH)
+        })?;
+
+        let canonical_tethys = ensure_safe_tethys_dir(&canonical_root)?;
+        let lock_path = canonical_tethys.join("commit.lock");
+        reject_symlink_or_dir_lock_path(&lock_path)?;
+
+        let max_retries = timeout_ms.div_ceil(COMMIT_LOCK_POLL_INTERVAL_MS);
+        let mut attempt = 0u64;
+
+        loop {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut file) => {
+                    let guard = Self { lock_path };
+                    let payload = format!("pid={}\n", std::process::id());
+                    if let Err(err) = file
+                        .write_all(payload.as_bytes())
+                        .and_then(|()| file.flush())
+                    {
+                        return Err(SceneError::new(
+                            SceneErrorCode::ErrIo,
+                            "/commit_lock",
+                            format!("failed to write workspace commit lock metadata: {err}"),
+                        )
+                        .with_file(DEFAULT_COMMIT_LOCK_PATH));
+                    }
+                    return Ok(guard);
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                    reject_symlink_or_dir_lock_path(&lock_path)?;
+                    if attempt >= max_retries {
+                        return Err(SceneError::new(
+                            SceneErrorCode::ErrIo,
+                            "/commit_lock",
+                            format!(
+                                "timed out after {timeout_ms}ms waiting for workspace commit lock '{}'",
+                                lock_path.display()
+                            ),
+                        )
+                        .with_file(DEFAULT_COMMIT_LOCK_PATH)
+                        .with_hint(
+                            "wait for the concurrent commit or approval to finish, or remove a stale '.tethys/commit.lock' if a process exited abnormally",
+                        ));
+                    }
+                    attempt = attempt.saturating_add(1);
+                    std::thread::sleep(Duration::from_millis(COMMIT_LOCK_POLL_INTERVAL_MS));
+                }
+                Err(err) => {
+                    return Err(SceneError::new(
+                        SceneErrorCode::ErrIo,
+                        "/commit_lock",
+                        format!(
+                            "failed to create workspace commit lock '{}': {err}",
+                            lock_path.display()
+                        ),
+                    )
+                    .with_file(DEFAULT_COMMIT_LOCK_PATH));
+                }
+            }
+        }
+    }
+
+    /// Returns the canonical filesystem path of the held `.tethys/commit.lock` lockfile.
+    #[must_use]
+    pub fn lock_path(&self) -> &Path {
+        &self.lock_path
+    }
+}
+
+impl Drop for WorkspaceCommitLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
+fn ensure_safe_tethys_dir(canonical_root: &Path) -> SceneResult<PathBuf> {
+    let tethys_dir = canonical_root.join(".tethys");
+    match std::fs::symlink_metadata(&tethys_dir) {
+        Ok(meta) => verify_real_tethys_dir(&tethys_dir, &meta)?,
+        Err(err) if err.kind() == ErrorKind::NotFound => match std::fs::create_dir(&tethys_dir) {
+            Ok(()) => {}
+            Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {
+                let meta = std::fs::symlink_metadata(&tethys_dir).map_err(|meta_err| {
+                    SceneError::new(
+                        SceneErrorCode::ErrIo,
+                        "/commit_lock",
+                        format!(
+                            "failed to inspect '.tethys' directory '{}': {meta_err}",
+                            tethys_dir.display()
+                        ),
+                    )
+                    .with_file(".tethys")
+                })?;
+                verify_real_tethys_dir(&tethys_dir, &meta)?;
+            }
+            Err(create_err) => {
+                return Err(SceneError::new(
+                    SceneErrorCode::ErrIo,
+                    "/commit_lock",
+                    format!(
+                        "failed to create '.tethys' directory '{}': {create_err}",
+                        tethys_dir.display()
+                    ),
+                )
+                .with_file(".tethys"));
+            }
+        },
+        Err(err) => {
+            return Err(SceneError::new(
+                SceneErrorCode::ErrIo,
+                "/commit_lock",
+                format!(
+                    "failed to inspect '.tethys' directory '{}': {err}",
+                    tethys_dir.display()
+                ),
+            )
+            .with_file(".tethys"));
+        }
+    }
+
+    let canonical_tethys = std::fs::canonicalize(&tethys_dir).map_err(|err| {
+        SceneError::new(
+            SceneErrorCode::ErrIo,
+            "/commit_lock",
+            format!(
+                "failed to canonicalize '.tethys' directory '{}': {err}",
+                tethys_dir.display()
+            ),
+        )
+        .with_file(".tethys")
+    })?;
+    if !canonical_tethys.starts_with(canonical_root) {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrInvalidPath,
+            "/commit_lock",
+            "'.tethys' directory escapes canonical workspace root",
+        )
+        .with_file(".tethys"));
+    }
+    Ok(canonical_tethys)
+}
+
+fn verify_real_tethys_dir(tethys_dir: &Path, meta: &std::fs::Metadata) -> SceneResult<()> {
+    if meta.file_type().is_symlink() {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrInvalidPath,
+            "/commit_lock",
+            format!("symlink directory forbidden at '{}'", tethys_dir.display()),
+        )
+        .with_file(".tethys"));
+    }
+    if !meta.is_dir() {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrInvalidPath,
+            "/commit_lock",
+            format!("expected '.tethys' directory at '{}'", tethys_dir.display()),
+        )
+        .with_file(".tethys"));
+    }
+    Ok(())
+}
+
+fn reject_symlink_or_dir_lock_path(lock_path: &Path) -> SceneResult<()> {
+    match std::fs::symlink_metadata(lock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(SceneError::new(
+                    SceneErrorCode::ErrInvalidPath,
+                    "/commit_lock",
+                    format!(
+                        "refusing to acquire symlink workspace commit lock '{}'",
+                        lock_path.display()
+                    ),
+                )
+                .with_file(DEFAULT_COMMIT_LOCK_PATH));
+            }
+            if meta.is_dir() {
+                return Err(SceneError::new(
+                    SceneErrorCode::ErrInvalidPath,
+                    "/commit_lock",
+                    format!(
+                        "workspace commit lock path '{}' is a directory",
+                        lock_path.display()
+                    ),
+                )
+                .with_file(DEFAULT_COMMIT_LOCK_PATH));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(SceneError::new(
+            SceneErrorCode::ErrIo,
+            "/commit_lock",
+            format!(
+                "failed to inspect workspace commit lock '{}': {err}",
+                lock_path.display()
+            ),
+        )
+        .with_file(DEFAULT_COMMIT_LOCK_PATH)),
+    }
+}
 
 /// Domain separation tag for [`blake3_scripts_digest`] (wire-compatible with `tethys-player`).
 const SCRIPTS_DIGEST_DOMAIN: &[u8] = b"tethys.player.scripts_digest.v1";
@@ -638,5 +889,91 @@ mod tests {
             bad_shader.validate_invariants().unwrap_err().code,
             SceneErrorCode::ErrInvalidPath
         );
+    }
+
+    #[test]
+    fn workspace_commit_lock_serializes_competing_threads_and_cleans_up_on_drop() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        static LOCK_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = LOCK_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "tethys_scene_commit_lock_test_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp lock test dir");
+
+        let active_holders = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let total_acquisitions = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                let root_ref = root.as_path();
+                let active = Arc::clone(&active_holders);
+                let max_conc = Arc::clone(&max_concurrent);
+                let total = Arc::clone(&total_acquisitions);
+                let start = Arc::clone(&barrier);
+                s.spawn(move || {
+                    start.wait();
+                    for _ in 0..6 {
+                        let guard = WorkspaceCommitLock::acquire(root_ref)
+                            .expect("acquire WorkspaceCommitLock");
+                        let prev = active.fetch_add(1, Ordering::SeqCst);
+                        let now = prev + 1;
+                        let _ = max_conc.fetch_max(now, Ordering::SeqCst);
+                        assert_eq!(
+                            now, 1,
+                            "two threads held WorkspaceCommitLock simultaneously!"
+                        );
+                        let lock_contents =
+                            std::fs::read_to_string(guard.lock_path()).expect("read lockfile PID");
+                        assert!(
+                            lock_contents.starts_with("pid="),
+                            "expected pid metadata in commit.lock, got: {lock_contents:?}"
+                        );
+                        std::thread::sleep(Duration::from_millis(8));
+                        total.fetch_add(1, Ordering::SeqCst);
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        drop(guard);
+                    }
+                });
+            }
+        });
+
+        assert_eq!(total_acquisitions.load(Ordering::SeqCst), 12);
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+        assert_eq!(active_holders.load(Ordering::SeqCst), 0);
+        assert!(
+            !root.join(DEFAULT_COMMIT_LOCK_PATH).exists(),
+            "commit.lock must be removed after all guards drop"
+        );
+
+        // Holding the lock causes a bounded timeout error for a second immediate acquirer.
+        {
+            let _held = WorkspaceCommitLock::acquire(&root).expect("hold lock");
+            let err = WorkspaceCommitLock::acquire_with_timeout_ms(&root, 15)
+                .expect_err("second acquirer must time out while lock is held");
+            assert_eq!(err.code, SceneErrorCode::ErrIo);
+        }
+        assert!(!root.join(DEFAULT_COMMIT_LOCK_PATH).exists());
+
+        // Reject symlink lockfiles immediately.
+        #[cfg(unix)]
+        {
+            let target = root.join("symlink_target.txt");
+            std::fs::write(&target, b"not a lock").expect("write symlink target");
+            let lock_path = root.join(DEFAULT_COMMIT_LOCK_PATH);
+            std::os::unix::fs::symlink(&target, &lock_path).expect("create symlink commit.lock");
+            let err = WorkspaceCommitLock::acquire_with_timeout_ms(&root, 50)
+                .expect_err("symlink commit.lock must be rejected");
+            assert_eq!(err.code, SceneErrorCode::ErrInvalidPath);
+            let _ = std::fs::remove_file(&lock_path);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

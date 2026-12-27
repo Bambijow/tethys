@@ -1958,3 +1958,87 @@ fn commit_changeset_respects_external_on_disk_reverted_status_and_releases_snaps
     pool.close_session(&SimSessionId(sid), None).unwrap();
     assert_eq!(weak_base_0.strong_count(), 1);
 }
+
+#[test]
+fn commit_changeset_refuses_when_spooled_file_was_externally_deleted() {
+    let tmp = TempSwarmProject::create("external_deleted_spool");
+    let base = SharedProjectBase::load_from_dir(tmp.path()).expect("load base");
+    let rev_0 = base.base_rev.clone();
+    let weak_base_0 = Arc::downgrade(&base);
+    let pool = SessionPool::new(base);
+
+    let fork = call_tool(&pool, None, "session.fork", json!({})).unwrap();
+    let sid = fork["session_id"].as_str().unwrap().to_owned();
+    let _ = call_tool(
+        &pool,
+        None,
+        "scene.patch",
+        json!({
+            "session_id": sid,
+            "ops": [{
+                "op": "update_component",
+                "layer": "gameplay",
+                "entity": "door_0",
+                "component": "Transform3D",
+                "fields": { "pos": [-60.0, 14.5, 0.0] }
+            }]
+        }),
+    )
+    .unwrap();
+    let cs_id = call_tool(
+        &pool,
+        None,
+        "changeset.propose",
+        json!({ "session_id": sid, "summary": "to be deleted on disk" }),
+    )
+    .unwrap()["changeset_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(weak_base_0.strong_count(), 3);
+
+    // Externally delete the spooled `.changeset.json` file to discard the staged ChangeSet.
+    let spool_path = tmp
+        .path()
+        .join(DEFAULT_CHANGESETS_DIR)
+        .join(format!("{cs_id}.changeset.json"));
+    assert!(spool_path.exists());
+    std::fs::remove_file(&spool_path).expect("delete spooled changeset file");
+
+    let disk_snapshot_after_delete = snapshot_tree(tmp.path(), false);
+
+    // `workspace.commit_changeset` MUST refuse with `ERR_INVALID_PARAMS`, leave workspace files
+    // untouched, NEVER recreate the deleted spool file, finalize the in-memory entry as
+    // `Reverted`, and immediately release the heavy staged snapshot!
+    let err = call_tool(
+        &pool,
+        None,
+        "workspace.commit_changeset",
+        json!({ "changeset_id": cs_id }),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "ERR_INVALID_PARAMS");
+    assert_eq!(pool.head().base_rev, rev_0);
+    assert!(
+        !spool_path.exists(),
+        "refused commit must NOT recreate deleted spool file"
+    );
+    assert!(
+        !tmp.path().join(".tethys/commit.lock").exists(),
+        "commit.lock must be cleaned up on refusal"
+    );
+    assert_eq!(
+        snapshot_tree(tmp.path(), false),
+        disk_snapshot_after_delete,
+        "refused commit must not mutate workspace files or recreate deleted spool file"
+    );
+    assert_eq!(
+        pool.get_staged_changeset(&cs_id).unwrap().status,
+        ChangeSetStatus::Reverted
+    );
+    assert_eq!(weak_base_0.strong_count(), 2);
+    assert_eq!(pool.pending_changeset_count(), 0);
+
+    pool.close_session(&SimSessionId(sid), None).unwrap();
+    assert_eq!(weak_base_0.strong_count(), 1);
+}

@@ -35,8 +35,9 @@ use tethys_render::{
 use tethys_scene::{
     CHANGESET_SCHEMA_VERSION, ChangeSetStatus, ComponentMap, CriticCheckSummary, CriticPlaySummary,
     DEFAULT_CHANGESETS_DIR, EntityAssetBindings, FieldConflict, PatchReceipt, PendingChangeSet,
-    ProjectWorkspace, ScenePatch, blake3_scripts_digest, blake3_shaders_digest, normalize_text_lf,
-    resolve_entity, three_way_merge_text_files, three_way_merge_workspaces, validate_relative_path,
+    ProjectWorkspace, ScenePatch, WorkspaceCommitLock, blake3_scripts_digest,
+    blake3_shaders_digest, normalize_text_lf, resolve_entity, three_way_merge_text_files,
+    three_way_merge_workspaces, validate_relative_path,
 };
 use tethys_script::{
     ComponentCatalog, ScriptPhase, ScriptRuntime, ValidatorConfig, register_script_events,
@@ -2853,12 +2854,22 @@ impl SessionPool {
 
         let should_persist = persist_to_disk.unwrap_or(true);
 
-        // 1b. Cross-Process Spool Status Check: when disk-backed and `.tethys/changesets/<id>.changeset.json`
-        //     exists on disk, re-read its `status` before doing any merge or file writes. If an
-        //     external reviewer (e.g. `tethys-player`) already marked the ChangeSet `Reverted`,
-        //     `Approved`, or `Conflict` on disk, synchronize in-memory state (releasing heavy
-        //     snapshots) and refuse to commit without touching workspace files or overwriting the
-        //     spool file.
+        // 1a. Cross-Process Commit Lock: when disk-backed, acquire `<root>/.tethys/commit.lock`
+        //     BEFORE reading on-disk spool/workspace/scripts/shaders and hold the RAII guard
+        //     across the entire read -> reload -> 3-way merge -> critic.check -> atomic disk
+        //     persist -> spool status update -> head publication critical section.
+        let _workspace_commit_lock = if let Some(ref project_root) = current_head.project_root {
+            Some(WorkspaceCommitLock::acquire(project_root)?)
+        } else {
+            None
+        };
+
+        // 1b. Cross-Process Spool Status Check: when disk-backed, re-read
+        //     `.tethys/changesets/<id>.changeset.json` before doing any merge or file writes. If
+        //     an external reviewer (e.g. `tethys-player`) already marked the ChangeSet `Reverted`,
+        //     `Approved`, or `Conflict` on disk — or deleted the spool file to discard it —
+        //     synchronize in-memory state (releasing heavy snapshots) and refuse to commit without
+        //     touching workspace files or overwriting/recreating the spool file.
         if let Some(ref project_root) = current_head.project_root {
             self.ensure_spooled_changeset_still_pending(project_root, changeset_id)?;
         }
@@ -3017,37 +3028,57 @@ impl SessionPool {
         project_root: &Path,
         changeset_id: &str,
     ) -> McpResult<()> {
-        if let Some(disk_cs) = read_spooled_changeset_if_exists(project_root, changeset_id)?
-            && disk_cs.status != ChangeSetStatus::PendingReview
-        {
-            {
-                let mut store = self.lock_changesets();
-                if let Some(entry) = store.entries.get_mut(changeset_id) {
-                    entry.changeset.status = disk_cs.status;
-                    if disk_cs.approved_rev.is_some() {
-                        entry.changeset.approved_rev = disk_cs.approved_rev;
+        match read_spooled_changeset_if_exists(project_root, changeset_id)? {
+            Some(disk_cs) => {
+                if disk_cs.status != ChangeSetStatus::PendingReview {
+                    {
+                        let mut store = self.lock_changesets();
+                        if let Some(entry) = store.entries.get_mut(changeset_id) {
+                            entry.changeset.status = disk_cs.status;
+                            if disk_cs.approved_rev.is_some() {
+                                entry.changeset.approved_rev = disk_cs.approved_rev;
+                            }
+                            if disk_cs.approved_scripts_digest.is_some() {
+                                entry.changeset.approved_scripts_digest =
+                                    disk_cs.approved_scripts_digest;
+                            }
+                            if disk_cs.approved_shaders_digest.is_some() {
+                                entry.changeset.approved_shaders_digest =
+                                    disk_cs.approved_shaders_digest;
+                            }
+                            if !disk_cs.conflicts.is_empty() {
+                                entry.changeset.conflicts = disk_cs.conflicts;
+                            }
+                        }
+                        store.mark_finalized(changeset_id);
                     }
-                    if disk_cs.approved_scripts_digest.is_some() {
-                        entry.changeset.approved_scripts_digest = disk_cs.approved_scripts_digest;
-                    }
-                    if disk_cs.approved_shaders_digest.is_some() {
-                        entry.changeset.approved_shaders_digest = disk_cs.approved_shaders_digest;
-                    }
-                    if !disk_cs.conflicts.is_empty() {
-                        entry.changeset.conflicts = disk_cs.conflicts;
-                    }
+                    return Err(McpError::InvalidParams {
+                        reason: format!(
+                            "changeset '{changeset_id}' cannot be committed because on-disk spool status \
+                             is '{:?}' (expected 'PendingReview')",
+                            disk_cs.status
+                        ),
+                    });
                 }
-                store.mark_finalized(changeset_id);
+                Ok(())
             }
-            return Err(McpError::InvalidParams {
-                reason: format!(
-                    "changeset '{changeset_id}' cannot be committed because on-disk spool status \
-                     is '{:?}' (expected 'PendingReview')",
-                    disk_cs.status
-                ),
-            });
+            None => {
+                {
+                    let mut store = self.lock_changesets();
+                    if let Some(entry) = store.entries.get_mut(changeset_id) {
+                        entry.changeset.status = ChangeSetStatus::Reverted;
+                        entry.changeset.conflicts.clear();
+                    }
+                    store.mark_finalized(changeset_id);
+                }
+                Err(McpError::InvalidParams {
+                    reason: format!(
+                        "changeset '{changeset_id}' cannot be committed because its spooled file \
+                         '{DEFAULT_CHANGESETS_DIR}/{changeset_id}.changeset.json' was deleted from disk"
+                    ),
+                })
+            }
         }
-        Ok(())
     }
 }
 
