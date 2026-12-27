@@ -35,6 +35,9 @@ const SERVER_PEER_ID: PeerId = PeerId(1);
 /// Default local peer identifier for a browser WebTransport client.
 const LOCAL_PEER_ID: PeerId = PeerId(2);
 
+/// Short timeout (in milliseconds) for flushing outbound reliable streams on graceful disconnect.
+const GRACEFUL_STREAM_FLUSH_TIMEOUT_MS: u32 = 200;
+
 /// Configuration for connecting a browser [`WebTransportClient`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WebTransportConfig {
@@ -160,6 +163,30 @@ fn js_call1(target: &JsValue, method: &str, arg0: &JsValue) -> NetResult<JsValue
 fn js_to_promise(val: JsValue, ctx: &str) -> NetResult<Promise> {
     val.dyn_into::<Promise>()
         .map_err(|_| NetError::Transport(format!("expected Promise from `{ctx}`")))
+}
+
+/// Schedules a one-shot `setTimeout(resolve, delay_ms)` timer on the JS global object
+/// wrapped in a `Promise`, requiring zero Rust closure allocations or leaks.
+fn sleep_ms_promise(delay_ms: u32) -> NetResult<Promise> {
+    let global: JsValue = js_sys::global().into();
+    let set_timeout_val = js_get(&global, "setTimeout")?;
+    let set_timeout: Function = set_timeout_val
+        .dyn_into()
+        .map_err(|_| NetError::Transport("JS global `setTimeout` is not a function".to_owned()))?;
+    let mut call_err: Option<NetError> = None;
+    let promise = Promise::new(&mut |resolve, _reject| {
+        let args = Array::of2(&resolve.into(), &JsValue::from_f64(f64::from(delay_ms)));
+        if let Err(err) = Reflect::apply(&set_timeout, &global, &args) {
+            call_err = Some(NetError::Transport(format!(
+                "JS call `setTimeout` failed: {}",
+                js_error_string(err)
+            )));
+        }
+    });
+    if let Some(err) = call_err {
+        return Err(err);
+    }
+    Ok(promise)
 }
 
 impl WebTransport {
@@ -429,7 +456,7 @@ struct BoundedBridgeState {
 
 impl BoundedBridgeState {
     fn new(bridge: BridgeConfig) -> Self {
-        let channel_queue_cap = bridge.max_outbound_commands.clamp(1, 64);
+        let channel_queue_cap = bridge.max_outbound_commands.max(1);
         Self {
             inbound: VecDeque::with_capacity(bridge.max_inbound_events.min(256) + 2),
             inbound_data_len: 0,
@@ -447,7 +474,7 @@ impl BoundedBridgeState {
     }
 
     fn try_push_datagram(&mut self, event: NetEvent) {
-        if self.inbound_data_len < self.max_inbound {
+        if !self.closed && self.inbound_data_len < self.max_inbound {
             self.inbound.push_back(event);
             self.inbound_data_len += 1;
         }
@@ -616,28 +643,48 @@ impl WebTransportClient {
                 let uni_state = Rc::clone(&ready_state);
                 let uni_transport = ready_transport.clone();
                 spawn_local(async move {
-                    while let Ok(Some(stream_val)) = uni_reader.read().await {
-                        if uni_state.borrow().closed {
-                            break;
-                        }
-                        if let Ok(stream_reader) =
-                            ReadableStreamDefaultReader::reader_from_stream(&stream_val)
-                        {
-                            let s_state = Rc::clone(&uni_state);
-                            let s_transport = uni_transport.clone();
-                            spawn_local(async move {
-                                if let Err(err) =
-                                    read_inbound_uni_stream(stream_reader, max_rel, &s_state).await
-                                {
-                                    if matches!(
-                                        err,
-                                        NetError::PayloadTooLarge { .. } | NetError::Protocol(_)
-                                    ) {
-                                        s_transport.close("reliable frame protocol error");
-                                        s_state.borrow_mut().mark_closed(err.to_string());
-                                    }
+                    loop {
+                        match uni_reader.read().await {
+                            Ok(Some(stream_val)) => {
+                                if uni_state.borrow().closed {
+                                    break;
                                 }
-                            });
+                                if let Ok(stream_reader) =
+                                    ReadableStreamDefaultReader::reader_from_stream(&stream_val)
+                                {
+                                    let s_state = Rc::clone(&uni_state);
+                                    let s_transport = uni_transport.clone();
+                                    spawn_local(async move {
+                                        if let Err(err) = read_inbound_uni_stream(
+                                            stream_reader,
+                                            max_rel,
+                                            &s_state,
+                                        )
+                                        .await
+                                        {
+                                            if !s_state.borrow().closed {
+                                                let close_reason = match err {
+                                                    NetError::PayloadTooLarge { .. }
+                                                    | NetError::Protocol(_) => {
+                                                        "reliable frame protocol error"
+                                                    }
+                                                    _ => "reliable stream read error",
+                                                };
+                                                s_transport.close(close_reason);
+                                                s_state.borrow_mut().mark_closed(err.to_string());
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                if !uni_state.borrow().closed {
+                                    uni_transport.close("reliable stream acceptor error");
+                                    uni_state.borrow_mut().mark_closed(err.to_string());
+                                }
+                                break;
+                            }
                         }
                     }
                 });
@@ -770,9 +817,12 @@ impl NetTransport for WebTransportClient {
                 NetEvent::PeerDisconnected { peer, .. } => {
                     self.connected_peers.remove(peer);
                 }
-                NetEvent::Datagram { .. } | NetEvent::Reliable { .. } => {
+                NetEvent::Datagram { from, .. } | NetEvent::Reliable { from, .. } => {
                     st.inbound_data_len = st.inbound_data_len.saturating_sub(1);
                     drained_data = true;
+                    if !self.connected_peers.contains(from) {
+                        continue;
+                    }
                 }
             }
             out_events.push(event);
@@ -807,12 +857,44 @@ impl NetTransport for WebTransportClient {
         let transport = self.transport.clone();
         let state = Rc::clone(&self.state);
         let reason_owned = reason.to_owned();
+
+        if channel_queues.is_empty() {
+            transport.close(&reason_owned);
+            state.borrow_mut().mark_closed(reason_owned);
+            return Ok(());
+        }
+
+        // Bound graceful stream flushing to 200ms so a stalled peer or network cannot hang
+        // disconnect indefinitely. Closing the session rejects pending writes, and
+        // `mark_closed` emits `PeerDisconnected` at most once.
+        match sleep_ms_promise(GRACEFUL_STREAM_FLUSH_TIMEOUT_MS) {
+            Ok(timeout_promise) => {
+                let timeout_transport = transport.clone();
+                let timeout_state = Rc::clone(&state);
+                let timeout_reason = reason_owned.clone();
+                spawn_local(async move {
+                    let _ = JsFuture::from(timeout_promise).await;
+                    if !timeout_state.borrow().closed {
+                        timeout_transport.close(&timeout_reason);
+                        timeout_state.borrow_mut().mark_closed(timeout_reason);
+                    }
+                });
+            }
+            Err(_) => {
+                transport.close(&reason_owned);
+                state.borrow_mut().mark_closed(reason_owned);
+                return Ok(());
+            }
+        }
+
         spawn_local(async move {
             for queue in channel_queues {
                 WaitQueueDone { queue }.await;
             }
-            transport.close(&reason_owned);
-            state.borrow_mut().mark_closed(reason_owned);
+            if !state.borrow().closed {
+                transport.close(&reason_owned);
+                state.borrow_mut().mark_closed(reason_owned);
+            }
         });
         Ok(())
     }
@@ -850,8 +932,10 @@ async fn run_reliable_channel_writer(
                 "WebTransport reliable payload length {} overflows u32 on {channel}",
                 payload.len()
             );
-            transport.close(&reason);
-            state.borrow_mut().mark_closed(reason);
+            if !state.borrow().closed {
+                transport.close(&reason);
+                state.borrow_mut().mark_closed(reason);
+            }
             queue.borrow_mut().mark_done();
             return;
         };
@@ -863,8 +947,10 @@ async fn run_reliable_channel_writer(
                 Err(err) => {
                     let reason =
                         format!("WebTransport failed to open uni stream for {channel}: {err}");
-                    transport.close(&reason);
-                    state.borrow_mut().mark_closed(reason);
+                    if !state.borrow().closed {
+                        transport.close(&reason);
+                        state.borrow_mut().mark_closed(reason);
+                    }
                     queue.borrow_mut().mark_done();
                     return;
                 }
@@ -877,8 +963,10 @@ async fn run_reliable_channel_writer(
         frame.extend_from_slice(&payload);
         if let Err(err) = stream_writer.write_bytes(&frame).await {
             let reason = format!("WebTransport failed to write reliable frame on {channel}: {err}");
-            transport.close(&reason);
-            state.borrow_mut().mark_closed(reason);
+            if !state.borrow().closed {
+                transport.close(&reason);
+                state.borrow_mut().mark_closed(reason);
+            }
             queue.borrow_mut().mark_done();
             return;
         }

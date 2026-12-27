@@ -13,7 +13,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -63,6 +64,10 @@ const MAX_RELAY_NON_RELIABLE_BODY_BYTES: usize = 12 + MAX_DATAGRAM_BYTES;
 /// Short timeout for flushing finished QUIC unidirectional streams on graceful disconnect/shutdown.
 const GRACEFUL_STREAM_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
 
+/// Short upper bound for draining already-buffered inbound frames on remote connection close
+/// before forcefully aborting any remaining peer reader tasks.
+const REMOTE_CLOSE_READER_DRAIN_TIMEOUT: Duration = Duration::from_millis(25);
+
 /// Default peer identifier assigned to a QUIC server endpoint.
 const DEFAULT_SERVER_PEER_ID: PeerId = PeerId(1);
 
@@ -75,7 +80,7 @@ const QUIC_INITIAL_MTU: u16 = 1_350;
 
 /// Computes the bounded per-channel writer queue capacity from `BridgeConfig::max_outbound_commands`.
 fn channel_writer_queue_cap(max_outbound_commands: usize) -> usize {
-    max_outbound_commands.clamp(4, 64)
+    max_outbound_commands.max(4)
 }
 
 /// DER-encoded X.509 certificate and PKCS#8 private key pair for QUIC TLS endpoints.
@@ -599,7 +604,11 @@ impl NetTransport for QuicTransport {
                         NetEvent::PeerDisconnected { peer, .. } => {
                             self.connected_peers.remove(peer);
                         }
-                        NetEvent::Datagram { .. } | NetEvent::Reliable { .. } => {}
+                        NetEvent::Datagram { from, .. } | NetEvent::Reliable { from, .. } => {
+                            if !self.connected_peers.contains(from) {
+                                continue;
+                            }
+                        }
                     }
                     out_events.push(event);
                 }
@@ -638,6 +647,113 @@ impl NetTransport for QuicTransport {
     }
 }
 
+struct PeerReaderTasks {
+    handles: Vec<JoinHandle<()>>,
+    abort_handles: Vec<tokio::task::AbortHandle>,
+}
+
+/// Coordinates per-peer inbound reader tasks (datagram reader, stream acceptor, and
+/// per-stream readers) so all readers are stopped before `PeerDisconnected` is emitted.
+struct PeerReaderControl {
+    closed: AtomicBool,
+    tasks: Mutex<PeerReaderTasks>,
+}
+
+impl PeerReaderControl {
+    fn new() -> Self {
+        Self {
+            closed: AtomicBool::new(false),
+            tasks: Mutex::new(PeerReaderTasks {
+                handles: Vec::new(),
+                abort_handles: Vec::new(),
+            }),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn spawn_tracked<F>(&self, rt: &Handle, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut guard = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        guard.handles.retain(|h| !h.is_finished());
+        guard.abort_handles.retain(|h| !h.is_finished());
+        let handle = rt.spawn(fut);
+        guard.abort_handles.push(handle.abort_handle());
+        guard.handles.push(handle);
+    }
+
+    fn close_and_abort(&self) -> Vec<JoinHandle<()>> {
+        let mut guard = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.closed.store(true, Ordering::Release);
+        for abort_handle in guard.abort_handles.drain(..) {
+            abort_handle.abort();
+        }
+        let handles = std::mem::take(&mut guard.handles);
+        for handle in &handles {
+            handle.abort();
+        }
+        handles
+    }
+
+    async fn close_and_join(&self) {
+        let handles = self.close_and_abort();
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
+
+    /// Waits briefly for reader tasks on a closed QUIC connection to drain already-buffered
+    /// frames, then marks closed, aborts any remaining tasks, and awaits their completion.
+    async fn drain_and_close(&self, drain_timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + drain_timeout;
+        loop {
+            let batch = {
+                let mut guard = self
+                    .tasks
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.handles.retain(|h| !h.is_finished());
+                guard.abort_handles.retain(|h| !h.is_finished());
+                if guard.handles.is_empty() {
+                    self.closed.store(true, Ordering::Release);
+                    return;
+                }
+                std::mem::take(&mut guard.handles)
+            };
+
+            let mut timed_out = false;
+            for mut handle in batch {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero()
+                    || tokio::time::timeout(remaining, &mut handle).await.is_err()
+                {
+                    handle.abort();
+                    let _ = handle.await;
+                    timed_out = true;
+                }
+            }
+
+            if timed_out || self.is_closed() {
+                self.close_and_join().await;
+                return;
+            }
+        }
+    }
+}
+
 struct ChannelWriterHandle {
     tx: mpsc::Sender<Bytes>,
     handle: JoinHandle<()>,
@@ -645,18 +761,25 @@ struct ChannelWriterHandle {
 
 struct ServerPeerState {
     conn: Connection,
+    readers: Arc<PeerReaderControl>,
     channel_writers: BTreeMap<ChannelId, ChannelWriterHandle>,
 }
 
 impl ServerPeerState {
-    fn new(conn: Connection) -> Self {
+    fn new(conn: Connection, readers: Arc<PeerReaderControl>) -> Self {
         Self {
             conn,
+            readers,
             channel_writers: BTreeMap::new(),
         }
     }
 
     fn abort_close(self, code: u32, reason: &[u8]) {
+        let _ = self.readers.close_and_abort();
+        self.abort_writers_and_close(code, reason);
+    }
+
+    fn abort_writers_and_close(self, code: u32, reason: &[u8]) {
         for (_, writer) in self.channel_writers {
             drop(writer.tx);
             writer.handle.abort();
@@ -664,7 +787,7 @@ impl ServerPeerState {
         self.conn.close(VarInt::from_u32(code), reason);
     }
 
-    fn into_graceful_parts(self) -> (Connection, Vec<JoinHandle<()>>) {
+    fn into_graceful_parts(self) -> (Connection, Arc<PeerReaderControl>, Vec<JoinHandle<()>>) {
         let handles = self
             .channel_writers
             .into_values()
@@ -673,7 +796,7 @@ impl ServerPeerState {
                 writer.handle
             })
             .collect();
-        (self.conn, handles)
+        (self.conn, self.readers, handles)
     }
 }
 
@@ -848,9 +971,8 @@ async fn run_server_loop(
                     conn.close(VarInt::from_u32(0), b"server dropped");
                     break;
                 }
-                peers.insert(peer_id, ServerPeerState::new(conn.clone()));
-                spawn_peer_readers(
-                    conn,
+                let readers = spawn_peer_readers(
+                    conn.clone(),
                     rt.clone(),
                     peer_id,
                     max_datagram_bytes,
@@ -858,10 +980,12 @@ async fn run_server_loop(
                     inbound_tx.clone(),
                     peer_closed_tx.clone(),
                 );
+                peers.insert(peer_id, ServerPeerState::new(conn, readers));
             }
             Some((peer_id, reason)) = peer_closed_rx.recv() => {
                 if let Some(entry) = peers.remove(&peer_id) {
-                    entry.abort_close(0, reason.as_bytes());
+                    entry.readers.close_and_join().await;
+                    entry.abort_writers_and_close(0, reason.as_bytes());
                     if inbound_tx
                         .send(NetEvent::PeerDisconnected { peer: peer_id, reason })
                         .await
@@ -910,7 +1034,8 @@ async fn run_server_loop(
                         }
                         if let Some(reason) = evict_reason {
                             if let Some(entry) = peers.remove(&to) {
-                                entry.abort_close(3, reason.as_bytes());
+                                entry.readers.close_and_join().await;
+                                entry.abort_writers_and_close(3, reason.as_bytes());
                                 if inbound_tx
                                     .send(NetEvent::PeerDisconnected { peer: to, reason })
                                     .await
@@ -923,7 +1048,11 @@ async fn run_server_loop(
                     }
                     OutboundCommand::Disconnect { peer, reason } => {
                         if let Some(entry) = peers.remove(&peer) {
-                            let (conn, handles) = entry.into_graceful_parts();
+                            let (conn, readers, handles) = entry.into_graceful_parts();
+                            // Abort and join peer readers BEFORE queuing `PeerDisconnected`
+                            // so no datagram or reliable frame can arrive afterward while
+                            // outbound streams finish flushing.
+                            readers.close_and_join().await;
                             let close_reason = reason.clone();
                             rt.spawn(async move {
                                 flush_handles_bounded(handles).await;
@@ -991,7 +1120,7 @@ async fn run_client_loop(
     }
 
     let (peer_closed_tx, mut peer_closed_rx) = mpsc::channel::<(PeerId, String)>(16);
-    spawn_peer_readers(
+    let readers = spawn_peer_readers(
         conn.clone(),
         rt.clone(),
         server_peer_id,
@@ -1006,11 +1135,13 @@ async fn run_client_loop(
     loop {
         tokio::select! {
             _ = wait_shutdown(&mut shutdown_rx) => {
+                let _ = readers.close_and_abort();
                 abort_channel_writers(channel_writers);
                 conn.close(VarInt::from_u32(0), b"client shutdown");
                 break;
             }
             Some((peer, reason)) = peer_closed_rx.recv() => {
+                readers.close_and_join().await;
                 abort_channel_writers(channel_writers);
                 conn.close(VarInt::from_u32(0), reason.as_bytes());
                 let _ = inbound_tx.send(NetEvent::PeerDisconnected { peer, reason }).await;
@@ -1018,6 +1149,7 @@ async fn run_client_loop(
             }
             cmd = outbound_rx.recv() => {
                 let Some(cmd) = cmd else {
+                    let _ = readers.close_and_abort();
                     abort_channel_writers(channel_writers);
                     conn.close(VarInt::from_u32(0), b"client dropped");
                     break;
@@ -1050,6 +1182,7 @@ async fn run_client_loop(
                                 )),
                             };
                             if let Some(reason) = evict_reason {
+                                readers.close_and_join().await;
                                 abort_channel_writers(channel_writers);
                                 conn.close(VarInt::from_u32(3), reason.as_bytes());
                                 let _ = inbound_tx
@@ -1064,6 +1197,7 @@ async fn run_client_loop(
                     }
                     OutboundCommand::Disconnect { peer, reason } => {
                         if peer == server_peer_id {
+                            readers.close_and_join().await;
                             flush_channel_writers(channel_writers).await;
                             conn.close(VarInt::from_u32(0), reason.as_bytes());
                             let _ = inbound_tx.send(NetEvent::PeerDisconnected { peer, reason }).await;
@@ -1084,12 +1218,18 @@ fn spawn_peer_readers(
     max_reliable_bytes: usize,
     inbound_tx: mpsc::Sender<NetEvent>,
     peer_closed_tx: mpsc::Sender<(PeerId, String)>,
-) {
+) -> Arc<PeerReaderControl> {
+    let readers = Arc::new(PeerReaderControl::new());
+
     // Datagram reader task (drops excess datagrams if inbound queue is saturated).
     let dgram_conn = conn.clone();
     let dgram_tx = inbound_tx.clone();
-    rt.spawn(async move {
+    let dgram_readers = Arc::clone(&readers);
+    readers.spawn_tracked(&rt, async move {
         while let Ok(payload) = dgram_conn.read_datagram().await {
+            if dgram_readers.is_closed() {
+                break;
+            }
             if payload.len() <= max_datagram_bytes {
                 let _ = dgram_tx.try_send(NetEvent::Datagram {
                     from: peer_id,
@@ -1103,13 +1243,24 @@ fn spawn_peer_readers(
     let uni_conn = conn.clone();
     let uni_rt = rt.clone();
     let uni_tx = inbound_tx;
-    rt.spawn(async move {
+    let uni_readers = Arc::clone(&readers);
+    readers.spawn_tracked(&rt, async move {
         while let Ok(recv) = uni_conn.accept_uni().await {
+            if uni_readers.is_closed() {
+                break;
+            }
             let stream_tx = uni_tx.clone();
             let stream_conn = uni_conn.clone();
-            uni_rt.spawn(async move {
-                if let Err(err) =
-                    read_reliable_uni_stream(recv, peer_id, max_reliable_bytes, &stream_tx).await
+            let stream_readers = Arc::clone(&uni_readers);
+            uni_readers.spawn_tracked(&uni_rt, async move {
+                if let Err(err) = read_reliable_uni_stream(
+                    recv,
+                    peer_id,
+                    max_reliable_bytes,
+                    &stream_tx,
+                    &stream_readers,
+                )
+                .await
                 {
                     if matches!(
                         err,
@@ -1124,12 +1275,19 @@ fn spawn_peer_readers(
         }
     });
 
-    // Connection closure monitor.
+    // Connection closure monitor: drain/abort all peer reader tasks BEFORE notifying
+    // `peer_closed_tx` so no reader can push events after `PeerDisconnected`.
+    let close_readers = Arc::clone(&readers);
     rt.spawn(async move {
         let err = conn.closed().await;
         let reason = format_connection_error(&err);
+        close_readers
+            .drain_and_close(REMOTE_CLOSE_READER_DRAIN_TIMEOUT)
+            .await;
         let _ = peer_closed_tx.send((peer_id, reason)).await;
     });
+
+    readers
 }
 
 async fn read_reliable_uni_stream(
@@ -1137,9 +1295,13 @@ async fn read_reliable_uni_stream(
     peer_id: PeerId,
     max_reliable_bytes: usize,
     inbound_tx: &mpsc::Sender<NetEvent>,
+    readers: &PeerReaderControl,
 ) -> NetResult<()> {
     let hard_max = max_reliable_bytes.min(MAX_RELIABLE_FRAME_BYTES);
     loop {
+        if readers.is_closed() {
+            return Ok(());
+        }
         let mut header = [0u8; RELIABLE_HEADER_LEN];
         match recv.read_exact(&mut header).await {
             Ok(()) => {}
@@ -1178,6 +1340,9 @@ async fn read_reliable_uni_stream(
             })?;
         }
 
+        if readers.is_closed() {
+            return Ok(());
+        }
         if inbound_tx
             .send(NetEvent::Reliable {
                 from: peer_id,
@@ -1466,7 +1631,11 @@ impl NetTransport for QuicRelayClient {
                         NetEvent::PeerDisconnected { peer, .. } => {
                             self.connected_peers.remove(peer);
                         }
-                        NetEvent::Datagram { .. } | NetEvent::Reliable { .. } => {}
+                        NetEvent::Datagram { from, .. } | NetEvent::Reliable { from, .. } => {
+                            if !self.connected_peers.contains(from) {
+                                continue;
+                            }
+                        }
                     }
                     out_events.push(event);
                 }
@@ -1701,6 +1870,7 @@ async fn run_relay_client_loop(
     }
 
     let (closed_tx, mut closed_rx) = mpsc::channel::<String>(16);
+    let readers = Arc::new(PeerReaderControl::new());
 
     // Dedicated bounded writer for the relay reliable control stream so datagrams
     // are never HoL-blocked by reliable stream writes.
@@ -1715,8 +1885,12 @@ async fn run_relay_client_loop(
     // Spawn compact relay datagram reader.
     let dgram_conn = conn.clone();
     let dgram_tx = inbound_tx.clone();
-    rt.spawn(async move {
+    let dgram_readers = Arc::clone(&readers);
+    readers.spawn_tracked(&rt, async move {
         while let Ok(raw) = dgram_conn.read_datagram().await {
+            if dgram_readers.is_closed() {
+                break;
+            }
             if let Ok((from, payload)) = decode_relay_datagram(&raw) {
                 if payload.len() <= max_datagram_bytes {
                     let _ = dgram_tx
@@ -1730,7 +1904,8 @@ async fn run_relay_client_loop(
     let bidi_tx = inbound_tx.clone();
     let bidi_conn = conn.clone();
     let bidi_closed_tx = closed_tx.clone();
-    rt.spawn(async move {
+    let bidi_readers = Arc::clone(&readers);
+    readers.spawn_tracked(&rt, async move {
         pump_relay_stream(
             recv_stream,
             bidi_conn,
@@ -1739,6 +1914,7 @@ async fn run_relay_client_loop(
             max_reliable_bytes,
             bidi_tx,
             bidi_closed_tx,
+            &bidi_readers,
         )
         .await;
     });
@@ -1748,12 +1924,17 @@ async fn run_relay_client_loop(
     let uni_rt = rt.clone();
     let uni_tx = inbound_tx.clone();
     let uni_closed_tx = closed_tx.clone();
-    rt.spawn(async move {
+    let uni_readers = Arc::clone(&readers);
+    readers.spawn_tracked(&rt, async move {
         while let Ok(recv) = uni_conn.accept_uni().await {
+            if uni_readers.is_closed() {
+                break;
+            }
             let tx = uni_tx.clone();
             let c = uni_conn.clone();
             let c_tx = uni_closed_tx.clone();
-            uni_rt.spawn(async move {
+            let stream_readers = Arc::clone(&uni_readers);
+            uni_readers.spawn_tracked(&uni_rt, async move {
                 pump_relay_stream(
                     recv,
                     c,
@@ -1762,6 +1943,7 @@ async fn run_relay_client_loop(
                     max_reliable_bytes,
                     tx,
                     c_tx,
+                    &stream_readers,
                 )
                 .await;
             });
@@ -1770,20 +1952,26 @@ async fn run_relay_client_loop(
 
     let close_conn = conn.clone();
     let conn_closed_tx = closed_tx.clone();
+    let close_readers = Arc::clone(&readers);
     rt.spawn(async move {
         let err = close_conn.closed().await;
+        close_readers
+            .drain_and_close(REMOTE_CLOSE_READER_DRAIN_TIMEOUT)
+            .await;
         let _ = conn_closed_tx.send(format_connection_error(&err)).await;
     });
 
     loop {
         tokio::select! {
             _ = wait_shutdown(&mut shutdown_rx) => {
+                let _ = readers.close_and_abort();
                 finish_relay_writer(writer_tx, writer_handle).await;
                 conn.close(VarInt::from_u32(0), b"relay shutdown");
                 endpoint.close(VarInt::from_u32(0), b"relay shutdown");
                 break;
             }
             Some(reason) = closed_rx.recv() => {
+                readers.close_and_join().await;
                 drop(writer_tx);
                 writer_handle.abort();
                 conn.close(VarInt::from_u32(2), reason.as_bytes());
@@ -1793,6 +1981,7 @@ async fn run_relay_client_loop(
             }
             cmd = outbound_rx.recv() => {
                 let Some(cmd) = cmd else {
+                    let _ = readers.close_and_abort();
                     finish_relay_writer(writer_tx, writer_handle).await;
                     conn.close(VarInt::from_u32(0), b"relay client dropped");
                     endpoint.close(VarInt::from_u32(0), b"relay client dropped");
@@ -1813,6 +2002,7 @@ async fn run_relay_client_loop(
                             Ok(bytes) => bytes,
                             Err(err) => {
                                 let reason = format!("failed to encode reliable relay frame: {err}");
+                                readers.close_and_join().await;
                                 drop(writer_tx);
                                 writer_handle.abort();
                                 conn.close(VarInt::from_u32(2), reason.as_bytes());
@@ -1831,6 +2021,7 @@ async fn run_relay_client_loop(
                             }
                         };
                         if let Some(reason) = send_err {
+                            readers.close_and_join().await;
                             drop(writer_tx);
                             writer_handle.abort();
                             conn.close(VarInt::from_u32(3), reason.as_bytes());
@@ -1840,6 +2031,7 @@ async fn run_relay_client_loop(
                         }
                     }
                     RelayOutbound::Leave { reason } => {
+                        readers.close_and_join().await;
                         finish_relay_writer(writer_tx, writer_handle).await;
                         conn.close(VarInt::from_u32(0), reason.as_bytes());
                         let _ = inbound_tx.send(RelayInbound::Disconnected(reason)).await;
@@ -1852,6 +2044,7 @@ async fn run_relay_client_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn pump_relay_stream(
     mut recv: RecvStream,
     conn: Connection,
@@ -1860,72 +2053,83 @@ async fn pump_relay_stream(
     max_reliable_bytes: usize,
     inbound_tx: mpsc::Sender<RelayInbound>,
     closed_tx: mpsc::Sender<String>,
+    readers: &PeerReaderControl,
 ) {
     loop {
+        if readers.is_closed() {
+            return;
+        }
         match read_relay_frame(&mut recv, max_reliable_bytes).await {
-            Ok(Some(msg)) => match msg {
-                RelayToClient::PeerJoined { peer } => {
-                    if inbound_tx
-                        .send(RelayInbound::Event(NetEvent::PeerConnected { peer }))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
+            Ok(Some(msg)) => {
+                if readers.is_closed() {
+                    return;
                 }
-                RelayToClient::PeerLeft { peer } => {
-                    if inbound_tx
-                        .send(RelayInbound::Event(NetEvent::PeerDisconnected {
-                            peer,
-                            reason: "peer left relay room".to_owned(),
-                        }))
-                        .await
-                        .is_err()
-                    {
-                        return;
+                match msg {
+                    RelayToClient::PeerJoined { peer } => {
+                        if inbound_tx
+                            .send(RelayInbound::Event(NetEvent::PeerConnected { peer }))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
                     }
-                }
-                RelayToClient::Datagram { from, payload } => {
-                    if payload.len() <= max_datagram_bytes {
-                        let _ = inbound_tx
-                            .try_send(RelayInbound::Event(NetEvent::Datagram { from, payload }));
+                    RelayToClient::PeerLeft { peer } => {
+                        if inbound_tx
+                            .send(RelayInbound::Event(NetEvent::PeerDisconnected {
+                                peer,
+                                reason: "peer left relay room".to_owned(),
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
                     }
-                }
-                RelayToClient::Reliable {
-                    from,
-                    channel,
-                    payload,
-                } => {
-                    if payload.len() > max_reliable_bytes {
-                        let reason = format!(
-                            "relay reliable frame payload {} exceeds max_reliable_bytes {}",
-                            payload.len(),
-                            max_reliable_bytes
-                        );
-                        conn.close(VarInt::from_u32(2), b"relay frame too large");
+                    RelayToClient::Datagram { from, payload } => {
+                        if payload.len() <= max_datagram_bytes {
+                            let _ = inbound_tx.try_send(RelayInbound::Event(NetEvent::Datagram {
+                                from,
+                                payload,
+                            }));
+                        }
+                    }
+                    RelayToClient::Reliable {
+                        from,
+                        channel,
+                        payload,
+                    } => {
+                        if payload.len() > max_reliable_bytes {
+                            let reason = format!(
+                                "relay reliable frame payload {} exceeds max_reliable_bytes {}",
+                                payload.len(),
+                                max_reliable_bytes
+                            );
+                            conn.close(VarInt::from_u32(2), b"relay frame too large");
+                            let _ = closed_tx.send(reason).await;
+                            return;
+                        }
+                        if inbound_tx
+                            .send(RelayInbound::Event(NetEvent::Reliable {
+                                from,
+                                channel,
+                                payload,
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    RelayToClient::Error { code, message } => {
+                        let reason = format!("relay error ({code}): {message}");
+                        conn.close(VarInt::from_u32(1), b"relay error");
                         let _ = closed_tx.send(reason).await;
                         return;
                     }
-                    if inbound_tx
-                        .send(RelayInbound::Event(NetEvent::Reliable {
-                            from,
-                            channel,
-                            payload,
-                        }))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
+                    RelayToClient::RoomJoined { .. } | RelayToClient::Pong { .. } => {}
                 }
-                RelayToClient::Error { code, message } => {
-                    let reason = format!("relay error ({code}): {message}");
-                    conn.close(VarInt::from_u32(1), b"relay error");
-                    let _ = closed_tx.send(reason).await;
-                    return;
-                }
-                RelayToClient::RoomJoined { .. } | RelayToClient::Pong { .. } => {}
-            },
+            }
             Ok(None) => {
                 if is_control_stream {
                     let reason = "relay control stream closed unexpectedly".to_owned();

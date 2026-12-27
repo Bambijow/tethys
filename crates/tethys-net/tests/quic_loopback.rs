@@ -1372,3 +1372,477 @@ fn quic_relay_client_diagnostics_and_clean_shutdown() {
         });
     }
 }
+
+#[test]
+fn direct_quic_300_frame_single_tick_burst_preserves_fifo_without_disconnect() {
+    let rt = build_test_runtime();
+    let (mut server, mut client, server_peer, client_peer) =
+        setup_loopback_pair(&rt, BridgeConfig::default(), BridgeConfig::default());
+
+    const BURST_LEN: u32 = 300;
+
+    // Enqueue all 300 frames in a single tick (without polling the runtime in between)
+    // in both directions on a single reliable channel.
+    for seq in 0..BURST_LEN {
+        client
+            .send_reliable(
+                server_peer,
+                ChannelId::GAMEPLAY,
+                Bytes::from(seq.to_be_bytes().to_vec()),
+            )
+            .expect("client 300-frame burst must fit in outbound queue");
+        server
+            .send_reliable(
+                client_peer,
+                ChannelId::GAMEPLAY,
+                Bytes::from((seq + 100_000).to_be_bytes().to_vec()),
+            )
+            .expect("server 300-frame burst must fit in outbound queue");
+    }
+
+    let mut server_seqs = Vec::with_capacity(BURST_LEN as usize);
+    let mut client_seqs = Vec::with_capacity(BURST_LEN as usize);
+    let mut scratch = Vec::new();
+
+    drive_until(&rt, 600, || {
+        scratch.clear();
+        server.poll(&mut scratch).expect("poll server");
+        for ev in scratch.drain(..) {
+            match ev {
+                NetEvent::Reliable {
+                    from,
+                    channel,
+                    payload,
+                } => {
+                    assert_eq!(from, client_peer);
+                    assert_eq!(channel, ChannelId::GAMEPLAY);
+                    assert_eq!(payload.len(), 4);
+                    server_seqs.push(u32::from_be_bytes([
+                        payload[0], payload[1], payload[2], payload[3],
+                    ]));
+                }
+                NetEvent::PeerDisconnected { peer, reason } => {
+                    panic!(
+                        "healthy server must not disconnect peer {peer} during 300-frame burst: {reason}"
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        scratch.clear();
+        client.poll(&mut scratch).expect("poll client");
+        for ev in scratch.drain(..) {
+            match ev {
+                NetEvent::Reliable {
+                    from,
+                    channel,
+                    payload,
+                } => {
+                    assert_eq!(from, server_peer);
+                    assert_eq!(channel, ChannelId::GAMEPLAY);
+                    assert_eq!(payload.len(), 4);
+                    client_seqs.push(u32::from_be_bytes([
+                        payload[0], payload[1], payload[2], payload[3],
+                    ]));
+                }
+                NetEvent::PeerDisconnected { peer, reason } => {
+                    panic!(
+                        "healthy client must not disconnect peer {peer} during 300-frame burst: {reason}"
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        server_seqs.len() == BURST_LEN as usize && client_seqs.len() == BURST_LEN as usize
+    });
+
+    let expected_c2s: Vec<u32> = (0..BURST_LEN).collect();
+    let expected_s2c: Vec<u32> = (100_000..100_000 + BURST_LEN).collect();
+    assert_eq!(server_seqs, expected_c2s, "c2s 300-frame FIFO order");
+    assert_eq!(client_seqs, expected_s2c, "s2c 300-frame FIFO order");
+
+    let mut peers = Vec::new();
+    server.connected_peers(&mut peers);
+    assert_eq!(peers, vec![client_peer]);
+    peers.clear();
+    client.connected_peers(&mut peers);
+    assert_eq!(peers, vec![server_peer]);
+}
+
+#[test]
+fn quic_relay_client_300_frame_single_tick_burst_preserves_fifo_without_disconnect() {
+    let rt = build_test_runtime();
+    let cert =
+        generate_self_signed_cert(&["localhost", "127.0.0.1"]).expect("generate self-signed cert");
+
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("tls 1.3")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![rustls::pki_types::CertificateDer::from(
+                cert.cert_der.clone(),
+            )],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+                cert.key_der.clone(),
+            )),
+        )
+        .expect("server cert");
+    tls_cfg.alpn_protocols = vec![TETHYS_QUIC_ALPN.to_vec()];
+    let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg).expect("crypto");
+    let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+
+    let relay_endpoint = {
+        let _guard = rt.enter();
+        quinn::Endpoint::server(
+            server_cfg,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .expect("bind mock relay")
+    };
+    let relay_addr = relay_endpoint.local_addr().expect("relay addr");
+
+    const BURST_LEN: u32 = 300;
+    rt.spawn(async move {
+        let Some(inc) = relay_endpoint.accept().await else {
+            return;
+        };
+        let conn = inc.await.expect("accept relay conn");
+        let (mut send, mut recv) = conn.accept_bi().await.expect("accept relay bidi");
+
+        // Read JoinRoom frame.
+        let mut hdr = [0u8; 11];
+        recv.read_exact(&mut hdr).await.expect("read join header");
+        let body_len = u32::from_be_bytes([hdr[7], hdr[8], hdr[9], hdr[10]]) as usize;
+        let mut buf = vec![0u8; 11 + body_len];
+        buf[..11].copy_from_slice(&hdr);
+        recv.read_exact(&mut buf[11..])
+            .await
+            .expect("read join body");
+        let _ = decode_client_frame(&buf).expect("decode JoinRoom");
+
+        // Reply with RoomJoined assigning PeerId(7) and existing PeerId(3).
+        let joined = encode_relay_frame(&RelayToClient::RoomJoined {
+            assigned_peer: PeerId(7),
+            room_id: "burst-room".to_owned(),
+            existing_peers: vec![PeerId(3)],
+        })
+        .expect("encode RoomJoined");
+        send.write_all(&joined).await.expect("send RoomJoined");
+
+        // Read all 300 reliable frames and echo each back stamped from PeerId(3).
+        for _ in 0..BURST_LEN {
+            let mut fhdr = [0u8; 11];
+            recv.read_exact(&mut fhdr)
+                .await
+                .expect("read reliable header");
+            let flen = u32::from_be_bytes([fhdr[7], fhdr[8], fhdr[9], fhdr[10]]) as usize;
+            let mut fbuf = vec![0u8; 11 + flen];
+            fbuf[..11].copy_from_slice(&fhdr);
+            recv.read_exact(&mut fbuf[11..])
+                .await
+                .expect("read reliable body");
+            let frame = decode_client_frame(&fbuf).expect("decode SendReliable");
+            if let ClientToRelay::SendReliable {
+                target,
+                channel,
+                payload,
+            } = frame
+            {
+                assert_eq!(target, RelayTarget::Peer(PeerId(3)));
+                assert_eq!(channel, ChannelId::GAMEPLAY);
+                let echo = encode_relay_frame(&RelayToClient::Reliable {
+                    from: PeerId(3),
+                    channel,
+                    payload,
+                })
+                .expect("encode reliable echo");
+                send.write_all(&echo).await.expect("write reliable echo");
+            } else {
+                panic!("expected ClientToRelay::SendReliable, got {frame:?}");
+            }
+        }
+
+        let _ = conn.closed().await;
+        drop(relay_endpoint);
+    });
+
+    let client_cfg = QuicClientConfig::with_pinned_cert("localhost", cert.cert_der);
+    let mut relay_client = QuicRelayClient::connect(
+        relay_addr,
+        "burst-room",
+        8,
+        None,
+        client_cfg,
+        rt.handle().clone(),
+    )
+    .expect("connect relay client");
+
+    let mut scratch = Vec::new();
+    drive_until(&rt, 400, || {
+        scratch.clear();
+        relay_client.poll(&mut scratch).expect("poll relay client");
+        relay_client.is_joined()
+    });
+
+    // Enqueue a 300-frame single-tick burst on one reliable channel without polling in between.
+    for seq in 0..BURST_LEN {
+        relay_client
+            .send_reliable(
+                PeerId(3),
+                ChannelId::GAMEPLAY,
+                Bytes::from(seq.to_be_bytes().to_vec()),
+            )
+            .expect("relay 300-frame burst must fit in outbound queue");
+    }
+
+    let mut received_seqs = Vec::with_capacity(BURST_LEN as usize);
+    drive_until(&rt, 600, || {
+        scratch.clear();
+        relay_client.poll(&mut scratch).expect("poll relay client");
+        for ev in scratch.drain(..) {
+            match ev {
+                NetEvent::Reliable {
+                    from,
+                    channel,
+                    payload,
+                } => {
+                    assert_eq!(from, PeerId(3));
+                    assert_eq!(channel, ChannelId::GAMEPLAY);
+                    assert_eq!(payload.len(), 4);
+                    received_seqs.push(u32::from_be_bytes([
+                        payload[0], payload[1], payload[2], payload[3],
+                    ]));
+                }
+                NetEvent::PeerDisconnected { peer, reason } => {
+                    panic!(
+                        "healthy relay client must not disconnect peer {peer} during 300-frame burst: {reason}"
+                    );
+                }
+                _ => {}
+            }
+        }
+        received_seqs.len() == BURST_LEN as usize
+    });
+
+    let expected: Vec<u32> = (0..BURST_LEN).collect();
+    assert_eq!(received_seqs, expected, "relay 300-frame FIFO order");
+
+    let mut peers = Vec::new();
+    relay_client.connected_peers(&mut peers);
+    assert_eq!(peers, vec![PeerId(3)]);
+
+    relay_client
+        .disconnect_peer(PeerId::NONE, "burst test complete")
+        .expect("leave relay room");
+}
+
+#[test]
+fn zero_data_events_after_peer_disconnected_on_local_kick_and_remote_close() {
+    let rt = build_test_runtime();
+
+    // Case 1: Local kick (`server.disconnect_peer`) while the remote client is actively
+    // streaming both datagrams and reliable frames (and while server flushes an outbound
+    // reliable frame before closing the QUIC connection).
+    {
+        let (mut server, mut client, server_peer, client_peer) =
+            setup_loopback_pair(&rt, BridgeConfig::default(), BridgeConfig::default());
+
+        // Start streaming traffic from client -> server before the kick.
+        for seq in 0..32u32 {
+            let tag = Bytes::from(seq.to_be_bytes().to_vec());
+            let _ = client.send_datagram(server_peer, tag.clone());
+            let _ = client.send_reliable(server_peer, ChannelId::GAMEPLAY, tag);
+        }
+
+        // Queue a final reliable frame from server -> client so the graceful flush task
+        // runs on `disconnect_peer` while the client keeps blasting packets.
+        server
+            .send_reliable(
+                client_peer,
+                ChannelId::CONTROL,
+                Bytes::from_static(b"farewell"),
+            )
+            .expect("server farewell frame");
+        server
+            .disconnect_peer(client_peer, "local kick while streaming")
+            .expect("server disconnect_peer");
+
+        let mut saw_disconnected = false;
+        let mut data_after_disconnect = 0usize;
+        let mut post_dc_ticks = 0usize;
+        let mut scratch = Vec::new();
+        let mut client_scratch = Vec::new();
+
+        for tick in 0..200u32 {
+            // Keep blasting datagrams and reliable frames from client while server kicks.
+            for burst in 0..4u32 {
+                let tag = Bytes::from((tick * 4 + burst).to_be_bytes().to_vec());
+                let _ = client.send_datagram(server_peer, tag.clone());
+                let _ = client.send_reliable(server_peer, ChannelId::GAMEPLAY, tag);
+            }
+
+            rt.block_on(async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            });
+
+            scratch.clear();
+            server.poll(&mut scratch).expect("poll server");
+            for ev in scratch.drain(..) {
+                match ev {
+                    NetEvent::PeerDisconnected { peer, .. } if peer == client_peer => {
+                        saw_disconnected = true;
+                    }
+                    NetEvent::Datagram { from, .. } | NetEvent::Reliable { from, .. }
+                        if from == client_peer && saw_disconnected =>
+                    {
+                        data_after_disconnect += 1;
+                    }
+                    _ => {}
+                }
+            }
+
+            client_scratch.clear();
+            let _ = client.poll(&mut client_scratch);
+
+            if saw_disconnected {
+                post_dc_ticks += 1;
+                if post_dc_ticks >= 50 {
+                    break;
+                }
+            }
+        }
+
+        assert!(saw_disconnected, "server must observe PeerDisconnected");
+        assert_eq!(
+            data_after_disconnect, 0,
+            "zero Datagram/Reliable events may follow PeerDisconnected after local kick"
+        );
+    }
+
+    // Case 2: Remote graceful close right after client streams datagrams + reliable frames.
+    {
+        let (mut server, mut client, server_peer, client_peer) =
+            setup_loopback_pair(&rt, BridgeConfig::default(), BridgeConfig::default());
+
+        for seq in 0..64u32 {
+            let tag = Bytes::from(seq.to_be_bytes().to_vec());
+            let _ = client.send_datagram(server_peer, tag.clone());
+            let _ = client.send_reliable(server_peer, ChannelId::GAMEPLAY, tag);
+        }
+        client
+            .disconnect_peer(server_peer, "remote graceful close")
+            .expect("client disconnect_peer");
+
+        let mut saw_disconnected = false;
+        let mut data_after_disconnect = 0usize;
+        let mut post_dc_ticks = 0usize;
+        let mut scratch = Vec::new();
+        let mut client_scratch = Vec::new();
+
+        for _ in 0..200 {
+            rt.block_on(async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            });
+
+            scratch.clear();
+            server.poll(&mut scratch).expect("poll server");
+            for ev in scratch.drain(..) {
+                match ev {
+                    NetEvent::PeerDisconnected { peer, .. } if peer == client_peer => {
+                        saw_disconnected = true;
+                    }
+                    NetEvent::Datagram { from, .. } | NetEvent::Reliable { from, .. }
+                        if from == client_peer && saw_disconnected =>
+                    {
+                        data_after_disconnect += 1;
+                    }
+                    _ => {}
+                }
+            }
+
+            client_scratch.clear();
+            let _ = client.poll(&mut client_scratch);
+
+            if saw_disconnected {
+                post_dc_ticks += 1;
+                if post_dc_ticks >= 40 {
+                    break;
+                }
+            }
+        }
+
+        assert!(
+            saw_disconnected,
+            "server must observe remote PeerDisconnected"
+        );
+        assert_eq!(
+            data_after_disconnect, 0,
+            "zero Datagram/Reliable events may follow PeerDisconnected after remote close"
+        );
+    }
+
+    // Case 3: Remote abrupt close (`drop(server)`) while server is streaming to client.
+    {
+        let (mut server, mut client, server_peer, client_peer) =
+            setup_loopback_pair(&rt, BridgeConfig::default(), BridgeConfig::default());
+
+        for seq in 0..64u32 {
+            let tag = Bytes::from(seq.to_be_bytes().to_vec());
+            let _ = server.send_datagram(client_peer, tag.clone());
+            let _ = server.send_reliable(client_peer, ChannelId::GAMEPLAY, tag);
+        }
+        // Let some frames get in flight, then drop server abruptly.
+        rt.block_on(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        });
+        drop(server);
+
+        let mut saw_disconnected = false;
+        let mut data_after_disconnect = 0usize;
+        let mut post_dc_ticks = 0usize;
+        let mut scratch = Vec::new();
+
+        for _ in 0..200 {
+            rt.block_on(async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            });
+
+            scratch.clear();
+            client.poll(&mut scratch).expect("poll client");
+            for ev in scratch.drain(..) {
+                match ev {
+                    NetEvent::PeerDisconnected { peer, .. } if peer == server_peer => {
+                        saw_disconnected = true;
+                    }
+                    NetEvent::Datagram { from, .. } | NetEvent::Reliable { from, .. }
+                        if from == server_peer && saw_disconnected =>
+                    {
+                        data_after_disconnect += 1;
+                    }
+                    _ => {}
+                }
+            }
+
+            if saw_disconnected {
+                post_dc_ticks += 1;
+                if post_dc_ticks >= 40 {
+                    break;
+                }
+            }
+        }
+
+        assert!(
+            saw_disconnected,
+            "client must observe PeerDisconnected on remote server drop"
+        );
+        assert_eq!(
+            data_after_disconnect, 0,
+            "zero Datagram/Reliable events may follow PeerDisconnected on client after remote drop"
+        );
+    }
+}
