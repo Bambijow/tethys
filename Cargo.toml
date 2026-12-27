@@ -10,6 +10,7 @@ members = [
     "crates/tethys-audio",
     "crates/tethys-render",
     "crates/tethys-argus",
+    "crates/tethys-net",
     "crates/tethys-mcp",
     "crates/tethys-player",
     "crates/tethys-cli",

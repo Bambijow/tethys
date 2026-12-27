@@ -1,0 +1,17 @@
+[package]
+name = "tethys-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+tethys-core = { path = "../tethys-core" }
+bytes = "1"
+serde = { version = "1", features = ["derive"] }
+thiserror.workspace = true
+
+[lints]
+workspace = true
