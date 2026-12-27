@@ -295,7 +295,7 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "critic.play".to_owned(),
-            description: "Run a bounded, parallel multi-seed headless simulation playtest with programmable invariants, resource budgets, and FlightRecorder retention.".to_owned(),
+            description: "Run a bounded, parallel multi-seed headless simulation playtest with programmable invariants, resource budgets, and FlightRecorder retention. Supports scenario kinds: timeline, replay, replay_bytes, and nav_bot.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -303,7 +303,10 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "session_id": { "type": "string" },
                     "scene": { "type": "string" },
-                    "scenario": { "type": "object" },
+                    "scenario": {
+                        "type": "object",
+                        "description": "Playtest scenario specification (kind: \"timeline\" | \"replay\" | \"replay_bytes\" | \"nav_bot\")."
+                    },
                     "seeds": {
                         "type": "array",
                         "items": { "type": "integer", "minimum": 0 }

@@ -1346,6 +1346,8 @@ impl SceneRenderBridge {
                 self.scratch_navmesh_segments
                     .extend_from_slice(&cached.static_edges[..take_n]);
             }
+        } else {
+            self.cached_navmesh_edges = None;
         }
 
         if let Some(runtime) = nav_runtime {
@@ -4161,6 +4163,59 @@ fn fs_forward_opaque() -> @location(0) vec4<f32> {{
             bridge.navmesh_cache_rebuild_count(),
             2,
             "switching NavWorld must rebuild static navmesh edge cache"
+        );
+        assert!(bridge.cached_navmesh_edges.is_some());
+
+        // Transition to NavWorld::None -> cached static navmesh edges must be released immediately.
+        let nav_none = NavWorld::None;
+        let ctx_none = RenderSceneContext {
+            nav_world: Some(&nav_none),
+            ..ctx_nav1_path2
+        };
+        bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &ctx_none,
+                &mut extractor,
+                4,
+                1.0,
+                &toggles_on,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .unwrap();
+        assert!(
+            bridge.cached_navmesh_edges.is_none(),
+            "transitioning to NavWorld::None must release cached static navmesh edges"
+        );
+        assert_eq!(bridge.navmesh_cache_rebuild_count(), 2);
+
+        // Switch back to nav2 -> static edge cache must rebuild cleanly (count == 3).
+        bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &ctx_nav2,
+                &mut extractor,
+                5,
+                1.0,
+                &toggles_on,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .unwrap();
+        assert!(bridge.cached_navmesh_edges.is_some());
+        assert_eq!(
+            bridge.navmesh_cache_rebuild_count(),
+            3,
+            "switching back from NavWorld::None to a populated NavWorld must rebuild cleanly"
         );
     }
 }

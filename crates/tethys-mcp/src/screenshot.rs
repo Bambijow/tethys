@@ -36,9 +36,9 @@ use tethys_scene::{CameraProjection, CameraSpec, EntityAssetBindings};
 use tethys_sim::{
     CharacterController2D, CharacterController3D, Collider, ColliderFlags, ColliderShapeKind,
     DeterministicMonospaceMetrics, FlipbookState, GlobalTransform3D, NavGrid2D, NavGrid2DConfig,
-    NavMesh3D, NavMesh3DConfig, NavWorld, PhysicsPlane, RigidBody, SimClock, StaticColliderSet2D,
-    StaticColliderSet3D, StaticColliderSpec2D, StaticColliderSpec3D, Transform3D, UiTree,
-    WorldProfile,
+    NavMesh3D, NavMesh3DConfig, NavWorld, PhysicsPlane, RigidBody, Rotation2D, SimClock,
+    StaticColliderSet2D, StaticColliderSet3D, StaticColliderSpec2D, StaticColliderSpec3D,
+    Transform3D, UiTree, WorldProfile, decompose_quat_2d,
 };
 
 use crate::error::{McpError, McpResult};
@@ -1284,8 +1284,12 @@ impl OffscreenScreenshotEngine {
                     &[]
                 }
             } else {
-                let fallback_hash =
-                    hash_fallback_navmesh_inputs(world_profile, physics_plane, static_colliders);
+                let fallback_hash = hash_fallback_navmesh_inputs(
+                    world_profile,
+                    physics_plane,
+                    static_colliders,
+                    static_colliders_3d,
+                );
                 let cache_hit = self
                     .navmesh_edge_cache
                     .as_ref()
@@ -2121,6 +2125,7 @@ fn hash_fallback_navmesh_inputs(
     world_profile: WorldProfile,
     physics_plane: PhysicsPlane,
     static_colliders: &[SceneColliderSummary],
+    static_colliders_3d: Option<&StaticColliderSet3D>,
 ) -> StateHash {
     let mut hasher = StateHasher::new();
     hasher.update_bytes(b"tethys.mcp.fallback_navmesh_colliders.v1");
@@ -2136,6 +2141,15 @@ fn hash_fallback_navmesh_inputs(
     };
     hasher.update_u8(profile_tag);
     hasher.update_u8(plane_tag);
+    match static_colliders_3d {
+        Some(set3) => {
+            hasher.update_u8(1);
+            hasher.update_bytes(set3.topology_hash().as_bytes());
+        }
+        None => {
+            hasher.update_u8(0);
+        }
+    }
     hasher.update_u64(static_colliders.len() as u64);
     for summary in static_colliders {
         hasher.update_u8(u8::from(summary.is_static));
@@ -2160,6 +2174,77 @@ fn hash_fallback_navmesh_inputs(
     hasher.finalize()
 }
 
+fn build_fallback_static_set_2d(
+    physics_plane: PhysicsPlane,
+    static_colliders: &[SceneColliderSummary],
+) -> Option<StaticColliderSet2D> {
+    let mut builder = StaticColliderSet2D::builder();
+    let mut added_any = false;
+    for summary in static_colliders {
+        if !summary.is_static || summary.is_sensor {
+            continue;
+        }
+        let rot2d = decompose_quat_2d(Quat::from_array(summary.world_rotation), physics_plane)
+            .map_or(Rotation2D::IDENTITY, |(rot, _)| rot);
+        let pos = match physics_plane {
+            PhysicsPlane::XY => Vec2::new(
+                canonicalize_zero_f32(summary.world_position[0]),
+                canonicalize_zero_f32(summary.world_position[1]),
+            ),
+            PhysicsPlane::XZ => Vec2::new(
+                canonicalize_zero_f32(summary.world_position[0]),
+                canonicalize_zero_f32(summary.world_position[2]),
+            ),
+        };
+        let spec = match summary.shape {
+            ColliderShapeSummary::Cuboid => {
+                let hx = summary.half_extents[0].max(1e-3);
+                let hy = match physics_plane {
+                    PhysicsPlane::XY => summary.half_extents[1],
+                    PhysicsPlane::XZ => {
+                        if summary.half_extents[2] > 0.0 {
+                            summary.half_extents[2]
+                        } else {
+                            summary.half_extents[1]
+                        }
+                    }
+                }
+                .max(1e-3);
+                StaticColliderSpec2D::cuboid(pos, Vec2::new(hx, hy)).with_rotation(rot2d)
+            }
+            ColliderShapeSummary::Ball => {
+                StaticColliderSpec2D::ball(pos, summary.half_extents[0].max(1e-3))
+                    .with_rotation(rot2d)
+            }
+            ColliderShapeSummary::CapsuleY => match physics_plane {
+                PhysicsPlane::XY => StaticColliderSpec2D::capsule_y(
+                    pos,
+                    summary.half_extents[1].max(1e-3),
+                    summary.half_extents[0].max(1e-3),
+                )
+                .with_rotation(rot2d),
+                // On the XZ plane, a vertical Y-aligned 3D capsule projects to a circle of `radius`.
+                PhysicsPlane::XZ => {
+                    StaticColliderSpec2D::ball(pos, summary.half_extents[0].max(1e-3))
+                        .with_rotation(Rotation2D::IDENTITY)
+                }
+            },
+            ColliderShapeSummary::CapsuleX => StaticColliderSpec2D::capsule_x(
+                pos,
+                summary.half_extents[0].max(1e-3),
+                summary.half_extents[1].max(1e-3),
+            )
+            .with_rotation(rot2d),
+        };
+        builder.add_collider(spec);
+        added_any = true;
+    }
+    if !added_any {
+        return None;
+    }
+    builder.build().ok()
+}
+
 fn build_fallback_navmesh_edges(
     world_profile: WorldProfile,
     physics_plane: PhysicsPlane,
@@ -2182,55 +2267,7 @@ fn build_fallback_navmesh_edges(
                 .collect()
         }
         WorldProfile::Pure2D | WorldProfile::Side25D | WorldProfile::Hd2D => {
-            let mut builder = StaticColliderSet2D::builder();
-            let mut added_any = false;
-            for summary in static_colliders {
-                if !summary.is_static || summary.is_sensor {
-                    continue;
-                }
-                let pos = match physics_plane {
-                    PhysicsPlane::XY => {
-                        Vec2::new(summary.world_position[0], summary.world_position[1])
-                    }
-                    PhysicsPlane::XZ => {
-                        Vec2::new(summary.world_position[0], summary.world_position[2])
-                    }
-                };
-                let spec = match summary.shape {
-                    ColliderShapeSummary::Cuboid => {
-                        let he = match physics_plane {
-                            PhysicsPlane::XY => Vec2::new(
-                                summary.half_extents[0].max(1e-3),
-                                summary.half_extents[1].max(1e-3),
-                            ),
-                            PhysicsPlane::XZ => Vec2::new(
-                                summary.half_extents[0].max(1e-3),
-                                summary.half_extents[2].max(1e-3),
-                            ),
-                        };
-                        StaticColliderSpec2D::cuboid(pos, he)
-                    }
-                    ColliderShapeSummary::Ball => {
-                        StaticColliderSpec2D::ball(pos, summary.half_extents[0].max(1e-3))
-                    }
-                    ColliderShapeSummary::CapsuleY => StaticColliderSpec2D::capsule_y(
-                        pos,
-                        summary.half_extents[1].max(1e-3),
-                        summary.half_extents[0].max(1e-3),
-                    ),
-                    ColliderShapeSummary::CapsuleX => StaticColliderSpec2D::capsule_x(
-                        pos,
-                        summary.half_extents[0].max(1e-3),
-                        summary.half_extents[1].max(1e-3),
-                    ),
-                };
-                builder.add_collider(spec);
-                added_any = true;
-            }
-            if !added_any {
-                return Vec::new();
-            }
-            let Ok(set2) = builder.build() else {
+            let Some(set2) = build_fallback_static_set_2d(physics_plane, static_colliders) else {
                 return Vec::new();
             };
             let cfg = NavGrid2DConfig {
@@ -2403,5 +2440,218 @@ mod tests {
             err.to_string()
                 .contains("duplicate 32-bit flipbook clip hash")
         );
+    }
+
+    fn make_static_summary(
+        name: &str,
+        shape: ColliderShapeSummary,
+        pos: [f32; 3],
+        rot: Quat,
+        half_extents: [f32; 3],
+    ) -> SceneColliderSummary {
+        SceneColliderSummary {
+            entity_name: name.to_owned(),
+            entity_index: 1,
+            entity_generation: 1,
+            shape,
+            half_extents,
+            local_offset: [0.0; 3],
+            world_position: pos,
+            world_rotation: rot.to_array(),
+            flags: ColliderFlags::STATIC,
+            is_static: true,
+            is_sensor: false,
+            is_one_way: false,
+            collision_groups: u32::MAX,
+            collision_mask: u32::MAX,
+        }
+    }
+
+    #[test]
+    fn fallback_navmesh_hash_includes_static_colliders_3d_topology() {
+        let mut b1 = StaticColliderSet3D::builder();
+        b1.add_collider(StaticColliderSpec3D::cuboid(
+            Vec3::new(0.0, -0.5, 0.0),
+            Vec3::new(6.0, 0.5, 6.0),
+        ));
+        let set1 = b1.build().expect("set1");
+
+        let mut b2 = StaticColliderSet3D::builder();
+        b2.add_collider(StaticColliderSpec3D::cuboid(
+            Vec3::new(0.0, -0.5, 0.0),
+            Vec3::new(6.0, 0.5, 6.0),
+        ));
+        b2.add_collider(StaticColliderSpec3D::cuboid(
+            Vec3::new(1.5, 0.5, 0.0),
+            Vec3::new(1.0, 1.0, 1.0),
+        ));
+        let set2 = b2.build().expect("set2");
+
+        let hash_none =
+            hash_fallback_navmesh_inputs(WorldProfile::Full3D, PhysicsPlane::XZ, &[], None);
+        let hash_set1 =
+            hash_fallback_navmesh_inputs(WorldProfile::Full3D, PhysicsPlane::XZ, &[], Some(&set1));
+        let hash_set2 =
+            hash_fallback_navmesh_inputs(WorldProfile::Full3D, PhysicsPlane::XZ, &[], Some(&set2));
+
+        assert_ne!(hash_none, hash_set1, "None vs Some(set1) must differ");
+        assert_ne!(
+            hash_set1, hash_set2,
+            "distinct StaticColliderSet3D topologies must produce distinct fallback cache hashes"
+        );
+
+        let require_lavapipe = std::env::var("TETHYS_REQUIRE_LAVAPIPE")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let engine = OffscreenScreenshotEngine::new_with_preference(
+            64,
+            64,
+            AdapterPreference::SoftwareFallback,
+        );
+        let Ok(mut engine) = engine else {
+            assert!(
+                !require_lavapipe,
+                "TETHYS_REQUIRE_LAVAPIPE=1 requires software adapter for cache invalidation test"
+            );
+            return;
+        };
+
+        let segs1 = engine.collect_navmesh_overlay_segments(
+            None,
+            &[],
+            WorldProfile::Full3D,
+            PhysicsPlane::XZ,
+            &[],
+            Some(&set1),
+        );
+        assert_eq!(engine.navmesh_cache_rebuilds(), 1);
+        assert!(!segs1.is_empty());
+
+        // Same StaticColliderSet3D must hit the cache (no rebuild).
+        let _ = engine.collect_navmesh_overlay_segments(
+            None,
+            &[],
+            WorldProfile::Full3D,
+            PhysicsPlane::XZ,
+            &[],
+            Some(&set1),
+        );
+        assert_eq!(engine.navmesh_cache_rebuilds(), 1);
+
+        // Switching to a different StaticColliderSet3D must invalidate and rebuild once.
+        let segs2 = engine.collect_navmesh_overlay_segments(
+            None,
+            &[],
+            WorldProfile::Full3D,
+            PhysicsPlane::XZ,
+            &[],
+            Some(&set2),
+        );
+        assert_eq!(
+            engine.navmesh_cache_rebuilds(),
+            2,
+            "changing static_colliders_3d must invalidate Full3D fallback navmesh cache"
+        );
+        assert_ne!(segs1, segs2);
+    }
+
+    #[test]
+    fn fallback_navmesh_2d_projection_matches_bootstrap_rules() {
+        // 1. Rotated 2D cuboid on XY plane preserves in-plane rotation matching `decompose_quat_2d`.
+        let rot_z = Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
+        let unrotated_wall = make_static_summary(
+            "wall",
+            ColliderShapeSummary::Cuboid,
+            [0.0, 0.0, 0.0],
+            Quat::IDENTITY,
+            [2.0, 0.5, 0.5],
+        );
+        let rotated_wall = make_static_summary(
+            "wall",
+            ColliderShapeSummary::Cuboid,
+            [0.0, 0.0, 0.0],
+            rot_z,
+            [2.0, 0.5, 0.5],
+        );
+        let set_unrot = build_fallback_static_set_2d(PhysicsPlane::XY, &[unrotated_wall])
+            .expect("unrotated set");
+        let set_rot =
+            build_fallback_static_set_2d(PhysicsPlane::XY, &[rotated_wall]).expect("rotated set");
+        assert_ne!(
+            set_unrot.topology_hash(),
+            set_rot.topology_hash(),
+            "rotated 2D cuboid must not drop its in-plane rotation"
+        );
+        let (expected_rot2d, _) = decompose_quat_2d(rot_z, PhysicsPlane::XY).expect("decompose");
+        let mut expected_builder = StaticColliderSet2D::builder();
+        expected_builder.add_collider(
+            StaticColliderSpec2D::cuboid(Vec2::ZERO, Vec2::new(2.0, 0.5))
+                .with_rotation(expected_rot2d),
+        );
+        let expected_set = expected_builder.build().expect("expected rotated set");
+        assert_eq!(set_rot.topology_hash(), expected_set.topology_hash());
+
+        // 2. On XZ plane:
+        //    - CapsuleY pillar projects to Ball(radius = half_extents[0]) with Rotation2D::IDENTITY.
+        //    - 2D-authored Cuboid with half_extents = [hx, hy, 0.0] falls back to hy.
+        let rot_y = Quat::from_rotation_y(std::f32::consts::FRAC_PI_4);
+        let xz_pillar = make_static_summary(
+            "pillar",
+            ColliderShapeSummary::CapsuleY,
+            [2.0, 1.0, -1.5],
+            rot_y,
+            [0.6, 2.0, 0.6],
+        );
+        let xz_2d_cuboid = make_static_summary(
+            "flat_box",
+            ColliderShapeSummary::Cuboid,
+            [-2.0, 0.0, 1.0],
+            rot_y,
+            [1.5, 0.75, 0.0],
+        );
+        let set_xz = build_fallback_static_set_2d(
+            PhysicsPlane::XZ,
+            &[xz_pillar.clone(), xz_2d_cuboid.clone()],
+        )
+        .expect("xz set");
+
+        let (expected_xz_rot, _) = decompose_quat_2d(rot_y, PhysicsPlane::XZ).expect("decompose");
+        let mut expected_xz_builder = StaticColliderSet2D::builder();
+        expected_xz_builder.add_collider(
+            StaticColliderSpec2D::ball(Vec2::new(2.0, -1.5), 0.6)
+                .with_rotation(Rotation2D::IDENTITY),
+        );
+        expected_xz_builder.add_collider(
+            StaticColliderSpec2D::cuboid(Vec2::new(-2.0, 1.0), Vec2::new(1.5, 0.75))
+                .with_rotation(expected_xz_rot),
+        );
+        let expected_xz_set = expected_xz_builder.build().expect("expected xz set");
+        assert_eq!(
+            set_xz.topology_hash(),
+            expected_xz_set.topology_hash(),
+            "XZ CapsuleY pillar and [hx, hy, 0] cuboid must match bootstrap build_static_spec_2d"
+        );
+
+        let fallback_edges = build_fallback_navmesh_edges(
+            WorldProfile::Hd2D,
+            PhysicsPlane::XZ,
+            &[xz_pillar, xz_2d_cuboid],
+            None,
+        );
+        let expected_grid = NavGrid2D::from_static_colliders(
+            &expected_xz_set,
+            NavGrid2DConfig {
+                plane: PhysicsPlane::XZ,
+                ..NavGrid2DConfig::default()
+            },
+        )
+        .expect("expected grid");
+        let expected_edges: Vec<NavmeshOverlaySegment> = expected_grid
+            .debug_edges()
+            .into_iter()
+            .take(MAX_NAVMESH_OVERLAY_SEGMENTS)
+            .map(|(a, b)| NavmeshOverlaySegment::edge(a, b))
+            .collect();
+        assert!(!fallback_edges.is_empty());
+        assert_eq!(fallback_edges, expected_edges);
     }
 }
