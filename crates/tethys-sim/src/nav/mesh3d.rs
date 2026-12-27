@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use rapier3d::geometry::{Capsule, Cylinder, Ray};
+use rapier3d::geometry::{Cylinder, Ray};
 use rapier3d::math::Isometry;
 use rapier3d::na::{Point3, Quaternion, Translation3, UnitQuaternion, Vector3};
 use rapier3d::parry::query::intersection_test;
@@ -425,6 +425,13 @@ impl NavMesh3D {
         let mut polys: Vec<NavPoly3D> = Vec::new();
         let mut poly_rects: Vec<PolyGridRect> = Vec::new();
         let mut column_polys: Vec<Vec<u32>> = vec![Vec::new(); total_columns];
+        let cs = config.cell_size;
+        let cell_center_xz = |gx: usize, gz: usize| -> (f32, f32) {
+            (
+                origin_xz[0] + (gx as f32 + 0.5) * cs,
+                origin_xz[1] + (gz as f32 + 0.5) * cs,
+            )
+        };
 
         for gz in 0..grid_depth {
             for gx in 0..grid_width {
@@ -436,25 +443,92 @@ impl NavMesh3D {
                     }
                     let base_y = columns[col_idx][layer].y;
 
-                    // Expand along +X (bounded by MAX_MERGED_POLY_SPAN).
+                    // Expand along +X (bounded by MAX_MERGED_POLY_SPAN), verifying inter-cell clearance.
                     let mut gx1 = gx;
                     while gx1 + 1 < grid_width && (gx1 + 1 - gx) < MAX_MERGED_POLY_SPAN {
                         let next_col = gz * grid_width + (gx1 + 1);
-                        if find_unassigned_matching_layer(&columns[next_col], base_y).is_some() {
-                            gx1 += 1;
-                        } else {
+                        let Some(next_layer) =
+                            find_unassigned_matching_layer(&columns[next_col], base_y)
+                        else {
+                            break;
+                        };
+                        let cur_layer =
+                            find_unassigned_matching_layer(&columns[gz * grid_width + gx1], base_y)
+                                .unwrap_or(layer);
+                        let (ax, az) = cell_center_xz(gx1, gz);
+                        let (bx, bz) = cell_center_xz(gx1 + 1, gz);
+                        if !has_edge_clearance_3d(
+                            ax,
+                            az,
+                            bx,
+                            bz,
+                            columns[gz * grid_width + gx1][cur_layer].y,
+                            columns[next_col][next_layer].y,
+                            config.agent_radius,
+                            config.agent_height,
+                            config.max_step_height,
+                            &solid_entries,
+                        ) {
                             break;
                         }
+                        gx1 += 1;
                     }
 
-                    // Expand along +Z (bounded by MAX_MERGED_POLY_SPAN).
+                    // Expand along +Z (bounded by MAX_MERGED_POLY_SPAN), verifying inter-cell clearance.
                     let mut gz1 = gz;
                     'expand_z: while gz1 + 1 < grid_depth && (gz1 + 1 - gz) < MAX_MERGED_POLY_SPAN {
                         let z_cand = gz1 + 1;
                         for x in gx..=gx1 {
-                            let c_idx = z_cand * grid_width + x;
-                            if find_unassigned_matching_layer(&columns[c_idx], base_y).is_none() {
+                            let prev_idx = gz1 * grid_width + x;
+                            let cand_idx = z_cand * grid_width + x;
+                            let Some(cand_layer) =
+                                find_unassigned_matching_layer(&columns[cand_idx], base_y)
+                            else {
                                 break 'expand_z;
+                            };
+                            let Some(prev_layer) =
+                                find_unassigned_matching_layer(&columns[prev_idx], base_y)
+                            else {
+                                break 'expand_z;
+                            };
+                            let (ax, az) = cell_center_xz(x, gz1);
+                            let (bx, bz) = cell_center_xz(x, z_cand);
+                            if !has_edge_clearance_3d(
+                                ax,
+                                az,
+                                bx,
+                                bz,
+                                columns[prev_idx][prev_layer].y,
+                                columns[cand_idx][cand_layer].y,
+                                config.agent_radius,
+                                config.agent_height,
+                                config.max_step_height,
+                                &solid_entries,
+                            ) {
+                                break 'expand_z;
+                            }
+                            if x > gx {
+                                let left_idx = z_cand * grid_width + (x - 1);
+                                let Some(left_layer) =
+                                    find_unassigned_matching_layer(&columns[left_idx], base_y)
+                                else {
+                                    break 'expand_z;
+                                };
+                                let (lx, lz) = cell_center_xz(x - 1, z_cand);
+                                if !has_edge_clearance_3d(
+                                    lx,
+                                    lz,
+                                    bx,
+                                    bz,
+                                    columns[left_idx][left_layer].y,
+                                    columns[cand_idx][cand_layer].y,
+                                    config.agent_radius,
+                                    config.agent_height,
+                                    config.max_step_height,
+                                    &solid_entries,
+                                ) {
+                                    break 'expand_z;
+                                }
                             }
                         }
                         gz1 = z_cand;
@@ -510,9 +584,10 @@ impl NavMesh3D {
             }
         }
 
-        // Stage 3: Build oriented shared portal edges between step-compatible adjacent polygons.
+        // Stage 3: Build oriented shared portal edges between step-compatible adjacent polygons,
+        // verifying inter-cell obstacle clearance across every shared boundary edge and insetting
+        // portal endpoints adjacent to obstacles so SSFA preserves `agent_radius` clearance.
         let step_tol = config.max_step_height + STEP_HEIGHT_EPS;
-        let cs = config.cell_size;
 
         for (poly_idx, rect) in poly_rects.iter().enumerate() {
             let poly_id = poly_idx as u32;
@@ -528,8 +603,15 @@ impl NavMesh3D {
                     poly_id,
                     y_a,
                     step_tol,
+                    &config,
+                    &solid_entries,
                     rect.gz0..=rect.gz1,
                     |z| z * grid_width + (rect.gx1 + 1),
+                    |z| {
+                        let (ax, az) = cell_center_xz(rect.gx1, z);
+                        let (bx, bz) = cell_center_xz(rect.gx1 + 1, z);
+                        (ax, az, bx, bz)
+                    },
                     |z_start, z_end, y_mid| {
                         let z_lo = canonicalize_zero_f32(origin_xz[1] + z_start as f32 * cs);
                         let z_hi = canonicalize_zero_f32(origin_xz[1] + (z_end + 1) as f32 * cs);
@@ -551,8 +633,15 @@ impl NavMesh3D {
                     poly_id,
                     y_a,
                     step_tol,
+                    &config,
+                    &solid_entries,
                     rect.gz0..=rect.gz1,
                     |z| z * grid_width + (rect.gx0 - 1),
+                    |z| {
+                        let (ax, az) = cell_center_xz(rect.gx0, z);
+                        let (bx, bz) = cell_center_xz(rect.gx0 - 1, z);
+                        (ax, az, bx, bz)
+                    },
                     |z_start, z_end, y_mid| {
                         let z_lo = canonicalize_zero_f32(origin_xz[1] + z_start as f32 * cs);
                         let z_hi = canonicalize_zero_f32(origin_xz[1] + (z_end + 1) as f32 * cs);
@@ -574,8 +663,15 @@ impl NavMesh3D {
                     poly_id,
                     y_a,
                     step_tol,
+                    &config,
+                    &solid_entries,
                     rect.gx0..=rect.gx1,
                     |x| (rect.gz1 + 1) * grid_width + x,
+                    |x| {
+                        let (ax, az) = cell_center_xz(x, rect.gz1);
+                        let (bx, bz) = cell_center_xz(x, rect.gz1 + 1);
+                        (ax, az, bx, bz)
+                    },
                     |x_start, x_end, y_mid| {
                         let x_lo = canonicalize_zero_f32(origin_xz[0] + x_start as f32 * cs);
                         let x_hi = canonicalize_zero_f32(origin_xz[0] + (x_end + 1) as f32 * cs);
@@ -597,8 +693,15 @@ impl NavMesh3D {
                     poly_id,
                     y_a,
                     step_tol,
+                    &config,
+                    &solid_entries,
                     rect.gx0..=rect.gx1,
                     |x| (rect.gz0 - 1) * grid_width + x,
+                    |x| {
+                        let (ax, az) = cell_center_xz(x, rect.gz0);
+                        let (bx, bz) = cell_center_xz(x, rect.gz0 - 1);
+                        (ax, az, bx, bz)
+                    },
                     |x_start, x_end, y_mid| {
                         let x_lo = canonicalize_zero_f32(origin_xz[0] + x_start as f32 * cs);
                         let x_hi = canonicalize_zero_f32(origin_xz[0] + (x_end + 1) as f32 * cs);
@@ -681,7 +784,7 @@ impl NavMesh3D {
         if self.grid_width > 0 && self.grid_depth > 0 {
             let fx = ((point[0] - self.origin_xz[0]) / self.config.cell_size).floor();
             let fz = ((point[2] - self.origin_xz[1]) / self.config.cell_size).floor();
-            if fx >= 0.0 && fz >= 0.0 {
+            if fx.is_finite() && fz.is_finite() && fx >= 0.0 && fz >= 0.0 {
                 let gx = fx as usize;
                 let gz = fz as usize;
                 if gx < self.grid_width && gz < self.grid_depth {
@@ -755,7 +858,7 @@ impl NavMesh3D {
         }
         let fx = ((point[0] - self.origin_xz[0]) / self.config.cell_size).floor();
         let fz = ((point[2] - self.origin_xz[1]) / self.config.cell_size).floor();
-        if fx < 0.0 || fz < 0.0 {
+        if !fx.is_finite() || !fz.is_finite() || fx < 0.0 || fz < 0.0 {
             return false;
         }
         let gx = fx as usize;
@@ -986,6 +1089,37 @@ fn has_vertical_headroom(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn has_cylinder_clearance_3d(
+    cx: f32,
+    y_bot: f32,
+    y_top: f32,
+    cz: f32,
+    radius: f32,
+    solid_entries: &[(&StaticColliderEntry3D, Isometry<f32>)],
+) -> bool {
+    let span_h = (y_top - y_bot).max(0.02);
+    let body_cy = 0.5 * (y_bot + y_top);
+    let body_iso = Isometry::translation(cx, body_cy, cz);
+    let cylinder = Cylinder::new(0.5 * span_h, radius);
+
+    for (entry, iso) in solid_entries {
+        if cx + radius < entry.aabb_min[0] - 1e-4
+            || cx - radius > entry.aabb_max[0] + 1e-4
+            || cz + radius < entry.aabb_min[2] - 1e-4
+            || cz - radius > entry.aabb_max[2] + 1e-4
+            || y_top < entry.aabb_min[1] - 1e-4
+            || y_bot > entry.aabb_max[1] + 1e-4
+        {
+            continue;
+        }
+        if intersection_test(iso, entry.shape.as_ref(), &body_iso, &cylinder).unwrap_or(false) {
+            return false;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 fn has_body_clearance(
     cx: f32,
     y: f32,
@@ -999,8 +1133,9 @@ fn has_body_clearance(
     if agent_radius <= 0.0 {
         return true;
     }
-    // Lift clearance volume above both `max_step_height` and the local ramp rise at `agent_radius`
-    // so walkable ramps do not falsely self-intersect the agent clearance capsule.
+    // Lift flat-bottom cylinder clearance volume above both `max_step_height` and the local ramp
+    // rise at `agent_radius` so walkable ramps do not falsely self-intersect while thin barriers
+    // slightly above `max_step_height` are never missed by a rounded capsule cap.
     let slope_tan = if normal_y < 0.9999 && normal_y > 1e-4 {
         (1.0 - normal_y * normal_y).max(0.0).sqrt() / normal_y
     } else {
@@ -1009,38 +1144,99 @@ fn has_body_clearance(
     let lift = max_step_height.max(agent_radius * slope_tan) + HEADROOM_START_EPS;
     let y_top = y + agent_height;
     let y_bot = (y + lift).min(y_top - 0.02);
-    let span_h = (y_top - y_bot).max(0.02);
-    let body_cy = 0.5 * (y_bot + y_top);
-    let body_iso = Isometry::translation(cx, body_cy, cz);
+    has_cylinder_clearance_3d(cx, y_bot, y_top, cz, agent_radius, solid_entries)
+}
 
-    let use_capsule = span_h >= 2.0 * agent_radius;
-    let capsule =
-        use_capsule.then(|| Capsule::new_y(0.5 * (span_h - 2.0 * agent_radius), agent_radius));
-    let cylinder = (!use_capsule).then(|| Cylinder::new(0.5 * span_h, agent_radius));
+#[allow(clippy::too_many_arguments)]
+fn has_edge_clearance_3d(
+    ax: f32,
+    az: f32,
+    bx: f32,
+    bz: f32,
+    y_a: f32,
+    y_b: f32,
+    agent_radius: f32,
+    agent_height: f32,
+    max_step_height: f32,
+    solid_entries: &[(&StaticColliderEntry3D, Isometry<f32>)],
+) -> bool {
+    let y_base = y_a.max(y_b);
+    let y_top = y_base + agent_height;
+    let y_bot = (y_base + max_step_height + 0.01).min(y_top - 0.02);
+    let radius = agent_radius.max(0.02);
 
-    for (entry, iso) in solid_entries {
-        if cx + agent_radius < entry.aabb_min[0] - 1e-4
-            || cx - agent_radius > entry.aabb_max[0] + 1e-4
-            || cz + agent_radius < entry.aabb_min[2] - 1e-4
-            || cz - agent_radius > entry.aabb_max[2] + 1e-4
-            || y_top < entry.aabb_min[1] - 1e-4
-            || y_bot > entry.aabb_max[1] + 1e-4
-        {
-            continue;
+    let mx = 0.5 * (ax + bx);
+    let mz = 0.5 * (az + bz);
+    if !has_cylinder_clearance_3d(mx, y_bot, y_top, mz, radius, solid_entries) {
+        return false;
+    }
+
+    let dx = bx - ax;
+    let dz = bz - az;
+    let dist_sq = dx * dx + dz * dz;
+    if dist_sq > (2.0 * radius) * (2.0 * radius) {
+        let q1x = ax + 0.25 * dx;
+        let q1z = az + 0.25 * dz;
+        if !has_cylinder_clearance_3d(q1x, y_bot, y_top, q1z, radius, solid_entries) {
+            return false;
         }
-        let intersects = if let Some(ref cap) = capsule {
-            intersection_test(iso, entry.shape.as_ref(), &body_iso, cap).unwrap_or(false)
-        } else if let Some(ref cyl) = cylinder {
-            intersection_test(iso, entry.shape.as_ref(), &body_iso, cyl).unwrap_or(false)
-        } else {
-            false
-        };
-        if intersects {
+        let q3x = ax + 0.75 * dx;
+        let q3z = az + 0.75 * dz;
+        if !has_cylinder_clearance_3d(q3x, y_bot, y_top, q3z, radius, solid_entries) {
             return false;
         }
     }
-
     true
+}
+
+fn inset_portal_for_clearance(
+    left: [f32; 3],
+    right: [f32; 3],
+    y_base: f32,
+    config: &NavMesh3DConfig,
+    solid_entries: &[(&StaticColliderEntry3D, Isometry<f32>)],
+) -> ([f32; 3], [f32; 3]) {
+    if config.agent_radius <= 0.0 {
+        return (left, right);
+    }
+    let dx = right[0] - left[0];
+    let dz = right[2] - left[2];
+    let len = (dx * dx + dz * dz).sqrt();
+    if len <= 1e-4 {
+        return (left, right);
+    }
+
+    let y_top = y_base + config.agent_height;
+    let y_bot = (y_base + config.max_step_height + 0.01).min(y_top - 0.02);
+    let inset = config.agent_radius.min(0.45 * len);
+    let ux = dx / len;
+    let uz = dz / len;
+
+    let mut out_left = left;
+    let mut out_right = right;
+
+    if !has_cylinder_clearance_3d(
+        left[0],
+        y_bot,
+        y_top,
+        left[2],
+        config.agent_radius,
+        solid_entries,
+    ) {
+        out_left = canonical_point3([left[0] + ux * inset, left[1], left[2] + uz * inset]);
+    }
+    if !has_cylinder_clearance_3d(
+        right[0],
+        y_bot,
+        y_top,
+        right[2],
+        config.agent_radius,
+        solid_entries,
+    ) {
+        out_right = canonical_point3([right[0] - ux * inset, right[1], right[2] - uz * inset]);
+    }
+
+    (out_left, out_right)
 }
 
 fn find_unassigned_matching_layer(col: &[WalkableSpan], base_y: f32) -> Option<usize> {
@@ -1061,26 +1257,31 @@ fn find_unassigned_matching_layer(col: &[WalkableSpan], base_y: f32) -> Option<u
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_side_portals<I, ColFn, EdgeFn>(
+fn collect_side_portals<I, ColFn, PairFn, EdgeFn>(
     columns: &[Vec<WalkableSpan>],
     poly_rects: &[PolyGridRect],
     poly_id: u32,
     y_a: f32,
     step_tol: f32,
+    config: &NavMesh3DConfig,
+    solid_entries: &[(&StaticColliderEntry3D, Isometry<f32>)],
     coord_range: I,
     col_index_fn: ColFn,
+    cell_pair_xz_fn: PairFn,
     edge_fn: EdgeFn,
     out_portals: &mut Vec<NavPortal3D>,
 ) where
     I: IntoIterator<Item = usize>,
     ColFn: Fn(usize) -> usize,
+    PairFn: Fn(usize) -> (f32, f32, f32, f32),
     EdgeFn: Fn(usize, usize, f32) -> ([f32; 3], [f32; 3]),
 {
     let mut active_run: Option<(u32, usize, usize)> = None;
 
     for coord in coord_range {
         let col_idx = col_index_fn(coord);
-        // Find best step-compatible neighbor polygon in this adjacent column.
+        let (ax, az, bx, bz) = cell_pair_xz_fn(coord);
+        // Find best step-compatible and obstacle-clear neighbor polygon in this adjacent column.
         let mut best_neighbor: Option<(u32, u32)> = None;
         for span in &columns[col_idx] {
             let Some(other_poly) = span.poly_id else {
@@ -1089,8 +1290,22 @@ fn collect_side_portals<I, ColFn, EdgeFn>(
             if other_poly == poly_id {
                 continue;
             }
-            let dy = (poly_rects[other_poly as usize].y - y_a).abs();
-            if dy <= step_tol {
+            let y_b = poly_rects[other_poly as usize].y;
+            let dy = (y_b - y_a).abs();
+            if dy <= step_tol
+                && has_edge_clearance_3d(
+                    ax,
+                    az,
+                    bx,
+                    bz,
+                    y_a,
+                    y_b,
+                    config.agent_radius,
+                    config.agent_height,
+                    config.max_step_height,
+                    solid_entries,
+                )
+            {
                 let rank = float_to_ordered_u32(dy);
                 if best_neighbor.is_none_or(|(b_rank, b_id)| (rank, other_poly) < (b_rank, b_id)) {
                     best_neighbor = Some((rank, other_poly));
@@ -1106,8 +1321,16 @@ fn collect_side_portals<I, ColFn, EdgeFn>(
                 active_run = Some((run_id, run_start, coord));
             }
             (Some((run_id, run_start, run_end)), next_opt) => {
-                let y_mid = canonicalize_zero_f32(0.5 * (y_a + poly_rects[run_id as usize].y));
-                let (left, right) = edge_fn(run_start, run_end, y_mid);
+                let y_b = poly_rects[run_id as usize].y;
+                let y_mid = canonicalize_zero_f32(0.5 * (y_a + y_b));
+                let (raw_left, raw_right) = edge_fn(run_start, run_end, y_mid);
+                let (left, right) = inset_portal_for_clearance(
+                    raw_left,
+                    raw_right,
+                    y_a.max(y_b),
+                    config,
+                    solid_entries,
+                );
                 out_portals.push(NavPortal3D {
                     left,
                     right,
@@ -1123,8 +1346,11 @@ fn collect_side_portals<I, ColFn, EdgeFn>(
     }
 
     if let Some((run_id, run_start, run_end)) = active_run {
-        let y_mid = canonicalize_zero_f32(0.5 * (y_a + poly_rects[run_id as usize].y));
-        let (left, right) = edge_fn(run_start, run_end, y_mid);
+        let y_b = poly_rects[run_id as usize].y;
+        let y_mid = canonicalize_zero_f32(0.5 * (y_a + y_b));
+        let (raw_left, raw_right) = edge_fn(run_start, run_end, y_mid);
+        let (left, right) =
+            inset_portal_for_clearance(raw_left, raw_right, y_a.max(y_b), config, solid_entries);
         out_portals.push(NavPortal3D {
             left,
             right,

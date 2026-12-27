@@ -946,3 +946,499 @@ fn rollback_bit_identity_100_ticks_with_active_nav_agents_2d_and_3d() {
     assert_eq!(cont_3d.tick().unwrap(), 100);
     assert_eq!(cont_3d.state_hash(), rb_3d.state_hash());
 }
+
+#[test]
+fn huge_finite_coordinates_never_panic_in_grid2d_or_mesh3d() {
+    let grid = NavGrid2D::from_static_colliders(
+        &StaticColliderSet2D::empty(),
+        NavGrid2DConfig {
+            cell_size: 1.0,
+            agent_radius: 0.35,
+            plane: PhysicsPlane::XY,
+            bounds_min: Some([0.0, 0.0]),
+            bounds_max: Some([10.0, 10.0]),
+            ..NavGrid2DConfig::default()
+        },
+    )
+    .unwrap();
+
+    let mut b3 = StaticColliderSet3D::builder();
+    b3.add_cuboid(Vec3::new(0.0, -0.5, 0.0), Vec3::new(5.0, 0.5, 5.0));
+    let colliders_3d = b3.build().unwrap();
+    let mesh = NavMesh3D::from_static_colliders(&colliders_3d, NavMesh3DConfig::default()).unwrap();
+
+    let huge_a = [1.0e30, 0.0, 0.0];
+    let huge_b = [-1.0e30, 1.0e30, 0.0];
+
+    for pt in [huge_a, huge_b] {
+        assert_eq!(grid.nearest_point(pt), None);
+        assert_eq!(mesh.nearest_point(pt), None);
+    }
+
+    let g_res_1 = grid.find_path_with_config(huge_a, [5.0, 5.0, 0.0], NavQueryConfig::default());
+    let g_res_2 = grid.find_path_with_config([5.0, 5.0, 0.0], huge_b, NavQueryConfig::default());
+    let g_res_3 = grid.find_path_with_config(huge_a, huge_b, NavQueryConfig::default());
+    assert!(g_res_1.waypoints.is_empty());
+    assert!(g_res_2.waypoints.is_empty());
+    assert!(g_res_3.waypoints.is_empty());
+
+    let m_res_1 = mesh.find_path_with_config(huge_a, [0.0, 0.0, 0.0], NavQueryConfig::default());
+    let m_res_2 = mesh.find_path_with_config([0.0, 0.0, 0.0], huge_b, NavQueryConfig::default());
+    let m_res_3 = mesh.find_path_with_config(huge_a, huge_b, NavQueryConfig::default());
+    assert!(m_res_1.waypoints.is_empty());
+    assert!(m_res_2.waypoints.is_empty());
+    assert!(m_res_3.waypoints.is_empty());
+}
+
+#[test]
+fn thin_wall_on_cell_boundary_never_routed_through_2d_and_3d() {
+    // 1. 2D partial thin wall (0.2 m thick) placed on cell boundary x = 5.0 with cell_size = 1.0,
+    // agent_radius = 0.35. Adjacent cell centers (4.5 and 5.5) are 0.4 m away from the wall faces
+    // (4.9 and 5.1), so both cells are individually walkable, yet A* MUST route around the wall!
+    let mut b2 = StaticColliderSet2D::builder();
+    b2.add_cuboid(Vec2::new(5.0, 4.0), Vec2::new(0.1, 4.0)); // x in [4.9, 5.1], y in [0.0, 8.0]
+    let colliders_partial_2d = b2.build().unwrap();
+    let grid_partial = NavGrid2D::from_static_colliders(
+        &colliders_partial_2d,
+        NavGrid2DConfig {
+            cell_size: 1.0,
+            agent_radius: 0.35,
+            plane: PhysicsPlane::XY,
+            bounds_min: Some([0.0, 0.0]),
+            bounds_max: Some([10.0, 10.0]),
+            ..NavGrid2DConfig::default()
+        },
+    )
+    .unwrap();
+
+    let res_2d = grid_partial.find_path_with_config(
+        [2.5, 4.5, 0.0],
+        [7.5, 4.5, 0.0],
+        NavQueryConfig::default(),
+    );
+    assert!(
+        !res_2d.waypoints.is_empty(),
+        "2D agent must route around partial thin wall"
+    );
+    for seg in res_2d.waypoints.windows(2) {
+        assert!(
+            !segment_intersects_aabb_2d(
+                [seg[0][0], seg[0][1]],
+                [seg[1][0], seg[1][1]],
+                [4.9, 0.0],
+                [5.1, 8.0],
+                128,
+            ),
+            "2D path cut straight through thin wall on cell boundary: {seg:?}"
+        );
+    }
+
+    // Sealed 2D arena with a thin 0.2 m wall spanning the entire height y in [0.0, 10.0].
+    let mut b2_sealed = StaticColliderSet2D::builder();
+    b2_sealed.add_cuboid(Vec2::new(5.0, 5.0), Vec2::new(0.1, 5.5));
+    let colliders_sealed_2d = b2_sealed.build().unwrap();
+    let grid_sealed = NavGrid2D::from_static_colliders(
+        &colliders_sealed_2d,
+        NavGrid2DConfig {
+            cell_size: 1.0,
+            agent_radius: 0.35,
+            plane: PhysicsPlane::XY,
+            bounds_min: Some([0.0, 0.0]),
+            bounds_max: Some([10.0, 10.0]),
+            ..NavGrid2DConfig::default()
+        },
+    )
+    .unwrap();
+    let sealed_res_2d = grid_sealed.find_path_with_config(
+        [2.5, 5.5, 0.0],
+        [7.5, 5.5, 0.0],
+        NavQueryConfig::default(),
+    );
+    assert!(
+        sealed_res_2d.waypoints.is_empty(),
+        "2D thin wall sealing arena must be unreachable, got {:?}",
+        sealed_res_2d.waypoints
+    );
+
+    // 2. 3D partial thin wall (0.2 m thick) placed on cell boundary x = 0.0 with cell_size = 1.0,
+    // agent_radius = 0.35.
+    let mut b3 = StaticColliderSet3D::builder();
+    b3.add_cuboid(Vec3::new(0.0, -0.5, 0.0), Vec3::new(5.0, 0.5, 5.0)); // floor [-5..5] x [-5..5]
+    // Thin wall at x in [-0.1, 0.1], y in [0.0, 2.0], z in [-5.0, 3.0] (gap at z in [3.0, 5.0]).
+    b3.add_cuboid(Vec3::new(0.0, 1.0, -1.0), Vec3::new(0.1, 1.0, 4.0));
+    let colliders_partial_3d = b3.build().unwrap();
+    let mesh_partial = NavMesh3D::from_static_colliders(
+        &colliders_partial_3d,
+        NavMesh3DConfig {
+            cell_size: 1.0,
+            agent_radius: 0.35,
+            agent_height: 1.8,
+            max_step_height: 0.5,
+            bounds_min: Some([-5.0, -1.0, -5.0]),
+            bounds_max: Some([5.0, 4.0, 5.0]),
+            ..NavMesh3DConfig::default()
+        },
+    )
+    .unwrap();
+
+    let res_3d = mesh_partial.find_path_with_config(
+        [-2.5, 0.0, 0.5],
+        [2.5, 0.0, 0.5],
+        NavQueryConfig::default(),
+    );
+    assert!(
+        !res_3d.waypoints.is_empty(),
+        "3D agent must route around partial thin wall"
+    );
+    for seg in res_3d.waypoints.windows(2) {
+        assert!(
+            !segment_intersects_aabb_2d(
+                [seg[0][0], seg[0][2]],
+                [seg[1][0], seg[1][2]],
+                [-0.1, -5.0],
+                [0.1, 3.0],
+                128,
+            ),
+            "3D SSFA path cut through thin wall on cell boundary: {seg:?}"
+        );
+    }
+
+    // Sealed 3D arena with a thin 0.2 m wall spanning the entire depth z in [-5.5, 5.5].
+    let mut b3_sealed = StaticColliderSet3D::builder();
+    b3_sealed.add_cuboid(Vec3::new(0.0, -0.5, 0.0), Vec3::new(5.0, 0.5, 5.0));
+    b3_sealed.add_cuboid(Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.1, 1.0, 5.5));
+    let colliders_sealed_3d = b3_sealed.build().unwrap();
+    let mesh_sealed = NavMesh3D::from_static_colliders(
+        &colliders_sealed_3d,
+        NavMesh3DConfig {
+            cell_size: 1.0,
+            agent_radius: 0.35,
+            agent_height: 1.8,
+            max_step_height: 0.5,
+            bounds_min: Some([-5.0, -1.0, -5.0]),
+            bounds_max: Some([5.0, 4.0, 5.0]),
+            ..NavMesh3DConfig::default()
+        },
+    )
+    .unwrap();
+    let sealed_res_3d = mesh_sealed.find_path_with_config(
+        [-2.5, 0.0, 0.5],
+        [2.5, 0.0, 0.5],
+        NavQueryConfig::default(),
+    );
+    assert!(
+        sealed_res_3d.waypoints.is_empty(),
+        "3D thin wall sealing arena must be unreachable, got {:?}",
+        sealed_res_3d.waypoints
+    );
+}
+
+#[test]
+fn off_center_start_and_goal_near_blocked_corner_never_cross_blocked_cell() {
+    // Cell (0, 1) is blocked ([0..1] x [1..2]). Start is off-center near the top-left of walkable
+    // cell (0, 0) at (0.1, 0.95), heading to (2.5, 1.5). The direct segment from (0.1, 0.95) to
+    // (2.5, 1.5) crosses into blocked cell (0, 1), so smoothing must retain cell (0, 0)'s center!
+    let mut b = StaticColliderSet2D::builder();
+    b.add_cuboid(Vec2::new(0.5, 1.5), Vec2::new(0.45, 0.45));
+    let colliders = b.build().unwrap();
+    let grid = NavGrid2D::from_static_colliders(
+        &colliders,
+        NavGrid2DConfig {
+            cell_size: 1.0,
+            agent_radius: 0.0,
+            plane: PhysicsPlane::XY,
+            bounds_min: Some([0.0, 0.0]),
+            bounds_max: Some([4.0, 3.0]),
+            ..NavGrid2DConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(!grid.is_cell_walkable(0, 1));
+    assert!(grid.is_cell_walkable(0, 0));
+
+    let res =
+        grid.find_path_with_config([0.1, 0.95, 0.0], [2.5, 1.5, 0.0], NavQueryConfig::default());
+    assert!(res.waypoints.len() >= 3);
+    for seg in res.waypoints.windows(2) {
+        assert!(
+            !segment_intersects_aabb_2d(
+                [seg[0][0], seg[0][1]],
+                [seg[1][0], seg[1][1]],
+                [0.0, 1.0],
+                [1.0, 2.0],
+                128,
+            ),
+            "smoothed path from off-center start clipped blocked cell (0, 1): {seg:?}"
+        );
+    }
+}
+
+#[test]
+fn centre_origin_3d_agent_steers_horizontally_at_full_speed_and_arrives_smoothly() {
+    let mut b3 = StaticColliderSet3D::builder();
+    b3.add_cuboid(Vec3::new(0.0, -0.5, 0.0), Vec3::new(10.0, 0.5, 10.0));
+    let colliders_3d = b3.build_arc().unwrap();
+    let mesh_3d = Arc::new(
+        NavMesh3D::from_static_colliders(&colliders_3d, NavMesh3DConfig::default()).unwrap(),
+    );
+
+    let mut sb = FixedMainScheduleBuilder::new();
+    sb.add_system(
+        SimPhase::ScriptPostPhysics,
+        FnSystem::new("integrate_3d_agent", |world| {
+            let dt = world.resource::<SimClock>()?.dt_secs_f32()?;
+            let mut entities = Vec::new();
+            if let Some(col) = world.column(NavAgent::COMPONENT_ID) {
+                for &e in col.dense_entities().iter() {
+                    if world.is_alive(e) {
+                        entities.push(e);
+                    }
+                }
+            }
+            for e in entities {
+                let Some(agent) = world.get::<NavAgent>(e)?.copied() else {
+                    continue;
+                };
+                if let Some(tf) = world.get_mut::<Transform3D>(e)? {
+                    tf.pos[0] += agent.desired_velocity[0] * dt;
+                    tf.pos[1] += agent.desired_velocity[1] * dt;
+                    tf.pos[2] += agent.desired_velocity[2] * dt;
+                    tf.canonicalize();
+                }
+            }
+            Ok(())
+        }),
+    );
+
+    let mut sim = SimWorld::builder()
+        .clock(SimClock::HZ_60)
+        .profile(WorldProfileConfig::full_3d().with_gravity([0.0, 0.0, 0.0]))
+        .schedule(sb.build().unwrap())
+        .static_colliders(StaticColliders::from(colliders_3d))
+        .nav_world(NavWorld::from(mesh_3d))
+        .build()
+        .unwrap();
+
+    // Centre-origin capsule agent standing at y = 0.9 above the flat y = 0.0 floor.
+    let e = sim.world_mut().spawn();
+    sim.world_mut()
+        .insert(e, Transform3D::from_translation(Vec3::new(-4.0, 0.9, 0.0)))
+        .unwrap();
+    sim.world_mut()
+        .insert(
+            e,
+            NavAgent::default()
+                .with_max_speed(5.0)
+                .with_arrival_radius(0.35)
+                .with_target([4.0, 0.0, 0.0]),
+        )
+        .unwrap();
+
+    sim.step().unwrap();
+    let agent = *sim.world().get::<NavAgent>(e).unwrap().unwrap();
+    assert!(agent.has_path());
+    assert!(
+        (agent.desired_velocity[0] - 5.0).abs() < 1e-4,
+        "expected full horizontal max_speed 5.0, got {:?}",
+        agent.desired_velocity
+    );
+    assert_eq!(
+        agent.desired_velocity[1], 0.0,
+        "vy must be 0.0 on flat floor for centre-origin agent"
+    );
+    assert!(agent.desired_velocity[2].abs() < 1e-4);
+
+    // Step until arrival (8m at 5 m/s = 1.6s = ~96 ticks; 120 ticks is plenty).
+    sim.step_n(120).unwrap();
+    let final_agent = *sim.world().get::<NavAgent>(e).unwrap().unwrap();
+    let final_tf = *sim.world().get::<Transform3D>(e).unwrap().unwrap();
+    assert!(
+        final_agent.is_arrived(),
+        "centre-origin 3D agent must arrive at floor goal, pos={:?}, flags={}",
+        final_tf.pos,
+        final_agent.flags
+    );
+    assert_eq!(final_agent.desired_velocity, [0.0, 0.0, 0.0]);
+    assert!((final_tf.pos[1] - 0.9).abs() < 1e-4);
+}
+
+#[test]
+fn inactive_or_cleared_target_evicts_cached_state_and_repaths_on_reenable() {
+    let grid = Arc::new(
+        NavGrid2D::from_static_colliders(
+            &StaticColliderSet2D::empty(),
+            NavGrid2DConfig {
+                cell_size: 1.0,
+                agent_radius: 0.25,
+                plane: PhysicsPlane::XY,
+                bounds_min: Some([0.0, 0.0]),
+                bounds_max: Some([20.0, 20.0]),
+                ..NavGrid2DConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    let mut sim = SimWorld::builder()
+        .profile(WorldProfileConfig::pure_2d(PhysicsPlane::XY).with_gravity([0.0, 0.0, 0.0]))
+        .nav_world(NavWorld::from(grid))
+        .build()
+        .unwrap();
+
+    let e = sim.world_mut().spawn();
+    sim.world_mut()
+        .insert(e, Transform3D::from_translation(Vec3::new(2.5, 2.5, 0.0)))
+        .unwrap();
+    sim.world_mut()
+        .insert(
+            e,
+            NavAgent::default()
+                .with_repath_interval_ticks(0)
+                .with_target([15.5, 2.5, 0.0]),
+        )
+        .unwrap();
+
+    // Initial tick plans path from (2.5, 2.5) -> (15.5, 2.5).
+    sim.step().unwrap();
+    assert!(sim.nav_runtime().get(e).is_some());
+    assert_eq!(
+        sim.agent_path(e).unwrap().first().copied(),
+        Some([2.5, 2.5, 0.0])
+    );
+
+    // Disable ACTIVE, step -> cached state must be evicted.
+    {
+        let a = sim.world_mut().get_mut::<NavAgent>(e).unwrap().unwrap();
+        a.flags &= !NavAgentFlags::ACTIVE;
+    }
+    sim.step().unwrap();
+    assert!(
+        sim.nav_runtime().get(e).is_none(),
+        "inactive agent must be evicted from NavRuntimeState"
+    );
+
+    // Teleport agent to (2.5, 16.5) while disabled, then re-enable ACTIVE with SAME target and
+    // repath_interval_ticks == 0 (without setting DIRTY_PATH).
+    {
+        let tf = sim.world_mut().get_mut::<Transform3D>(e).unwrap().unwrap();
+        tf.pos = [2.5, 16.5, 0.0];
+        let a = sim.world_mut().get_mut::<NavAgent>(e).unwrap().unwrap();
+        a.flags |= NavAgentFlags::ACTIVE;
+        a.flags &= !NavAgentFlags::DIRTY_PATH;
+    }
+    sim.step().unwrap();
+    let new_path = sim
+        .agent_path(e)
+        .expect("re-enabled agent must replan immediately");
+    assert_eq!(
+        new_path.first().copied(),
+        Some([2.5, 16.5, 0.0]),
+        "re-enabled agent must replan from new position immediately"
+    );
+}
+
+#[test]
+fn set_nav_world_clears_nav_runtime_and_forces_immediate_repath() {
+    let open_grid = Arc::new(
+        NavGrid2D::from_static_colliders(
+            &StaticColliderSet2D::empty(),
+            NavGrid2DConfig {
+                cell_size: 1.0,
+                agent_radius: 0.25,
+                plane: PhysicsPlane::XY,
+                bounds_min: Some([0.0, 0.0]),
+                bounds_max: Some([10.0, 10.0]),
+                ..NavGrid2DConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    let mut b_wall = StaticColliderSet2D::builder();
+    b_wall.add_cuboid(Vec2::new(5.0, 5.0), Vec2::new(0.25, 5.5));
+    let sealed_grid = Arc::new(
+        NavGrid2D::from_static_colliders(
+            &b_wall.build().unwrap(),
+            NavGrid2DConfig {
+                cell_size: 1.0,
+                agent_radius: 0.25,
+                plane: PhysicsPlane::XY,
+                bounds_min: Some([0.0, 0.0]),
+                bounds_max: Some([10.0, 10.0]),
+                ..NavGrid2DConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    let mut sim = SimWorld::builder()
+        .profile(WorldProfileConfig::pure_2d(PhysicsPlane::XY).with_gravity([0.0, 0.0, 0.0]))
+        .nav_world(NavWorld::from(open_grid))
+        .build()
+        .unwrap();
+
+    let e = sim.world_mut().spawn();
+    sim.world_mut()
+        .insert(e, Transform3D::from_translation(Vec3::new(1.5, 5.5, 0.0)))
+        .unwrap();
+    sim.world_mut()
+        .insert(
+            e,
+            NavAgent::default()
+                .with_repath_interval_ticks(0)
+                .with_target([8.5, 5.5, 0.0]),
+        )
+        .unwrap();
+
+    sim.step().unwrap();
+    let a_open = *sim.world().get::<NavAgent>(e).unwrap().unwrap();
+    assert!(a_open.has_path());
+    assert!(!a_open.is_unreachable());
+    assert_eq!(sim.nav_runtime().len(), 1);
+
+    // Swap nav world to sealed grid: nav_runtime must be cleared immediately, and next tick must
+    // replan even with repath_interval_ticks == 0 and mark the agent UNREACHABLE.
+    sim.set_nav_world(NavWorld::from(sealed_grid));
+    assert!(sim.nav_runtime().is_empty());
+
+    sim.step().unwrap();
+    let a_sealed = *sim.world().get::<NavAgent>(e).unwrap().unwrap();
+    assert!(!a_sealed.has_path());
+    assert!(a_sealed.is_unreachable());
+    assert_eq!(a_sealed.desired_velocity, [0.0, 0.0, 0.0]);
+}
+
+#[test]
+fn astar_nodes_expanded_never_exceeds_max_expanded_nodes_cap() {
+    let grid = NavGrid2D::from_static_colliders(
+        &StaticColliderSet2D::empty(),
+        NavGrid2DConfig {
+            cell_size: 1.0,
+            agent_radius: 0.0,
+            plane: PhysicsPlane::XY,
+            bounds_min: Some([0.0, 0.0]),
+            bounds_max: Some([10.0, 10.0]),
+            ..NavGrid2DConfig::default()
+        },
+    )
+    .unwrap();
+
+    // Direct 3-step path from (0.5, 0.5) to (3.5, 0.5) needs 4 expansions (0, 1, 2, 3).
+    // With cap = 3, the 4th pop (goal) MUST NOT expand and nodes_expanded must stay <= 3!
+    for cap in 0..=5 {
+        let res = grid.find_path_with_config(
+            [0.5, 0.5, 0.0],
+            [3.5, 0.5, 0.0],
+            NavQueryConfig {
+                max_expanded_nodes: cap,
+                return_partial_on_cap: false,
+                smooth_path: false,
+            },
+        );
+        assert!(
+            res.nodes_expanded <= cap,
+            "nodes_expanded ({}) exceeded max_expanded_nodes ({cap})",
+            res.nodes_expanded
+        );
+    }
+}

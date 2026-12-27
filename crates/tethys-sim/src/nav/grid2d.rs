@@ -3,7 +3,7 @@
 
 use core::f32::consts::SQRT_2;
 
-use rapier2d::geometry::Ball;
+use rapier2d::geometry::{Ball, Capsule, Segment};
 use rapier2d::math::Isometry;
 use rapier2d::na::{Point2, Translation2};
 use rapier2d::parry::query::intersection_test;
@@ -119,6 +119,15 @@ impl NavGrid2DConfig {
     }
 }
 
+const EDGE_LEFT: u8 = 1 << 0;
+const EDGE_RIGHT: u8 = 1 << 1;
+const EDGE_DOWN: u8 = 1 << 2;
+const EDGE_UP: u8 = 1 << 3;
+const EDGE_DOWN_LEFT: u8 = 1 << 4;
+const EDGE_DOWN_RIGHT: u8 = 1 << 5;
+const EDGE_UP_LEFT: u8 = 1 << 6;
+const EDGE_UP_RIGHT: u8 = 1 << 7;
+
 /// Deterministic 2D walkable grid rasterized from a [`StaticColliderSet2D`].
 #[derive(Clone, Debug)]
 pub struct NavGrid2D {
@@ -127,6 +136,7 @@ pub struct NavGrid2D {
     width: usize,
     height: usize,
     walkable: Vec<bool>,
+    passable_edges: Vec<u8>,
     topology_hash: StateHash,
 }
 
@@ -187,13 +197,14 @@ impl NavGrid2D {
         let bounds_max = config.bounds_max.or(auto_max);
 
         let (Some(bmin), Some(bmax)) = (bounds_min, bounds_max) else {
-            let hash = compute_grid_hash(&config, [0.0, 0.0], 0, 0, &[]);
+            let hash = compute_grid_hash(&config, [0.0, 0.0], 0, 0, &[], &[]);
             return Ok(Self {
                 config,
                 origin: [0.0, 0.0],
                 width: 0,
                 height: 0,
                 walkable: Vec::new(),
+                passable_edges: Vec::new(),
                 topology_hash: hash,
             });
         };
@@ -262,7 +273,98 @@ impl NavGrid2D {
             }
         }
 
-        let topology_hash = compute_grid_hash(&config, origin, width, height, &walkable);
+        let mut passable_edges = vec![0u8; total_cells];
+        let cs = config.cell_size;
+        let center_of = |gx: usize, gy: usize| -> [f32; 2] {
+            [
+                origin[0] + (gx as f32 + 0.5) * cs,
+                origin[1] + (gy as f32 + 0.5) * cs,
+            ]
+        };
+
+        // Horizontal orthogonal edges (gx, gy) <-> (gx + 1, gy).
+        for gy in 0..height {
+            let row = gy * width;
+            for gx in 0..width.saturating_sub(1) {
+                let a_idx = row + gx;
+                let b_idx = a_idx + 1;
+                if walkable[a_idx]
+                    && walkable[b_idx]
+                    && segment_is_clear_2d(
+                        center_of(gx, gy),
+                        center_of(gx + 1, gy),
+                        config.agent_radius,
+                        &solid_entries,
+                    )
+                {
+                    passable_edges[a_idx] |= EDGE_RIGHT;
+                    passable_edges[b_idx] |= EDGE_LEFT;
+                }
+            }
+        }
+
+        // Vertical orthogonal edges (gx, gy) <-> (gx, gy + 1).
+        for gy in 0..height.saturating_sub(1) {
+            let row = gy * width;
+            let next_row = (gy + 1) * width;
+            for gx in 0..width {
+                let a_idx = row + gx;
+                let b_idx = next_row + gx;
+                if walkable[a_idx]
+                    && walkable[b_idx]
+                    && segment_is_clear_2d(
+                        center_of(gx, gy),
+                        center_of(gx, gy + 1),
+                        config.agent_radius,
+                        &solid_entries,
+                    )
+                {
+                    passable_edges[a_idx] |= EDGE_UP;
+                    passable_edges[b_idx] |= EDGE_DOWN;
+                }
+            }
+        }
+
+        // Diagonal edges inside each 2x2 cell quad: require all 4 surrounding orthogonal edges
+        // to be passable (strict corner-cut & thin-wall safety) plus clear diagonal sweep.
+        for gy in 0..height.saturating_sub(1) {
+            let row = gy * width;
+            let next_row = (gy + 1) * width;
+            for gx in 0..width.saturating_sub(1) {
+                let bl = row + gx;
+                let br = bl + 1;
+                let tl = next_row + gx;
+                let tr = tl + 1;
+                let quad_ortho_clear = (passable_edges[bl] & EDGE_RIGHT) != 0
+                    && (passable_edges[bl] & EDGE_UP) != 0
+                    && (passable_edges[br] & EDGE_UP) != 0
+                    && (passable_edges[tl] & EDGE_RIGHT) != 0;
+                if !quad_ortho_clear {
+                    continue;
+                }
+                if segment_is_clear_2d(
+                    center_of(gx, gy),
+                    center_of(gx + 1, gy + 1),
+                    config.agent_radius,
+                    &solid_entries,
+                ) {
+                    passable_edges[bl] |= EDGE_UP_RIGHT;
+                    passable_edges[tr] |= EDGE_DOWN_LEFT;
+                }
+                if segment_is_clear_2d(
+                    center_of(gx + 1, gy),
+                    center_of(gx, gy + 1),
+                    config.agent_radius,
+                    &solid_entries,
+                ) {
+                    passable_edges[br] |= EDGE_UP_LEFT;
+                    passable_edges[tl] |= EDGE_DOWN_RIGHT;
+                }
+            }
+        }
+
+        let topology_hash =
+            compute_grid_hash(&config, origin, width, height, &walkable, &passable_edges);
 
         Ok(Self {
             config,
@@ -270,6 +372,7 @@ impl NavGrid2D {
             width,
             height,
             walkable,
+            passable_edges,
             topology_hash,
         })
     }
@@ -378,7 +481,7 @@ impl NavGrid2D {
         }
         let fx = ((uv[0] - self.origin[0]) / self.config.cell_size).floor();
         let fy = ((uv[1] - self.origin[1]) / self.config.cell_size).floor();
-        if fx < 0.0 || fy < 0.0 {
+        if !fx.is_finite() || !fy.is_finite() || fx < 0.0 || fy < 0.0 {
             return None;
         }
         let gx = fx as usize;
@@ -413,16 +516,35 @@ impl NavGrid2D {
         }
 
         let snap_r = self.snap_radius();
+        let max_x = self.origin[0] + self.width as f32 * self.config.cell_size;
+        let max_y = self.origin[1] + self.height as f32 * self.config.cell_size;
+        if uv[0] < self.origin[0] - snap_r
+            || uv[0] > max_x + snap_r
+            || uv[1] < self.origin[1] - snap_r
+            || uv[1] > max_y + snap_r
+        {
+            return None;
+        }
+
         let snap_r_sq = snap_r * snap_r;
         let inv_cell = 1.0 / self.config.cell_size;
-        let cx_f = (uv[0] - self.origin[0]) * inv_cell;
-        let cy_f = (uv[1] - self.origin[1]) * inv_cell;
-        let pad_cells = (snap_r * inv_cell).ceil() as isize + 1;
+        let cx_f = ((uv[0] - self.origin[0]) * inv_cell).floor();
+        let cy_f = ((uv[1] - self.origin[1]) * inv_cell).floor();
+        if !cx_f.is_finite() || !cy_f.is_finite() {
+            return None;
+        }
+        let pad_cells = ((snap_r * inv_cell).ceil() as isize).saturating_add(1);
+        let cx_idx = cx_f as isize;
+        let cy_idx = cy_f as isize;
 
-        let min_gx = ((cx_f.floor() as isize) - pad_cells).max(0) as usize;
-        let max_gx = ((cx_f.floor() as isize) + pad_cells).min(self.width as isize - 1);
-        let min_gy = ((cy_f.floor() as isize) - pad_cells).max(0) as usize;
-        let max_gy = ((cy_f.floor() as isize) + pad_cells).min(self.height as isize - 1);
+        let min_gx = cx_idx.saturating_sub(pad_cells).max(0) as usize;
+        let max_gx = cx_idx
+            .saturating_add(pad_cells)
+            .min(self.width as isize - 1);
+        let min_gy = cy_idx.saturating_sub(pad_cells).max(0) as usize;
+        let max_gy = cy_idx
+            .saturating_add(pad_cells)
+            .min(self.height as isize - 1);
         if max_gx < min_gx as isize || max_gy < min_gy as isize {
             return None;
         }
@@ -487,10 +609,40 @@ impl NavGrid2D {
         Some(self.unproject_2d_to_3d(snapped, off_plane))
     }
 
+    #[inline]
+    fn can_step_ortho(&self, gx: usize, gy: usize, dx: isize, dy: isize) -> bool {
+        if gx >= self.width || gy >= self.height {
+            return false;
+        }
+        let mask = self.passable_edges[gy * self.width + gx];
+        match (dx, dy) {
+            (-1, 0) => (mask & EDGE_LEFT) != 0,
+            (1, 0) => (mask & EDGE_RIGHT) != 0,
+            (0, -1) => (mask & EDGE_DOWN) != 0,
+            (0, 1) => (mask & EDGE_UP) != 0,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn can_step_diag(&self, gx: usize, gy: usize, sx: isize, sy: isize) -> bool {
+        if gx >= self.width || gy >= self.height {
+            return false;
+        }
+        let mask = self.passable_edges[gy * self.width + gx];
+        match (sx, sy) {
+            (-1, -1) => (mask & EDGE_DOWN_LEFT) != 0,
+            (1, -1) => (mask & EDGE_DOWN_RIGHT) != 0,
+            (-1, 1) => (mask & EDGE_UP_LEFT) != 0,
+            (1, 1) => (mask & EDGE_UP_RIGHT) != 0,
+            _ => false,
+        }
+    }
+
     /// Checks exact integer supercover DDA line-of-sight between walkable cell centers `a` and `b`.
     ///
-    /// Returns `false` if the segment touches any blocked cell or passes through a grid corner
-    /// adjacent to a blocked cell (preventing diagonal corner cutting).
+    /// Returns `false` if the segment touches any blocked cell, crosses a thin-wall blocked edge,
+    /// or passes through a grid corner adjacent to a blocked cell.
     pub fn has_line_of_sight(&self, a: (usize, usize), b: (usize, usize)) -> bool {
         if !self.is_cell_walkable(a.0, a.1) || !self.is_cell_walkable(b.0, b.1) {
             return false;
@@ -513,19 +665,19 @@ impl NavGrid2D {
 
         if adx == 0 {
             while y != y1 {
-                y += sy;
-                if !self.is_cell_walkable(x as usize, y as usize) {
+                if !self.can_step_ortho(x as usize, y as usize, 0, sy) {
                     return false;
                 }
+                y += sy;
             }
             return true;
         }
         if ady == 0 {
             while x != x1 {
-                x += sx;
-                if !self.is_cell_walkable(x as usize, y as usize) {
+                if !self.can_step_ortho(x as usize, y as usize, sx, 0) {
                     return false;
                 }
+                x += sx;
             }
             return true;
         }
@@ -538,37 +690,123 @@ impl NavGrid2D {
 
         while x != x1 || y != y1 {
             if t_max_x < t_max_y {
+                if !self.can_step_ortho(x as usize, y as usize, sx, 0) {
+                    return false;
+                }
                 x += sx;
                 t_max_x += t_delta_x;
-                if x < 0 || y < 0 || !self.is_cell_walkable(x as usize, y as usize) {
+            } else if t_max_y < t_max_x {
+                if !self.can_step_ortho(x as usize, y as usize, 0, sy) {
                     return false;
                 }
-            } else if t_max_y < t_max_x {
                 y += sy;
                 t_max_y += t_delta_y;
-                if x < 0 || y < 0 || !self.is_cell_walkable(x as usize, y as usize) {
-                    return false;
-                }
             } else {
-                // Exact grid corner crossing: both orthogonal adjacent cells must be walkable.
-                let ox = x + sx;
-                let oy = y + sy;
-                if ox < 0
-                    || oy < 0
-                    || !self.is_cell_walkable(ox as usize, y as usize)
-                    || !self.is_cell_walkable(x as usize, oy as usize)
-                    || !self.is_cell_walkable(ox as usize, oy as usize)
-                {
+                // Exact grid corner crossing: must be passable diagonally (all 4 ortho edges + diag).
+                if !self.can_step_diag(x as usize, y as usize, sx, sy) {
                     return false;
                 }
-                x = ox;
-                y = oy;
+                x += sx;
+                y += sy;
                 t_max_x += t_delta_x;
                 t_max_y += t_delta_y;
             }
         }
 
         true
+    }
+
+    /// Checks continuous supercover DDA line-of-sight between two continuous 2D world points `a`
+    /// and `b`, rejecting any segment that enters a blocked cell or crosses a blocked edge.
+    fn has_continuous_line_of_sight_2d(&self, a: [f32; 2], b: [f32; 2]) -> bool {
+        let Some((sx0, sy0)) = self.world_to_cell_2d(a) else {
+            return false;
+        };
+        let Some((sx1, sy1)) = self.world_to_cell_2d(b) else {
+            return false;
+        };
+        if !self.is_cell_walkable(sx0, sy0) || !self.is_cell_walkable(sx1, sy1) {
+            return false;
+        }
+        if sx0 == sx1 && sy0 == sy1 {
+            return true;
+        }
+
+        let inv_cs = 1.0 / self.config.cell_size;
+        let ax = (a[0] - self.origin[0]) * inv_cs;
+        let ay = (a[1] - self.origin[1]) * inv_cs;
+        let bx = (b[0] - self.origin[0]) * inv_cs;
+        let by = (b[1] - self.origin[1]) * inv_cs;
+        let dx = bx - ax;
+        let dy = by - ay;
+
+        let mut x = sx0 as isize;
+        let mut y = sy0 as isize;
+        let x1 = sx1 as isize;
+        let y1 = sy1 as isize;
+
+        let step_x: isize = if x1 > x {
+            1
+        } else if x1 < x {
+            -1
+        } else {
+            0
+        };
+        let step_y: isize = if y1 > y {
+            1
+        } else if y1 < y {
+            -1
+        } else {
+            0
+        };
+
+        let (mut t_max_x, t_delta_x) = if step_x > 0 && dx.abs() > 1e-12 {
+            ((((x + 1) as f32) - ax) / dx, 1.0 / dx.abs())
+        } else if step_x < 0 && dx.abs() > 1e-12 {
+            (((x as f32) - ax) / dx, 1.0 / dx.abs())
+        } else {
+            (f32::INFINITY, f32::INFINITY)
+        };
+
+        let (mut t_max_y, t_delta_y) = if step_y > 0 && dy.abs() > 1e-12 {
+            ((((y + 1) as f32) - ay) / dy, 1.0 / dy.abs())
+        } else if step_y < 0 && dy.abs() > 1e-12 {
+            (((y as f32) - ay) / dy, 1.0 / dy.abs())
+        } else {
+            (f32::INFINITY, f32::INFINITY)
+        };
+
+        let max_steps = ((x1 - x).abs() + (y1 - y).abs() + 2) as usize;
+        for _ in 0..max_steps {
+            if x == x1 && y == y1 {
+                return true;
+            }
+            if x != x1 && y != y1 && (t_max_x - t_max_y).abs() <= 1e-6 {
+                if !self.can_step_diag(x as usize, y as usize, step_x, step_y) {
+                    return false;
+                }
+                x += step_x;
+                y += step_y;
+                t_max_x += t_delta_x;
+                t_max_y += t_delta_y;
+            } else if x != x1 && (y == y1 || t_max_x < t_max_y) {
+                if !self.can_step_ortho(x as usize, y as usize, step_x, 0) {
+                    return false;
+                }
+                x += step_x;
+                t_max_x += t_delta_x;
+            } else if y != y1 {
+                if !self.can_step_ortho(x as usize, y as usize, 0, step_y) {
+                    return false;
+                }
+                y += step_y;
+                t_max_y += t_delta_y;
+            } else {
+                break;
+            }
+        }
+
+        x == x1 && y == y1
     }
 
     fn smooth_cells(&self, cells: &[(usize, usize)]) -> Vec<(usize, usize)> {
@@ -661,7 +899,6 @@ impl NavGrid2D {
         }
 
         let width = self.width;
-        let height = self.height;
         let cell_size = self.config.cell_size;
         let diag_cost = cell_size * SQRT_2;
         let allow_diag = self.config.allow_diagonal;
@@ -685,40 +922,36 @@ impl NavGrid2D {
                 }
             },
             |node_id, push| {
-                let x = (node_id as usize) % width;
-                let y = (node_id as usize) / width;
-
-                let left = x > 0 && self.walkable[y * width + (x - 1)];
-                let right = x + 1 < width && self.walkable[y * width + (x + 1)];
-                let down = y > 0 && self.walkable[(y - 1) * width + x];
-                let up = y + 1 < height && self.walkable[(y + 1) * width + x];
+                let idx = node_id as usize;
+                let x = idx % width;
+                let y = idx / width;
+                let edges = self.passable_edges[idx];
 
                 // Fixed deterministic neighbor order (orthogonal first, then corner-safe diagonals).
-                if left {
+                if (edges & EDGE_LEFT) != 0 {
                     push((y * width + (x - 1)) as u32, cell_size);
                 }
-                if right {
+                if (edges & EDGE_RIGHT) != 0 {
                     push((y * width + (x + 1)) as u32, cell_size);
                 }
-                if down {
+                if (edges & EDGE_DOWN) != 0 {
                     push(((y - 1) * width + x) as u32, cell_size);
                 }
-                if up {
+                if (edges & EDGE_UP) != 0 {
                     push(((y + 1) * width + x) as u32, cell_size);
                 }
 
                 if allow_diag {
-                    // Strictly prevent corner-cutting: BOTH orthogonal neighbors must be walkable.
-                    if left && down && self.walkable[(y - 1) * width + (x - 1)] {
+                    if (edges & EDGE_DOWN_LEFT) != 0 {
                         push(((y - 1) * width + (x - 1)) as u32, diag_cost);
                     }
-                    if right && down && self.walkable[(y - 1) * width + (x + 1)] {
+                    if (edges & EDGE_DOWN_RIGHT) != 0 {
                         push(((y - 1) * width + (x + 1)) as u32, diag_cost);
                     }
-                    if left && up && self.walkable[(y + 1) * width + (x - 1)] {
+                    if (edges & EDGE_UP_LEFT) != 0 {
                         push(((y + 1) * width + (x - 1)) as u32, diag_cost);
                     }
-                    if right && up && self.walkable[(y + 1) * width + (x + 1)] {
+                    if (edges & EDGE_UP_RIGHT) != 0 {
                         push(((y + 1) * width + (x + 1)) as u32, diag_cost);
                     }
                 }
@@ -746,16 +979,48 @@ impl NavGrid2D {
             raw_cells
         };
 
-        let mut waypoints = Vec::with_capacity(final_cells.len());
-        let last_idx = final_cells.len() - 1;
-        for (idx, &(cx, cy)) in final_cells.iter().enumerate() {
-            let uv = if idx == 0 {
-                start_snapped
-            } else if idx == last_idx && !outcome.partial {
-                goal_snapped
+        let centers: Vec<[f32; 2]> = final_cells
+            .iter()
+            .map(|&(cx, cy)| self.cell_center_2d(cx, cy))
+            .collect();
+        let mut pts_2d: Vec<[f32; 2]> = Vec::with_capacity(centers.len() + 2);
+        if centers.len() == 1 {
+            pts_2d.push(start_snapped);
+            if !outcome.partial {
+                pts_2d.push(goal_snapped);
+            }
+        } else if centers.len() == 2 && !outcome.partial {
+            pts_2d.push(start_snapped);
+            if !self.has_continuous_line_of_sight_2d(start_snapped, goal_snapped) {
+                if !self.has_continuous_line_of_sight_2d(start_snapped, centers[1]) {
+                    pts_2d.push(centers[0]);
+                }
+                let prev = *pts_2d.last().unwrap();
+                if !self.has_continuous_line_of_sight_2d(prev, goal_snapped) {
+                    pts_2d.push(centers[1]);
+                }
+            }
+            pts_2d.push(goal_snapped);
+        } else {
+            let last_idx = centers.len() - 1;
+            pts_2d.push(start_snapped);
+            if !self.has_continuous_line_of_sight_2d(start_snapped, centers[1]) {
+                pts_2d.push(centers[0]);
+            }
+            pts_2d.extend_from_slice(&centers[1..last_idx]);
+            if outcome.partial {
+                pts_2d.push(centers[last_idx]);
             } else {
-                self.cell_center_2d(cx, cy)
-            };
+                let prev = *pts_2d.last().unwrap();
+                if !self.has_continuous_line_of_sight_2d(prev, goal_snapped) {
+                    pts_2d.push(centers[last_idx]);
+                }
+                pts_2d.push(goal_snapped);
+            }
+        }
+
+        let mut waypoints = Vec::with_capacity(pts_2d.len());
+        for uv in pts_2d {
             let pt = self.unproject_2d_to_3d(uv, off_plane);
             if waypoints.last().copied() != Some(pt) {
                 waypoints.push(pt);
@@ -817,12 +1082,52 @@ impl NavGrid2D {
     }
 }
 
+fn segment_is_clear_2d(
+    a: [f32; 2],
+    b: [f32; 2],
+    agent_radius: f32,
+    solid_entries: &[(&StaticColliderEntry2D, Isometry<f32>)],
+) -> bool {
+    let seg_min_x = a[0].min(b[0]) - agent_radius;
+    let seg_max_x = a[0].max(b[0]) + agent_radius;
+    let seg_min_y = a[1].min(b[1]) - agent_radius;
+    let seg_max_y = a[1].max(b[1]) + agent_radius;
+
+    let pa = Point2::new(a[0], a[1]);
+    let pb = Point2::new(b[0], b[1]);
+    let identity = Isometry::identity();
+    let capsule = (agent_radius > 0.0).then(|| Capsule::new(pa, pb, agent_radius));
+    let segment = (agent_radius <= 0.0).then(|| Segment::new(pa, pb));
+
+    for (entry, entry_iso) in solid_entries {
+        if seg_max_x < entry.aabb_min[0]
+            || seg_min_x > entry.aabb_max[0]
+            || seg_max_y < entry.aabb_min[1]
+            || seg_min_y > entry.aabb_max[1]
+        {
+            continue;
+        }
+        let hits = if let Some(ref cap) = capsule {
+            intersection_test(entry_iso, entry.shape.as_ref(), &identity, cap).unwrap_or(false)
+        } else if let Some(ref seg) = segment {
+            intersection_test(entry_iso, entry.shape.as_ref(), &identity, seg).unwrap_or(false)
+        } else {
+            false
+        };
+        if hits {
+            return false;
+        }
+    }
+    true
+}
+
 fn compute_grid_hash(
     config: &NavGrid2DConfig,
     origin: [f32; 2],
     width: usize,
     height: usize,
     walkable: &[bool],
+    passable_edges: &[u8],
 ) -> StateHash {
     let mut hasher = StateHasher::new();
     hasher.update_bytes(b"tethys.sim.nav_grid_2d.v1");
@@ -852,6 +1157,7 @@ fn compute_grid_hash(
     if bit > 0 {
         hasher.update_u8(byte);
     }
+    hasher.update_bytes(passable_edges);
 
     hasher.finish()
 }

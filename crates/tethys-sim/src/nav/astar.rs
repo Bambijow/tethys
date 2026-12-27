@@ -123,20 +123,6 @@ where
             continue;
         }
 
-        if key.node_id == goal {
-            closed[u_idx] = true;
-            nodes_expanded = nodes_expanded.saturating_add(1);
-            if let Some(trace) = expanded_trace.as_deref_mut() {
-                trace.push(key.node_id);
-            }
-            return AStarSearchOutcome {
-                nodes: reconstruct_path(&parent, start, goal),
-                nodes_expanded,
-                partial: false,
-                cap_reached: false,
-            };
-        }
-
         if nodes_expanded >= max_expanded_nodes {
             let nodes = if return_partial_on_cap {
                 reconstruct_path(&parent, start, best_node)
@@ -149,6 +135,20 @@ where
                 nodes_expanded,
                 partial,
                 cap_reached: true,
+            };
+        }
+
+        if key.node_id == goal {
+            closed[u_idx] = true;
+            nodes_expanded = nodes_expanded.saturating_add(1);
+            if let Some(trace) = expanded_trace.as_deref_mut() {
+                trace.push(key.node_id);
+            }
+            return AStarSearchOutcome {
+                nodes: reconstruct_path(&parent, start, goal),
+                nodes_expanded,
+                partial: false,
+                cap_reached: false,
             };
         }
 

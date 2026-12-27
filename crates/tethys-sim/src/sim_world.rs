@@ -635,9 +635,13 @@ impl SimWorld {
     }
 
     /// Replaces the immutable shared [`NavWorld`] used during Phase 4 (`SimPhase::NavigationStep`).
+    ///
+    /// Clears cached per-agent paths in [`Self::nav_runtime`] so active agents immediately replan
+    /// against the new navigation topology on the next tick.
     #[inline]
     pub fn set_nav_world(&mut self, nav_world: impl Into<NavWorld>) {
         self.nav_world = nav_world.into();
+        self.nav_runtime.clear();
     }
 
     /// Returns a shared reference to the active [`NavWorld`].

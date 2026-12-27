@@ -154,7 +154,7 @@ fn is_within_waypoint(
             let dx = wp[0] - pos[0];
             let dy = (wp[1] - pos[1]).abs();
             let dz = wp[2] - pos[2];
-            (dx * dx + dz * dz) <= r_sq && dy <= arrival_radius.max(vertical_tol_3d)
+            (dx * dx + dz * dz) <= r_sq && dy <= vertical_tol_3d
         }
     }
 }
@@ -162,6 +162,7 @@ fn is_within_waypoint(
 #[inline]
 fn compute_steering_velocity(
     pos: [f32; 3],
+    prev_wp: Option<[f32; 3]>,
     wp: [f32; 3],
     max_speed: f32,
     plane: Option<PhysicsPlane>,
@@ -169,20 +170,65 @@ fn compute_steering_velocity(
     if !max_speed.is_finite() || max_speed <= 0.0 {
         return [0.0, 0.0, 0.0];
     }
-    let mut delta = match plane {
-        Some(PhysicsPlane::XY) => [wp[0] - pos[0], wp[1] - pos[1], 0.0],
-        Some(PhysicsPlane::XZ) => [wp[0] - pos[0], 0.0, wp[2] - pos[2]],
-        None => [wp[0] - pos[0], wp[1] - pos[1], wp[2] - pos[2]],
-    };
-    let len_sq = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
-    if !len_sq.is_finite() || len_sq <= 1e-12 {
-        return [0.0, 0.0, 0.0];
+    match plane {
+        Some(PhysicsPlane::XY) => {
+            let dx = wp[0] - pos[0];
+            let dy = wp[1] - pos[1];
+            let len_sq = dx * dx + dy * dy;
+            if !len_sq.is_finite() || len_sq <= 1e-12 {
+                return [0.0, 0.0, 0.0];
+            }
+            let scale = max_speed / len_sq.sqrt();
+            [
+                canonicalize_zero_f32(dx * scale),
+                canonicalize_zero_f32(dy * scale),
+                0.0,
+            ]
+        }
+        Some(PhysicsPlane::XZ) => {
+            let dx = wp[0] - pos[0];
+            let dz = wp[2] - pos[2];
+            let len_sq = dx * dx + dz * dz;
+            if !len_sq.is_finite() || len_sq <= 1e-12 {
+                return [0.0, 0.0, 0.0];
+            }
+            let scale = max_speed / len_sq.sqrt();
+            [
+                canonicalize_zero_f32(dx * scale),
+                0.0,
+                canonicalize_zero_f32(dz * scale),
+            ]
+        }
+        None => {
+            let dx = wp[0] - pos[0];
+            let dz = wp[2] - pos[2];
+            let horiz_sq = dx * dx + dz * dz;
+            if !horiz_sq.is_finite() || horiz_sq <= 1e-12 {
+                return [0.0, 0.0, 0.0];
+            }
+            let horiz_dist = horiz_sq.sqrt();
+            let scale = max_speed / horiz_dist;
+            let vx = canonicalize_zero_f32(dx * scale);
+            let vz = canonicalize_zero_f32(dz * scale);
+
+            let vy = if let Some(prev) = prev_wp {
+                let sdx = wp[0] - prev[0];
+                let sdz = wp[2] - prev[2];
+                let seg_horiz_sq = sdx * sdx + sdz * sdz;
+                let sdy = wp[1] - prev[1];
+                if seg_horiz_sq > 1e-12 && sdy.abs() > 1e-6 {
+                    let slope = (sdy / seg_horiz_sq.sqrt()).clamp(-2.0, 2.0);
+                    canonicalize_zero_f32(max_speed * slope)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            [vx, vy, vz]
+        }
     }
-    let scale = max_speed / len_sq.sqrt();
-    for c in &mut delta {
-        *c = canonicalize_zero_f32(*c * scale);
-    }
-    delta
 }
 
 /// Executes the built-in deterministic Phase 4 (`SimPhase::NavigationStep`) navigation pass:
@@ -245,6 +291,7 @@ pub fn step_navigation_tick(
 
             if !agent.is_active() || !agent.has_target() {
                 agent.desired_velocity = [0.0, 0.0, 0.0];
+                nav_runtime.agents.remove(&entity);
                 if bytemuck::bytes_of(&agent) != bytemuck::bytes_of(&before) {
                     if let Some(slot) = world.get_mut::<NavAgent>(entity)? {
                         *slot = agent;
@@ -366,8 +413,15 @@ pub fn step_navigation_tick(
                         agent.desired_velocity = [0.0, 0.0, 0.0];
                     } else {
                         agent.flags &= !NavAgentFlags::ARRIVED;
-                        agent.desired_velocity =
-                            compute_steering_velocity(pos, wp, agent.max_speed, active_plane);
+                        let prev_wp = (state.waypoint_cursor > 0)
+                            .then(|| state.waypoints[state.waypoint_cursor - 1]);
+                        agent.desired_velocity = compute_steering_velocity(
+                            pos,
+                            prev_wp,
+                            wp,
+                            agent.max_speed,
+                            active_plane,
+                        );
                     }
                 }
             } else {
