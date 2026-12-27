@@ -114,6 +114,31 @@ pub enum PlayerError {
         /// Human-readable explanation of the configuration error.
         reason: String,
     },
+
+    /// Semantic 3-way merge conflict encountered while previewing or approving a ChangeSet.
+    #[error(
+        "merge conflict for changeset '{changeset_id}' ({} conflict(s))",
+        conflicts.len()
+    )]
+    MergeConflict {
+        /// Identifier of the conflicting ChangeSet.
+        changeset_id: String,
+        /// Deterministically sorted structured field or text merge conflicts.
+        conflicts: Vec<tethys_scene::FieldConflict>,
+    },
+
+    /// Post-merge `critic.check` static/geometric validation failed prior to committing to disk.
+    #[error(
+        "critic.check failed for changeset '{changeset_id}' ({error_count} error(s)): {summary}"
+    )]
+    CriticCheckFailed {
+        /// Identifier of the ChangeSet that failed post-merge validation.
+        changeset_id: String,
+        /// Count of blocking error-severity diagnostics reported by `critic.check`.
+        error_count: usize,
+        /// Concise summary of the blocking diagnostic(s).
+        summary: String,
+    },
 }
 
 impl PlayerError {
@@ -137,6 +162,8 @@ impl PlayerError {
             Self::TimeTravel { .. } => "PLAYER_TIME_TRAVEL",
             Self::Window { .. } => "PLAYER_WINDOW",
             Self::Config { .. } => "PLAYER_CONFIG",
+            Self::MergeConflict { .. } => "PLAYER_MERGE_CONFLICT",
+            Self::CriticCheckFailed { .. } => "PLAYER_CRITIC_CHECK_FAILED",
         }
     }
 }

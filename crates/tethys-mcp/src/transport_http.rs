@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::error::{McpError, McpResult};
+use crate::error::{JSONRPC_MERGE_CONFLICT, McpError, McpResult};
 use crate::monotonic_now_ms;
 use crate::protocol::{
     DispatchOutcome, build_error_response, dispatch_json_rpc_value, is_initialize_payload,
@@ -1119,6 +1119,34 @@ fn is_pool_full_outcome(outcome: &DispatchOutcome) -> bool {
             == Some("ERR_SESSION_POOL_FULL")
 }
 
+fn is_merge_conflict_response(resp: &Value) -> bool {
+    match resp {
+        Value::Object(obj) => {
+            if obj
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(Value::as_i64)
+                == Some(i64::from(JSONRPC_MERGE_CONFLICT))
+            {
+                return true;
+            }
+            let Some(result) = obj.get("result") else {
+                return false;
+            };
+            if result.get("isError").and_then(Value::as_bool) != Some(true) {
+                return false;
+            }
+            let Some(sc) = result.get("structuredContent") else {
+                return false;
+            };
+            sc.get("http_status").and_then(Value::as_u64) == Some(409)
+                || sc.get("code").and_then(Value::as_str) == Some("ERR_MERGE_CONFLICT")
+        }
+        Value::Array(items) => items.iter().any(is_merge_conflict_response),
+        _ => false,
+    }
+}
+
 fn handle_post_mcp(
     writer: &mut TcpStream,
     state: &SharedHttpState,
@@ -1197,13 +1225,18 @@ fn handle_post_mcp(
             keep_alive,
         ),
         DispatchOutcome::Response(resp_val) => {
+            let (status_code, reason) = if is_merge_conflict_response(&resp_val) {
+                (409, "Conflict")
+            } else {
+                (200, "OK")
+            };
             let json_line = serde_json::to_string(&resp_val).unwrap_or_else(|_| "{}".to_owned());
             if use_sse {
                 let sse_payload = format!("event: message\ndata: {json_line}\n\n");
                 write_http_response(
                     writer,
-                    200,
-                    "OK",
+                    status_code,
+                    reason,
                     &[
                         ("Content-Type", "text/event-stream"),
                         ("Cache-Control", "no-cache"),
@@ -1215,8 +1248,8 @@ fn handle_post_mcp(
             } else {
                 write_http_response(
                     writer,
-                    200,
-                    "OK",
+                    status_code,
+                    reason,
                     &[
                         ("Content-Type", "application/json"),
                         ("Mcp-Session-Id", transport_id.as_str()),
@@ -1604,7 +1637,7 @@ mod tests {
             .trim_start_matches("event: message\ndata: ")
             .trim_end();
         let parsed_sse: Value = serde_json::from_str(data_json_str).unwrap();
-        assert_eq!(parsed_sse["result"]["tools"].as_array().unwrap().len(), 18);
+        assert_eq!(parsed_sse["result"]["tools"].as_array().unwrap().len(), 20);
 
         let resp4 = read_raw_http_response(&mut reader);
         assert_eq!(resp4.status, 200);
@@ -1810,7 +1843,7 @@ mod tests {
         assert_eq!(init_a.status, 200);
         let sid_a = init_a.headers["mcp-session-id"].clone();
 
-        for idx in 0..16 {
+        for idx in 0..crate::DEFAULT_MAX_SESSIONS {
             let fork_resp = post_rpc(
                 Some(&sid_a),
                 json!({
@@ -1823,9 +1856,9 @@ mod tests {
             assert_eq!(fork_resp.status, 200);
             assert_eq!(fork_resp.body_json()["result"]["isError"], false);
         }
-        assert_eq!(pool.active_sessions(), 16);
+        assert_eq!(pool.active_sessions(), crate::DEFAULT_MAX_SESSIONS);
 
-        // 17th fork fails with ERR_SESSION_POOL_FULL (`isError: true`).
+        // 33rd fork fails with ERR_SESSION_POOL_FULL (`isError: true`).
         let full_resp = post_rpc(
             Some(&sid_a),
             json!({
@@ -1843,7 +1876,7 @@ mod tests {
             "ERR_SESSION_POOL_FULL"
         );
 
-        // 2. Send `DELETE /mcp` with Client A's `Mcp-Session-Id` -> `204 No Content` and all 16
+        // 2. Send `DELETE /mcp` with Client A's `Mcp-Session-Id` -> `204 No Content` and all 32
         //    SimSessions are reclaimed immediately!
         wait_idle_connections();
         let mut del_sock = TcpStream::connect(addr).unwrap();
@@ -2080,11 +2113,8 @@ mod tests {
         const IDLE_TIMEOUT_MS: u64 = 3_000;
 
         let base_pool = build_test_pool();
-        let pool = SessionPool::with_limits(
-            Arc::clone(base_pool.base()),
-            2,
-            crate::DEFAULT_MAX_RUNS_PER_SESSION,
-        );
+        let pool =
+            SessionPool::with_limits(base_pool.base(), 2, crate::DEFAULT_MAX_RUNS_PER_SESSION);
         let server = serve_http(
             Arc::clone(&pool),
             HttpServerConfig {

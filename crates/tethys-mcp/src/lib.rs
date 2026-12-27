@@ -22,7 +22,8 @@ pub mod transport_stdio;
 pub(crate) static LAVAPIPE_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub use error::{
-    JSONRPC_ASSET_ERROR, JSONRPC_RENDER_ERROR, JSONRPC_SHADER_ERROR, McpError, McpResult,
+    JSONRPC_ASSET_ERROR, JSONRPC_CHANGESET_NOT_FOUND, JSONRPC_CRITIC_CHECK_FAILED,
+    JSONRPC_MERGE_CONFLICT, JSONRPC_RENDER_ERROR, JSONRPC_SHADER_ERROR, McpError, McpResult,
 };
 pub use protocol::{
     CallToolResult, DispatchOutcome, MCP_PROTOCOL_VERSION, ToolContent, ToolTextContent,
@@ -36,9 +37,10 @@ pub use screenshot::{
     prepare_gpu_budget_tick_requests,
 };
 pub use session::{
-    AssetStore, DEFAULT_MAX_RUNS_PER_SESSION, DEFAULT_MAX_SESSIONS, DynamicSlangBackend,
-    ScriptPutOutcome, SessionPool, SharedProjectBase, SimSession, SimSessionId,
-    SlangPreFlightValidator, TransportLeaseGuard, TransportSessionId,
+    AssetStore, ChangeSetCommitOutcome, ChangeSetProposeOutcome, DEFAULT_MAX_RUNS_PER_SESSION,
+    DEFAULT_MAX_SESSIONS, DynamicSlangBackend, MAX_PENDING_CHANGESETS,
+    MAX_RETAINED_COMMITTED_CHANGESETS, ScriptPutOutcome, SessionPool, SharedProjectBase,
+    SimSession, SimSessionId, SlangPreFlightValidator, TransportLeaseGuard, TransportSessionId,
     collect_project_slang_shaders, collect_slang_shaders_recursive, validate_script_path,
     validate_shader_path,
 };
