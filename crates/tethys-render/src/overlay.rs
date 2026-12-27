@@ -1,4 +1,5 @@
-//! Deterministic Argus diagnostic overlays (`Set-of-Mark`, physics colliders, velocity vectors),
+//! Deterministic Argus diagnostic overlays (`Set-of-Mark`, physics colliders, velocity vectors,
+//! navigation mesh wireframes and active paths),
 //! 12-edge homogeneous near-plane clipping & off-screen culling, procedural collider proxy mesh
 //! builders, and the portable [`ArgusOverlayPass`] GPU renderer (`PASS_ARGUS_OVERLAY`).
 //!
@@ -48,6 +49,18 @@ pub const OVERLAY_COLOR_SET_OF_MARK_BORDER: [f32; 4] = [0.9255, 0.2824, 0.6000, 
 
 /// Dark semi-transparent sRGB-intended RGBA background color for Set-of-Mark badge pills.
 pub const OVERLAY_COLOR_SET_OF_MARK_PILL_BG: [f32; 4] = [0.06, 0.07, 0.11, 0.90];
+
+/// Vivid violet sRGB-intended RGBA color (`#8B5CF6`) for navigation mesh wireframe edges
+/// (visually distinct from static green, dynamic cyan, trigger yellow, velocity orange, and
+/// Set-of-Mark rose/magenta).
+pub const OVERLAY_COLOR_NAVMESH_EDGE: [f32; 4] = [0.5451, 0.3608, 0.9647, 0.90];
+
+/// Bright lime-yellow sRGB-intended RGBA color (`#A3E635`) for active navigation path segments.
+pub const OVERLAY_COLOR_NAVMESH_PATH: [f32; 4] = [0.6392, 0.9020, 0.2078, 0.98];
+
+/// Maximum number of [`NavmeshOverlaySegment`] entries rendered per frame to cap overlay vertex
+/// buffer growth on dense navigation grids.
+pub const MAX_NAVMESH_OVERLAY_SEGMENTS: usize = 32_768;
 
 /// Minimum clip-space homogeneous `w` accepted by [`clip_segment_to_near_plane`].
 const NEAR_CLIP_W_EPS: f32 = 1e-5;
@@ -124,6 +137,8 @@ pub enum ArgusOverlayKind {
     Colliders,
     /// World-space linear velocity shafts with screen-space arrowheads.
     Velocities,
+    /// Navigation mesh wireframe edges and active pathfinding polylines.
+    Navmesh,
 }
 
 impl ArgusOverlayKind {
@@ -134,6 +149,7 @@ impl ArgusOverlayKind {
             Self::SetOfMark => "set_of_mark",
             Self::Colliders => "colliders",
             Self::Velocities => "velocities",
+            Self::Navmesh => "navmesh",
         }
     }
 }
@@ -262,6 +278,59 @@ impl VelocityOverlayItem {
     }
 }
 
+/// World-space navigation mesh edge or active path segment queued for [`ArgusOverlayKind::Navmesh`].
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NavmeshOverlaySegment {
+    /// World-space segment start `[x, y, z]` in meters.
+    pub start: [f32; 3],
+    /// World-space segment end `[x, y, z]` in meters.
+    pub end: [f32; 3],
+    /// sRGB-intended RGBA stroke color.
+    pub color: [f32; 4],
+}
+
+impl NavmeshOverlaySegment {
+    /// Creates a navigation mesh wireframe edge segment using [`OVERLAY_COLOR_NAVMESH_EDGE`],
+    /// canonicalizing `-0.0` coordinates to `+0.0`.
+    #[inline]
+    #[must_use]
+    pub fn edge(start: [f32; 3], end: [f32; 3]) -> Self {
+        Self {
+            start: [
+                canonicalize_zero_f32(start[0]),
+                canonicalize_zero_f32(start[1]),
+                canonicalize_zero_f32(start[2]),
+            ],
+            end: [
+                canonicalize_zero_f32(end[0]),
+                canonicalize_zero_f32(end[1]),
+                canonicalize_zero_f32(end[2]),
+            ],
+            color: OVERLAY_COLOR_NAVMESH_EDGE,
+        }
+    }
+
+    /// Creates an active navigation path segment using [`OVERLAY_COLOR_NAVMESH_PATH`],
+    /// canonicalizing `-0.0` coordinates to `+0.0`.
+    #[inline]
+    #[must_use]
+    pub fn path(start: [f32; 3], end: [f32; 3]) -> Self {
+        Self {
+            start: [
+                canonicalize_zero_f32(start[0]),
+                canonicalize_zero_f32(start[1]),
+                canonicalize_zero_f32(start[2]),
+            ],
+            end: [
+                canonicalize_zero_f32(end[0]),
+                canonicalize_zero_f32(end[1]),
+                canonicalize_zero_f32(end[2]),
+            ],
+            color: OVERLAY_COLOR_NAVMESH_PATH,
+        }
+    }
+}
+
 /// World-space AABB target considered for [`ArgusOverlayKind::SetOfMark`] labeling.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SetOfMarkTarget {
@@ -289,6 +358,10 @@ pub struct ArgusOverlayInput {
     pub colliders: Vec<ColliderOverlayItem>,
     /// Linear velocity arrows to draw when [`ArgusOverlayKind::Velocities`] is enabled.
     pub velocities: Vec<VelocityOverlayItem>,
+    /// Navigation mesh edges and active path segments to draw when [`ArgusOverlayKind::Navmesh`]
+    /// is enabled.
+    #[serde(default)]
+    pub navmesh_segments: Vec<NavmeshOverlaySegment>,
 }
 
 /// Single visible, post-cull Set-of-Mark badge record with sequential 1-based string ID and
@@ -1460,6 +1533,33 @@ fn emit_velocity_arrow(
     Ok(())
 }
 
+fn emit_navmesh_segments(
+    vertices: &mut DynamicSlicePacker<OverlayVertex>,
+    indices: &mut DynamicSlicePacker<u32>,
+    segments: &[NavmeshOverlaySegment],
+    view_proj: Mat4,
+    viewport: [u32; 2],
+) -> RenderResult<()> {
+    for seg in segments.iter().take(MAX_NAVMESH_OVERLAY_SEGMENTS) {
+        if !seg.start.iter().all(|v| v.is_finite())
+            || !seg.end.iter().all(|v| v.is_finite())
+            || !seg.color.iter().all(|v| v.is_finite())
+        {
+            continue;
+        }
+        push_world_segment(
+            vertices,
+            indices,
+            (Vec3::from_array(seg.start), Vec3::from_array(seg.end)),
+            view_proj,
+            viewport,
+            DEFAULT_OVERLAY_STROKE_WIDTH_PX,
+            seg.color,
+        )?;
+    }
+    Ok(())
+}
+
 // =================================================================================================
 // Portable GPU Overlay Renderer (`ArgusOverlayPass`)
 // =================================================================================================
@@ -1714,7 +1814,18 @@ impl ArgusOverlayPass {
             }
         }
 
-        // 3. Set-of-Mark bounding boxes, clamped badge pills, and shaped `[#<id> <label>]` text.
+        // 3. Navigation mesh wireframe edges & active path segments.
+        if overlays.enabled.contains(&ArgusOverlayKind::Navmesh) {
+            emit_navmesh_segments(
+                &mut self.vertices,
+                &mut self.indices,
+                &overlays.navmesh_segments,
+                view_proj,
+                viewport,
+            )?;
+        }
+
+        // 4. Set-of-Mark bounding boxes, clamped badge pills, and shaped `[#<id> <label>]` text.
         let som_table = if overlays.enabled.contains(&ArgusOverlayKind::SetOfMark) {
             build_set_of_mark_table(&overlays.set_of_mark_targets, view_proj, viewport)
         } else {
@@ -2269,5 +2380,217 @@ mod tests {
             "near-plane clipped tip must emit shaft only (no false arrowhead)"
         );
         assert_eq!(idxs.len(), 6);
+    }
+
+    #[test]
+    fn navmesh_overlay_kind_serde_canonicalization_and_segment_capping() {
+        use serde::de::IntoDeserializer;
+
+        #[derive(Debug)]
+        struct DummySerError(String);
+
+        impl core::fmt::Display for DummySerError {
+            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl std::error::Error for DummySerError {}
+
+        impl serde::ser::Error for DummySerError {
+            fn custom<T: core::fmt::Display>(msg: T) -> Self {
+                Self(msg.to_string())
+            }
+        }
+
+        struct UnitVariantNameCapture;
+
+        impl serde::Serializer for UnitVariantNameCapture {
+            type Ok = &'static str;
+            type Error = DummySerError;
+            type SerializeSeq = serde::ser::Impossible<&'static str, DummySerError>;
+            type SerializeTuple = serde::ser::Impossible<&'static str, DummySerError>;
+            type SerializeTupleStruct = serde::ser::Impossible<&'static str, DummySerError>;
+            type SerializeTupleVariant = serde::ser::Impossible<&'static str, DummySerError>;
+            type SerializeMap = serde::ser::Impossible<&'static str, DummySerError>;
+            type SerializeStruct = serde::ser::Impossible<&'static str, DummySerError>;
+            type SerializeStructVariant = serde::ser::Impossible<&'static str, DummySerError>;
+
+            fn serialize_bool(self, _: bool) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_i8(self, _: i8) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_i16(self, _: i16) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_i32(self, _: i32) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_i64(self, _: i64) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_u8(self, _: u8) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_u16(self, _: u16) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_u32(self, _: u32) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_u64(self, _: u64) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_f32(self, _: f32) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_f64(self, _: f64) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_char(self, _: char) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_str(self, _: &str) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_bytes(self, _: &[u8]) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_unit_struct(self, _: &'static str) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_unit_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                variant: &'static str,
+            ) -> Result<Self::Ok, Self::Error> {
+                Ok(variant)
+            }
+            fn serialize_newtype_struct<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: &T,
+            ) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_newtype_variant<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: &T,
+            ) -> Result<Self::Ok, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_tuple_struct(
+                self,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_tuple_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_struct(
+                self,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeStruct, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+            fn serialize_struct_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeStructVariant, Self::Error> {
+                Err(serde::ser::Error::custom("unexpected"))
+            }
+        }
+
+        // 1. Canonical string + serde round-trip ("navmesh").
+        assert_eq!(ArgusOverlayKind::Navmesh.as_str(), "navmesh");
+        let wire_name = ArgusOverlayKind::Navmesh
+            .serialize(UnitVariantNameCapture)
+            .expect("serialize ArgusOverlayKind::Navmesh");
+        assert_eq!(wire_name, "navmesh");
+        let parsed: ArgusOverlayKind = ArgusOverlayKind::deserialize(wire_name.into_deserializer())
+            .map_err(|e: serde::de::value::Error| e)
+            .expect("deserialize navmesh");
+        assert_eq!(parsed, ArgusOverlayKind::Navmesh);
+
+        // 2. NavmeshOverlaySegment::{edge, path} canonicalize -0.0 -> +0.0 and apply canonical colors.
+        let edge = NavmeshOverlaySegment::edge([-0.0, 1.5, -0.0], [2.0, -0.0, -3.0]);
+        assert_eq!(edge.color, OVERLAY_COLOR_NAVMESH_EDGE);
+        assert_eq!(edge.start[0].to_bits(), 0.0_f32.to_bits());
+        assert_eq!(edge.start[2].to_bits(), 0.0_f32.to_bits());
+        assert_eq!(edge.end[1].to_bits(), 0.0_f32.to_bits());
+
+        let path = NavmeshOverlaySegment::path([-0.0, -0.0, 0.5], [1.0, 2.0, -0.0]);
+        assert_eq!(path.color, OVERLAY_COLOR_NAVMESH_PATH);
+        assert_eq!(path.start[0].to_bits(), 0.0_f32.to_bits());
+        assert_eq!(path.start[1].to_bits(), 0.0_f32.to_bits());
+        assert_eq!(path.end[2].to_bits(), 0.0_f32.to_bits());
+
+        // 3. Non-finite coordinates/colors are skipped safely without panic.
+        let viewport = [320, 240];
+        let vp = test_perspective_view_proj(viewport);
+        let mut verts = DynamicSlicePacker::new();
+        let mut idxs = DynamicSlicePacker::new();
+        let mixed_segments = [
+            NavmeshOverlaySegment::edge([f32::NAN, 0.0, -3.0], [1.0, 0.0, -3.0]),
+            NavmeshOverlaySegment::path([0.0, 0.0, -3.0], [f32::INFINITY, 0.0, -3.0]),
+            NavmeshOverlaySegment {
+                start: [-0.5, 0.0, -3.0],
+                end: [0.5, 0.0, -3.0],
+                color: [f32::NAN, 1.0, 0.0, 1.0],
+            },
+            NavmeshOverlaySegment::edge([-0.5, 0.0, -3.0], [0.5, 0.0, -3.0]),
+        ];
+        emit_navmesh_segments(&mut verts, &mut idxs, &mixed_segments, vp, viewport)
+            .expect("emit mixed navmesh segments");
+        assert_eq!(verts.len(), 4, "only the single finite segment should emit");
+        assert_eq!(idxs.len(), 6);
+
+        // 4. Hard cap at MAX_NAVMESH_OVERLAY_SEGMENTS.
+        verts.clear();
+        idxs.clear();
+        let capped_segments = vec![
+            NavmeshOverlaySegment::edge([-0.5, 0.0, -3.0], [0.5, 0.0, -3.0]);
+            MAX_NAVMESH_OVERLAY_SEGMENTS + 32
+        ];
+        emit_navmesh_segments(&mut verts, &mut idxs, &capped_segments, vp, viewport)
+            .expect("emit capped navmesh segments");
+        assert_eq!(verts.len(), MAX_NAVMESH_OVERLAY_SEGMENTS * 4);
+        assert_eq!(idxs.len(), MAX_NAVMESH_OVERLAY_SEGMENTS * 6);
     }
 }

@@ -14,11 +14,12 @@ use tethys_ecs::EntityId;
 use tethys_render::{
     AdapterPreference, AlphaMode, ArgusOverlayInput, ArgusOverlayKind, BillboardMode,
     CameraProjectionMode, ColliderOverlayCategory, ColliderOverlayItem, ColliderOverlayShape,
-    DebugView, DirectionalLight, ForwardPlusPipeline, GpuResourceRegistry, OffscreenTarget,
-    PASS_ARGUS_OVERLAY, PASS_UI_OVERLAY, PresentationAuxInputs, PresentationExtractor,
-    PresentationFrame, RenderCamera, RenderDevice, RenderDeviceConfig, RenderEnvironment,
-    RenderMaterial, ScreenshotFormat, SetOfMarkTarget, SpriteCardInstance, UiVisualStyle,
-    VelocityOverlayItem, blake3_rgba8_digest, build_collider_proxy_cooked_mesh, encode_rgba8,
+    DebugView, DirectionalLight, ForwardPlusPipeline, GpuResourceRegistry, NavmeshOverlaySegment,
+    OffscreenTarget, PASS_ARGUS_OVERLAY, PASS_UI_OVERLAY, PresentationAuxInputs,
+    PresentationExtractor, PresentationFrame, RenderCamera, RenderDevice, RenderDeviceConfig,
+    RenderEnvironment, RenderMaterial, ScreenshotFormat, SetOfMarkTarget, SpriteCardInstance,
+    UiVisualStyle, VelocityOverlayItem, blake3_rgba8_digest, build_collider_proxy_cooked_mesh,
+    encode_rgba8,
 };
 use tethys_sim::{
     GlobalTransform3D, SimWorld, Transform3D, UiDimension, UiDocument, UiEdges, UiFlexDirection,
@@ -744,6 +745,7 @@ fn overlays_render_visible_colliders_velocities_and_set_of_mark_deltas() {
             [p_dynamic.x, p_dynamic.y + 0.55, p_dynamic.z],
             [4.0, 5.0, 0.0],
         )],
+        ..ArgusOverlayInput::default()
     };
 
     let (_counters, som_table) = pipeline
@@ -1066,6 +1068,154 @@ fn debug_views_suppress_ui_and_distinguish_final_albedo_normals_and_depth() {
         rgba_pixel_at(&px_depth, width, border_x, border_y),
         [0, 0, 0, 255],
         "transparent sprite border must stay pure black in Depth (alpha-cutout pre-gate)"
+    );
+
+    let validation_err = pollster::block_on(dev.device().pop_error_scope());
+    assert!(
+        validation_err.is_none(),
+        "unexpected wgpu validation error: {validation_err:?}"
+    );
+}
+
+#[test]
+fn navmesh_overlay_renders_distinct_edges_and_paths_deterministically() {
+    let Some((_guard, dev)) = acquire_lavapipe_device() else {
+        return;
+    };
+    dev.device().push_error_scope(wgpu::ErrorFilter::Validation);
+
+    let width = 320_u32;
+    let height = 240_u32;
+    let registry = GpuResourceRegistry::new(dev.device(), dev.queue());
+    let mut pipeline =
+        ForwardPlusPipeline::new(&dev, wgpu::TextureFormat::Rgba8Unorm).expect("create pipeline");
+
+    let sim = SimWorld::builder()
+        .profile(WorldProfileConfig::full_3d())
+        .build()
+        .expect("build SimWorld");
+    let camera = RenderCamera {
+        position: [0.0, 2.2, 0.5],
+        target: [0.0, -0.5, -4.5],
+        up: [0.0, 1.0, 0.0],
+        near: 0.5,
+        far: 100.0,
+        projection: CameraProjectionMode::Perspective {
+            fov_y_rad: core::f32::consts::FRAC_PI_3,
+        },
+    };
+    let aux = PresentationAuxInputs {
+        camera,
+        environment: RenderEnvironment {
+            ambient_color: [0.0, 0.0, 0.0],
+            ambient_intensity: 0.0,
+            clear_color: [0.03, 0.03, 0.05, 1.0],
+        },
+        ..PresentationAuxInputs::default()
+    };
+    let mut extractor = PresentationExtractor::new();
+    let frame = extractor
+        .extract_with_aux(&sim, 1.0, &aux)
+        .expect("extract frame");
+    let target =
+        OffscreenTarget::new(&dev, width, height, wgpu::TextureFormat::Rgba8Unorm).expect("target");
+
+    // 1. Baseline capture with no overlays.
+    pipeline
+        .render_offscreen_with_overlays(&dev, &registry, &frame, &target, None)
+        .expect("render baseline");
+    let px_base = target.readback_rgba8(&dev).expect("readback baseline");
+
+    // 2. Navmesh-only overlay with violet wireframe edges + lime active path segments.
+    let mut navmesh_segments = Vec::new();
+    let floor_y = -0.5_f32;
+    for i in -2..=2 {
+        let x = i as f32 * 0.8;
+        navmesh_segments.push(NavmeshOverlaySegment::edge(
+            [x, floor_y, -2.5],
+            [x, floor_y, -6.5],
+        ));
+    }
+    for j in 0..=4 {
+        let z = -2.5 - j as f32 * 1.0;
+        navmesh_segments.push(NavmeshOverlaySegment::edge(
+            [-1.6, floor_y, z],
+            [1.6, floor_y, z],
+        ));
+    }
+    // Active path polyline raised slightly above the grid.
+    let path_y = -0.35_f32;
+    navmesh_segments.push(NavmeshOverlaySegment::path(
+        [-1.4, path_y, -3.0],
+        [0.0, path_y, -4.5],
+    ));
+    navmesh_segments.push(NavmeshOverlaySegment::path(
+        [0.0, path_y, -4.5],
+        [1.4, path_y, -6.0],
+    ));
+
+    let navmesh_overlay = ArgusOverlayInput {
+        enabled: BTreeSet::from([ArgusOverlayKind::Navmesh]),
+        navmesh_segments,
+        ..ArgusOverlayInput::default()
+    };
+
+    let (_c1, som1) = pipeline
+        .render_offscreen_with_overlays(&dev, &registry, &frame, &target, Some(&navmesh_overlay))
+        .expect("render navmesh overlay pass 1");
+    assert!(som1.entries.is_empty());
+    assert!(
+        pipeline
+            .last_executed_pass_names()
+            .iter()
+            .any(|p| p == PASS_ARGUS_OVERLAY),
+        "enabling ONLY ArgusOverlayKind::Navmesh must execute PASS_ARGUS_OVERLAY"
+    );
+    let px_nav_1 = target
+        .readback_rgba8(&dev)
+        .expect("readback navmesh overlay pass 1");
+
+    let base_digest = blake3_rgba8_digest(&px_base);
+    let nav_digest_1 = blake3_rgba8_digest(&px_nav_1);
+    assert_ne!(
+        base_digest, nav_digest_1,
+        "navmesh overlay must produce measurable visual deltas over overlay-free baseline"
+    );
+
+    let mut violet_edge_px = 0_usize;
+    let mut lime_path_px = 0_usize;
+    for px in px_nav_1.chunks_exact(4) {
+        let [r, g, b, _] = [px[0], px[1], px[2], px[3]];
+        // OVERLAY_COLOR_NAVMESH_EDGE (#8B5CF6: ~139, 92, 246) blended over dark background
+        if b > 170 && r > 90 && b > g.saturating_add(80) {
+            violet_edge_px += 1;
+        }
+        // OVERLAY_COLOR_NAVMESH_PATH (#A3E635: ~163, 230, 53) blended over dark background
+        if g > 170 && r > 110 && g > b.saturating_add(100) {
+            lime_path_px += 1;
+        }
+    }
+    assert!(
+        violet_edge_px >= 80,
+        "expected visible navmesh violet (#8B5CF6) edge pixels, got {violet_edge_px}"
+    );
+    assert!(
+        lime_path_px >= 40,
+        "expected visible navmesh lime (#A3E635) path pixels, got {lime_path_px}"
+    );
+
+    // 3. Second consecutive capture must produce an identical RGBA8 BLAKE3 digest.
+    let (_c2, som2) = pipeline
+        .render_offscreen_with_overlays(&dev, &registry, &frame, &target, Some(&navmesh_overlay))
+        .expect("render navmesh overlay pass 2");
+    assert!(som2.entries.is_empty());
+    let px_nav_2 = target
+        .readback_rgba8(&dev)
+        .expect("readback navmesh overlay pass 2");
+    assert_eq!(
+        blake3_rgba8_digest(&px_nav_2),
+        nav_digest_1,
+        "consecutive navmesh overlay captures must be bit-identical"
     );
 
     let validation_err = pollster::block_on(dev.device().pop_error_scope());

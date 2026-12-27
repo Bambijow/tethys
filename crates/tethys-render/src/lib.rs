@@ -63,8 +63,9 @@ pub use hooks::{
 pub use overlay::{
     ARGUS_OVERLAY_SHADER_WGSL, ArgusOverlayInput, ArgusOverlayKind, ArgusOverlayPass,
     ColliderOverlayCategory, ColliderOverlayItem, ColliderOverlayShape,
-    DEFAULT_OVERLAY_STROKE_WIDTH_PX, DEFAULT_VELOCITY_OVERLAY_COLOR,
-    OVERLAY_COLOR_COLLIDER_DYNAMIC, OVERLAY_COLOR_COLLIDER_STATIC, OVERLAY_COLOR_COLLIDER_TRIGGER,
+    DEFAULT_OVERLAY_STROKE_WIDTH_PX, DEFAULT_VELOCITY_OVERLAY_COLOR, MAX_NAVMESH_OVERLAY_SEGMENTS,
+    NavmeshOverlaySegment, OVERLAY_COLOR_COLLIDER_DYNAMIC, OVERLAY_COLOR_COLLIDER_STATIC,
+    OVERLAY_COLOR_COLLIDER_TRIGGER, OVERLAY_COLOR_NAVMESH_EDGE, OVERLAY_COLOR_NAVMESH_PATH,
     OVERLAY_COLOR_SET_OF_MARK_BORDER, OVERLAY_COLOR_SET_OF_MARK_PILL_BG, OverlayVertex,
     SetOfMarkEntry, SetOfMarkTable, SetOfMarkTarget, VelocityOverlayItem,
     build_collider_proxy_cooked_mesh, build_collider_proxy_mesh, build_set_of_mark_table,
