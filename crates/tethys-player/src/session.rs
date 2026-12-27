@@ -32,13 +32,16 @@ use tethys_sim::{
 };
 
 use crate::changeset::{
-    ApproveReceipt, ChangeSetReviewManager, ChangeSetStatus, RevertReceipt, SemanticDiffReport,
-    load_project_scripts,
+    ApproveReceipt, ChangeSetComparisonReport, ChangeSetPreviewOutcome, ChangeSetQueue,
+    ChangeSetReviewManager, ChangeSetStatus, DEFAULT_QUEUE_REFRESH_INTERVAL_MS, FieldConflict,
+    RevertReceipt, SemanticDiffReport, load_project_scripts, load_project_shaders,
 };
 use crate::clock::MonotonicTimer;
 use crate::error::{PlayerError, PlayerResult};
-use crate::input::InputState;
+use crate::input::{InputState, OverlayInputGate};
 use crate::scene_bridge::{DebugToggles, RenderSceneContext, SceneRenderBridge};
+use winit::event::MouseButton;
+use winit::keyboard::KeyCode as WinitKeyCode;
 
 /// Default pre-allocated [`tethys_sim::SimWorld`] rollback checkpoint ring capacity (`320` slots,
 /// covering the full default [`FlightRecorderConfig`] window of `18_000 / 60 + 2 = 302` keyframes).
@@ -309,9 +312,13 @@ pub struct PlayerSession {
     project_root: PathBuf,
     baseline_workspace: ProjectWorkspace,
     baseline_scripts: BTreeMap<String, String>,
+    baseline_shaders: BTreeMap<String, String>,
     active_workspace: ProjectWorkspace,
     active_scripts: BTreeMap<String, String>,
-    changeset: Option<ChangeSetReviewManager>,
+    active_shaders: BTreeMap<String, String>,
+    changeset_queue: ChangeSetQueue,
+    selected_changeset_id: Option<String>,
+    compared_changeset_id: Option<String>,
     changeset_diff: Option<SemanticDiffReport>,
     last_changeset_notice: Option<String>,
 
@@ -342,6 +349,7 @@ pub struct PlayerSession {
     paused_audio_muted: bool,
     user_master_muted: bool,
     input: InputState,
+    overlay_input_gate: OverlayInputGate,
     mode: PlaybackMode,
     accumulator_secs: f64,
     fixed_dt_secs: f64,
@@ -351,10 +359,11 @@ pub struct PlayerSession {
 }
 
 impl PlayerSession {
-    /// Opens a workspace, optionally stages a RAM-only [`ChangeSetReviewManager`] preview overlay
-    /// (zero disk writes), hydrates [`BootstrappedSim`], captures the Tick-0 [`FlightRecorder`]
-    /// keyframe and Tick-0 [`tethys_sim::SimWorld`] checkpoint in slot `0`, allocates the single
-    /// reusable `scratch_world`, and initializes [`AudioEngine`].
+    /// Opens a workspace, discovers all staged ChangeSets into [`ChangeSetQueue`], optionally
+    /// selects and stages a RAM-only [`ChangeSetReviewManager`] preview overlay (zero disk
+    /// writes), hydrates [`BootstrappedSim`], captures the Tick-0 [`FlightRecorder`] keyframe and
+    /// Tick-0 [`tethys_sim::SimWorld`] checkpoint in slot `0`, allocates the single reusable
+    /// `scratch_world`, and initializes [`AudioEngine`].
     pub fn open(
         config: PlayerSessionConfig,
         changeset: Option<ChangeSetReviewManager>,
@@ -363,26 +372,88 @@ impl PlayerSession {
 
         let baseline_workspace = ProjectWorkspace::load_from_dir(&config.project_root)?;
         let baseline_scripts = load_project_scripts(&config.project_root)?;
+        let baseline_shaders = load_project_shaders(&config.project_root)?;
         let asset_catalog = Arc::new(AssetCatalog::load_from_project_root(&config.project_root)?);
 
-        let (active_workspace, active_scripts, changeset_diff, last_changeset_notice) =
-            match changeset.as_ref() {
-                Some(mgr) if mgr.status() == ChangeSetStatus::PendingReview => {
-                    let (proposed_ws, proposed_scripts, diff) =
-                        mgr.preview_overlay(&baseline_workspace, &baseline_scripts)?;
-                    let notice = format!(
-                        "Previewing ChangeSet '{}' in memory (zero disk writes)",
-                        mgr.changeset().changeset_id
-                    );
-                    (proposed_ws, proposed_scripts, Some(diff), Some(notice))
+        let mut changeset_queue = ChangeSetQueue::from_baseline_and_dir(
+            &config.project_root,
+            baseline_workspace.clone(),
+            baseline_scripts.clone(),
+            baseline_shaders.clone(),
+        )?;
+
+        let mut selected_changeset_id: Option<String> = None;
+        if let Some(mgr) = changeset {
+            let id = mgr.changeset().changeset_id.clone();
+            changeset_queue.insert_manager(mgr);
+            selected_changeset_id = Some(id);
+        }
+
+        let (
+            active_workspace,
+            active_scripts,
+            active_shaders,
+            changeset_diff,
+            last_changeset_notice,
+        ) = match selected_changeset_id.as_deref() {
+            Some(id)
+                if changeset_queue
+                    .get(id)
+                    .is_some_and(|m| m.status() == ChangeSetStatus::PendingReview) =>
+            {
+                match changeset_queue.resolve_preview(id)? {
+                    ChangeSetPreviewOutcome::Clean {
+                        workspace,
+                        scripts,
+                        shaders,
+                        diff,
+                        auto_merged,
+                        ..
+                    } => {
+                        let notice = if auto_merged {
+                            format!(
+                                "Previewing 3-way merged ChangeSet '{id}' in memory (zero disk writes)"
+                            )
+                        } else {
+                            format!("Previewing ChangeSet '{id}' in memory (zero disk writes)")
+                        };
+                        (*workspace, scripts, shaders, Some(diff), Some(notice))
+                    }
+                    ChangeSetPreviewOutcome::Conflict { conflicts } => {
+                        let notice = format!(
+                            "ChangeSet '{id}' has {} merge conflict(s) against disk head",
+                            conflicts.len()
+                        );
+                        (
+                            baseline_workspace.clone(),
+                            baseline_scripts.clone(),
+                            baseline_shaders.clone(),
+                            None,
+                            Some(notice),
+                        )
+                    }
+                    ChangeSetPreviewOutcome::StaleBase { expected, actual } => {
+                        let notice = format!(
+                            "ChangeSet '{id}' is stale (base '{expected}' != disk '{actual}')"
+                        );
+                        (
+                            baseline_workspace.clone(),
+                            baseline_scripts.clone(),
+                            baseline_shaders.clone(),
+                            None,
+                            Some(notice),
+                        )
+                    }
                 }
-                _ => (
-                    baseline_workspace.clone(),
-                    baseline_scripts.clone(),
-                    None,
-                    None,
-                ),
-            };
+            }
+            _ => (
+                baseline_workspace.clone(),
+                baseline_scripts.clone(),
+                baseline_shaders.clone(),
+                None,
+                None,
+            ),
+        };
 
         let meta = extract_scene_meta(&active_workspace, config.scene.as_deref())?;
         let static_colliders_cache = StaticCollidersCache::new();
@@ -434,9 +505,13 @@ impl PlayerSession {
             project_root: config.project_root,
             baseline_workspace,
             baseline_scripts,
+            baseline_shaders,
             active_workspace,
             active_scripts,
-            changeset,
+            active_shaders,
+            changeset_queue,
+            selected_changeset_id,
+            compared_changeset_id: None,
             changeset_diff,
             last_changeset_notice,
             scene_dir: meta.scene_dir,
@@ -464,6 +539,7 @@ impl PlayerSession {
             paused_audio_muted: false,
             user_master_muted: false,
             input: InputState::new(),
+            overlay_input_gate: OverlayInputGate::default(),
             mode: PlaybackMode::Live,
             accumulator_secs: 0.0,
             fixed_dt_secs: meta.fixed_dt_secs,
@@ -750,38 +826,174 @@ impl PlayerSession {
         Ok(latest)
     }
 
-    /// Atomically approves the staged [`ChangeSetReviewManager`] onto disk, reloads the active
-    /// workspace, scripts, simulation, recorder, and reusable `scratch_world`, zeroes
-    /// `accumulator_secs`, and resets audio and discontinuity state for the reloaded scene.
+    /// Atomically approves the currently selected ChangeSet onto disk (delegating to
+    /// [`Self::approve_changeset_by_id`]), reloads the active workspace, scripts, shaders,
+    /// simulation, recorder, and reusable `scratch_world`, zeroes `accumulator_secs`, and resets
+    /// audio and discontinuity state for the reloaded scene.
     pub fn approve_changeset(&mut self) -> PlayerResult<ApproveReceipt> {
-        let Some(mgr) = self.changeset.as_mut() else {
+        let Some(id) = self.selected_changeset_id.clone() else {
             return Err(PlayerError::ChangeSetState {
                 reason: "no staged ChangeSet is loaded in this PlayerSession".to_owned(),
             });
         };
+        self.approve_changeset_by_id(&id)
+    }
 
-        let receipt = mgr.approve_atomic(&self.project_root)?;
+    /// Reverts or rejects the currently selected ChangeSet (delegating to
+    /// [`Self::reject_changeset_by_id`]), reloading the baseline workspace cleanly on disk undo
+    /// or preview discard.
+    pub fn revert_changeset(&mut self) -> PlayerResult<RevertReceipt> {
+        let Some(id) = self.selected_changeset_id.clone() else {
+            return Err(PlayerError::ChangeSetState {
+                reason: "no staged ChangeSet is loaded in this PlayerSession".to_owned(),
+            });
+        };
+        self.reject_changeset_by_id(&id)
+    }
+
+    /// Switches the active RAM preview cleanly to `id` (or clears the preview back to the
+    /// canonical disk head when `id` is `None`).
+    ///
+    /// Guarantees clean-slate lifecycle cleanup:
+    /// - Reconstructs the preview workspace strictly from the canonical `disk_head` snapshot
+    ///   (direct apply or 3-way merge in RAM), NEVER layering onto a simulation-mutated `SimWorld`.
+    /// - Cleanly reloads the scene runtime (`BootstrappedSim`, `entity_assets`, `scene_geometry`,
+    ///   `scratch_world`, `FlightRecorder`, and discontinuity generation) so orphaned entities
+    ///   from a prior preview are despawned and stale `EntityAssetBindings` handles are released.
+    pub fn select_changeset(&mut self, id: Option<&str>) -> PlayerResult<()> {
+        let Some(target_id) = id else {
+            self.selected_changeset_id = None;
+            self.compared_changeset_id = None;
+            self.active_workspace = self.baseline_workspace.clone();
+            self.active_scripts = self.baseline_scripts.clone();
+            self.active_shaders = self.baseline_shaders.clone();
+            self.changeset_diff = None;
+            self.last_changeset_notice =
+                Some("Cleared ChangeSet preview; viewing canonical disk workspace".to_owned());
+            self.reload_active_runtime_clean_slate()?;
+            return Ok(());
+        };
+
+        let Some(status) = self.changeset_queue.get(target_id).map(|m| m.status()) else {
+            return Err(PlayerError::ChangeSetState {
+                reason: format!("changeset '{target_id}' not found in ChangeSetQueue"),
+            });
+        };
+
+        if status == ChangeSetStatus::PendingReview {
+            match self.changeset_queue.resolve_preview(target_id)? {
+                ChangeSetPreviewOutcome::Clean {
+                    workspace,
+                    scripts,
+                    shaders,
+                    diff,
+                    auto_merged,
+                    ..
+                } => {
+                    self.active_workspace = *workspace;
+                    self.active_scripts = scripts;
+                    self.active_shaders = shaders;
+                    self.changeset_diff = Some(diff);
+                    self.last_changeset_notice = Some(if auto_merged {
+                        format!(
+                            "Previewing 3-way merged ChangeSet '{target_id}' in memory (zero disk writes)"
+                        )
+                    } else {
+                        format!("Previewing ChangeSet '{target_id}' in memory (zero disk writes)")
+                    });
+                }
+                ChangeSetPreviewOutcome::Conflict { conflicts } => {
+                    self.active_workspace = self.baseline_workspace.clone();
+                    self.active_scripts = self.baseline_scripts.clone();
+                    self.active_shaders = self.baseline_shaders.clone();
+                    self.changeset_diff = None;
+                    self.last_changeset_notice = Some(format!(
+                        "ChangeSet '{target_id}' has {} merge conflict(s) against disk head",
+                        conflicts.len()
+                    ));
+                }
+                ChangeSetPreviewOutcome::StaleBase { expected, actual } => {
+                    self.active_workspace = self.baseline_workspace.clone();
+                    self.active_scripts = self.baseline_scripts.clone();
+                    self.active_shaders = self.baseline_shaders.clone();
+                    self.changeset_diff = None;
+                    self.last_changeset_notice = Some(format!(
+                        "ChangeSet '{target_id}' is stale (base '{expected}' != disk '{actual}')"
+                    ));
+                }
+            }
+        } else {
+            self.active_workspace = self.baseline_workspace.clone();
+            self.active_scripts = self.baseline_scripts.clone();
+            self.active_shaders = self.baseline_shaders.clone();
+            self.changeset_diff = self.changeset_queue.get_cached_diff(target_id).cloned();
+            self.last_changeset_notice = Some(format!(
+                "Selected ChangeSet '{target_id}' (status: {status:?})"
+            ));
+        }
+
+        self.selected_changeset_id = Some(target_id.to_owned());
+        if self.compared_changeset_id.as_deref() == Some(target_id) {
+            self.compared_changeset_id = None;
+        } else if let Some(right_id) = self.compared_changeset_id.clone() {
+            let _ = self
+                .changeset_queue
+                .ensure_comparison_cached(target_id, &right_id)?;
+        }
+
+        self.reload_active_runtime_clean_slate()?;
+        Ok(())
+    }
+
+    /// Sets or clears the secondary ChangeSet compared side-by-side against the active selection,
+    /// populating the memoized [`ChangeSetComparisonReport`] cache so overlay rendering stays
+    /// strictly `O(1)` and zero-I/O.
+    pub fn set_compare_changeset(&mut self, id: Option<&str>) -> PlayerResult<()> {
+        let Some(target_id) = id else {
+            self.compared_changeset_id = None;
+            return Ok(());
+        };
+
+        if self.changeset_queue.get(target_id).is_none() {
+            return Err(PlayerError::ChangeSetState {
+                reason: format!("changeset '{target_id}' not found in ChangeSetQueue"),
+            });
+        }
+        if self.selected_changeset_id.as_deref() == Some(target_id) {
+            self.compared_changeset_id = None;
+            return Ok(());
+        }
+
+        self.compared_changeset_id = Some(target_id.to_owned());
+        if let Some(left_id) = self.selected_changeset_id.clone() {
+            let _ = self
+                .changeset_queue
+                .ensure_comparison_cached(&left_id, target_id)?;
+        }
+        Ok(())
+    }
+
+    /// Atomically approves `id` via [`ChangeSetQueue::approve_by_id`] (re-verifying fresh disk
+    /// authority, 3-way merging if needed, and enforcing post-merge `critic.check`), then reloads
+    /// the session cleanly from disk.
+    pub fn approve_changeset_by_id(&mut self, id: &str) -> PlayerResult<ApproveReceipt> {
+        let receipt = self.changeset_queue.approve_by_id(id, &self.project_root)?;
+        self.selected_changeset_id = Some(id.to_owned());
+        if self.compared_changeset_id.as_deref() == Some(id) {
+            self.compared_changeset_id = None;
+        }
         let notice = format!(
             "Approved ChangeSet '{}' (rev {})",
             receipt.changeset_id, receipt.approved_rev
         );
         self.reload_workspace_from_disk_after_changeset(Some(receipt.diff.clone()), notice)?;
-
         Ok(receipt)
     }
 
-    /// Reverts the staged or approved [`ChangeSetReviewManager`] (discarding RAM overlay or
-    /// atomically restoring baseline disk state), reloads the baseline workspace, scripts,
-    /// simulation, recorder, and `scratch_world`, zeroes `accumulator_secs`, and resets audio and
-    /// discontinuity state for the reloaded scene.
-    pub fn revert_changeset(&mut self) -> PlayerResult<RevertReceipt> {
-        let Some(mgr) = self.changeset.as_mut() else {
-            return Err(PlayerError::ChangeSetState {
-                reason: "no staged ChangeSet is loaded in this PlayerSession".to_owned(),
-            });
-        };
-
-        let receipt = mgr.revert_atomic(&self.project_root)?;
+    /// Rejects a `PendingReview` or `Conflict` ChangeSet with zero workspace disk writes, or
+    /// performs symmetric optimistic-concurrency disk undo for an `Approved` ChangeSet.
+    pub fn reject_changeset_by_id(&mut self, id: &str) -> PlayerResult<RevertReceipt> {
+        let receipt = self.changeset_queue.reject_by_id(id, &self.project_root)?;
         let notice = if receipt.disk_restored {
             format!(
                 "Reverted approved ChangeSet '{}' and restored baseline disk state (rev {})",
@@ -793,9 +1005,108 @@ impl PlayerSession {
                 receipt.changeset_id
             )
         };
-        self.reload_workspace_from_disk_after_changeset(None, notice)?;
+
+        if self.compared_changeset_id.as_deref() == Some(id) {
+            self.compared_changeset_id = None;
+        }
+
+        if receipt.disk_restored || self.selected_changeset_id.as_deref() == Some(id) {
+            self.reload_workspace_from_disk_after_changeset(None, notice)?;
+        } else {
+            self.last_changeset_notice = Some(notice);
+        }
 
         Ok(receipt)
+    }
+
+    /// Throttled non-per-frame poll of `<project_root>/.tethys/changesets/` using
+    /// [`DEFAULT_QUEUE_REFRESH_INTERVAL_MS`] (`500 ms`). Performs ZERO filesystem syscalls when
+    /// called within the polling interval.
+    pub fn poll_changeset_queue_if_due(&mut self) -> PlayerResult<bool> {
+        self.poll_changeset_queue_with_interval(DEFAULT_QUEUE_REFRESH_INTERVAL_MS)
+    }
+
+    /// Throttled non-per-frame poll of `<project_root>/.tethys/changesets/` with a custom
+    /// interval in milliseconds.
+    pub fn poll_changeset_queue_with_interval(&mut self, interval_ms: u64) -> PlayerResult<bool> {
+        let changed = self
+            .changeset_queue
+            .refresh_if_due(&self.project_root, interval_ms)?;
+        if changed {
+            if let Some(ref sel) = self.selected_changeset_id
+                && self.changeset_queue.get(sel).is_none()
+            {
+                self.selected_changeset_id = None;
+                self.changeset_diff = None;
+            }
+            if let Some(ref cmp) = self.compared_changeset_id
+                && self.changeset_queue.get(cmp).is_none()
+            {
+                self.compared_changeset_id = None;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Returns the memoized [`ChangeSetComparisonReport`] for the active `(selected, compared)`
+    /// pair in `O(log N)` read-only lookup with ZERO filesystem I/O or diff recomputation.
+    #[must_use]
+    pub fn changeset_comparison(&self) -> Option<&ChangeSetComparisonReport> {
+        let left = self.selected_changeset_id.as_deref()?;
+        let right = self.compared_changeset_id.as_deref()?;
+        self.changeset_queue.get_cached_comparison(left, right)
+    }
+
+    /// Returns the memoized 3-way merge conflicts for the currently selected ChangeSet (empty if
+    /// none selected or conflict-free) with ZERO filesystem I/O.
+    #[must_use]
+    pub fn active_changeset_conflicts(&self) -> &[FieldConflict] {
+        self.selected_changeset_id
+            .as_deref()
+            .map_or(&[], |id| self.changeset_queue.get_cached_conflicts(id))
+    }
+
+    /// Returns the current [`OverlayInputGate`] snapshot isolating gameplay/camera inputs from
+    /// `egui` overlay focus.
+    #[must_use]
+    pub const fn overlay_input_gate(&self) -> OverlayInputGate {
+        self.overlay_input_gate
+    }
+
+    /// Updates [`OverlayInputGate`] and cleanly releases latched gameplay keys or pointer buttons
+    /// if focus just shifted onto the overlay UI.
+    pub fn set_overlay_input_gate(&mut self, gate: OverlayInputGate) {
+        let prev = self.overlay_input_gate;
+        self.overlay_input_gate = gate;
+        self.input.on_overlay_focus_changed(prev, gate);
+    }
+
+    /// Routes a keyboard event through the active [`OverlayInputGate`], blocking new presses when
+    /// `egui_wants_keyboard` is `true` while still releasing any previously latched key.
+    pub fn apply_gated_key_event(&mut self, key: WinitKeyCode, pressed: bool) -> bool {
+        self.input
+            .on_gated_key_event(key, pressed, self.overlay_input_gate)
+    }
+
+    /// Routes a mouse button event through the active [`OverlayInputGate`], blocking new presses
+    /// when `egui_wants_pointer` is `true` while still releasing any previously latched button.
+    pub fn apply_gated_mouse_button(&mut self, button: MouseButton, pressed: bool) -> bool {
+        self.input
+            .on_gated_mouse_button(button, pressed, self.overlay_input_gate)
+    }
+
+    /// Routes a cursor motion event through the active [`OverlayInputGate`], blocking pointer
+    /// motion when `egui_wants_pointer` is `true`.
+    pub fn apply_gated_cursor_moved(&mut self, pos: [f32; 2]) -> bool {
+        self.input
+            .on_gated_cursor_moved(pos, self.overlay_input_gate)
+    }
+
+    /// Routes a mouse wheel scroll event through the active [`OverlayInputGate`], blocking wheel
+    /// input when `egui_wants_pointer` is `true`.
+    pub fn apply_gated_mouse_wheel(&mut self, delta: [f32; 2]) -> bool {
+        self.input
+            .on_gated_mouse_wheel(delta, self.overlay_input_gate)
     }
 
     /// Returns the map of precompiled runtime custom shaders staged on this session.
@@ -1042,16 +1353,49 @@ impl PlayerSession {
         &self.scratch_world
     }
 
-    /// Returns the optional [`ChangeSetReviewManager`].
+    /// Returns the multi-ChangeSet review queue owned by this session.
     #[must_use]
-    pub const fn changeset(&self) -> Option<&ChangeSetReviewManager> {
-        self.changeset.as_ref()
+    pub const fn changeset_queue(&self) -> &ChangeSetQueue {
+        &self.changeset_queue
+    }
+
+    /// Returns a mutable reference to the multi-ChangeSet review queue owned by this session.
+    #[must_use]
+    pub fn changeset_queue_mut(&mut self) -> &mut ChangeSetQueue {
+        &mut self.changeset_queue
+    }
+
+    /// Returns the identifier of the currently selected ChangeSet, if any.
+    #[must_use]
+    pub fn selected_changeset_id(&self) -> Option<&str> {
+        self.selected_changeset_id.as_deref()
+    }
+
+    /// Returns the identifier of the ChangeSet currently selected for side-by-side comparison, if
+    /// any.
+    #[must_use]
+    pub fn compared_changeset_id(&self) -> Option<&str> {
+        self.compared_changeset_id.as_deref()
+    }
+
+    /// Returns the currently selected [`ChangeSetReviewManager`], if any.
+    #[must_use]
+    pub fn changeset(&self) -> Option<&ChangeSetReviewManager> {
+        self.selected_changeset_id
+            .as_deref()
+            .and_then(|id| self.changeset_queue.get(id))
     }
 
     /// Returns the optional [`SemanticDiffReport`] for the active ChangeSet preview or receipt.
     #[must_use]
     pub const fn changeset_diff(&self) -> Option<&SemanticDiffReport> {
         self.changeset_diff.as_ref()
+    }
+
+    /// Returns the active Slang shader source map (baseline or RAM ChangeSet preview).
+    #[must_use]
+    pub const fn active_shaders(&self) -> &BTreeMap<String, String> {
+        &self.active_shaders
     }
 
     /// Returns the most recent human-readable ChangeSet status notice, if any.
@@ -1248,19 +1592,7 @@ impl PlayerSession {
         }
     }
 
-    fn reload_workspace_from_disk_after_changeset(
-        &mut self,
-        diff: Option<SemanticDiffReport>,
-        notice: String,
-    ) -> PlayerResult<()> {
-        self.baseline_workspace = ProjectWorkspace::load_from_dir(&self.project_root)?;
-        self.baseline_scripts = load_project_scripts(&self.project_root)?;
-        self.active_workspace = self.baseline_workspace.clone();
-        self.active_scripts = self.baseline_scripts.clone();
-        self.asset_catalog = Arc::new(AssetCatalog::load_from_project_root(&self.project_root)?);
-        self.changeset_diff = diff;
-        self.last_changeset_notice = Some(notice);
-
+    fn reload_active_runtime_clean_slate(&mut self) -> PlayerResult<()> {
         let preferred_scene = self.scene_dir.clone();
         let target_scene = self
             .active_workspace
@@ -1271,6 +1603,29 @@ impl PlayerSession {
         self.accumulator_secs = 0.0;
         self.reset_audio_and_discontinuity_for_scene_reload(false)?;
         Ok(())
+    }
+
+    fn reload_workspace_from_disk_after_changeset(
+        &mut self,
+        diff: Option<SemanticDiffReport>,
+        notice: String,
+    ) -> PlayerResult<()> {
+        self.baseline_workspace = ProjectWorkspace::load_from_dir(&self.project_root)?;
+        self.baseline_scripts = load_project_scripts(&self.project_root)?;
+        self.baseline_shaders = load_project_shaders(&self.project_root)?;
+        self.changeset_queue.sync_disk_head(
+            self.baseline_workspace.clone(),
+            self.baseline_scripts.clone(),
+            self.baseline_shaders.clone(),
+        )?;
+        self.active_workspace = self.baseline_workspace.clone();
+        self.active_scripts = self.baseline_scripts.clone();
+        self.active_shaders = self.baseline_shaders.clone();
+        self.asset_catalog = Arc::new(AssetCatalog::load_from_project_root(&self.project_root)?);
+        self.changeset_diff = diff;
+        self.last_changeset_notice = Some(notice);
+
+        self.reload_active_runtime_clean_slate()
     }
 
     fn mute_audio_for_pause(&mut self) -> PlayerResult<()> {
@@ -2136,6 +2491,12 @@ return M
             removed_scripts: BTreeSet::new(),
             approved_rev: None,
             approved_scripts_digest: None,
+            agent_id: None,
+            base_shaders_digest: None,
+            shader_puts: BTreeMap::new(),
+            removed_shaders: BTreeSet::new(),
+            approved_shaders_digest: None,
+            conflicts: Vec::new(),
         };
         let mgr = ChangeSetReviewManager::from_pending(pending, None).expect("manager");
 
