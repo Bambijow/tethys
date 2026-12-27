@@ -464,6 +464,14 @@ impl AnimClip {
         self.duration_s = canonicalize_zero_f32(self.duration_s);
 
         for marker in &mut self.markers {
+            if marker.tick > self.duration_ticks {
+                return Err(SimError::InvalidAnimation {
+                    reason: format!(
+                        "animation clip '{}' has marker '{}' at tick {} exceeding duration_ticks {}",
+                        self.name, marker.name, marker.tick, self.duration_ticks
+                    ),
+                });
+            }
             if marker.event_id == 0 && !marker.name.trim().is_empty() {
                 marker.event_id = anim_event_id(&marker.name);
             }

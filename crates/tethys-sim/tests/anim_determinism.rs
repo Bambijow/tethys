@@ -17,10 +17,10 @@ use tethys_ecs::{ComponentId, EntityId, EventId, SimComponent, SimEvent};
 use tethys_sim::{
     ANIM_PLAYER_FLAG_FINISHED, ANIM_PLAYER_FLAG_LOOP, ANIM_PLAYER_FLAG_PLAYING, AnimClip,
     AnimEvent, AnimInterpolation, AnimLibrary, AnimMarker, AnimPlayer, AnimTargetProperty,
-    Collider, CollisionEvent, CollisionEventFlags, CollisionEventKind, MAX_ATTACH_DEPTH,
-    MAX_LOOPS_PER_TICK, Parent, RigidBody, SOCKET_ATTACH_FLAG_ACTIVE, SimAnimChannel, SimClock,
-    SimJoint, SimJointIbmInput, SimSkeleton, SimWorld, SocketAttach, Transform3D,
-    WorldProfileConfig, anim_clip_id, anim_event_id, anim_socket_id,
+    Collider, CollisionEvent, CollisionEventFlags, CollisionEventKind, GlobalTransform3D,
+    MAX_ATTACH_DEPTH, MAX_LOOPS_PER_TICK, Parent, RigidBody, SOCKET_ATTACH_FLAG_ACTIVE,
+    SimAnimChannel, SimClock, SimError, SimJoint, SimJointIbmInput, SimSkeleton, SimWorld,
+    SocketAttach, Transform3D, WorldProfileConfig, anim_clip_id, anim_event_id, anim_socket_id,
 };
 
 fn assert_no_neg_zero_transform(tf: &Transform3D) {
@@ -926,6 +926,20 @@ fn acceptance_probe_ac3_headless_socket_hitbox_collides_on_tick_9_and_not_before
                 "hitbox transform at tick 9 must match weapon_tip socket at (2, 0, 0), got {:?}",
                 hitbox_tf.position()
             );
+            let queried_tick9 = sim
+                .socket_world_transform_at(attacker, weapon_socket_id, 9, 0)
+                .expect("socket_world_transform_at(attacker, weapon_socket, 9, 0) succeeds");
+            assert_no_neg_zero_transform(&queried_tick9);
+            assert!(
+                (queried_tick9.position() - hitbox_tf.position()).length() < 1e-5,
+                "socket_world_transform_at(9, 0) position {:?} must match SocketAttach hitbox {:?}",
+                queried_tick9.position(),
+                hitbox_tf.position()
+            );
+            assert!(
+                queried_tick9.rotation().dot(hitbox_tf.rotation()).abs() > 1.0 - 1e-5,
+                "socket_world_transform_at(9, 0) rotation must match SocketAttach hitbox"
+            );
             saw_tick9_anim_event = true;
             saw_tick9_collision = true;
         }
@@ -1138,4 +1152,188 @@ fn rollback_parity_100_ticks_matches_continuous_state_hash_and_anim_event_histor
         continuous_events.iter().map(Vec::len).sum::<usize>() > 10,
         "rollback parity test must exercise real emitted AnimEvents"
     );
+}
+
+// -----------------------------------------------------------------------------
+// 7. Targeted Regression Tests (Parent+SocketAttach, Resume, Marker Bounds/Loop)
+// -----------------------------------------------------------------------------
+
+#[test]
+fn socket_attach_with_non_identity_parent_avoids_double_transform() {
+    let (library, clip_handle, socket_id) = build_chain_library();
+    let mut sim = SimWorld::builder().anim_library(library).build().unwrap();
+
+    // Target character at world (5, 1, -2) rotated +90 deg around Y.
+    // At tick 0, `mount` socket local translation is (+1, 0, 0), so rotated by +90 deg Y
+    // its world offset is (0, 0, -1), giving exact socket world pos = (5, 1, -3).
+    let target_rot = Quat::from_rotation_y(FRAC_PI_2);
+    let target_tf =
+        Transform3D::from_pos_rot_scale(Vec3::new(5.0, 1.0, -2.0), target_rot, Vec3::ONE);
+    let target = sim.world_mut().spawn();
+    sim.world_mut().insert(target, target_tf).unwrap();
+    sim.world_mut()
+        .insert(target, AnimPlayer::new(clip_handle))
+        .unwrap();
+
+    // Separate non-identity Parent for the attached entity (translated AND rotated).
+    let parent_rot = Quat::from_rotation_z(FRAC_PI_2);
+    let parent_tf =
+        Transform3D::from_pos_rot_scale(Vec3::new(10.0, -4.0, 3.0), parent_rot, Vec3::ONE);
+    let parent = sim.world_mut().spawn();
+    sim.world_mut().insert(parent, parent_tf).unwrap();
+
+    // Entity has BOTH `Parent(parent)` and `SocketAttach(target, socket_id)`.
+    let attached = sim.world_mut().spawn();
+    sim.world_mut()
+        .insert(attached, Transform3D::IDENTITY)
+        .unwrap();
+    sim.world_mut()
+        .insert(attached, Parent::new(parent))
+        .unwrap();
+    sim.world_mut()
+        .insert(attached, SocketAttach::new(target, socket_id))
+        .unwrap();
+
+    let expected_world = sim
+        .socket_world_transform_at(target, socket_id, 0, 0)
+        .expect("socket world pose at tick 0");
+    assert!((expected_world.position() - Vec3::new(5.0, 1.0, -3.0)).length() < 1e-5);
+
+    sim.step().unwrap();
+
+    // GlobalTransform3D propagated in Phase 8 must match the exact world socket pose (no double transform).
+    let global = *sim
+        .world()
+        .get::<GlobalTransform3D>(attached)
+        .unwrap()
+        .expect("GlobalTransform3D populated by Phase 8 TransformPropagate");
+    let global_mat = Mat4::from_cols_array_2d(&global.cols);
+    let expected_mat = expected_world.to_mat4();
+    let max_diff = global_mat
+        .to_cols_array()
+        .iter()
+        .zip(expected_mat.to_cols_array().iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_diff < 1e-4,
+        "GlobalTransform3D must equal exact socket world pose without double-transform (max_diff={max_diff}, global={global_mat:?}, expected={expected_mat:?})"
+    );
+}
+
+#[test]
+fn resuming_finished_oneshot_without_rewinding_does_not_double_fire_end_marker() {
+    let clip = AnimClip::new(
+        "oneshot_resume_test",
+        4,
+        4.0 / 60.0,
+        false,
+        None,
+        vec![AnimMarker::new(0, "start"), AnimMarker::new(4, "end")],
+        Vec::new(),
+    )
+    .unwrap();
+    let handle = clip.handle;
+    let mut b = AnimLibrary::builder();
+    b.add_clip(clip).unwrap();
+    let library = b.build_arc().unwrap();
+
+    let mut sim = SimWorld::builder().anim_library(library).build().unwrap();
+    let e = sim.world_mut().spawn();
+    sim.world_mut().insert(e, AnimPlayer::new(handle)).unwrap();
+
+    let mut end_fires = 0usize;
+    for _ in 0..5 {
+        sim.step().unwrap();
+        end_fires += collect_current_anim_events(&sim)
+            .into_iter()
+            .filter(|ev| ev.event_id == anim_event_id("end"))
+            .count();
+    }
+    assert_eq!(end_fires, 1);
+
+    let p = *sim.world().get::<AnimPlayer>(e).unwrap().unwrap();
+    assert!(p.is_finished());
+    assert!(!p.is_playing());
+    assert_eq!(p.time_ticks, 4);
+
+    // Re-set PLAYING on the already-finished one-shot sitting at duration_ticks.
+    sim.world_mut()
+        .get_mut::<AnimPlayer>(e)
+        .unwrap()
+        .unwrap()
+        .flags |= ANIM_PLAYER_FLAG_PLAYING;
+
+    sim.step().unwrap();
+    assert!(
+        collect_current_anim_events(&sim).is_empty(),
+        "re-setting PLAYING on a finished one-shot must not re-emit end markers"
+    );
+    let p_after = *sim.world().get::<AnimPlayer>(e).unwrap().unwrap();
+    assert!(p_after.is_finished());
+    assert!(!p_after.is_playing());
+    assert_eq!(p_after.time_ticks, 4);
+    assert_eq!(p_after.sub_tick_q16, 0);
+}
+
+#[test]
+fn clip_rejects_out_of_bounds_marker_and_loop_wrap_emits_end_marker_once_per_loop() {
+    // 1. Marker tick > duration_ticks must be rejected with SimError::InvalidAnimation.
+    let err = AnimClip::new(
+        "bad_marker_clip",
+        10,
+        10.0 / 60.0,
+        false,
+        None,
+        vec![AnimMarker::new(11, "past_end")],
+        Vec::new(),
+    )
+    .expect_err("marker.tick > duration_ticks must fail validation");
+    assert!(
+        matches!(err, SimError::InvalidAnimation { .. }),
+        "expected SimError::InvalidAnimation, got {err:?}"
+    );
+
+    // 2. Looping clip with a marker at tick == duration_ticks fires exactly once per loop wrap.
+    let loop_clip = AnimClip::new(
+        "loop_with_end_marker",
+        4,
+        4.0 / 60.0,
+        true,
+        None,
+        vec![
+            AnimMarker::new(0, "loop_start"),
+            AnimMarker::new(4, "loop_end"),
+        ],
+        Vec::new(),
+    )
+    .unwrap();
+    let handle = loop_clip.handle;
+    let mut b = AnimLibrary::builder();
+    b.add_clip(loop_clip).unwrap();
+    let library = b.build_arc().unwrap();
+
+    let mut sim = SimWorld::builder().anim_library(library).build().unwrap();
+    let e = sim.world_mut().spawn();
+    sim.world_mut()
+        .insert(e, AnimPlayer::new(handle).with_loop(true))
+        .unwrap();
+
+    // Run 12 ticks (3 complete 4-tick loops):
+    //   loop_start fires at sim ticks 0, 4, 8
+    //   loop_end   fires at sim ticks 3, 7, 11 (once per wrap, never double-fired!)
+    let mut start_ticks = Vec::new();
+    let mut end_ticks = Vec::new();
+    for _ in 0..12 {
+        sim.step().unwrap();
+        for ev in collect_current_anim_events(&sim) {
+            if ev.event_id == anim_event_id("loop_start") {
+                start_ticks.push(ev.sim_tick);
+            } else if ev.event_id == anim_event_id("loop_end") {
+                end_ticks.push(ev.sim_tick);
+            }
+        }
+    }
+    assert_eq!(start_ticks, vec![0, 4, 8]);
+    assert_eq!(end_ticks, vec![3, 7, 11]);
 }

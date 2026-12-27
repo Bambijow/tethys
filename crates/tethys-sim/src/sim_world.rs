@@ -6,6 +6,7 @@ use std::sync::Arc;
 use tethys_core::{StateHash, StateHasher};
 use tethys_ecs::{EntityId, World, WorldKeyframe};
 
+use crate::anim::system::socket_world_transform_at as eval_socket_world_transform_at;
 use crate::anim::{
     AnimLibrary, socket_world_transform as eval_socket_world_transform, step_animation_tick,
 };
@@ -594,13 +595,47 @@ impl SimWorld {
     }
 
     /// Queries the deterministic world-space [`Transform3D`] of `socket_id` on `entity` at its
-    /// current [`crate::AnimPlayer`] playback position, propagating any `Parent` / `SocketAttach`
-    /// chain.
+    /// current [`crate::AnimPlayer`] `(time_ticks, sub_tick_q16)` state, propagating any `Parent` /
+    /// `SocketAttach` chain.
+    ///
+    /// Note on tick timing: during `SimPhase::AnimationTick`, [`crate::SocketAttach`] entities are
+    /// posed at tick `N` (matching that tick's [`crate::AnimEvent`]s) before playing
+    /// [`crate::AnimPlayer`] components advance from `N` to `N + 1`. Calling this method after
+    /// `AnimationTick` (for example in `ScriptPostPhysics` or after [`Self::step`]) therefore
+    /// evaluates the advanced `N + 1` pose. To query the exact pose at an emitted
+    /// [`crate::AnimEvent`]'s `anim_tick`, use [`Self::socket_world_transform_at`].
     ///
     /// Returns `None` if `entity` is dead, lacks [`Transform3D`], [`crate::AnimPlayer`], or a
     /// matching [`crate::SimSkeleton`] socket, or if a cycle / depth limit overflow occurs.
     pub fn socket_world_transform(&self, entity: EntityId, socket_id: u32) -> Option<Transform3D> {
         eval_socket_world_transform(&self.world, &self.anim_library, entity, socket_id)
+    }
+
+    /// Queries the deterministic world-space [`Transform3D`] of `socket_id` on `entity` at an
+    /// explicit fixed-point `(time_ticks, sub_tick_q16)` playback position on `entity`'s active
+    /// [`crate::AnimPlayer`] clip, propagating any `Parent` / `SocketAttach` ancestor chain.
+    ///
+    /// Enables `ScriptPostPhysics` and post-step handlers processing an
+    /// `AnimEvent { anim_tick, .. }` to query the exact tick-`anim_tick` socket pose
+    /// deterministically with zero extra rollback state.
+    ///
+    /// Returns `None` if `entity` is dead, lacks [`Transform3D`], [`crate::AnimPlayer`], or a
+    /// matching [`crate::SimSkeleton`] socket, or if a cycle / depth limit overflow occurs.
+    pub fn socket_world_transform_at(
+        &self,
+        entity: EntityId,
+        socket_id: u32,
+        time_ticks: u32,
+        sub_tick_q16: u32,
+    ) -> Option<Transform3D> {
+        eval_socket_world_transform_at(
+            &self.world,
+            &self.anim_library,
+            entity,
+            socket_id,
+            time_ticks,
+            sub_tick_q16,
+        )
     }
 
     /// Replaces the active headless [`UiTree`] from `doc` while preserving the currently

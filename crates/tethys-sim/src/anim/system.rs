@@ -22,13 +22,15 @@ enum AttachResolveState {
     Failed,
 }
 
-/// Evaluates `target`'s `socket_id` skeleton-local matrix at `target`'s current [`AnimPlayer`]
-/// `(time_ticks, sub_tick_q16)` pose.
-fn evaluate_entity_socket_local_mat(
+/// Evaluates `target`'s `socket_id` skeleton-local matrix at an explicit fixed-point
+/// `(time_ticks, sub_tick_q16)` playback position on `target`'s active [`AnimPlayer`] clip.
+fn evaluate_entity_socket_local_mat_at(
     world: &World,
     anim_library: &AnimLibrary,
     target: EntityId,
     socket_id: u32,
+    time_ticks: u32,
+    sub_tick_q16: u32,
 ) -> Option<Mat4> {
     if socket_id == 0 {
         return None;
@@ -40,9 +42,28 @@ fn evaluate_entity_socket_local_mat(
     let clip = anim_library.clip(player.clip_handle)?;
     let skeleton_id = clip.skeleton_id?;
     let skeleton = anim_library.skeleton(skeleton_id)?;
-    let sample_t = clip.sample_time_seconds(player.time_ticks, player.sub_tick_q16);
+    let sample_t = clip.sample_time_seconds(time_ticks, sub_tick_q16);
     let channel_map = anim_library.clip_channel_map(clip.handle);
     skeleton.evaluate_socket_local_mat4(socket_id, Some(clip), channel_map, sample_t)
+}
+
+/// Evaluates `target`'s `socket_id` skeleton-local matrix at `target`'s current [`AnimPlayer`]
+/// `(time_ticks, sub_tick_q16)` pose.
+fn evaluate_entity_socket_local_mat(
+    world: &World,
+    anim_library: &AnimLibrary,
+    target: EntityId,
+    socket_id: u32,
+) -> Option<Mat4> {
+    let player = world.get::<AnimPlayer>(target).ok()??;
+    evaluate_entity_socket_local_mat_at(
+        world,
+        anim_library,
+        target,
+        socket_id,
+        player.time_ticks,
+        player.sub_tick_q16,
+    )
 }
 
 /// Iteratively resolves `root_entity`'s world-space transform matrix (walking active
@@ -89,7 +110,34 @@ fn resolve_entity_world_mat(
             .copied()
             .filter(SocketAttach::is_active);
 
+        let effective_parent = world
+            .get::<Parent>(entity)
+            .ok()
+            .flatten()
+            .map(|p| p.entity)
+            .filter(|&p| world.is_alive(p) && world.get::<Transform3D>(p).ok().flatten().is_some());
+
         if let Some(attach) = active_attach {
+            // If the socket-attached entity also has a live `Parent` with `Transform3D`, resolve
+            // `parent_world` first so we can write `parent_world.inverse() * socket_world_mat`
+            // into `Transform3D` and prevent `HierarchyCache::propagate` from double-transforming.
+            let parent_world = if let Some(parent_entity) = effective_parent {
+                match states.get(&parent_entity).copied() {
+                    None => {
+                        stack.push(parent_entity);
+                        continue;
+                    }
+                    Some(AttachResolveState::Visiting | AttachResolveState::Failed) => {
+                        states.insert(entity, AttachResolveState::Failed);
+                        stack.pop();
+                        continue;
+                    }
+                    Some(AttachResolveState::Resolved { mat, .. }) => Some(mat),
+                }
+            } else {
+                None
+            };
+
             let target = attach.target_entity;
             match states.get(&target).copied() {
                 None => {
@@ -121,26 +169,55 @@ fn resolve_entity_world_mat(
                         stack.pop();
                         continue;
                     };
-                    let world_mat = target_mat * socket_local_mat;
-                    let Some(world_tf) = mat4_to_transform3d(world_mat) else {
-                        states.insert(entity, AttachResolveState::Failed);
-                        stack.pop();
-                        continue;
-                    };
-                    let resolved_mat = world_tf.to_mat4();
-                    if !resolved_mat.is_finite() {
+                    let socket_world_mat = target_mat * socket_local_mat;
+                    if !socket_world_mat.is_finite() {
                         states.insert(entity, AttachResolveState::Failed);
                         stack.pop();
                         continue;
                     }
-                    resolved_attach_transforms.insert(entity, world_tf);
-                    states.insert(
-                        entity,
-                        AttachResolveState::Resolved {
-                            mat: resolved_mat,
-                            depth,
-                        },
-                    );
+
+                    if let Some(parent_world_mat) = parent_world {
+                        let det = parent_world_mat.determinant();
+                        if !det.is_finite() || det.abs() <= 1e-12 {
+                            states.insert(entity, AttachResolveState::Failed);
+                            stack.pop();
+                            continue;
+                        }
+                        let local_mat = parent_world_mat.inverse() * socket_world_mat;
+                        let Some(attach_local_tf) = mat4_to_transform3d(local_mat) else {
+                            states.insert(entity, AttachResolveState::Failed);
+                            stack.pop();
+                            continue;
+                        };
+                        resolved_attach_transforms.insert(entity, attach_local_tf);
+                        states.insert(
+                            entity,
+                            AttachResolveState::Resolved {
+                                mat: socket_world_mat,
+                                depth,
+                            },
+                        );
+                    } else {
+                        let Some(world_tf) = mat4_to_transform3d(socket_world_mat) else {
+                            states.insert(entity, AttachResolveState::Failed);
+                            stack.pop();
+                            continue;
+                        };
+                        let resolved_mat = world_tf.to_mat4();
+                        if !resolved_mat.is_finite() {
+                            states.insert(entity, AttachResolveState::Failed);
+                            stack.pop();
+                            continue;
+                        }
+                        resolved_attach_transforms.insert(entity, world_tf);
+                        states.insert(
+                            entity,
+                            AttachResolveState::Resolved {
+                                mat: resolved_mat,
+                                depth,
+                            },
+                        );
+                    }
                     stack.pop();
                     continue;
                 }
@@ -149,13 +226,6 @@ fn resolve_entity_world_mat(
 
         // Not actively socket-attached: resolve via live `Parent` chain if parent is alive and
         // owns a `Transform3D`.
-        let effective_parent = world
-            .get::<Parent>(entity)
-            .ok()
-            .flatten()
-            .map(|p| p.entity)
-            .filter(|&p| world.is_alive(p) && world.get::<Transform3D>(p).ok().flatten().is_some());
-
         if let Some(parent_entity) = effective_parent {
             match states.get(&parent_entity).copied() {
                 None => {
@@ -211,18 +281,25 @@ fn resolve_entity_world_mat(
     }
 }
 
-/// Evaluates the deterministic world-space [`Transform3D`] of `socket_id` on `entity` at its
-/// current [`AnimPlayer`] playback position, resolving any `Parent` or `SocketAttach` ancestor
-/// chain (enforcing `MAX_ATTACH_DEPTH` and cycle safety).
+/// Evaluates the deterministic world-space [`Transform3D`] of `socket_id` on `entity` at an
+/// explicit fixed-point `(time_ticks, sub_tick_q16)` pose of `entity`'s active [`AnimPlayer`]
+/// clip, resolving any `Parent` or `SocketAttach` ancestor chain (enforcing `MAX_ATTACH_DEPTH`
+/// and cycle safety).
+///
+/// Use this helper in `ScriptPostPhysics` or post-step callbacks handling an [`AnimEvent`] so
+/// the queried pose matches `ev.anim_tick` deterministically even after `SimPhase::AnimationTick`
+/// has advanced `entity`'s [`AnimPlayer`] from tick `N` to `N + 1`.
 ///
 /// Returns `None` if `entity` is dead, lacks [`Transform3D`], [`AnimPlayer`], or a valid
 /// [`crate::anim::SimSkeleton`] containing `socket_id`, or if a cycle / depth overflow /
 /// non-finite matrix is encountered.
-pub fn socket_world_transform(
+pub fn socket_world_transform_at(
     world: &World,
     anim_library: &AnimLibrary,
     entity: EntityId,
     socket_id: u32,
+    time_ticks: u32,
+    sub_tick_q16: u32,
 ) -> Option<Transform3D> {
     if anim_library.is_empty() || socket_id == 0 || !world.is_alive(entity) {
         return None;
@@ -240,10 +317,48 @@ pub fn socket_world_transform(
         &mut stack,
     )?;
 
-    let socket_local_mat =
-        evaluate_entity_socket_local_mat(world, anim_library, entity, socket_id)?;
+    let socket_local_mat = evaluate_entity_socket_local_mat_at(
+        world,
+        anim_library,
+        entity,
+        socket_id,
+        time_ticks,
+        sub_tick_q16,
+    )?;
     let socket_world_mat = entity_world_mat * socket_local_mat;
     mat4_to_transform3d(socket_world_mat)
+}
+
+/// Evaluates the deterministic world-space [`Transform3D`] of `socket_id` on `entity` at its
+/// current [`AnimPlayer`] `(time_ticks, sub_tick_q16)` playback position, resolving any `Parent`
+/// or `SocketAttach` ancestor chain (enforcing `MAX_ATTACH_DEPTH` and cycle safety).
+///
+/// Note on tick timing: during `SimPhase::AnimationTick`, [`SocketAttach`] entities are posed at
+/// tick `N` before playing [`AnimPlayer`] components advance to tick `N + 1`. Calling this
+/// function after `AnimationTick` therefore evaluates the advanced `N + 1` pose; to query the
+/// exact tick-`N` pose matching an emitted [`AnimEvent`], use [`socket_world_transform_at`].
+///
+/// Returns `None` if `entity` is dead, lacks [`Transform3D`], [`AnimPlayer`], or a valid
+/// [`crate::anim::SimSkeleton`] containing `socket_id`, or if a cycle / depth overflow /
+/// non-finite matrix is encountered.
+pub fn socket_world_transform(
+    world: &World,
+    anim_library: &AnimLibrary,
+    entity: EntityId,
+    socket_id: u32,
+) -> Option<Transform3D> {
+    if anim_library.is_empty() || socket_id == 0 || !world.is_alive(entity) {
+        return None;
+    }
+    let player = world.get::<AnimPlayer>(entity).ok()??;
+    socket_world_transform_at(
+        world,
+        anim_library,
+        entity,
+        socket_id,
+        player.time_ticks,
+        player.sub_tick_q16,
+    )
 }
 
 #[inline]
@@ -331,9 +446,18 @@ fn advance_single_player(
             let to_end = dur_q16 - cursor;
             let step = remaining.min(to_end);
             let seg_end = cursor + step;
-            collect_markers_in_range(entity, clip, sim_tick, cursor, seg_end, false, out_events);
+            let end_inclusive = seg_end == dur_q16;
+            collect_markers_in_range(
+                entity,
+                clip,
+                sim_tick,
+                cursor,
+                seg_end,
+                end_inclusive,
+                out_events,
+            );
             remaining -= step;
-            cursor = if seg_end == dur_q16 { 0 } else { seg_end };
+            cursor = if end_inclusive { 0 } else { seg_end };
         }
 
         player.time_ticks = (cursor / Q16_ONE) as u32;
@@ -341,7 +465,7 @@ fn advance_single_player(
         player.flags &= !ANIM_PLAYER_FLAG_FINISHED;
     } else {
         let prev_q16 = u64::from(player.time_ticks) * Q16_ONE + u64::from(player.sub_tick_q16);
-        if prev_q16 > dur_q16 {
+        if prev_q16 > dur_q16 || (player.is_finished() && prev_q16 == dur_q16) {
             player.time_ticks = clip.duration_ticks;
             player.sub_tick_q16 = 0;
             player.flags |= ANIM_PLAYER_FLAG_FINISHED;
