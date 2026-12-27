@@ -295,14 +295,13 @@ impl RelayServer {
             NetError::Transport(format!("failed to read relay local address: {err}"))
         })?;
 
-        let metrics = Arc::new(RelayMetrics::default());
         let state = Arc::new(RelayState {
             config,
             rooms: Mutex::new(RoomsState {
                 next_peer_id: 1,
                 rooms: BTreeMap::new(),
             }),
-            metrics,
+            metrics: RelayMetrics::default(),
         });
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -544,11 +543,6 @@ fn build_quinn_server_config(config: &RelayConfig) -> NetResult<quinn::ServerCon
     Ok(server_config)
 }
 
-#[derive(Debug)]
-struct OutboundFrame {
-    bytes: Bytes,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum EvictKind {
     Normal,
@@ -561,7 +555,7 @@ enum EvictKind {
 #[derive(Clone)]
 struct PeerHandle {
     conn: Connection,
-    outbound_tx: mpsc::Sender<OutboundFrame>,
+    outbound_tx: mpsc::Sender<Bytes>,
     outbound_bytes: Arc<AtomicUsize>,
     evicted: Arc<AtomicBool>,
     max_outbound_bytes: usize,
@@ -596,7 +590,7 @@ impl PeerHandle {
             }
         }
 
-        if self.outbound_tx.try_send(OutboundFrame { bytes }).is_err() {
+        if self.outbound_tx.try_send(bytes).is_err() {
             self.outbound_bytes.fetch_sub(len, Ordering::AcqRel);
             return Err(());
         }
@@ -618,12 +612,12 @@ struct RoomsState {
 struct RelayState {
     config: RelayConfig,
     rooms: Mutex<RoomsState>,
-    metrics: Arc<RelayMetrics>,
+    metrics: RelayMetrics,
 }
 
 struct JoinedPeer {
     peer_id: PeerId,
-    outbound_rx: mpsc::Receiver<OutboundFrame>,
+    outbound_rx: mpsc::Receiver<Bytes>,
     outbound_bytes: Arc<AtomicUsize>,
     evicted: Arc<AtomicBool>,
 }
@@ -669,7 +663,7 @@ impl RelayState {
                 .clamp(1, MAX_PEERS_PER_ROOM);
 
             let (outbound_tx, outbound_rx) =
-                mpsc::channel::<OutboundFrame>(self.config.max_outbound_msgs_per_peer);
+                mpsc::channel::<Bytes>(self.config.max_outbound_msgs_per_peer);
             let outbound_bytes = Arc::new(AtomicUsize::new(0));
             let evicted = Arc::new(AtomicBool::new(false));
             let handle = PeerHandle {
@@ -1344,19 +1338,18 @@ async fn run_peer_writer(
     room_id: String,
     peer_id: PeerId,
     mut send_stream: SendStream,
-    mut rx: mpsc::Receiver<OutboundFrame>,
+    mut rx: mpsc::Receiver<Bytes>,
     outbound_bytes: Arc<AtomicUsize>,
     evicted: Arc<AtomicBool>,
     write_timeout: Duration,
 ) {
     while let Some(frame) = rx.recv().await {
-        let len = frame.bytes.len();
+        let len = frame.len();
         if evicted.load(Ordering::Acquire) {
             outbound_bytes.fetch_sub(len, Ordering::AcqRel);
             return;
         }
-        let write_res =
-            tokio::time::timeout(write_timeout, send_stream.write_all(&frame.bytes)).await;
+        let write_res = tokio::time::timeout(write_timeout, send_stream.write_all(&frame)).await;
         outbound_bytes.fetch_sub(len, Ordering::AcqRel);
         match write_res {
             Ok(Ok(())) => {}

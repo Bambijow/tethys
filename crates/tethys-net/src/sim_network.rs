@@ -138,16 +138,10 @@ pub struct NetworkSimStats {
     pub max_latency_us: u64,
 }
 
-#[derive(Clone, Debug, Default)]
-struct ChannelStreamState {
-    next_seq: u64,
-    last_deliver_us: u64,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum PacketKind {
     Datagram,
-    Reliable { channel: ChannelId, seq: u64 },
+    Reliable { channel: ChannelId },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -195,7 +189,7 @@ pub struct SimNetwork {
     next_peer_id: u64,
     next_insertion_seq: u64,
     peers: BTreeMap<PeerId, PeerMailbox>,
-    reliable_streams: BTreeMap<(PeerId, PeerId, ChannelId), ChannelStreamState>,
+    reliable_streams: BTreeMap<(PeerId, PeerId, ChannelId), u64>,
 }
 
 impl SimNetwork {
@@ -357,6 +351,7 @@ impl SimNetwork {
         self.reliable_streams
             .retain(|&(from, to, _), _| from != peer && to != peer);
         for mailbox in self.peers.values_mut() {
+            mailbox.in_flight.retain(|Reverse(pkt)| pkt.from != peer);
             mailbox
                 .control_events
                 .push_back(NetEvent::PeerDisconnected {
@@ -365,6 +360,15 @@ impl SimNetwork {
                 });
         }
         Ok(())
+    }
+
+    fn disconnect_peer_from(&mut self, local: PeerId, peer: PeerId, reason: &str) -> NetResult<()> {
+        if !self.peers.contains_key(&local) {
+            return Err(NetError::Disconnected(format!(
+                "local peer {local} is disconnected"
+            )));
+        }
+        self.remove_peer(peer, reason)
     }
 
     fn connected_peers_for(&self, local: PeerId, out_peers: &mut Vec<PeerId>) {
@@ -485,15 +489,12 @@ impl SimNetwork {
 
         let retrans_arrival_us = raw_arrival_us.saturating_add(retrans_penalty_us);
 
-        let state = self
+        let last_deliver_us = self
             .reliable_streams
             .entry((from, to, channel))
-            .or_default();
-        let channel_seq = state.next_seq;
-        state.next_seq = state.next_seq.saturating_add(1);
-
-        let deliver_us = retrans_arrival_us.max(state.last_deliver_us);
-        state.last_deliver_us = deliver_us;
+            .or_insert(0);
+        let deliver_us = retrans_arrival_us.max(*last_deliver_us);
+        *last_deliver_us = deliver_us;
 
         if deliver_us > raw_arrival_us {
             let stall_us = deliver_us - raw_arrival_us;
@@ -511,10 +512,7 @@ impl SimNetwork {
             insertion_seq,
             sent_us: self.now_us,
             from,
-            kind: PacketKind::Reliable {
-                channel,
-                seq: channel_seq,
-            },
+            kind: PacketKind::Reliable { channel },
             payload,
         };
         if let Some(mailbox) = self.peers.get_mut(&to) {
@@ -525,47 +523,42 @@ impl SimNetwork {
 
     fn poll_for(&mut self, peer: PeerId, out_events: &mut Vec<NetEvent>) -> NetResult<()> {
         let now_us = self.now_us;
-        let mut delivered_packets = Vec::new();
-        {
-            let mailbox = self
-                .peers
-                .get_mut(&peer)
-                .ok_or_else(|| NetError::Disconnected(format!("local peer {peer} disconnected")))?;
-            while let Some(ev) = mailbox.control_events.pop_front() {
-                out_events.push(ev);
-            }
-            while let Some(Reverse(top)) = mailbox.in_flight.peek() {
-                if top.deliver_us > now_us {
-                    break;
-                }
-                if let Some(Reverse(pkt)) = mailbox.in_flight.pop() {
-                    delivered_packets.push(pkt);
-                }
-            }
+        let stats = &mut self.stats;
+        let mailbox = self
+            .peers
+            .get_mut(&peer)
+            .ok_or_else(|| NetError::Disconnected(format!("local peer {peer} disconnected")))?;
+        while let Some(ev) = mailbox.control_events.pop_front() {
+            out_events.push(ev);
         }
-
-        for pkt in delivered_packets {
-            let latency_us = pkt.deliver_us.saturating_sub(pkt.sent_us);
-            let prior_deliveries = self.stats.datagrams_delivered + self.stats.reliable_delivered;
-            if prior_deliveries == 0 {
-                self.stats.min_latency_us = latency_us;
-                self.stats.max_latency_us = latency_us;
-            } else {
-                self.stats.min_latency_us = self.stats.min_latency_us.min(latency_us);
-                self.stats.max_latency_us = self.stats.max_latency_us.max(latency_us);
+        while let Some(Reverse(top)) = mailbox.in_flight.peek() {
+            if top.deliver_us > now_us {
+                break;
             }
-            self.stats.bytes_delivered += pkt.payload.len() as u64;
+            let Some(Reverse(pkt)) = mailbox.in_flight.pop() else {
+                break;
+            };
+            let latency_us = pkt.deliver_us.saturating_sub(pkt.sent_us);
+            let prior_deliveries = stats.datagrams_delivered + stats.reliable_delivered;
+            if prior_deliveries == 0 {
+                stats.min_latency_us = latency_us;
+                stats.max_latency_us = latency_us;
+            } else {
+                stats.min_latency_us = stats.min_latency_us.min(latency_us);
+                stats.max_latency_us = stats.max_latency_us.max(latency_us);
+            }
+            stats.bytes_delivered += pkt.payload.len() as u64;
 
             match pkt.kind {
                 PacketKind::Datagram => {
-                    self.stats.datagrams_delivered += 1;
+                    stats.datagrams_delivered += 1;
                     out_events.push(NetEvent::Datagram {
                         from: pkt.from,
                         payload: pkt.payload,
                     });
                 }
-                PacketKind::Reliable { channel, .. } => {
-                    self.stats.reliable_delivered += 1;
+                PacketKind::Reliable { channel } => {
+                    stats.reliable_delivered += 1;
                     out_events.push(NetEvent::Reliable {
                         from: pkt.from,
                         channel,
@@ -684,7 +677,7 @@ impl NetTransport for SimEndpoint {
             .network
             .lock()
             .map_err(|_| NetError::Transport("SimNetwork mutex poisoned".to_owned()))?;
-        guard.remove_peer(peer, reason)
+        guard.disconnect_peer_from(self.peer_id, peer, reason)
     }
 }
 
@@ -981,5 +974,51 @@ mod tests {
         let mut peers = Vec::with_capacity(4);
         a.connected_peers(&mut peers);
         assert_eq!(peers, vec![peer_b]);
+    }
+
+    #[test]
+    fn remove_peer_purges_stale_in_flight_packets_and_rejects_disconnected_endpoint() {
+        let cfg = NetworkSimConfig {
+            rtt_ms: 100,
+            ..NetworkSimConfig::default()
+        };
+        let (net, mut a, mut b) = SimNetwork::connect_pair(cfg).expect("connect pair");
+        let peer_a = a.local_peer_id();
+        let peer_b = b.local_peer_id();
+        let mut scratch = Vec::new();
+        a.poll(&mut scratch).expect("drain a");
+        scratch.clear();
+        b.poll(&mut scratch).expect("drain b");
+        scratch.clear();
+
+        // Queue in-flight datagram and reliable frame from A -> B (50ms one-way delay).
+        a.send_datagram(peer_b, Bytes::from_static(b"stale-dg"))
+            .expect("send datagram");
+        a.send_reliable(
+            peer_b,
+            ChannelId::GAMEPLAY,
+            Bytes::from_static(b"stale-rel"),
+        )
+        .expect("send reliable");
+
+        // Disconnect A before packets arrive.
+        a.disconnect_peer(peer_a, "bye").expect("disconnect self");
+
+        // Disconnected endpoint must reject further disconnect_peer calls.
+        assert!(matches!(
+            a.disconnect_peer(peer_b, "too late"),
+            Err(NetError::Disconnected(_))
+        ));
+
+        // Advance virtual clock well past delivery time and poll B.
+        net.lock().expect("lock").advance_us(200_000);
+        b.poll(&mut scratch).expect("poll b");
+        assert_eq!(
+            scratch,
+            vec![NetEvent::PeerDisconnected {
+                peer: peer_a,
+                reason: "bye".to_owned(),
+            }]
+        );
     }
 }

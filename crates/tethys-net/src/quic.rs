@@ -365,6 +365,17 @@ fn format_connection_error(err: &ConnectionError) -> String {
     }
 }
 
+fn map_outbound_send_err<T>(err: mpsc::error::TrySendError<T>, prefix: &str) -> NetError {
+    match err {
+        mpsc::error::TrySendError::Full(_) => {
+            NetError::Backpressure(format!("{prefix} outbound command queue is full"))
+        }
+        mpsc::error::TrySendError::Closed(_) => {
+            NetError::Disconnected(format!("{prefix} outbound dispatcher closed"))
+        }
+    }
+}
+
 /// Outbound command queued across the bounded async-to-sync bridge.
 #[derive(Debug)]
 enum OutboundCommand {
@@ -552,14 +563,7 @@ impl NetTransport for QuicTransport {
         }
         self.outbound_tx
             .try_send(OutboundCommand::SendDatagram { to, payload })
-            .map_err(|err| match err {
-                mpsc::error::TrySendError::Full(_) => {
-                    NetError::Backpressure("QUIC outbound command queue is full".to_owned())
-                }
-                mpsc::error::TrySendError::Closed(_) => {
-                    NetError::Disconnected("QUIC outbound dispatcher closed".to_owned())
-                }
-            })
+            .map_err(|err| map_outbound_send_err(err, "QUIC"))
     }
 
     fn send_reliable(&mut self, to: PeerId, channel: ChannelId, payload: Bytes) -> NetResult<()> {
@@ -583,14 +587,7 @@ impl NetTransport for QuicTransport {
                 channel,
                 payload,
             })
-            .map_err(|err| match err {
-                mpsc::error::TrySendError::Full(_) => {
-                    NetError::Backpressure("QUIC outbound command queue is full".to_owned())
-                }
-                mpsc::error::TrySendError::Closed(_) => {
-                    NetError::Disconnected("QUIC outbound dispatcher closed".to_owned())
-                }
-            })
+            .map_err(|err| map_outbound_send_err(err, "QUIC"))
     }
 
     fn poll(&mut self, out_events: &mut Vec<NetEvent>) -> NetResult<()> {
@@ -636,14 +633,7 @@ impl NetTransport for QuicTransport {
                 peer,
                 reason: reason.to_owned(),
             })
-            .map_err(|err| match err {
-                mpsc::error::TrySendError::Full(_) => {
-                    NetError::Backpressure("QUIC outbound command queue is full".to_owned())
-                }
-                mpsc::error::TrySendError::Closed(_) => {
-                    NetError::Disconnected("QUIC outbound dispatcher closed".to_owned())
-                }
-            })
+            .map_err(|err| map_outbound_send_err(err, "QUIC"))
     }
 }
 
@@ -1639,14 +1629,7 @@ impl NetTransport for QuicRelayClient {
         let target = self.resolve_target(to)?;
         self.outbound_tx
             .try_send(RelayOutbound::SendDatagram { target, payload })
-            .map_err(|err| match err {
-                mpsc::error::TrySendError::Full(_) => {
-                    NetError::Backpressure("QUIC relay outbound command queue is full".to_owned())
-                }
-                mpsc::error::TrySendError::Closed(_) => {
-                    NetError::Disconnected("QUIC relay outbound dispatcher closed".to_owned())
-                }
-            })
+            .map_err(|err| map_outbound_send_err(err, "QUIC relay"))
     }
 
     fn send_reliable(&mut self, to: PeerId, channel: ChannelId, payload: Bytes) -> NetResult<()> {
@@ -1663,14 +1646,7 @@ impl NetTransport for QuicRelayClient {
                 channel,
                 payload,
             })
-            .map_err(|err| match err {
-                mpsc::error::TrySendError::Full(_) => {
-                    NetError::Backpressure("QUIC relay outbound command queue is full".to_owned())
-                }
-                mpsc::error::TrySendError::Closed(_) => {
-                    NetError::Disconnected("QUIC relay outbound dispatcher closed".to_owned())
-                }
-            })
+            .map_err(|err| map_outbound_send_err(err, "QUIC relay"))
     }
 
     fn poll(&mut self, out_events: &mut Vec<NetEvent>) -> NetResult<()> {
@@ -1753,14 +1729,7 @@ impl NetTransport for QuicRelayClient {
                 .try_send(RelayOutbound::Leave {
                     reason: reason.to_owned(),
                 })
-                .map_err(|err| match err {
-                    mpsc::error::TrySendError::Full(_) => NetError::Backpressure(
-                        "QUIC relay outbound command queue is full".to_owned(),
-                    ),
-                    mpsc::error::TrySendError::Closed(_) => {
-                        NetError::Disconnected("QUIC relay outbound dispatcher closed".to_owned())
-                    }
-                })
+                .map_err(|err| map_outbound_send_err(err, "QUIC relay"))
         } else if self.connected_peers.contains(&peer) {
             Err(NetError::Unsupported(
                 "relay clients cannot disconnect remote peers directly; pass PeerId::NONE or local_peer_id to leave the room"

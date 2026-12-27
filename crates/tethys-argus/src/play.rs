@@ -1368,6 +1368,23 @@ struct RemotePeerState {
     aborted: bool,
 }
 
+impl RemotePeerState {
+    fn step_once(&mut self) {
+        let stepped = self
+            .booted
+            .scripts
+            .step_sim_world(&mut self.booted.sim)
+            .is_ok();
+        self.booted.scripts.clear_guards();
+        self.booted.scripts.clear_audio_cmds();
+        if stepped {
+            self.ticks_executed = self.ticks_executed.saturating_add(1);
+        } else {
+            self.aborted = true;
+        }
+    }
+}
+
 struct MultiEndpointNetSim {
     net: Arc<Mutex<SimNetwork>>,
     primary_ep: SimEndpoint,
@@ -1534,18 +1551,7 @@ impl MultiEndpointNetSim {
                     frame.tick = remote.ticks_executed;
                     remote.booted.sim.stage_input_frame(frame);
                 }
-                match remote.booted.scripts.step_sim_world(&mut remote.booted.sim) {
-                    Ok(_) => {
-                        remote.booted.scripts.clear_guards();
-                        remote.booted.scripts.clear_audio_cmds();
-                        remote.ticks_executed = remote.ticks_executed.saturating_add(1);
-                    }
-                    Err(_) => {
-                        remote.booted.scripts.clear_guards();
-                        remote.booted.scripts.clear_audio_cmds();
-                        remote.aborted = true;
-                    }
-                }
+                remote.step_once();
             }
         }
         Ok(())
@@ -1646,18 +1652,7 @@ impl MultiEndpointNetSim {
                     })?;
                 }
                 catchup_step = catchup_step.saturating_add(1);
-                match remote.booted.scripts.step_sim_world(&mut remote.booted.sim) {
-                    Ok(_) => {
-                        remote.booted.scripts.clear_guards();
-                        remote.booted.scripts.clear_audio_cmds();
-                        remote.ticks_executed = remote.ticks_executed.saturating_add(1);
-                    }
-                    Err(_) => {
-                        remote.booted.scripts.clear_guards();
-                        remote.booted.scripts.clear_audio_cmds();
-                        remote.aborted = true;
-                    }
-                }
+                remote.step_once();
             }
         }
 
