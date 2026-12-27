@@ -67,6 +67,12 @@ pub const DEFAULT_CANCEL_CHECK_INTERVAL: u64 = 64;
 /// Default rollback injection interval in ticks for [`PlayInvariant::DeterminismCheck`] (`30`).
 pub const DEFAULT_ROLLBACK_EVERY_N_TICKS: u32 = 30;
 
+/// Maximum number of explicit simulation ticks allowed in [`PlayBudgets::gpu_budget_ticks`] (`32`).
+///
+/// Checked against the pre-dedup length of `gpu_budget_ticks` to prevent unbounded request payloads
+/// and excessive headless Lavapipe dispatches.
+pub const MAX_GPU_BUDGET_TICKS: usize = 32;
+
 /// Narrowphase shape-to-shape touching threshold in meters (`1e-3 m` = `1 mm`) for
 /// [`PlayInvariant::ReachEntityOrZone`].
 pub const REACH_CONTACT_TOLERANCE_M: f32 = 1.0e-3;
@@ -487,8 +493,23 @@ impl PlayInvariant {
     }
 }
 
-/// Deterministic simulation budgets enforced per tick across [`critic_play`] runs.
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+/// Pure-data GPU resource observation captured at a single simulation tick for deterministic
+/// architectural budget evaluation via [`PlayBudgets::evaluate_gpu_budgets`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpuBudgetObservation {
+    /// Total draw calls submitted for the sampled frame.
+    pub draw_calls: u64,
+    /// Total triangles submitted for the sampled frame.
+    pub triangles: u64,
+    /// Optional measured pixel overdraw ratio (`>= 0.0`) when an overdraw audit pass was executed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overdraw_ratio: Option<f32>,
+    /// Estimated GPU VRAM footprint strictly in bytes.
+    pub vram_estimate_bytes: u64,
+}
+
+/// Deterministic simulation and architectural GPU budgets enforced across [`critic_play`] runs.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlayBudgets {
     /// Strict deterministic ceiling on total Luau instruction fuel consumed per tick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -503,6 +524,167 @@ pub struct PlayBudgets {
     /// via wall-clock timers inside `tethys-argus` Simulation Plane).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_sim_tick_us: Option<u64>,
+    /// Strict architectural ceiling on draw calls per sampled tick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_draw_calls: Option<u64>,
+    /// Strict architectural ceiling on submitted triangles per sampled tick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_triangles: Option<u64>,
+    /// Strict architectural ceiling on measured pixel overdraw ratio per sampled tick
+    /// (must be finite and `>= 0.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_overdraw_ratio: Option<f32>,
+    /// Strict architectural ceiling on estimated GPU VRAM usage in MiB per sampled tick
+    /// (must be finite and `>= 0.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_vram_estimate_mb: Option<f64>,
+    /// Optional explicit 0-indexed simulation ticks (`0..=max_ticks`) at which GPU budgets should
+    /// be sampled (defaults to `[ticks_executed]` when `None`).
+    ///
+    /// Validated against [`MAX_GPU_BUDGET_TICKS`] using the **pre-dedup** vector length to prevent
+    /// unbounded request payloads and excessive headless Lavapipe dispatches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_budget_ticks: Option<Vec<u64>>,
+}
+
+impl PlayBudgets {
+    /// Validates all architectural GPU budget parameters against `max_ticks`.
+    ///
+    /// Rejects non-finite or negative `max_overdraw_ratio` / `max_vram_estimate_mb`, empty
+    /// `gpu_budget_ticks`, `gpu_budget_ticks.len() > MAX_GPU_BUDGET_TICKS` (**checked pre-dedup**
+    /// to prevent unbounded payloads and Lavapipe dispatches), and any tick strictly greater than
+    /// `max_ticks` (`FlightRecorder` ticks are 0-indexed in `0..=max_ticks`, where `0` is the
+    /// initial state).
+    pub fn validate(&self, max_ticks: u64) -> ArgusResult<()> {
+        if let Some(v) = self.max_overdraw_ratio
+            && (!v.is_finite() || v < 0.0)
+        {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!("PlayBudgets::max_overdraw_ratio ({v}) must be finite and >= 0.0"),
+            });
+        }
+        if let Some(v) = self.max_vram_estimate_mb
+            && (!v.is_finite() || v < 0.0)
+        {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "PlayBudgets::max_vram_estimate_mb ({v}) must be finite and >= 0.0"
+                ),
+            });
+        }
+        if let Some(ref ticks) = self.gpu_budget_ticks {
+            if ticks.is_empty() {
+                return Err(ArgusError::InvalidConfig {
+                    reason: "PlayBudgets::gpu_budget_ticks must not be empty when specified"
+                        .to_owned(),
+                });
+            }
+            if ticks.len() > MAX_GPU_BUDGET_TICKS {
+                return Err(ArgusError::InvalidConfig {
+                    reason: format!(
+                        "PlayBudgets::gpu_budget_ticks length ({}) exceeds MAX_GPU_BUDGET_TICKS ({MAX_GPU_BUDGET_TICKS}) pre-dedup",
+                        ticks.len()
+                    ),
+                });
+            }
+            for &tick in ticks {
+                if tick > max_ticks {
+                    return Err(ArgusError::InvalidConfig {
+                        reason: format!(
+                            "PlayBudgets::gpu_budget_ticks contains tick {tick} > max_ticks ({max_ticks})"
+                        ),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if any architectural GPU budget (`max_draw_calls`, `max_triangles`,
+    /// `max_overdraw_ratio`, or `max_vram_estimate_mb`) is configured.
+    pub fn has_gpu_budgets(&self) -> bool {
+        self.max_draw_calls.is_some()
+            || self.max_triangles.is_some()
+            || self.max_overdraw_ratio.is_some()
+            || self.max_vram_estimate_mb.is_some()
+    }
+
+    /// Returns `true` if `max_overdraw_ratio` is configured and requires an overdraw audit pass.
+    pub fn requires_overdraw_audit(&self) -> bool {
+        self.max_overdraw_ratio.is_some()
+    }
+
+    /// Resolves the sorted, deduplicated list of 0-indexed ticks (`0..=ticks_executed`) at which
+    /// GPU budgets should be evaluated.
+    ///
+    /// When `gpu_budget_ticks` is `None`, returns `vec![ticks_executed]`. When `Some(ticks)`,
+    /// filters to ticks `<= ticks_executed`, sorts ascending, deduplicates, and falls back to
+    /// `vec![ticks_executed]` if no requested ticks were reached (e.g. due to an early abort).
+    pub fn resolved_gpu_budget_ticks(&self, ticks_executed: u64) -> Vec<u64> {
+        let Some(ref ticks) = self.gpu_budget_ticks else {
+            return vec![ticks_executed];
+        };
+        let mut resolved: Vec<u64> = ticks
+            .iter()
+            .copied()
+            .filter(|&tick| tick <= ticks_executed)
+            .collect();
+        resolved.sort_unstable();
+        resolved.dedup();
+        if resolved.is_empty() {
+            vec![ticks_executed]
+        } else {
+            resolved
+        }
+    }
+
+    /// Deterministically evaluates all configured architectural GPU budgets against `observed` at
+    /// `tick`, returning violation descriptions in canonical field order:
+    /// `max_draw_calls`, `max_triangles`, `max_overdraw_ratio`, `max_vram_estimate_mb`.
+    pub fn evaluate_gpu_budgets(&self, tick: u64, observed: GpuBudgetObservation) -> Vec<String> {
+        let mut violations = Vec::new();
+        if let Some(limit) = self.max_draw_calls
+            && observed.draw_calls > limit
+        {
+            violations.push(format!(
+                "gpu budget exceeded at tick {tick}: draw_calls {} > max_draw_calls {limit}",
+                observed.draw_calls
+            ));
+        }
+        if let Some(limit) = self.max_triangles
+            && observed.triangles > limit
+        {
+            violations.push(format!(
+                "gpu budget exceeded at tick {tick}: triangles {} > max_triangles {limit}",
+                observed.triangles
+            ));
+        }
+        if let Some(limit) = self.max_overdraw_ratio {
+            match observed.overdraw_ratio {
+                Some(ratio) if ratio.is_finite() => {
+                    if ratio > limit {
+                        violations.push(format!(
+                            "gpu budget exceeded at tick {tick}: overdraw_ratio {ratio:.3} > max_overdraw_ratio {limit:.3}"
+                        ));
+                    }
+                }
+                _ => {
+                    violations.push(format!(
+                        "gpu budget exceeded at tick {tick}: overdraw_ratio unavailable while max_overdraw_ratio {limit:.3} is configured"
+                    ));
+                }
+            }
+        }
+        if let Some(limit_mb) = self.max_vram_estimate_mb {
+            let observed_mb = (observed.vram_estimate_bytes as f64) / (1024.0 * 1024.0);
+            if observed_mb > limit_mb {
+                violations.push(format!(
+                    "gpu budget exceeded at tick {tick}: vram_estimate_mb {observed_mb:.2} > max_vram_estimate_mb {limit_mb:.2}"
+                ));
+            }
+        }
+        violations
+    }
 }
 
 /// Complete specification for a [`critic_play`] headless playtest invocation.
@@ -776,6 +958,8 @@ pub fn critic_play_with_resources(
             ),
         });
     }
+
+    request.budgets.validate(request.max_ticks)?;
 
     let decoded_replay = match &request.scenario {
         PlayScenario::Timeline { .. } | PlayScenario::NavBot(_) => None,
@@ -4876,6 +5060,7 @@ return M
                 max_active_entities: Some(10),
                 max_dynamic_bodies: Some(4),
                 max_sim_tick_us: Some(2_000),
+                ..PlayBudgets::default()
             },
             recorder_config: None,
             limits: None,
@@ -4960,6 +5145,7 @@ return M
                 max_active_entities: Some(3),
                 max_dynamic_bodies: Some(1),
                 max_sim_tick_us: None,
+                ..PlayBudgets::default()
             },
             recorder_config: None,
             limits: None,
@@ -5493,5 +5679,260 @@ post_physics = []
         // 3. Assert `recorded_run.scene_snapshot` and `recorded_run.geometry` remain identical!
         assert_eq!(run.scene_snapshot, snapshot_before_mutation);
         assert_eq!(run.geometry, geometry_before_mutation);
+    }
+
+    #[test]
+    fn play_budgets_json_roundtrip_with_and_without_gpu_fields() {
+        // Legacy payload without GPU budget fields must deserialize cleanly and omit them on re-encode.
+        let legacy_json = r#"{"max_script_fuel_per_tick":10000,"max_sim_tick_us":500}"#;
+        let legacy: PlayBudgets = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.max_script_fuel_per_tick, Some(10_000));
+        assert_eq!(legacy.max_sim_tick_us, Some(500));
+        assert_eq!(legacy.max_draw_calls, None);
+        assert_eq!(legacy.max_triangles, None);
+        assert_eq!(legacy.max_overdraw_ratio, None);
+        assert_eq!(legacy.max_vram_estimate_mb, None);
+        assert_eq!(legacy.gpu_budget_ticks, None);
+        let legacy_rt = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_rt.get("max_draw_calls").is_none());
+        assert!(legacy_rt.get("max_triangles").is_none());
+        assert!(legacy_rt.get("max_overdraw_ratio").is_none());
+        assert!(legacy_rt.get("max_vram_estimate_mb").is_none());
+        assert!(legacy_rt.get("gpu_budget_ticks").is_none());
+
+        // Full payload with all GPU budget fields must round-trip losslessly.
+        let full = PlayBudgets {
+            max_script_fuel_per_tick: Some(250_000),
+            max_active_entities: Some(64),
+            max_dynamic_bodies: Some(16),
+            max_sim_tick_us: Some(1_000),
+            max_draw_calls: Some(128),
+            max_triangles: Some(50_000),
+            max_overdraw_ratio: Some(2.5),
+            max_vram_estimate_mb: Some(128.5),
+            gpu_budget_ticks: Some(vec![0, 15, 60]),
+        };
+        let encoded = serde_json::to_string(&full).unwrap();
+        let decoded: PlayBudgets = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, full);
+    }
+
+    #[test]
+    fn play_budgets_validate_rejects_invalid_and_accepts_boundary_inputs() {
+        // Default and valid boundary values (`tick == 0`, `tick == max_ticks`, `len == MAX_GPU_BUDGET_TICKS`).
+        PlayBudgets::default().validate(0).unwrap();
+        let boundary = PlayBudgets {
+            max_draw_calls: Some(0),
+            max_triangles: Some(0),
+            max_overdraw_ratio: Some(0.0),
+            max_vram_estimate_mb: Some(0.0),
+            gpu_budget_ticks: Some((0..MAX_GPU_BUDGET_TICKS as u64).collect()),
+            ..PlayBudgets::default()
+        };
+        boundary
+            .validate((MAX_GPU_BUDGET_TICKS as u64) - 1)
+            .unwrap();
+
+        let exact_endpoints = PlayBudgets {
+            gpu_budget_ticks: Some(vec![0, 100]),
+            ..PlayBudgets::default()
+        };
+        exact_endpoints.validate(100).unwrap();
+
+        // Reject NaN, +Inf, -Inf, and negative values for `max_overdraw_ratio`.
+        for bad_f32 in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.1_f32] {
+            let err = PlayBudgets {
+                max_overdraw_ratio: Some(bad_f32),
+                ..PlayBudgets::default()
+            }
+            .validate(60)
+            .unwrap_err();
+            assert_eq!(err.code(), "ARGUS_INVALID_CONFIG");
+        }
+
+        // Reject NaN, +Inf, -Inf, and negative values for `max_vram_estimate_mb`.
+        for bad_f64 in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1_f64] {
+            let err = PlayBudgets {
+                max_vram_estimate_mb: Some(bad_f64),
+                ..PlayBudgets::default()
+            }
+            .validate(60)
+            .unwrap_err();
+            assert_eq!(err.code(), "ARGUS_INVALID_CONFIG");
+        }
+
+        // Reject empty `gpu_budget_ticks`.
+        let err = PlayBudgets {
+            gpu_budget_ticks: Some(vec![]),
+            ..PlayBudgets::default()
+        }
+        .validate(60)
+        .unwrap_err();
+        assert_eq!(err.code(), "ARGUS_INVALID_CONFIG");
+
+        // Reject `len > MAX_GPU_BUDGET_TICKS` PRE-DEDUP even when all entries are duplicates!
+        let err = PlayBudgets {
+            gpu_budget_ticks: Some(vec![0; MAX_GPU_BUDGET_TICKS + 1]),
+            ..PlayBudgets::default()
+        }
+        .validate(60)
+        .unwrap_err();
+        assert_eq!(err.code(), "ARGUS_INVALID_CONFIG");
+
+        // Reject `tick > max_ticks`.
+        let err = PlayBudgets {
+            gpu_budget_ticks: Some(vec![0, 61]),
+            ..PlayBudgets::default()
+        }
+        .validate(60)
+        .unwrap_err();
+        assert_eq!(err.code(), "ARGUS_INVALID_CONFIG");
+    }
+
+    #[test]
+    fn play_budgets_helpers_and_resolved_ticks() {
+        let none = PlayBudgets::default();
+        assert!(!none.has_gpu_budgets());
+        assert!(!none.requires_overdraw_audit());
+        assert_eq!(none.resolved_gpu_budget_ticks(45), vec![45]);
+
+        let draw_only = PlayBudgets {
+            max_draw_calls: Some(50),
+            ..PlayBudgets::default()
+        };
+        assert!(draw_only.has_gpu_budgets());
+        assert!(!draw_only.requires_overdraw_audit());
+
+        let tri_only = PlayBudgets {
+            max_triangles: Some(1_000),
+            ..PlayBudgets::default()
+        };
+        assert!(tri_only.has_gpu_budgets());
+        assert!(!tri_only.requires_overdraw_audit());
+
+        let vram_only = PlayBudgets {
+            max_vram_estimate_mb: Some(64.0),
+            ..PlayBudgets::default()
+        };
+        assert!(vram_only.has_gpu_budgets());
+        assert!(!vram_only.requires_overdraw_audit());
+
+        let overdraw = PlayBudgets {
+            max_overdraw_ratio: Some(3.0),
+            gpu_budget_ticks: Some(vec![30, 10, 30, 0, 50]),
+            ..PlayBudgets::default()
+        };
+        assert!(overdraw.has_gpu_budgets());
+        assert!(overdraw.requires_overdraw_audit());
+        // Sorted, deduped, and filtered to `<= ticks_executed`.
+        assert_eq!(overdraw.resolved_gpu_budget_ticks(40), vec![0, 10, 30]);
+        assert_eq!(overdraw.resolved_gpu_budget_ticks(50), vec![0, 10, 30, 50]);
+
+        // Early abort before any requested tick falls back to `[ticks_executed]`.
+        let late_ticks = PlayBudgets {
+            gpu_budget_ticks: Some(vec![20, 40]),
+            ..PlayBudgets::default()
+        };
+        assert_eq!(late_ticks.resolved_gpu_budget_ticks(5), vec![5]);
+    }
+
+    #[test]
+    fn play_budgets_evaluate_gpu_budgets_boundaries_and_formatting() {
+        let budgets = PlayBudgets {
+            max_draw_calls: Some(100),
+            max_triangles: Some(10_000),
+            max_overdraw_ratio: Some(2.5),
+            max_vram_estimate_mb: Some(64.0),
+            ..PlayBudgets::default()
+        };
+
+        // Exactly at boundary passes with zero violations.
+        let at_boundary = GpuBudgetObservation {
+            draw_calls: 100,
+            triangles: 10_000,
+            overdraw_ratio: Some(2.5),
+            vram_estimate_bytes: 64 * 1024 * 1024,
+        };
+        assert!(budgets.evaluate_gpu_budgets(12, at_boundary).is_empty());
+
+        // Above boundary on all 4 metrics produces deterministic fixed-precision messages in order.
+        let over_all = GpuBudgetObservation {
+            draw_calls: 101,
+            triangles: 10_001,
+            overdraw_ratio: Some(2.5126),
+            vram_estimate_bytes: 64 * 1024 * 1024 + 512 * 1024, // 64.50 MiB
+        };
+        let violations = budgets.evaluate_gpu_budgets(12, over_all);
+        assert_eq!(
+            violations,
+            vec![
+                "gpu budget exceeded at tick 12: draw_calls 101 > max_draw_calls 100".to_owned(),
+                "gpu budget exceeded at tick 12: triangles 10001 > max_triangles 10000".to_owned(),
+                "gpu budget exceeded at tick 12: overdraw_ratio 2.513 > max_overdraw_ratio 2.500"
+                    .to_owned(),
+                "gpu budget exceeded at tick 12: vram_estimate_mb 64.50 > max_vram_estimate_mb 64.00"
+                    .to_owned(),
+            ]
+        );
+
+        // Missing or non-finite `overdraw_ratio` when `max_overdraw_ratio` is configured fails deterministically.
+        for bad_overdraw in [None, Some(f32::NAN), Some(f32::INFINITY)] {
+            let obs = GpuBudgetObservation {
+                draw_calls: 10,
+                triangles: 100,
+                overdraw_ratio: bad_overdraw,
+                vram_estimate_bytes: 1024,
+            };
+            let v = budgets.evaluate_gpu_budgets(7, obs);
+            assert_eq!(
+                v,
+                vec![
+                    "gpu budget exceeded at tick 7: overdraw_ratio unavailable while max_overdraw_ratio 2.500 is configured"
+                        .to_owned()
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn critic_play_with_assets_rejects_invalid_budgets_before_sim_and_keeps_sim_tick_us_advisory() {
+        let (ws, scripts) = make_play_fixture(STANDARD_CTRL_SCRIPT);
+
+        // Invalid GPU budget is rejected immediately with `ARGUS_INVALID_CONFIG` even if the
+        // scene would otherwise not exist (proving validation runs before scene/sim setup).
+        let invalid_req = PlayRequest {
+            scene: Some("scenes/nonexistent_scene".to_owned()),
+            scenario: PlayScenario::Timeline { entries: vec![] },
+            seeds: vec![1],
+            max_ticks: 10,
+            invariants: vec![],
+            budgets: PlayBudgets {
+                max_overdraw_ratio: Some(-1.0),
+                ..PlayBudgets::default()
+            },
+            recorder_config: None,
+            limits: None,
+        };
+        let err =
+            critic_play_with_assets(&ws, &scripts, &invalid_req, None, None, None).unwrap_err();
+        assert_eq!(err.code(), "ARGUS_INVALID_CONFIG");
+
+        // `max_sim_tick_us: Some(1)` remains strictly advisory and never causes a budget violation.
+        let advisory_req = PlayRequest {
+            scene: None,
+            scenario: PlayScenario::Timeline { entries: vec![] },
+            seeds: vec![1],
+            max_ticks: 10,
+            invariants: vec![],
+            budgets: PlayBudgets {
+                max_sim_tick_us: Some(1),
+                ..PlayBudgets::default()
+            },
+            recorder_config: None,
+            limits: None,
+        };
+        let out = critic_play_with_assets(&ws, &scripts, &advisory_req, None, None, None).unwrap();
+        assert!(out.report.passed);
+        assert!(out.report.seed_results[0].budget_violations.is_empty());
     }
 }

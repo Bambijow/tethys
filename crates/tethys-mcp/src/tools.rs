@@ -1,4 +1,4 @@
-//! All 17 Model Context Protocol (MCP) tools, JSON Schema `inputSchema` definitions,
+//! All 18 Model Context Protocol (MCP) tools, JSON Schema `inputSchema` definitions,
 //! and tool execution handlers for Tethys, Open-Argus, `tethys-render`, and `tethys-assets`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,8 +19,9 @@ use tethys_assets::{
 };
 use tethys_core::math::{Mat4, Quat, Vec3, canonicalize_zero_f32};
 use tethys_render::{
-    ArgusOverlayKind, DebugView, ScreenshotFormat, ShaderDiagnosticSeverity, ShaderPipelineProfile,
-    TemporalUpscalerMode, TsrConfig, validate_reflection_against_pipeline,
+    ArgusOverlayKind, DEFAULT_OVERDRAW_THRESHOLD, DebugView, ScreenshotFormat,
+    ShaderDiagnosticSeverity, ShaderPipelineProfile, TemporalUpscalerMode, TsrConfig,
+    validate_reflection_against_pipeline,
 };
 use tethys_scene::{
     PATCH_SCHEMA_VERSION, ProjectProfile, ResolvedEntity, SceneError, SceneErrorCode, ScenePatch,
@@ -32,9 +33,10 @@ use tethys_sim::WorldProfile;
 use crate::error::{McpError, McpResult};
 use crate::measure_wall_time_ms;
 use crate::screenshot::{
-    DEFAULT_SCREENSHOT_HEIGHT, DEFAULT_SCREENSHOT_WIDTH, MAX_SCREENSHOT_DIMENSION,
-    ScreenshotCameraOverride, ScreenshotRequestData, TemporalScreenshotPrefixFrame,
-    build_and_validate_render_camera_for_world,
+    DEFAULT_SCREENSHOT_HEIGHT, DEFAULT_SCREENSHOT_WIDTH, LightingAuditRequestData,
+    MAX_SCREENSHOT_DIMENSION, ScreenshotCameraOverride, ScreenshotRequestData,
+    TemporalScreenshotPrefixFrame, build_and_validate_render_camera_for_world,
+    prepare_gpu_budget_tick_requests,
 };
 use crate::session::{
     SessionPool, SimSession, SimSessionId, TransportSessionId, validate_shader_path,
@@ -109,7 +111,7 @@ impl ToolCallOutput {
     }
 }
 
-/// Returns `true` if `name` is one of the 17 registered Tethys MCP tools.
+/// Returns `true` if `name` is one of the 18 registered Tethys MCP tools.
 pub fn is_known_tool(name: &str) -> bool {
     matches!(
         name,
@@ -126,6 +128,7 @@ pub fn is_known_tool(name: &str) -> bool {
             | "argus.trace_input"
             | "argus.diagnose_failure"
             | "argus.screenshot"
+            | "argus.lighting_audit"
             | "asset.ingest"
             | "asset.manifest"
             | "asset.search"
@@ -133,7 +136,7 @@ pub fn is_known_tool(name: &str) -> bool {
     )
 }
 
-/// Returns all 17 Tethys MCP tool definitions in deterministic catalog order.
+/// Returns all 18 Tethys MCP tool definitions in deterministic catalog order.
 pub fn list_tool_definitions() -> Vec<ToolDefinition> {
     let vec3_schema = json!({
         "type": "array",
@@ -425,7 +428,8 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                             "depth",
                             "motion_vectors",
                             "reactive_mask",
-                            "gi_probes"
+                            "gi_probes",
+                            "overdraw"
                         ],
                         "default": "final"
                     },
@@ -444,6 +448,65 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                         "type": "string",
                         "enum": ["png", "webp"],
                         "default": "png"
+                    }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "argus.lighting_audit".to_owned(),
+            description: "Run a deterministic photometric luminance, hardware stencil overdraw, and focus-entity silhouette contrast audit against a recorded playtest tick, returning pure JSON with zero image tokens.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["session_id", "run_id", "tick"],
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "run_id": { "type": "string" },
+                    "tick": { "type": "integer", "minimum": 0 },
+                    "camera": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "projection": {
+                                "type": "string",
+                                "enum": ["perspective", "orthographic"]
+                            },
+                            "pos": vec3_schema,
+                            "target": vec3_schema,
+                            "up": vec3_schema,
+                            "fov_deg": { "type": "number" },
+                            "ortho_height": { "type": "number" },
+                            "near": { "type": "number" },
+                            "far": { "type": "number" }
+                        }
+                    },
+                    "resolution": {
+                        "type": "array",
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "items": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": MAX_SCREENSHOT_DIMENSION
+                        },
+                        "default": [DEFAULT_SCREENSHOT_WIDTH, DEFAULT_SCREENSHOT_HEIGHT]
+                    },
+                    "focus_entity": { "type": "string" },
+                    "overdraw_threshold": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": DEFAULT_OVERDRAW_THRESHOLD
+                    },
+                    "upscaler": {
+                        "type": "string",
+                        "enum": ["passthrough", "mit_tsr"],
+                        "default": "passthrough"
+                    },
+                    "render_scale": {
+                        "type": "number",
+                        "minimum": 0.5,
+                        "maximum": 1.0,
+                        "default": 1.0
                     }
                 }
             }),
@@ -622,6 +685,9 @@ pub fn call_tool_with_attachments(
         "argus.diagnose_failure" => handle_argus_diagnose_failure(pool, transport_id, args_obj)
             .map(ToolCallOutput::json_only),
         "argus.screenshot" => handle_argus_screenshot(pool, transport_id, args_obj),
+        "argus.lighting_audit" => {
+            handle_argus_lighting_audit(pool, transport_id, args_obj).map(ToolCallOutput::json_only)
+        }
         "asset.ingest" => handle_asset_ingest(pool, args_obj).map(ToolCallOutput::json_only),
         "asset.manifest" => handle_asset_manifest(pool, args_obj).map(ToolCallOutput::json_only),
         "asset.search" => handle_asset_search(pool, args_obj).map(ToolCallOutput::json_only),
@@ -1413,72 +1479,178 @@ fn handle_critic_play(
 ) -> McpResult<Value> {
     let args: CriticPlayArgs = parse_tool_args("critic.play", raw)?;
     let sim_id = SimSessionId(args.session_id.clone());
+    let budgets = args.budgets.clone();
+    let eval_gpu_budgets = budgets.has_gpu_budgets();
+
+    enum PlayInsertStage {
+        Inserted {
+            run_id: String,
+            report: tethys_argus::PlayReport,
+        },
+        DeferredGpuEval {
+            recorded_run: Box<tethys_argus::RecordedRun>,
+            gpu_requests: Vec<ScreenshotRequestData>,
+            compiled_shaders: BTreeMap<String, Arc<tethys_render::CompiledShaderArtifact>>,
+        },
+    }
 
     let catalog = pool.base().asset_catalog_snapshot();
-    pool.with_session(&sim_id, transport_id, |session, cancel_flag| {
-        let scene_hint = resolve_play_scene_hint(session, &args);
-        let shared_static = match scene_hint.as_deref() {
-            Some(target) if session.workspace.lookup_scene(target).is_some() => {
-                Some(session.get_or_build_static_colliders_with_assets(target, catalog.as_ref())?)
+    let (stage, elapsed_ms, ticks_per_sec) =
+        pool.with_session(&sim_id, transport_id, |session, cancel_flag| {
+            let scene_hint = resolve_play_scene_hint(session, &args);
+            let shared_static = match scene_hint.as_deref() {
+                Some(target) if session.workspace.lookup_scene(target).is_some() => Some(
+                    session.get_or_build_static_colliders_with_assets(target, catalog.as_ref())?,
+                ),
+                _ => None,
+            };
+
+            let effective_request_scene = match (&args.scene, &args.scenario) {
+                (Some(s), _) => Some(s.clone()),
+                (None, PlayScenario::Timeline { .. } | PlayScenario::NavBot(_))
+                    if !session.scene.is_empty() =>
+                {
+                    Some(session.scene.clone())
+                }
+                (None, _) => None,
+            };
+
+            let play_request = PlayRequest {
+                scene: effective_request_scene,
+                scenario: args.scenario,
+                seeds: args.seeds,
+                max_ticks: args.max_ticks,
+                invariants: args.invariants,
+                budgets: args.budgets,
+                recorder_config: args.recorder_config,
+                limits: args.limits,
+            };
+
+            let (outcome_res, elapsed_ms) = measure_wall_time_ms(|| {
+                critic_play_with_assets(
+                    &session.workspace,
+                    &session.scripts,
+                    &play_request,
+                    shared_static,
+                    Some(catalog.as_ref()),
+                    Some(cancel_flag.as_ref()),
+                )
+            });
+            let outcome = outcome_res?;
+
+            let elapsed_secs = elapsed_ms / 1_000.0;
+            let ticks_per_sec = if elapsed_secs > 1.0e-9 {
+                (outcome.report.total_ticks as f64) / elapsed_secs
+            } else {
+                0.0
+            };
+
+            if eval_gpu_budgets {
+                let retained_ticks = outcome
+                    .report
+                    .seed_results
+                    .iter()
+                    .find(|s| s.seed == outcome.report.retained_seed)
+                    .map_or(outcome.report.total_ticks, |s| s.ticks_executed);
+                let sampled_ticks = budgets.resolved_gpu_budget_ticks(retained_ticks);
+                let gpu_requests = prepare_gpu_budget_tick_requests(
+                    &outcome.recorded_run,
+                    &catalog,
+                    &sampled_ticks,
+                    DEFAULT_SCREENSHOT_WIDTH,
+                    DEFAULT_SCREENSHOT_HEIGHT,
+                )?;
+                let compiled_shaders = session.compiled_shaders.clone();
+                Ok((
+                    PlayInsertStage::DeferredGpuEval {
+                        recorded_run: Box::new(outcome.recorded_run),
+                        gpu_requests,
+                        compiled_shaders,
+                    },
+                    elapsed_ms,
+                    ticks_per_sec,
+                ))
+            } else {
+                let report = outcome.report;
+                let run_id =
+                    session.insert_run_with_catalog(outcome.recorded_run, Arc::clone(&catalog));
+                Ok((
+                    PlayInsertStage::Inserted { run_id, report },
+                    elapsed_ms,
+                    ticks_per_sec,
+                ))
             }
-            _ => None,
-        };
+        })?;
 
-        let effective_request_scene = match (&args.scene, &args.scenario) {
-            (Some(s), _) => Some(s.clone()),
-            (None, PlayScenario::Timeline { .. } | PlayScenario::NavBot(_))
-                if !session.scene.is_empty() =>
-            {
-                Some(session.scene.clone())
+    // SimSession lock is now completely released before any optional offscreen GPU budget pass.
+    let (run_id, report, gpu_budget_evaluation_json) = match stage {
+        PlayInsertStage::Inserted { run_id, report } => (run_id, report, None),
+        PlayInsertStage::DeferredGpuEval {
+            mut recorded_run,
+            gpu_requests,
+            compiled_shaders,
+        } => {
+            let gpu_eval = pool.with_offscreen_renderer(
+                DEFAULT_SCREENSHOT_WIDTH,
+                DEFAULT_SCREENSHOT_HEIGHT,
+                |engine| {
+                    engine.evaluate_gpu_budget_requests(
+                        &gpu_requests,
+                        &budgets,
+                        &compiled_shaders,
+                        None,
+                    )
+                },
+            )?;
+            if !gpu_eval.violations.is_empty() {
+                let retained_seed = recorded_run.report.retained_seed;
+                if let Some(retained) = recorded_run
+                    .report
+                    .seed_results
+                    .iter_mut()
+                    .find(|s| s.seed == retained_seed)
+                {
+                    retained
+                        .budget_violations
+                        .extend(gpu_eval.violations.iter().cloned());
+                    retained.passed = false;
+                }
+                recorded_run.report.passed = false;
             }
-            (None, _) => None,
-        };
+            let report = recorded_run.report.clone();
+            let run_id = pool.with_session(&sim_id, transport_id, |session, _| {
+                Ok(session.insert_run_with_catalog(*recorded_run, catalog))
+            })?;
+            let gpu_eval_json = json!({
+                "samples": gpu_eval.samples,
+                "violations": gpu_eval.violations,
+                "adapter": {
+                    "name": gpu_eval.adapter_name,
+                    "backend": gpu_eval.adapter_backend,
+                    "is_software": gpu_eval.adapter_is_software,
+                }
+            });
+            (run_id, report, Some(gpu_eval_json))
+        }
+    };
 
-        let play_request = PlayRequest {
-            scene: effective_request_scene,
-            scenario: args.scenario,
-            seeds: args.seeds,
-            max_ticks: args.max_ticks,
-            invariants: args.invariants,
-            budgets: args.budgets,
-            recorder_config: args.recorder_config,
-            limits: args.limits,
-        };
-
-        let (outcome_res, elapsed_ms) = measure_wall_time_ms(|| {
-            critic_play_with_assets(
-                &session.workspace,
-                &session.scripts,
-                &play_request,
-                shared_static,
-                Some(catalog.as_ref()),
-                Some(cancel_flag.as_ref()),
-            )
-        });
-        let outcome = outcome_res?;
-
-        let elapsed_secs = elapsed_ms / 1_000.0;
-        let ticks_per_sec = if elapsed_secs > 1.0e-9 {
-            (outcome.report.total_ticks as f64) / elapsed_secs
-        } else {
-            0.0
-        };
-
-        let report = outcome.report;
-        let run_id = session.insert_run_with_catalog(outcome.recorded_run, Arc::clone(&catalog));
-
-        Ok(json!({
-            "run_id": run_id,
-            "passed": report.passed,
-            "elapsed_ms": quantize_1e3(elapsed_ms),
-            "ticks_per_sec": quantize_1e3(ticks_per_sec),
-            "retained_seed": report.retained_seed,
-            "seeds_run": report.seeds_run,
-            "total_ticks": report.total_ticks,
-            "seed_results": report.seed_results,
-            "failed_assertions": report.failed_assertions,
-        }))
-    })
+    let mut response = json!({
+        "run_id": run_id,
+        "passed": report.passed,
+        "elapsed_ms": quantize_1e3(elapsed_ms),
+        "ticks_per_sec": quantize_1e3(ticks_per_sec),
+        "retained_seed": report.retained_seed,
+        "seeds_run": report.seeds_run,
+        "total_ticks": report.total_ticks,
+        "seed_results": report.seed_results,
+        "failed_assertions": report.failed_assertions,
+    });
+    if let Some(gpu_eval_val) = gpu_budget_evaluation_json
+        && let Some(obj) = response.as_object_mut()
+    {
+        obj.insert("gpu_budget_evaluation".to_owned(), gpu_eval_val);
+    }
+    Ok(response)
 }
 
 // =============================================================================
@@ -1634,14 +1806,10 @@ fn parse_screenshot_debug_view(raw: Option<&str>) -> McpResult<DebugView> {
         Some("motion_vectors") => Ok(DebugView::MotionVectors),
         Some("reactive_mask") => Ok(DebugView::ReactiveMask),
         Some("gi_probes") => Ok(DebugView::GiProbes),
-        Some(deferred @ "overdraw") => Err(McpError::InvalidParams {
-            reason: format!(
-                "argus.screenshot debug_view '{deferred}' is deferred and not supported in v1 (expected 'final', 'albedo', 'normals', 'depth', 'motion_vectors', 'reactive_mask', or 'gi_probes')"
-            ),
-        }),
+        Some("overdraw") => Ok(DebugView::Overdraw),
         Some(other) => Err(McpError::InvalidParams {
             reason: format!(
-                "invalid argus.screenshot debug_view '{other}' (expected 'final', 'albedo', 'normals', 'depth', 'motion_vectors', 'reactive_mask', or 'gi_probes')"
+                "invalid argus.screenshot debug_view '{other}' (expected 'final', 'albedo', 'normals', 'depth', 'motion_vectors', 'reactive_mask', 'gi_probes', or 'overdraw')"
             ),
         }),
     }
@@ -1844,6 +2012,19 @@ fn handle_argus_screenshot(
     let mut overlay_names: Vec<&'static str> = overlays.iter().map(|k| k.as_str()).collect();
     overlay_names.sort_unstable();
 
+    let mut frame_counters = json!({
+        "draw_calls": capture.frame_counters.draw_calls,
+        "triangles": capture.frame_counters.triangles,
+        "vram_estimate_bytes": capture.frame_counters.vram_estimate_bytes,
+        "executed_passes": capture.frame_counters.executed_passes,
+        "culled_passes": capture.frame_counters.culled_passes,
+    });
+    if let Some(overdraw_ratio) = capture.frame_counters.overdraw_ratio
+        && let Some(obj) = frame_counters.as_object_mut()
+    {
+        obj.insert("overdraw_ratio".to_owned(), json!(overdraw_ratio));
+    }
+
     let structured = json!({
         "session_id": args.session_id,
         "run_id": args.run_id,
@@ -1864,13 +2045,7 @@ fn handle_argus_screenshot(
         },
         "set_of_mark": capture.set_of_mark.mapping,
         "set_of_mark_entries": capture.set_of_mark.entries,
-        "frame_counters": {
-            "draw_calls": capture.frame_counters.draw_calls,
-            "triangles": capture.frame_counters.triangles,
-            "vram_estimate_bytes": capture.frame_counters.vram_estimate_bytes,
-            "executed_passes": capture.frame_counters.executed_passes,
-            "culled_passes": capture.frame_counters.culled_passes,
-        }
+        "frame_counters": frame_counters,
     });
 
     Ok(ToolCallOutput::with_image(
@@ -1878,6 +2053,263 @@ fn handle_argus_screenshot(
         capture.format.mime_type(),
         capture.base64_data,
     ))
+}
+
+// =============================================================================
+// 14. `argus.lighting_audit`
+// =============================================================================
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArgusLightingAuditArgs {
+    session_id: String,
+    run_id: String,
+    tick: u64,
+    #[serde(default)]
+    camera: Option<ScreenshotCameraOverride>,
+    #[serde(default)]
+    resolution: Option<[u32; 2]>,
+    #[serde(default)]
+    focus_entity: Option<String>,
+    #[serde(default)]
+    overdraw_threshold: Option<u32>,
+    #[serde(default)]
+    upscaler: Option<String>,
+    #[serde(default)]
+    render_scale: Option<f32>,
+}
+
+fn handle_argus_lighting_audit(
+    pool: &Arc<SessionPool>,
+    transport_id: Option<&TransportSessionId>,
+    raw: Value,
+) -> McpResult<Value> {
+    // 1. Validate all input parameters strictly BEFORE acquiring any session or GPU lock.
+    let args: ArgusLightingAuditArgs = parse_tool_args("argus.lighting_audit", raw)?;
+    let [width, height] = args
+        .resolution
+        .unwrap_or([DEFAULT_SCREENSHOT_WIDTH, DEFAULT_SCREENSHOT_HEIGHT]);
+    if width == 0
+        || height == 0
+        || width > MAX_SCREENSHOT_DIMENSION
+        || height > MAX_SCREENSHOT_DIMENSION
+    {
+        return Err(McpError::InvalidParams {
+            reason: format!(
+                "argus.lighting_audit resolution [{width}, {height}] out of supported range 1..={MAX_SCREENSHOT_DIMENSION}"
+            ),
+        });
+    }
+    if let Some(ref cam_ov) = args.camera {
+        cam_ov.validate_raw()?;
+    }
+    let overdraw_threshold = args
+        .overdraw_threshold
+        .unwrap_or(DEFAULT_OVERDRAW_THRESHOLD);
+    if overdraw_threshold < 1 {
+        return Err(McpError::InvalidParams {
+            reason: format!(
+                "argus.lighting_audit overdraw_threshold ({overdraw_threshold}) must be >= 1"
+            ),
+        });
+    }
+    let upscaler_mode =
+        parse_screenshot_upscaler_mode(args.upscaler.as_deref(), args.render_scale)?;
+
+    // 2. Acquire `SimSession` lock ONLY long enough to validate `run_id`, `tick`, optional explicit
+    //    `focus_entity`, reconstruct `World` at `args.tick` (+ TSR prefix if `MitTsr`), and clone
+    //    immutable snapshot/catalog/compiled shaders, then RELEASE the session lock.
+    let sim_id = SimSessionId(args.session_id.clone());
+    let (
+        scratch_world,
+        prefix_worlds,
+        world_profile,
+        scene_snapshot,
+        geometry,
+        scene,
+        entity_ids,
+        catalog,
+        session_compiled_shaders,
+    ) = pool.with_session(&sim_id, transport_id, |session, _cancel| {
+        let (run, catalog) = session.get_run_with_catalog(&args.run_id)?;
+        let world_profile = run
+            .scene_snapshot
+            .world_profile
+            .world_profile()
+            .map_err(|err| McpError::InvalidParams {
+                reason: format!("invalid recorded world_profile: {err}"),
+            })?;
+        let mut scratch_world = run.build_scratch_world()?;
+        run.recorder
+            .reconstruct_ecs_at(args.tick, &mut scratch_world)?;
+
+        if let Some(ref focus_name) = args.focus_entity {
+            let exists_in_run = run.entity_ids.contains_key(focus_name)
+                || scratch_world
+                    .iter_entities()
+                    .any(|e| scratch_world.stable_name(e) == Some(focus_name.as_str()));
+            if !exists_in_run {
+                return Err(McpError::InvalidParams {
+                    reason: format!(
+                        "argus.lighting_audit focus_entity '{focus_name}' not found in run '{}'",
+                        args.run_id
+                    ),
+                });
+            }
+        }
+
+        let segment_start = run.recorder.oldest_reconstructible_tick().unwrap_or(0);
+        let prefix_start = if world_profile != WorldProfile::Pure2D
+            && matches!(upscaler_mode, TemporalUpscalerMode::MitTsr(_))
+            && args.tick > segment_start
+        {
+            Some(segment_start.max(args.tick.saturating_sub(TSR_SCREENSHOT_WARMUP_TICKS)))
+        } else {
+            None
+        };
+
+        let mut prefix_worlds: Vec<(u64, tethys_ecs::World)> = Vec::new();
+        if let Some(start_tick) = prefix_start {
+            for t in start_tick..args.tick {
+                let mut prefix_world = run.build_scratch_world()?;
+                if run
+                    .recorder
+                    .reconstruct_ecs_at(t, &mut prefix_world)
+                    .is_ok()
+                {
+                    prefix_worlds.push((t, prefix_world));
+                } else {
+                    prefix_worlds.clear();
+                }
+            }
+        }
+
+        Ok((
+            scratch_world,
+            prefix_worlds,
+            world_profile,
+            run.scene_snapshot.clone(),
+            run.geometry.clone(),
+            run.report.scene.clone(),
+            run.entity_ids.clone(),
+            catalog,
+            session.compiled_shaders.clone(),
+        ))
+    })?;
+
+    // 3. Validate merged camera + projection matrices strictly BEFORE initializing `wgpu`.
+    let camera = build_and_validate_render_camera_for_world(
+        &scratch_world,
+        &scene_snapshot.camera,
+        args.camera.as_ref(),
+        [width, height],
+        world_profile,
+    )?;
+
+    let mut temporal_prefix = Vec::with_capacity(prefix_worlds.len());
+    for (prefix_tick, prefix_world) in prefix_worlds {
+        let prefix_camera = build_and_validate_render_camera_for_world(
+            &prefix_world,
+            &scene_snapshot.camera,
+            args.camera.as_ref(),
+            [width, height],
+            world_profile,
+        )?;
+        temporal_prefix.push(TemporalScreenshotPrefixFrame {
+            tick: prefix_tick,
+            world: prefix_world,
+            camera: prefix_camera,
+        });
+    }
+
+    let request_data = LightingAuditRequestData {
+        tick: args.tick,
+        scene,
+        world: scratch_world,
+        scene_snapshot,
+        geometry,
+        catalog,
+        entity_ids,
+        camera,
+        width,
+        height,
+        temporal_prefix,
+        upscaler_mode,
+        focus_entity: args.focus_entity,
+        overdraw_threshold,
+    };
+
+    // 4. Lazily acquire/initialize the offscreen `wgpu` engine (with NO `SimSession` lock held)
+    //    and execute the pure-JSON lighting + overdraw + focus-contrast audit (ZERO image tokens).
+    let capture = pool.with_offscreen_renderer(width, height, |engine| {
+        engine.run_lighting_audit_with_shaders(&request_data, &session_compiled_shaders)
+    })?;
+
+    let report = &capture.report;
+    let focus_contrast = report.focus.as_ref().map(|fc| {
+        json!({
+            "entity_id": {
+                "index": fc.entity_id.index,
+                "generation": fc.entity_id.generation,
+            },
+            "entity_name": fc.entity_name,
+            "silhouette_pixels": fc.silhouette_pixels,
+            "background_pixels": fc.background_pixels,
+            "focus_mean_luminance": fc.focus_mean_luminance,
+            "halo_mean_luminance": fc.halo_mean_luminance,
+            "contrast_ratio": fc.contrast_ratio,
+            "occluded_or_absent": fc.occluded_or_absent,
+        })
+    });
+
+    Ok(json!({
+        "run_id": args.run_id,
+        "tick": args.tick,
+        "resolution": report.output_dimensions,
+        "internal_resolution": report.internal_dimensions,
+        "luminance": {
+            "mean": report.mean_luminance,
+            "median": report.median_luminance,
+            "p95": report.p95_luminance,
+            "burned_pixels": report.burned_pixels,
+            "burned_pixels_pct": report.burned_pixels_pct,
+            "crushed_pixels": report.crushed_pixels,
+            "crushed_pixels_pct": report.crushed_pixels_pct,
+            "log2_histogram": report.log2_histogram,
+        },
+        "focus_contrast": focus_contrast,
+        "overdraw": {
+            "overdraw_ratio": report.overdraw.overdraw_ratio,
+            "covered_overdraw_mean": report.overdraw.covered_overdraw_mean,
+            "covered_pixels": report.overdraw.covered_pixels,
+            "total_internal_pixels": report.overdraw.total_internal_pixels,
+            "total_stencil_writes": report.overdraw.total_stencil_writes,
+            "max_overdraw": report.overdraw.max_overdraw,
+            "saturated_stencil_pixels": report.overdraw.saturated_stencil_pixels,
+            "threshold": report.overdraw.threshold,
+            "pixels_over_threshold": report.overdraw.pixels_over_threshold,
+            "pixels_over_threshold_pct": report.overdraw.pixels_over_threshold_pct,
+        },
+        "diagnostics": {
+            "underexposed": report.underexposed,
+            "overexposed": report.overexposed,
+            "low_focus_contrast": report.low_focus_contrast,
+            "excessive_overdraw": report.excessive_overdraw,
+        },
+        "frame_counters": {
+            "draw_calls": capture.frame_counters.draw_calls,
+            "triangles": capture.frame_counters.triangles,
+            "vram_estimate_bytes": capture.frame_counters.vram_estimate_bytes,
+            "overdraw_ratio": capture.frame_counters.overdraw_ratio,
+            "executed_passes": capture.frame_counters.executed_passes,
+            "culled_passes": capture.frame_counters.culled_passes,
+        },
+        "adapter": {
+            "name": capture.adapter_name,
+            "backend": capture.adapter_backend,
+            "is_software": capture.adapter_is_software,
+        },
+    }))
 }
 
 // =============================================================================
@@ -2659,9 +3091,9 @@ den = 60
     }
 
     #[test]
-    fn tools_list_exposes_all_17_mcp_tools_with_valid_schemas() {
+    fn tools_list_exposes_all_18_mcp_tools_with_valid_schemas() {
         let defs = list_tool_definitions();
-        assert_eq!(defs.len(), 17);
+        assert_eq!(defs.len(), 18);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(
             names,
@@ -2679,6 +3111,7 @@ den = 60
                 "argus.trace_input",
                 "argus.diagnose_failure",
                 "argus.screenshot",
+                "argus.lighting_audit",
                 "asset.ingest",
                 "asset.manifest",
                 "asset.search",
@@ -2703,7 +3136,7 @@ den = 60
         assert!(base.project_root.is_some());
         let pool = SessionPool::new(base);
 
-        // 0. Verify JSON-RPC `tools/list` returns 17 tools.
+        // 0. Verify JSON-RPC `tools/list` returns 18 tools.
         let DispatchOutcome::Response(list_rpc) = dispatch_json_rpc_value(
             &pool,
             None,
@@ -2711,7 +3144,7 @@ den = 60
         ) else {
             panic!("expected tools/list response");
         };
-        assert_eq!(list_rpc["result"]["tools"].as_array().unwrap().len(), 17);
+        assert_eq!(list_rpc["result"]["tools"].as_array().unwrap().len(), 18);
 
         // 1. Path traversal in `asset.ingest` maps cleanly to `ERR_ASSET_INVALID_PATH` (`-32015`).
         let bad_err = call_tool(
@@ -3856,7 +4289,8 @@ den = 60
                 "depth",
                 "motion_vectors",
                 "reactive_mask",
-                "gi_probes"
+                "gi_probes",
+                "overdraw"
             ]
         );
         let upscalers: Vec<&str> = props["upscaler"]["enum"]
@@ -3869,7 +4303,7 @@ den = 60
         assert_eq!(props["render_scale"]["minimum"], json!(0.5));
         assert_eq!(props["render_scale"]["maximum"], json!(1.0));
 
-        // Parser accepts motion_vectors, reactive_mask, and gi_probes; still rejects deferred overdraw.
+        // Parser accepts motion_vectors, reactive_mask, gi_probes, and overdraw.
         assert_eq!(
             parse_screenshot_debug_view(Some("motion_vectors")).unwrap(),
             DebugView::MotionVectors
@@ -3882,8 +4316,10 @@ den = 60
             parse_screenshot_debug_view(Some("gi_probes")).unwrap(),
             DebugView::GiProbes
         );
-        let err = parse_screenshot_debug_view(Some("overdraw")).unwrap_err();
-        assert_eq!(err.code(), "ERR_INVALID_PARAMS");
+        assert_eq!(
+            parse_screenshot_debug_view(Some("overdraw")).unwrap(),
+            DebugView::Overdraw
+        );
 
         // Upscaler & render_scale parser validation.
         assert_eq!(
@@ -4511,5 +4947,269 @@ den = 60
             Some("scenes/arena"),
             "PlayScenario::NavBot must resolve session scene hint identically to Timeline"
         );
+    }
+
+    #[test]
+    fn argus_lighting_audit_pure_json_zero_image_tokens_and_overdraw_screenshot() {
+        let _gpu_guard = lock_lavapipe_gpu();
+        let tmp = TempWorkspaceDir::new("lighting_audit_and_overdraw");
+        let root = &tmp.0;
+
+        std::fs::create_dir_all(root.join("scenes/stage/layers")).unwrap();
+        let project_toml = r#"
+schema_version = 1
+name = "lighting-audit-test"
+profile = "Full3D"
+physics_plane = "XZ"
+gravity = [0.0, -9.81, 0.0]
+entry_scene = "scenes/stage/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+"#;
+        std::fs::write(root.join("project.toml"), project_toml).unwrap();
+        std::fs::write(
+            root.join("scenes/stage/scene.json"),
+            json!({
+                "schema_version": 1,
+                "id": "stage",
+                "layers": ["main"],
+                "camera": {
+                    "projection": "perspective",
+                    "pos": [0.0, 2.0, 6.0],
+                    "target": [0.0, 0.5, 0.0],
+                    "up": [0.0, 1.0, 0.0],
+                    "fov_deg": 60.0,
+                    "near": 0.1,
+                    "far": 100.0
+                },
+                "environment": {
+                    "ambient_color": [0.3, 0.3, 0.35],
+                    "ambient_intensity": 0.3,
+                    "clear_color": [0.08, 0.1, 0.14, 1.0]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("scenes/stage/layers/main.layer.json"),
+            json!({
+                "schema_version": 1,
+                "name": "main",
+                "entities": [
+                    {
+                        "id": "floor",
+                        "components": {
+                            "Transform3D": { "pos": [0.0, -0.25, 0.0], "rot": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                            "Collider": { "shape_kind": 0, "half_extents": [4.0, 0.25, 4.0], "flags": 1 }
+                        }
+                    },
+                    {
+                        "id": "hero",
+                        "components": {
+                            "Transform3D": { "pos": [0.0, 0.75, 0.0], "rot": [0.0, 0.0, 0.0, 1.0], "scale": [1.0, 1.0, 1.0] },
+                            "Collider": { "shape_kind": 0, "half_extents": [0.5, 0.75, 0.5], "flags": 0 }
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let base = SharedProjectBase::load_from_dir(root).unwrap();
+        let pool = SessionPool::new(base);
+        let forked = call_tool(&pool, None, "session.fork", json!({})).unwrap();
+        let sid = forked["session_id"].as_str().unwrap().to_owned();
+
+        // 1. Plain critic.play with NO GPU budgets MUST NOT wake the offscreen renderer.
+        let play_out = call_tool(
+            &pool,
+            None,
+            "critic.play",
+            json!({
+                "session_id": sid,
+                "scenario": { "kind": "timeline", "entries": [] },
+                "seeds": [1],
+                "max_ticks": 6,
+                "budgets": { "max_sim_tick_us": 1 }
+            }),
+        )
+        .unwrap();
+        assert_eq!(play_out["passed"], true);
+        assert!(play_out.get("gpu_budget_evaluation").is_none());
+        assert!(
+            !pool.has_initialized_renderer(),
+            "critic.play without GPU budgets must never wake offscreen GPU renderer"
+        );
+        let run_id = play_out["run_id"].as_str().unwrap().to_owned();
+
+        // 2. Unknown focus_entity -> -32602 InvalidParams BEFORE waking GPU!
+        let bad_focus = call_tool_with_attachments(
+            &pool,
+            None,
+            "argus.lighting_audit",
+            json!({
+                "session_id": sid,
+                "run_id": run_id,
+                "tick": 0,
+                "focus_entity": "does_not_exist"
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(bad_focus.json_rpc_code(), -32602);
+        assert_eq!(bad_focus.code(), "ERR_INVALID_PARAMS");
+        assert!(
+            !pool.has_initialized_renderer(),
+            "invalid focus_entity must fail before waking offscreen GPU renderer"
+        );
+
+        // 3. Invalid overdraw_threshold = 0 -> -32602 InvalidParams.
+        let bad_thresh = call_tool_with_attachments(
+            &pool,
+            None,
+            "argus.lighting_audit",
+            json!({
+                "session_id": sid,
+                "run_id": run_id,
+                "tick": 0,
+                "overdraw_threshold": 0
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(bad_thresh.json_rpc_code(), -32602);
+
+        // 4. Valid `argus.lighting_audit` returns pure JSON with ZERO image attachments / fields!
+        let audit_out = match call_tool_with_attachments(
+            &pool,
+            None,
+            "argus.lighting_audit",
+            json!({
+                "session_id": sid,
+                "run_id": run_id,
+                "tick": 4,
+                "resolution": [96, 64],
+                "overdraw_threshold": 2,
+                "upscaler": "mit_tsr",
+                "render_scale": 0.75
+            }),
+        ) {
+            Ok(out) => out,
+            Err(err) => {
+                if std::env::var("TETHYS_REQUIRE_LAVAPIPE").ok().as_deref() == Some("1") {
+                    panic!("argus.lighting_audit failed with TETHYS_REQUIRE_LAVAPIPE=1: {err}");
+                }
+                return;
+            }
+        };
+        assert!(
+            audit_out.image.is_none(),
+            "INV-1: argus.lighting_audit MUST NOT attach any image"
+        );
+        let s = &audit_out.structured;
+        assert!(s.get("base64_data").is_none());
+        assert!(s.get("image_blake3").is_none());
+        assert!(s.get("mime_type").is_none());
+        assert_eq!(s["run_id"], run_id);
+        assert_eq!(s["tick"], 4);
+        assert_eq!(s["resolution"], json!([96, 64]));
+        assert!(s["internal_resolution"].is_array());
+        assert_eq!(
+            s["luminance"]["log2_histogram"].as_array().unwrap().len(),
+            16
+        );
+        assert_eq!(s["overdraw"]["threshold"], 2);
+        assert_eq!(s["focus_contrast"]["entity_name"], "hero");
+        assert!(s["diagnostics"]["underexposed"].is_boolean());
+        assert!(s["diagnostics"]["overexposed"].is_boolean());
+        assert!(s["diagnostics"]["low_focus_contrast"].is_boolean());
+        assert!(s["diagnostics"]["excessive_overdraw"].is_boolean());
+        assert!(s["frame_counters"]["draw_calls"].is_u64());
+        assert!(s["adapter"]["name"].is_string());
+
+        // 5. `argus.screenshot` accepts `debug_view: "overdraw"` and returns a valid PNG.
+        let overdraw_shot = call_tool_with_attachments(
+            &pool,
+            None,
+            "argus.screenshot",
+            json!({
+                "session_id": sid,
+                "run_id": run_id,
+                "tick": 0,
+                "resolution": [64, 64],
+                "debug_view": "overdraw",
+                "format": "png"
+            }),
+        )
+        .unwrap();
+        assert_eq!(overdraw_shot.structured["debug_view"], "overdraw");
+        let img = overdraw_shot.image.expect("overdraw screenshot image");
+        let (w, h, _) = decode_base64_png_rgba8(&img.base64_data);
+        assert_eq!((w, h), (64, 64));
+
+        // 6. `critic.play` with tight GPU budgets fails with deterministic `budget_violations`
+        //    while `max_sim_tick_us: 1` never triggers a violation.
+        let tight_play = call_tool(
+            &pool,
+            None,
+            "critic.play",
+            json!({
+                "session_id": sid,
+                "scenario": { "kind": "timeline", "entries": [] },
+                "seeds": [1],
+                "max_ticks": 4,
+                "budgets": {
+                    "max_sim_tick_us": 1,
+                    "max_draw_calls": 0,
+                    "max_triangles": 0,
+                    "max_overdraw_ratio": 0.0,
+                    "gpu_budget_ticks": [0, 4]
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(tight_play["passed"], false);
+        let seed0 = &tight_play["seed_results"][0];
+        assert_eq!(seed0["passed"], false);
+        let seed_violations = seed0["budget_violations"].as_array().unwrap();
+        assert!(
+            !seed_violations.is_empty(),
+            "expected deterministic GPU budget violations, got: {tight_play}"
+        );
+        assert!(
+            seed_violations
+                .iter()
+                .all(|v| !v.as_str().unwrap().contains("max_sim_tick_us")),
+            "wall-clock max_sim_tick_us must never produce a violation"
+        );
+        let gpu_eval = &tight_play["gpu_budget_evaluation"];
+        assert_eq!(gpu_eval["samples"].as_array().unwrap().len(), 2);
+        assert_eq!(gpu_eval["samples"][0]["tick"], 0);
+        assert_eq!(gpu_eval["samples"][1]["tick"], 4);
+        assert!(gpu_eval["samples"][0]["observation"]["overdraw_ratio"].is_number());
+
+        // 7. Verify the stored RecordedRun.report inside SimSession matches the failed status
+        //    and GPU budget_violations returned by `critic.play`.
+        let tight_run_id = tight_play["run_id"].as_str().unwrap().to_owned();
+        let expected_violations: Vec<String> = seed_violations
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        pool.with_session(&SimSessionId(sid.clone()), None, |session, _| {
+            let stored = session.get_run(&tight_run_id)?;
+            assert!(!stored.report.passed);
+            let stored_seed = stored
+                .report
+                .seed_results
+                .iter()
+                .find(|s| s.seed == stored.report.retained_seed)
+                .expect("stored retained seed result");
+            assert!(!stored_seed.passed);
+            assert_eq!(stored_seed.budget_violations, expected_violations);
+            Ok(())
+        })
+        .unwrap();
     }
 }

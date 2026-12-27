@@ -522,7 +522,7 @@ mod tests {
             panic!("expected tools/list response");
         };
         let tools_arr = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools_arr.len(), 17);
+        assert_eq!(tools_arr.len(), 18);
 
         let expected_names = [
             "project.info",
@@ -538,6 +538,7 @@ mod tests {
             "argus.trace_input",
             "argus.diagnose_failure",
             "argus.screenshot",
+            "argus.lighting_audit",
             "asset.ingest",
             "asset.manifest",
             "asset.search",

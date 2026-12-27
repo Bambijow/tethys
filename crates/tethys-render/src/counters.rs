@@ -145,7 +145,7 @@ impl FrameCounters {
 }
 
 /// Declarative per-frame architectural budget verified deterministically against [`FrameCounters`].
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct FrameBudget {
     /// Maximum allowed draw calls per frame, if bounded.
     pub max_draw_calls: Option<u64>,
@@ -153,6 +153,9 @@ pub struct FrameBudget {
     pub max_triangles: Option<u64>,
     /// Maximum allowed estimated VRAM footprint in bytes, if bounded.
     pub max_vram_estimate_bytes: Option<u64>,
+    /// Maximum allowed shaded-pixel-to-viewport overdraw ratio, if bounded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_overdraw_ratio: Option<f32>,
 }
 
 impl FrameBudget {
@@ -163,6 +166,7 @@ impl FrameBudget {
             max_draw_calls: None,
             max_triangles: None,
             max_vram_estimate_bytes: None,
+            max_overdraw_ratio: None,
         }
     }
 
@@ -187,8 +191,41 @@ impl FrameBudget {
         self
     }
 
+    /// Sets the maximum allowed estimated VRAM footprint in MiB (`max_vram_mb * 1024 * 1024` bytes,
+    /// clamping negative/NaN values to `0` and saturating at `u64::MAX`).
+    #[inline]
+    pub fn with_max_vram_estimate_mb(mut self, max_vram_mb: f64) -> Self {
+        let bytes = if !max_vram_mb.is_finite() {
+            if max_vram_mb.is_sign_positive() && max_vram_mb.is_infinite() {
+                u64::MAX
+            } else {
+                0
+            }
+        } else if max_vram_mb <= 0.0 {
+            0
+        } else {
+            (max_vram_mb * (1024.0 * 1024.0)).round() as u64
+        };
+        self.max_vram_estimate_bytes = Some(bytes);
+        self
+    }
+
+    /// Sets the maximum allowed shaded-pixel-to-viewport overdraw ratio, canonicalizing `-0.0` to
+    /// `+0.0` while preserving non-finite or negative values for validation in [`Self::check`].
+    #[inline]
+    pub fn with_max_overdraw_ratio(mut self, max_overdraw_ratio: f32) -> Self {
+        self.max_overdraw_ratio = Some(if max_overdraw_ratio.is_finite() {
+            canonicalize_zero_f32(max_overdraw_ratio)
+        } else {
+            max_overdraw_ratio
+        });
+        self
+    }
+
     /// Validates `counters` against all configured limits, returning
-    /// [`crate::error::RenderErrorCode::ErrRenderBudgetExceeded`] on the first exceeded metric.
+    /// [`crate::error::RenderErrorCode::ErrRenderInvalidResourceDesc`] if `max_overdraw_ratio` is
+    /// non-finite or `< 0.0`, or [`crate::error::RenderErrorCode::ErrRenderBudgetExceeded`] on the
+    /// first exceeded (or unmeasured required) metric.
     pub fn check(&self, counters: &FrameCounters) -> RenderResult<()> {
         if let Some(limit) = self.max_draw_calls
             && counters.draw_calls > limit
@@ -216,6 +253,37 @@ impl FrameBudget {
                 counters.vram_estimate_bytes,
                 limit,
             ));
+        }
+        if let Some(limit) = self.max_overdraw_ratio {
+            if !limit.is_finite() || limit < 0.0 {
+                return Err(RenderError::invalid_resource_desc(format!(
+                    "FrameBudget::max_overdraw_ratio must be finite and >= 0.0, got {limit}"
+                )));
+            }
+            match counters.overdraw_ratio {
+                None => {
+                    return Err(RenderError::budget_exceeded_detail(
+                        "overdraw_ratio",
+                        format!("overdraw_ratio was not measured (None), required <= {limit:.4}"),
+                    ));
+                }
+                Some(observed) if !observed.is_finite() => {
+                    return Err(RenderError::budget_exceeded_detail(
+                        "overdraw_ratio",
+                        format!(
+                            "observed overdraw_ratio is non-finite ({observed}), required <= {limit:.4}"
+                        ),
+                    ));
+                }
+                Some(observed) if observed > limit => {
+                    return Err(RenderError::budget_exceeded_f32(
+                        "overdraw_ratio",
+                        observed,
+                        limit,
+                    ));
+                }
+                Some(_) => {}
+            }
         }
         Ok(())
     }
@@ -354,6 +422,69 @@ mod tests {
         assert_eq!(
             tight_vram.check(&counters).unwrap_err().error_code(),
             RenderErrorCode::ErrRenderBudgetExceeded
+        );
+    }
+
+    #[test]
+    fn frame_budget_max_overdraw_ratio_and_vram_mb_enforcement() {
+        let mut counters = FrameCounters::default();
+        counters.set_overdraw_ratio(Some(2.25));
+
+        // Exact boundary passes.
+        FrameBudget::unbounded()
+            .with_max_overdraw_ratio(2.25)
+            .check(&counters)
+            .expect("exact overdraw boundary must pass");
+
+        // Above limit fails with ERR_RENDER_BUDGET_EXCEEDED.
+        let err = FrameBudget::unbounded()
+            .with_max_overdraw_ratio(2.0)
+            .check(&counters)
+            .unwrap_err();
+        assert_eq!(err.error_code(), RenderErrorCode::ErrRenderBudgetExceeded);
+        assert_eq!(err.code(), "ERR_RENDER_BUDGET_EXCEEDED");
+
+        // Missing overdraw measurement (None) must NEVER silently pass when limit is configured.
+        let unmeasured = FrameCounters::default();
+        let missing_err = FrameBudget::unbounded()
+            .with_max_overdraw_ratio(4.0)
+            .check(&unmeasured)
+            .unwrap_err();
+        assert_eq!(
+            missing_err.error_code(),
+            RenderErrorCode::ErrRenderBudgetExceeded
+        );
+
+        // Non-finite or negative limits are rejected with ERR_RENDER_INVALID_RESOURCE_DESC.
+        for bad_limit in [-0.1_f32, -10.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let bad_err = FrameBudget::unbounded()
+                .with_max_overdraw_ratio(bad_limit)
+                .check(&counters)
+                .unwrap_err();
+            assert_eq!(
+                bad_err.error_code(),
+                RenderErrorCode::ErrRenderInvalidResourceDesc,
+                "bad limit {bad_limit} must fail with ErrRenderInvalidResourceDesc"
+            );
+        }
+
+        // Canonicalize -0.0 limit.
+        let zero_budget = FrameBudget::unbounded().with_max_overdraw_ratio(-0.0);
+        assert_eq!(
+            zero_budget.max_overdraw_ratio.unwrap().to_bits(),
+            0.0_f32.to_bits()
+        );
+        let mut zero_counters = FrameCounters::default();
+        zero_counters.set_overdraw_ratio(Some(0.0));
+        zero_budget
+            .check(&zero_counters)
+            .expect("0.0 <= 0.0 must pass");
+
+        // with_max_vram_estimate_mb conversion helper.
+        let mb_budget = FrameBudget::unbounded().with_max_vram_estimate_mb(64.5);
+        assert_eq!(
+            mb_budget.max_vram_estimate_bytes,
+            Some((64.5 * 1024.0 * 1024.0) as u64)
         );
     }
 }

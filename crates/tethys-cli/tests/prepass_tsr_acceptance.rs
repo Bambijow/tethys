@@ -21,7 +21,8 @@
 //! - **AC-5**: Real `tethys-mcp` `SessionPool` (`critic.play` -> `argus.screenshot`) proving
 //!   `motion_vectors` (`tick == 0` static vs `tick > 0` moving), `reactive_mask` (flipbook
 //!   transitions `255` AND transparent VFX `255`), byte-identical `image_blake3` warmup
-//!   reproducibility for `MitTsr` `0.7x`, and `InvalidParams` rejection for `"overdraw"`.
+//!   reproducibility for `MitTsr` `0.7x`, active `"overdraw"` heatmap rendering, and
+//!   `InvalidParams` rejection for unknown debug views.
 //! - **AC-6**: Live `Slang-Core` -> WGSL byte-parity + SPIR-V compilation for all 5 canonical T-18
 //!   shaders and `standalone-runtime` `cargo tree` audit for `tethys-render` & `tethys-player`.
 
@@ -2075,9 +2076,50 @@ den = 60
         "MitTsr 0.7x screenshot must decode to non-blank rendered pixels (non_uniform={non_uniform_count}, bright={bright_count})"
     );
 
-    // 5. `"overdraw"` remains rejected with InvalidParams (deferred to T-22).
+    // 5. `"overdraw"` is now an active `DebugView` rendering a deterministic non-blank heatmap PNG,
+    //    while unknown debug views continue to return InvalidParams (-32602).
     {
-        let deferred = "overdraw";
+        let (ov_a_struct, ov_a_content) = rpc_call_ok(
+            &pool,
+            next_id(&mut req_id),
+            "argus.screenshot",
+            json!({
+                "session_id": sid,
+                "run_id": run_id,
+                "tick": 0,
+                "resolution": [96, 96],
+                "debug_view": "overdraw"
+            }),
+        );
+        assert_eq!(ov_a_struct["debug_view"], "overdraw");
+        let (ov_b_struct, _) = rpc_call_ok(
+            &pool,
+            next_id(&mut req_id),
+            "argus.screenshot",
+            json!({
+                "session_id": sid,
+                "run_id": run_id,
+                "tick": 0,
+                "resolution": [96, 96],
+                "debug_view": "overdraw"
+            }),
+        );
+        assert_eq!(
+            ov_a_struct["image_blake3"], ov_b_struct["image_blake3"],
+            "two overdraw heatmap screenshots on the same tick must be byte-identical"
+        );
+        let (ow, oh, ov_rgba) = extract_screenshot_rgba8(&ov_a_content);
+        assert_eq!((ow, oh), (96, 96), "overdraw screenshot must be 96x96");
+        let non_black_heatmap_px = ov_rgba
+            .chunks_exact(4)
+            .filter(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
+            .count();
+        assert!(
+            non_black_heatmap_px > 50,
+            "overdraw heatmap screenshot must decode to non-blank colored pixels (got {non_black_heatmap_px})"
+        );
+
+        let unknown = "unknown_debug_view";
         let resp = rpc_call_raw(
             &pool,
             next_id(&mut req_id),
@@ -2086,7 +2128,7 @@ den = 60
                 "session_id": sid,
                 "run_id": run_id,
                 "tick": 0,
-                "debug_view": deferred
+                "debug_view": unknown
             }),
         );
         let code = resp
@@ -2102,7 +2144,7 @@ den = 60
         assert_eq!(
             code,
             Some(-32602),
-            "expected InvalidParams (-32602) for deferred debug_view '{deferred}', got: {resp}"
+            "expected InvalidParams (-32602) for unknown debug_view '{unknown}', got: {resp}"
         );
     }
 }

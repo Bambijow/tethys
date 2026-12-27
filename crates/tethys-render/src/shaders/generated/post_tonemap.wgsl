@@ -9,10 +9,16 @@ struct PostTonemapUniform_std140_0
     @align(16) tonemap_operator_0 : u32,
     @align(4) bloom_intensity_0 : f32,
     @align(8) bloom_enabled_0 : u32,
-    @align(4) _pad_0 : u32,
+    @align(4) _pad0_0 : u32,
+    @align(16) internal_width_0 : u32,
+    @align(4) internal_height_0 : u32,
+    @align(8) output_width_0 : u32,
+    @align(4) output_height_0 : u32,
 };
 
 @binding(0) @group(0) var<uniform> tonemap_0 : PostTonemapUniform_std140_0;
+@binding(4) @group(0) var overdraw_stencil_tex_0 : texture_2d<u32>;
+
 @binding(3) @group(0) var bloom_tex_0 : texture_2d<f32>;
 
 @binding(2) @group(0) var hdr_color_sampler_0 : sampler;
@@ -32,6 +38,35 @@ fn vs_tonemap(@builtin(vertex_index) vertex_idx_0 : u32) -> TonemapVaryings_0
     out_v_0.clip_pos_0 = vec4<f32>(u_0 * 2.0f - 1.0f, 1.0f - v_0 * 2.0f, 0.0f, 1.0f);
     out_v_0.uv_0 = vec2<f32>(u_0, v_0);
     return out_v_0;
+}
+
+fn overdraw_heatmap_color_0( count_0 : u32) -> vec3<f32>
+{
+    if(count_0 == u32(0))
+    {
+        return vec3<f32>(0.0f, 0.0f, 0.0f);
+    }
+    if(count_0 == u32(1))
+    {
+        return vec3<f32>(0.079999998211860657f, 0.25f, 0.69999998807907104f);
+    }
+    if(count_0 == u32(2))
+    {
+        return vec3<f32>(0.10000000149011612f, 0.72000002861022949f, 0.34999999403953552f);
+    }
+    if(count_0 == u32(3))
+    {
+        return vec3<f32>(0.94999998807907104f, 0.85000002384185791f, 0.11999999731779099f);
+    }
+    if(count_0 == u32(4))
+    {
+        return vec3<f32>(0.98000001907348633f, 0.47999998927116394f, 0.079999998211860657f);
+    }
+    if((count_0 <= u32(7)))
+    {
+        return vec3<f32>(0.94999998807907104f, 0.11999999731779099f, 0.18000000715255737f);
+    }
+    return mix(vec3<f32>(0.95999997854232788f, 0.20000000298023224f, 0.92000001668930054f), vec3<f32>(1.0f, 1.0f, 1.0f), vec3<f32>(clamp(f32(count_0 - u32(8)) / 8.0f, 0.0f, 1.0f)));
 }
 
 fn srgb_to_linear_channel_0( s_0 : f32) -> f32
@@ -219,21 +254,53 @@ fn fs_tonemap( _S17 : pixelInput_0, @builtin(position) clip_pos_1 : vec4<f32>) -
     {var dim = textureDimensions((hdr_color_tex_0));((tex_w_0)) = dim.x;((tex_h_0)) = dim.y;};
     var _S18 : vec2<f32> = clip_pos_1.xy;
     var exact_uv_0 : vec2<f32> = _S18 / vec2<f32>(f32(max(tex_w_0, u32(1))), f32(max(tex_h_0, u32(1))));
-    var _S19 : vec3<i32> = vec3<i32>(clamp(vec2<i32>(floor(_S18)), vec2<i32>(i32(0), i32(0)), vec2<i32>(max(i32(tex_w_0) - i32(1), i32(0)), max(i32(tex_h_0) - i32(1), i32(0)))), i32(0));
-    var hdr_0 : vec4<f32> = (textureLoad((hdr_color_tex_0), ((_S19)).xy, ((_S19)).z));
-    var raw_rgb_0 : vec3<f32>;
+    var _S19 : vec2<i32> = vec2<i32>(floor(_S18));
+    const _S20 : vec2<i32> = vec2<i32>(i32(0), i32(0));
+    var _S21 : vec3<i32> = vec3<i32>(clamp(_S19, _S20, vec2<i32>(max(i32(tex_w_0) - i32(1), i32(0)), max(i32(tex_h_0) - i32(1), i32(0)))), i32(0));
+    var hdr_0 : vec4<f32> = (textureLoad((hdr_color_tex_0), ((_S21)).xy, ((_S21)).z));
     var out_rgb_0 : vec3<f32>;
-    if((tonemap_0.debug_view_0) == u32(4))
+    if((tonemap_0.debug_view_0) == u32(7))
     {
-        const _S20 : vec3<f32> = vec3<f32>(0.0f, 0.0f, 0.0f);
-        if(((hdr_0.w) >= 0.5f))
+        var out_w_0 : u32;
+        if(((tonemap_0.output_width_0) > u32(0)))
         {
-            raw_rgb_0 = clamp(vec3<f32>(0.5f + hdr_0.x * 8.0f, 0.5f + hdr_0.y * 8.0f, abs(hdr_0.z) * 0.5f), _S20, vec3<f32>(1.0f, 1.0f, 1.0f));
+            out_w_0 = tonemap_0.output_width_0;
         }
         else
         {
-            raw_rgb_0 = _S20;
+            out_w_0 = max(tex_w_0, u32(1));
         }
+        var out_h_0 : u32;
+        if(((tonemap_0.output_height_0) > u32(0)))
+        {
+            out_h_0 = tonemap_0.output_height_0;
+        }
+        else
+        {
+            out_h_0 = max(tex_h_0, u32(1));
+        }
+        var int_w_0 : u32;
+        if(((tonemap_0.internal_width_0) > u32(0)))
+        {
+            int_w_0 = tonemap_0.internal_width_0;
+        }
+        else
+        {
+            int_w_0 = out_w_0;
+        }
+        var int_h_0 : u32;
+        if(((tonemap_0.internal_height_0) > u32(0)))
+        {
+            int_h_0 = tonemap_0.internal_height_0;
+        }
+        else
+        {
+            int_h_0 = out_h_0;
+        }
+        var _S22 : vec2<u32> = vec2<u32>(clamp(_S19, _S20, vec2<i32>(i32(out_w_0) - i32(1), i32(out_h_0) - i32(1))));
+        var _S23 : vec2<u32> = min(vec2<u32>(max(floor((vec2<f32>(f32(_S22.x), f32(_S22.y)) + vec2<f32>(0.5f, 0.5f)) * vec2<f32>(f32(int_w_0), f32(int_h_0)) / vec2<f32>(f32(out_w_0), f32(out_h_0))), vec2<f32>(0.0f, 0.0f))), vec2<u32>(int_w_0 - u32(1), int_h_0 - u32(1)));
+        var _S24 : vec3<i32> = vec3<i32>(i32(_S23.x), i32(_S23.y), i32(0));
+        var raw_rgb_0 : vec3<f32> = overdraw_heatmap_color_0((textureLoad((overdraw_stencil_tex_0), ((_S24)).xy, ((_S24)).z).x));
         if((tonemap_0.output_needs_srgb_encode_0) == u32(0))
         {
             out_rgb_0 = srgb_to_linear_0(raw_rgb_0);
@@ -242,8 +309,31 @@ fn fs_tonemap( _S17 : pixelInput_0, @builtin(position) clip_pos_1 : vec4<f32>) -
         {
             out_rgb_0 = raw_rgb_0;
         }
-        var _S21 : pixelOutput_0 = pixelOutput_0( vec4<f32>(out_rgb_0, 1.0f) );
-        return _S21;
+        var _S25 : pixelOutput_0 = pixelOutput_0( vec4<f32>(out_rgb_0, 1.0f) );
+        return _S25;
+    }
+    var out_rgb_1 : vec3<f32>;
+    if((tonemap_0.debug_view_0) == u32(4))
+    {
+        const _S26 : vec3<f32> = vec3<f32>(0.0f, 0.0f, 0.0f);
+        if(((hdr_0.w) >= 0.5f))
+        {
+            out_rgb_0 = clamp(vec3<f32>(0.5f + hdr_0.x * 8.0f, 0.5f + hdr_0.y * 8.0f, abs(hdr_0.z) * 0.5f), _S26, vec3<f32>(1.0f, 1.0f, 1.0f));
+        }
+        else
+        {
+            out_rgb_0 = _S26;
+        }
+        if((tonemap_0.output_needs_srgb_encode_0) == u32(0))
+        {
+            out_rgb_1 = srgb_to_linear_0(out_rgb_0);
+        }
+        else
+        {
+            out_rgb_1 = out_rgb_0;
+        }
+        var _S27 : pixelOutput_0 = pixelOutput_0( vec4<f32>(out_rgb_1, 1.0f) );
+        return _S27;
     }
     if((tonemap_0.debug_view_0) == u32(5))
     {
@@ -251,95 +341,95 @@ fn fs_tonemap( _S17 : pixelInput_0, @builtin(position) clip_pos_1 : vec4<f32>) -
         var raw_rgb_1 : vec3<f32> = vec3<f32>(r_0, r_0, r_0);
         if((tonemap_0.output_needs_srgb_encode_0) == u32(0))
         {
-            raw_rgb_0 = srgb_to_linear_0(raw_rgb_1);
+            out_rgb_0 = srgb_to_linear_0(raw_rgb_1);
         }
         else
         {
-            raw_rgb_0 = raw_rgb_1;
+            out_rgb_0 = raw_rgb_1;
         }
-        var _S22 : pixelOutput_0 = pixelOutput_0( vec4<f32>(raw_rgb_0, 1.0f) );
-        return _S22;
+        var _S28 : pixelOutput_0 = pixelOutput_0( vec4<f32>(out_rgb_0, 1.0f) );
+        return _S28;
     }
-    var _S23 : bool;
+    var _S29 : bool;
     if((tonemap_0.debug_view_0) == u32(2))
     {
-        _S23 = true;
+        _S29 = true;
     }
     else
     {
-        _S23 = (tonemap_0.debug_view_0) == u32(3);
+        _S29 = (tonemap_0.debug_view_0) == u32(3);
     }
-    if(_S23)
+    if(_S29)
     {
         var raw_rgb_2 : vec3<f32> = clamp(hdr_0.xyz, vec3<f32>(0.0f, 0.0f, 0.0f), vec3<f32>(1.0f, 1.0f, 1.0f));
         if((tonemap_0.output_needs_srgb_encode_0) == u32(0))
         {
-            raw_rgb_0 = srgb_to_linear_0(raw_rgb_2);
+            out_rgb_0 = srgb_to_linear_0(raw_rgb_2);
         }
         else
         {
-            raw_rgb_0 = raw_rgb_2;
+            out_rgb_0 = raw_rgb_2;
         }
-        var _S24 : pixelOutput_0 = pixelOutput_0( vec4<f32>(raw_rgb_0, clamp(hdr_0.w, 0.0f, 1.0f)) );
-        return _S24;
+        var _S30 : pixelOutput_0 = pixelOutput_0( vec4<f32>(out_rgb_0, clamp(hdr_0.w, 0.0f, 1.0f)) );
+        return _S30;
     }
     if((tonemap_0.debug_view_0) == u32(1))
     {
-        _S23 = true;
+        _S29 = true;
     }
     else
     {
-        _S23 = (tonemap_0.is_pure_2d_0) != u32(0);
+        _S29 = (tonemap_0.is_pure_2d_0) != u32(0);
     }
-    if(_S23)
+    if(_S29)
     {
-        out_rgb_0 = clamp(hdr_0.xyz, vec3<f32>(0.0f, 0.0f, 0.0f), vec3<f32>(1.0f, 1.0f, 1.0f));
+        out_rgb_1 = clamp(hdr_0.xyz, vec3<f32>(0.0f, 0.0f, 0.0f), vec3<f32>(1.0f, 1.0f, 1.0f));
     }
     else
     {
         var color_2 : vec3<f32> = sanitize_nonneg3_0(hdr_0.xyz);
         if((tonemap_0.bloom_enabled_0) != u32(0))
         {
-            _S23 = ((tonemap_0.bloom_intensity_0) > 0.0f);
+            _S29 = ((tonemap_0.bloom_intensity_0) > 0.0f);
         }
         else
         {
-            _S23 = false;
+            _S29 = false;
         }
-        if(_S23)
+        if(_S29)
         {
-            raw_rgb_0 = color_2 + sanitize_nonneg3_0((textureSampleLevel((bloom_tex_0), (hdr_color_sampler_0), (exact_uv_0), (0.0f))).xyz) * vec3<f32>(tonemap_0.bloom_intensity_0);
+            out_rgb_0 = color_2 + sanitize_nonneg3_0((textureSampleLevel((bloom_tex_0), (hdr_color_sampler_0), (exact_uv_0), (0.0f))).xyz) * vec3<f32>(tonemap_0.bloom_intensity_0);
         }
         else
         {
-            raw_rgb_0 = color_2;
+            out_rgb_0 = color_2;
         }
-        var color_3 : vec3<f32> = raw_rgb_0 * vec3<f32>(max(tonemap_0.exposure_0, 0.0f));
+        var color_3 : vec3<f32> = out_rgb_0 * vec3<f32>(max(tonemap_0.exposure_0, 0.0f));
         if((tonemap_0.tonemap_operator_0) == u32(1))
         {
-            out_rgb_0 = tonemap_aces_filmic_0(color_3);
+            out_rgb_1 = tonemap_aces_filmic_0(color_3);
         }
         else
         {
             if((tonemap_0.tonemap_operator_0) == u32(2))
             {
-                out_rgb_0 = tonemap_neutral_0(color_3);
+                out_rgb_1 = tonemap_neutral_0(color_3);
             }
             else
             {
-                out_rgb_0 = tonemap_agx_0(color_3);
+                out_rgb_1 = tonemap_agx_0(color_3);
             }
         }
     }
     if((tonemap_0.output_needs_srgb_encode_0) != u32(0))
     {
-        raw_rgb_0 = linear_to_srgb_0(out_rgb_0);
+        out_rgb_0 = linear_to_srgb_0(out_rgb_1);
     }
     else
     {
-        raw_rgb_0 = out_rgb_0;
+        out_rgb_0 = out_rgb_1;
     }
-    var _S25 : pixelOutput_0 = pixelOutput_0( vec4<f32>(raw_rgb_0, clamp(hdr_0.w, 0.0f, 1.0f)) );
-    return _S25;
+    var _S31 : pixelOutput_0 = pixelOutput_0( vec4<f32>(out_rgb_0, clamp(hdr_0.w, 0.0f, 1.0f)) );
+    return _S31;
 }
 

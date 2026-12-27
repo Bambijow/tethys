@@ -34,12 +34,14 @@ pub enum DebugView {
     ReactiveMask,
     /// 3D GI probe lattice placement and irradiance visualization (`6`).
     GiProbes,
+    /// Stencil-counted fragment overdraw heatmap visualization (`7`).
+    Overdraw,
 }
 
 impl DebugView {
     /// Returns the frozen GPU uniform ABI discriminant
     /// (`0 = Final`, `1 = Albedo`, `2 = Normals`, `3 = Depth`, `4 = MotionVectors`,
-    /// `5 = ReactiveMask`, `6 = GiProbes`).
+    /// `5 = ReactiveMask`, `6 = GiProbes`, `7 = Overdraw`).
     #[inline]
     pub const fn as_u32(self) -> u32 {
         match self {
@@ -50,11 +52,12 @@ impl DebugView {
             Self::MotionVectors => 4,
             Self::ReactiveMask => 5,
             Self::GiProbes => 6,
+            Self::Overdraw => 7,
         }
     }
 
     /// Returns the canonical `snake_case` identifier (`"final"`, `"albedo"`, `"normals"`,
-    /// `"depth"`, `"motion_vectors"`, `"reactive_mask"`, `"gi_probes"`).
+    /// `"depth"`, `"motion_vectors"`, `"reactive_mask"`, `"gi_probes"`, `"overdraw"`).
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -65,6 +68,7 @@ impl DebugView {
             Self::MotionVectors => "motion_vectors",
             Self::ReactiveMask => "reactive_mask",
             Self::GiProbes => "gi_probes",
+            Self::Overdraw => "overdraw",
         }
     }
 
@@ -435,6 +439,7 @@ mod tests {
         assert_eq!(DebugView::MotionVectors.as_u32(), 4);
         assert_eq!(DebugView::ReactiveMask.as_u32(), 5);
         assert_eq!(DebugView::GiProbes.as_u32(), 6);
+        assert_eq!(DebugView::Overdraw.as_u32(), 7);
 
         assert_eq!(DebugView::Final.as_str(), "final");
         assert_eq!(DebugView::Albedo.as_str(), "albedo");
@@ -443,6 +448,7 @@ mod tests {
         assert_eq!(DebugView::MotionVectors.as_str(), "motion_vectors");
         assert_eq!(DebugView::ReactiveMask.as_str(), "reactive_mask");
         assert_eq!(DebugView::GiProbes.as_str(), "gi_probes");
+        assert_eq!(DebugView::Overdraw.as_str(), "overdraw");
 
         assert!(!DebugView::Final.requires_prepass());
         assert!(!DebugView::Albedo.requires_prepass());
@@ -451,6 +457,7 @@ mod tests {
         assert!(DebugView::MotionVectors.requires_prepass());
         assert!(DebugView::ReactiveMask.requires_prepass());
         assert!(!DebugView::GiProbes.requires_prepass());
+        assert!(!DebugView::Overdraw.requires_prepass());
 
         assert_eq!(ScreenshotFormat::default(), ScreenshotFormat::Png);
         assert_eq!(ScreenshotFormat::Png.as_str(), "png");

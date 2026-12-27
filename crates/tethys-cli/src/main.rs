@@ -2,7 +2,7 @@
 
 #![deny(missing_docs)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
 use std::io::{self, Write};
@@ -22,9 +22,10 @@ use tethys_mcp::screenshot::{ScreenshotRequestData, build_and_validate_render_ca
 use tethys_mcp::{
     DEFAULT_HTTP_BIND, DEFAULT_HTTP_MAX_CONNECTIONS, DEFAULT_HTTP_READ_TIMEOUT_MS,
     DEFAULT_HTTP_SESSION_IDLE_TIMEOUT_MS, DEFAULT_HTTP_WRITE_TIMEOUT_MS,
-    DEFAULT_MAX_RUNS_PER_SESSION, DEFAULT_MAX_SESSIONS, HttpServerConfig, McpResult,
-    OffscreenScreenshotEngine, SessionPool, SharedProjectBase, SlangPreFlightValidator,
-    collect_project_slang_shaders, serve_http, serve_stdio,
+    DEFAULT_MAX_RUNS_PER_SESSION, DEFAULT_MAX_SESSIONS, DEFAULT_SCREENSHOT_HEIGHT,
+    DEFAULT_SCREENSHOT_WIDTH, HttpServerConfig, McpResult, OffscreenScreenshotEngine, SessionPool,
+    SharedProjectBase, SlangPreFlightValidator, collect_project_slang_shaders,
+    prepare_gpu_budget_tick_requests, serve_http, serve_stdio,
 };
 use tethys_player::{
     DEFAULT_PLAYER_HEIGHT, DEFAULT_PLAYER_WIDTH, MonotonicTimer, PlayerLaunchConfig,
@@ -1011,6 +1012,7 @@ fn run_play<WOut: Write>(args: &PlayCliArgs, out: &mut WOut) -> Result<(), Strin
             let catalog = Arc::new(
                 AssetCatalog::load_from_project_root(&args.project).map_err(|e| e.to_string())?,
             );
+            let mut gpu_budget_engine: Option<OffscreenScreenshotEngine> = None;
 
             for contract_path in &contract_paths {
                 let raw = std::fs::read_to_string(contract_path).map_err(|e| {
@@ -1044,6 +1046,69 @@ fn run_play<WOut: Write>(args: &PlayCliArgs, out: &mut WOut) -> Result<(), Strin
                 let elapsed_secs = timer.elapsed_secs_f64().max(1e-9);
                 let ticks_per_sec = (outcome.report.total_ticks as f64) / elapsed_secs;
 
+                let mut gpu_budget_violations: Vec<String> = Vec::new();
+                if request.budgets.has_gpu_budgets() {
+                    let retained_ticks = outcome
+                        .report
+                        .seed_results
+                        .iter()
+                        .find(|s| s.seed == outcome.report.retained_seed)
+                        .map_or(outcome.report.total_ticks, |s| s.ticks_executed);
+                    let sampled_ticks = request.budgets.resolved_gpu_budget_ticks(retained_ticks);
+                    let gpu_requests = prepare_gpu_budget_tick_requests(
+                        &outcome.recorded_run,
+                        &catalog,
+                        &sampled_ticks,
+                        DEFAULT_SCREENSHOT_WIDTH,
+                        DEFAULT_SCREENSHOT_HEIGHT,
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "play contract '{}' GPU budget preparation error: {e}",
+                            contract_path.display()
+                        )
+                    })?;
+
+                    let engine = match gpu_budget_engine.as_mut() {
+                        Some(engine) => engine,
+                        None => {
+                            let pref = if args.software {
+                                AdapterPreference::SoftwareFallback
+                            } else {
+                                AdapterPreference::Auto
+                            };
+                            let created = OffscreenScreenshotEngine::new_with_preference(
+                                DEFAULT_SCREENSHOT_WIDTH,
+                                DEFAULT_SCREENSHOT_HEIGHT,
+                                pref,
+                            )
+                            .map_err(|e| {
+                                format!(
+                                    "play contract '{}' GPU budget renderer init error: {e}",
+                                    contract_path.display()
+                                )
+                            })?;
+                            gpu_budget_engine.insert(created)
+                        }
+                    };
+
+                    let empty_shaders = BTreeMap::new();
+                    let gpu_eval = engine
+                        .evaluate_gpu_budget_requests(
+                            &gpu_requests,
+                            &request.budgets,
+                            &empty_shaders,
+                            None,
+                        )
+                        .map_err(|e| {
+                            format!(
+                                "play contract '{}' GPU budget evaluation error: {e}",
+                                contract_path.display()
+                            )
+                        })?;
+                    gpu_budget_violations = gpu_eval.violations;
+                }
+
                 let mut assertions_passed: usize = 0;
                 let mut assertions_failed: usize = 0;
                 for sr in &outcome.report.seed_results {
@@ -1060,17 +1125,14 @@ fn run_play<WOut: Write>(args: &PlayCliArgs, out: &mut WOut) -> Result<(), Strin
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("contract");
-                let status = if outcome.report.passed {
-                    "PASS"
-                } else {
-                    "FAIL"
-                };
+                let contract_passed = outcome.report.passed && gpu_budget_violations.is_empty();
+                let status = if contract_passed { "PASS" } else { "FAIL" };
                 let _ = writeln!(
                     out,
                     "tethys play contract: name=\"{name}\" status={status} seeds={} ticks={} assertions_passed={assertions_passed} assertions_failed={assertions_failed} ticks_per_sec={ticks_per_sec:.0}",
                     outcome.report.seeds_run, outcome.report.total_ticks,
                 );
-                if !outcome.report.passed {
+                if !contract_passed {
                     any_contract_failed = true;
                     for fail in &outcome.report.failed_assertions {
                         let _ = writeln!(
@@ -1083,6 +1145,13 @@ fn run_play<WOut: Write>(args: &PlayCliArgs, out: &mut WOut) -> Result<(), Strin
                         for bv in &sr.budget_violations {
                             let _ = writeln!(out, "  [budget] seed={}: {bv}", sr.seed);
                         }
+                    }
+                    for gv in &gpu_budget_violations {
+                        let _ = writeln!(
+                            out,
+                            "  [gpu-budget] seed={}: {gv}",
+                            outcome.report.retained_seed
+                        );
                     }
                 }
 
@@ -2646,5 +2715,156 @@ return M
         let err = parse_overlays_csv("--overlays", "unknown_layer")
             .expect_err("unknown overlay must fail");
         assert!(err.0.contains("navmesh"));
+    }
+
+    #[test]
+    fn tethys_play_headless_contracts_enforces_architectural_gpu_budgets() {
+        let require_lavapipe = env::var("TETHYS_REQUIRE_LAVAPIPE")
+            .ok()
+            .is_some_and(|v| v == "1");
+        if tethys_render::RenderDevice::new_offscreen(
+            tethys_render::RenderDeviceConfig::default()
+                .with_preference(AdapterPreference::SoftwareFallback),
+        )
+        .is_err()
+        {
+            assert!(
+                !require_lavapipe,
+                "TETHYS_REQUIRE_LAVAPIPE=1 but offscreen Lavapipe device unavailable"
+            );
+            return;
+        }
+
+        let tmp = TempCliProject::new("play_contracts_gpu_budgets");
+        let valid_script = "--!strict\nlocal M = {}\nfunction M.on_pre_physics(_w: World, _c: CommandBuffer): () end\nreturn M\n";
+        write_cli_test_project(tmp.path(), valid_script);
+
+        let contracts_dir = tmp.path().join("contracts");
+        std::fs::create_dir_all(&contracts_dir).unwrap();
+
+        let generous_path = contracts_dir.join("generous.play.json");
+        std::fs::write(
+            &generous_path,
+            r#"{
+                "scenario": { "kind": "timeline", "entries": [] },
+                "seeds": [1],
+                "max_ticks": 4,
+                "budgets": {
+                    "max_sim_tick_us": 1,
+                    "max_draw_calls": 10000,
+                    "max_triangles": 1000000,
+                    "max_overdraw_ratio": 100.0,
+                    "max_vram_estimate_mb": 4096.0,
+                    "gpu_budget_ticks": [0]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mut pass_out = Vec::new();
+        let mut pass_err = Vec::new();
+        let pass_code = execute_cli(
+            [
+                "play",
+                "--project",
+                tmp.path().to_str().unwrap(),
+                "--headless",
+                "--software",
+                "--width",
+                "96",
+                "--height",
+                "64",
+                "--contracts",
+                generous_path.to_str().unwrap(),
+            ],
+            None,
+            &mut pass_out,
+            &mut pass_err,
+        );
+        let pass_stdout = String::from_utf8(pass_out).unwrap();
+        let pass_stderr = String::from_utf8(pass_err).unwrap();
+        assert_eq!(
+            pass_code, EXIT_OK,
+            "generous GPU budget contract should pass; stdout={pass_stdout} stderr={pass_stderr}"
+        );
+        assert!(
+            pass_stdout.contains("status=PASS"),
+            "expected status=PASS in stdout: {pass_stdout}"
+        );
+
+        let tight_path = contracts_dir.join("tight.play.json");
+        std::fs::write(
+            &tight_path,
+            r#"{
+                "scenario": { "kind": "timeline", "entries": [] },
+                "seeds": [1],
+                "max_ticks": 4,
+                "budgets": {
+                    "max_draw_calls": 0,
+                    "max_vram_estimate_mb": 0.0001,
+                    "gpu_budget_ticks": [0]
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let run_tight_at_resolution = |w: &str, h: &str| -> Vec<String> {
+            let mut fail_out = Vec::new();
+            let mut fail_err = Vec::new();
+            let fail_code = execute_cli(
+                [
+                    "play",
+                    "--project",
+                    tmp.path().to_str().unwrap(),
+                    "--headless",
+                    "--software",
+                    "--width",
+                    w,
+                    "--height",
+                    h,
+                    "--contracts",
+                    tight_path.to_str().unwrap(),
+                ],
+                None,
+                &mut fail_out,
+                &mut fail_err,
+            );
+            let fail_stdout = String::from_utf8(fail_out).unwrap();
+            assert_eq!(
+                fail_code, EXIT_RUNTIME_ERROR,
+                "tight GPU budget contract must fail at {w}x{h}; stdout={fail_stdout}"
+            );
+            assert!(
+                fail_stdout.contains("status=FAIL") && fail_stdout.contains("[gpu-budget]"),
+                "expected status=FAIL and [gpu-budget] violation at {w}x{h}; stdout={fail_stdout}"
+            );
+            fail_stdout
+                .lines()
+                .filter(|line| line.contains("[gpu-budget]"))
+                .map(str::to_owned)
+                .collect()
+        };
+
+        let small_res_violations = run_tight_at_resolution("96", "64");
+        let canonical_res_violations = run_tight_at_resolution(
+            &DEFAULT_SCREENSHOT_WIDTH.to_string(),
+            &DEFAULT_SCREENSHOT_HEIGHT.to_string(),
+        );
+        let large_res_violations = run_tight_at_resolution("1280", "720");
+
+        assert!(
+            small_res_violations
+                .iter()
+                .any(|line| line.contains("vram_estimate_mb")),
+            "expected vram_estimate_mb violation line: {small_res_violations:?}"
+        );
+        assert_eq!(
+            small_res_violations, canonical_res_violations,
+            "CLI --contracts GPU budget evaluation must ignore --width/--height and match canonical 640x360 MCP resolution"
+        );
+        assert_eq!(
+            large_res_violations, canonical_res_violations,
+            "CLI --contracts GPU budget evaluation at 1280x720 must match canonical 640x360 MCP resolution"
+        );
     }
 }

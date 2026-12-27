@@ -538,6 +538,7 @@ fn draw_debug_hud(
                     (DebugView::MotionVectors, "Motion"),
                     (DebugView::ReactiveMask, "Reactive"),
                     (DebugView::GiProbes, "GI Probes"),
+                    (DebugView::Overdraw, "Overdraw"),
                 ] {
                     if ui
                         .selectable_label(toggles.debug_view == view, label)
@@ -1220,7 +1221,14 @@ mod tests {
                 "{label}: unexpected overlap or clipping with TSR/Motion/Reactive/GI Probes controls: {:?}",
                 ui_state.last_layout
             );
-            for expected in ["Navmesh", "TSR", "Motion", "Reactive", "GI Probes"] {
+            for expected in [
+                "Navmesh",
+                "TSR",
+                "Motion",
+                "Reactive",
+                "GI Probes",
+                "Overdraw",
+            ] {
                 assert!(
                     last_texts.iter().any(|t| t == expected),
                     "{label}: expected debug HUD control '{expected}' to be rendered, got {last_texts:?}"
