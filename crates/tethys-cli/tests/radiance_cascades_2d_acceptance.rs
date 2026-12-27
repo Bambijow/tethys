@@ -1476,6 +1476,8 @@ fn ac3_profiles_zero_churn_slice_hd2d_and_bypass_contracts() {
         catalog: session.asset_catalog(),
         ui_tree: None,
         scale_factor: 1.0,
+        nav_world: None,
+        nav_runtime: None,
     };
     let mut parity_extractor = PresentationExtractor::new();
     let parity_toggles = DebugToggles::default();
@@ -1529,6 +1531,8 @@ fn ac3_profiles_zero_churn_slice_hd2d_and_bypass_contracts() {
         format: ScreenshotFormat::Png,
         temporal_prefix: Vec::new(),
         upscaler_mode: TemporalUpscalerMode::Passthrough,
+        nav_world: None,
+        bot_path: Vec::new(),
     };
     let mut screenshot_engine = OffscreenScreenshotEngine::new_with_preference(
         320,

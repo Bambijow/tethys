@@ -11,27 +11,28 @@ use tethys_assets::{
     AssetCatalog, AssetManifest, CookedAtlas, CookedFlipbook, CookedMesh, CookedMeshSdf,
     TextureColorSpace, decode_ktx2_zstd_to_uncompressed, normalize_and_validate_asset_path,
 };
-use tethys_core::Handle;
 use tethys_core::math::{Mat4, Quat, Vec3, canonicalize_zero_f32};
+use tethys_core::{Handle, StateHash};
 use tethys_ecs::{EntityId, World};
 use tethys_render::{
     AlphaMode, ArgusOverlayInput, ArgusOverlayKind, BillboardMode, CachedGpuTexture,
     CameraProjectionMode, ColliderOverlayCategory, ColliderOverlayItem, ColliderOverlayShape,
     CompiledShaderArtifact, DEFAULT_MAX_CACHED_MATERIALS, DebugView, DirectionalLight,
     Entity3DBindingInput, ForwardPlusPipeline, FrameCounters, Gi3dConfig, Gi3dMode, Gi3dPass,
-    Gi3dProbeGrid, GpuResourceRegistry, MaterialTag, MeshTag, PresentationAuxInputs,
-    PresentationExtractor, RadianceCascades2DConfig, RenderCamera, RenderDevice, RenderEnvironment,
-    RenderMaterial, RenderProfile, SdfTag, SetOfMarkTable, SetOfMarkTarget, ShaderPipelineProfile,
-    ShaderTag, Shared3DAssetCache, Shared3DAssetResolver, SpriteCardInstance, TemporalUpscalerMode,
-    TextureTag, TsrConfig, VelocityOverlayItem, WorldCameraPolicy,
-    build_collider_proxy_cooked_mesh, decompose_signed_trs, populate_3d_world_aux_with_shaders,
-    resolve_active_camera_3d, resolve_safe_cooked_path, touch_lru,
+    Gi3dProbeGrid, GpuResourceRegistry, MAX_NAVMESH_OVERLAY_SEGMENTS, MaterialTag, MeshTag,
+    NavmeshOverlaySegment, PresentationAuxInputs, PresentationExtractor, RadianceCascades2DConfig,
+    RenderCamera, RenderDevice, RenderEnvironment, RenderMaterial, RenderProfile, SdfTag,
+    SetOfMarkTable, SetOfMarkTarget, ShaderPipelineProfile, ShaderTag, Shared3DAssetCache,
+    Shared3DAssetResolver, SpriteCardInstance, TemporalUpscalerMode, TextureTag, TsrConfig,
+    VelocityOverlayItem, WorldCameraPolicy, build_collider_proxy_cooked_mesh, decompose_signed_trs,
+    populate_3d_world_aux_with_shaders, resolve_active_camera_3d, resolve_safe_cooked_path,
+    touch_lru,
 };
 use tethys_scene::{CameraProjection, CameraSpec, EntityAssetBindings, EnvironmentSpec};
 use tethys_sim::{
     CharacterController2D, CharacterController3D, Collider, ColliderFlags, ColliderShapeKind,
-    FlipbookState, GlobalTransform3D, PhysicsPlane, RigidBody, SimClock, SimWorld,
-    StaticColliderSet3D, StaticColliderSpec3D, Transform3D, UiTree, WorldProfile,
+    FlipbookState, GlobalTransform3D, NavRuntimeState, NavWorld, PhysicsPlane, RigidBody, SimClock,
+    SimWorld, StaticColliderSet3D, StaticColliderSpec3D, Transform3D, UiTree, WorldProfile,
 };
 
 use crate::error::{PlayerError, PlayerResult};
@@ -65,6 +66,8 @@ pub struct DebugToggles {
     pub show_velocity: bool,
     /// Draw post-cull Set-of-Mark bounding boxes and numeric entity badges.
     pub show_set_of_mark: bool,
+    /// Draw navigation mesh wireframe edges and active [`tethys_sim::NavAgent`] paths.
+    pub show_navmesh: bool,
     /// Active visual inspection mode (`Final`, `Albedo`, `Normals`, `Depth`, `MotionVectors`,
     /// `ReactiveMask`).
     pub debug_view: DebugView,
@@ -80,6 +83,7 @@ impl Default for DebugToggles {
             show_colliders: false,
             show_velocity: false,
             show_set_of_mark: false,
+            show_navmesh: false,
             debug_view: DebugView::Final,
             show_metrics: true,
             tsr_enabled: false,
@@ -100,6 +104,9 @@ impl DebugToggles {
         }
         if self.show_set_of_mark {
             set.insert(ArgusOverlayKind::SetOfMark);
+        }
+        if self.show_navmesh {
+            set.insert(ArgusOverlayKind::Navmesh);
         }
         set
     }
@@ -126,6 +133,10 @@ pub struct RenderSceneContext<'a> {
     pub ui_tree: Option<&'a UiTree>,
     /// Physical-to-logical UI scale factor (`>= 0.25`, default `1.0`).
     pub scale_factor: f32,
+    /// Optional immutable navigation world for [`ArgusOverlayKind::Navmesh`] debug wireframes.
+    pub nav_world: Option<&'a NavWorld>,
+    /// Optional live navigation runtime state for active [`tethys_sim::NavAgent`] path polylines.
+    pub nav_runtime: Option<&'a NavRuntimeState>,
 }
 
 /// Converts and validates a declarative [`CameraSpec`] into a canonical [`RenderCamera`] for the
@@ -345,6 +356,13 @@ struct BoundSpriteResources {
     frame_height: u32,
 }
 
+#[derive(Clone, Debug)]
+struct CachedNavmeshEdges {
+    nav_world_ptr: usize,
+    topology_hash: StateHash,
+    static_edges: Vec<NavmeshOverlaySegment>,
+}
+
 /// Persistent GPU scene & Argus debug overlay bridge owning [`ForwardPlusPipeline`],
 /// [`GpuResourceRegistry`], built-in proxy materials, bounded LRU GPU asset caches, and reusable
 /// per-frame extraction scratch buffers.
@@ -368,6 +386,10 @@ pub struct SceneRenderBridge {
     // Optional explicit 3D static collider set override (takes precedence over geometry summary).
     static_colliders_3d_override: Option<Arc<StaticColliderSet3D>>,
 
+    // Cross-frame cache for static navmesh wireframe edges (rebuilt only on NavWorld change).
+    cached_navmesh_edges: Option<CachedNavmeshEdges>,
+    navmesh_cache_rebuilds: u64,
+
     // Lightweight per-frame read-only inspection snapshots.
     last_resolved_camera: Option<RenderCamera>,
     last_joint_palettes: Vec<Mat4>,
@@ -378,6 +400,7 @@ pub struct SceneRenderBridge {
     scratch_collider_items: Vec<ColliderOverlayItem>,
     scratch_velocity_items: Vec<VelocityOverlayItem>,
     scratch_som_targets: Vec<SetOfMarkTarget>,
+    scratch_navmesh_segments: Vec<NavmeshOverlaySegment>,
     scratch_proxy_local_offsets: BTreeMap<EntityId, [f32; 3]>,
     scratch_ecs_collider_entities: BTreeSet<EntityId>,
     scratch_ecs_collider_names: BTreeSet<String>,
@@ -441,6 +464,8 @@ impl SceneRenderBridge {
             atlas_cache: BTreeMap::new(),
             flipbook_cache: BTreeMap::new(),
             static_colliders_3d_override: None,
+            cached_navmesh_edges: None,
+            navmesh_cache_rebuilds: 0,
             last_resolved_camera: None,
             last_joint_palettes: Vec::new(),
             last_punctual_light_count: 0,
@@ -448,12 +473,19 @@ impl SceneRenderBridge {
             scratch_collider_items: Vec::new(),
             scratch_velocity_items: Vec::new(),
             scratch_som_targets: Vec::new(),
+            scratch_navmesh_segments: Vec::new(),
             scratch_proxy_local_offsets: BTreeMap::new(),
             scratch_ecs_collider_entities: BTreeSet::new(),
             scratch_ecs_collider_names: BTreeSet::new(),
             tsr_config: TsrConfig::default(),
             last_discontinuity_generation: 0,
         })
+    }
+
+    /// Returns the number of times static navmesh overlay edges were rebuilt in this bridge.
+    #[must_use]
+    pub const fn navmesh_cache_rebuild_count(&self) -> u64 {
+        self.navmesh_cache_rebuilds
     }
 
     /// Returns the configured [`TsrConfig`] used whenever [`DebugToggles::tsr_enabled`] activates
@@ -696,6 +728,7 @@ impl SceneRenderBridge {
         self.scratch_collider_items.clear();
         self.scratch_velocity_items.clear();
         self.scratch_som_targets.clear();
+        self.scratch_navmesh_segments.clear();
         self.scratch_proxy_local_offsets.clear();
         self.scratch_ecs_collider_entities.clear();
         self.scratch_ecs_collider_names.clear();
@@ -920,9 +953,14 @@ impl SceneRenderBridge {
         self.scratch_collider_items.clear();
         self.scratch_velocity_items.clear();
         self.scratch_som_targets.clear();
+        self.scratch_navmesh_segments.clear();
         self.scratch_proxy_local_offsets.clear();
         self.scratch_ecs_collider_entities.clear();
         self.scratch_ecs_collider_names.clear();
+
+        if toggles.show_navmesh {
+            self.populate_navmesh_segments(scene_ctx.nav_world, scene_ctx.nav_runtime);
+        }
 
         let static_by_name: BTreeMap<&str, &SceneColliderSummary> = scene_ctx
             .geometry
@@ -1260,6 +1298,75 @@ impl SceneRenderBridge {
         }
     }
 
+    fn populate_navmesh_segments(
+        &mut self,
+        nav_world: Option<&NavWorld>,
+        nav_runtime: Option<&NavRuntimeState>,
+    ) {
+        self.scratch_navmesh_segments.clear();
+
+        // Count dynamic path segments first so active NavAgent paths are never truncated by dense
+        // static navmesh wireframes.
+        let mut dynamic_path_count: usize = 0;
+        if let Some(runtime) = nav_runtime {
+            for agent_state in runtime.agents().values() {
+                if agent_state.waypoint_cursor < agent_state.waypoints.len() {
+                    let start_idx = agent_state.waypoint_cursor.saturating_sub(1);
+                    let remaining = &agent_state.waypoints[start_idx..];
+                    dynamic_path_count =
+                        dynamic_path_count.saturating_add(remaining.len().saturating_sub(1));
+                }
+            }
+        }
+        let path_budget = dynamic_path_count.min(MAX_NAVMESH_OVERLAY_SEGMENTS);
+        let static_budget = MAX_NAVMESH_OVERLAY_SEGMENTS.saturating_sub(path_budget);
+
+        if let Some(nw) = nav_world.filter(|nw| !nw.is_none())
+            && let Some((nav_world_ptr, topology_hash)) = nav_world_cache_key(nw)
+        {
+            let cache_hit = self.cached_navmesh_edges.as_ref().is_some_and(|c| {
+                c.nav_world_ptr == nav_world_ptr && c.topology_hash == topology_hash
+            });
+            if !cache_hit {
+                let rebuilt: Vec<NavmeshOverlaySegment> = nw
+                    .debug_edges()
+                    .into_iter()
+                    .take(MAX_NAVMESH_OVERLAY_SEGMENTS)
+                    .map(|(a, b)| NavmeshOverlaySegment::edge(a, b))
+                    .collect();
+                self.cached_navmesh_edges = Some(CachedNavmeshEdges {
+                    nav_world_ptr,
+                    topology_hash,
+                    static_edges: rebuilt,
+                });
+                self.navmesh_cache_rebuilds = self.navmesh_cache_rebuilds.saturating_add(1);
+            }
+            if let Some(cached) = self.cached_navmesh_edges.as_ref() {
+                let take_n = cached.static_edges.len().min(static_budget);
+                self.scratch_navmesh_segments
+                    .extend_from_slice(&cached.static_edges[..take_n]);
+            }
+        }
+
+        if let Some(runtime) = nav_runtime {
+            let mut emitted_paths: usize = 0;
+            'agents: for agent_state in runtime.agents().values() {
+                if agent_state.waypoint_cursor >= agent_state.waypoints.len() {
+                    continue;
+                }
+                let start_idx = agent_state.waypoint_cursor.saturating_sub(1);
+                for window in agent_state.waypoints[start_idx..].windows(2) {
+                    if emitted_paths >= path_budget {
+                        break 'agents;
+                    }
+                    self.scratch_navmesh_segments
+                        .push(NavmeshOverlaySegment::path(window[0], window[1]));
+                    emitted_paths += 1;
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn submit_frame_with_overlays(
         &mut self,
@@ -1281,6 +1388,7 @@ impl SceneRenderBridge {
                 set_of_mark_targets: core::mem::take(&mut self.scratch_som_targets),
                 colliders: core::mem::take(&mut self.scratch_collider_items),
                 velocities: core::mem::take(&mut self.scratch_velocity_items),
+                navmesh_segments: core::mem::take(&mut self.scratch_navmesh_segments),
             })
         };
 
@@ -1301,9 +1409,11 @@ impl SceneRenderBridge {
             used.set_of_mark_targets.clear();
             used.colliders.clear();
             used.velocities.clear();
+            used.navmesh_segments.clear();
             self.scratch_som_targets = used.set_of_mark_targets;
             self.scratch_collider_items = used.colliders;
             self.scratch_velocity_items = used.velocities;
+            self.scratch_navmesh_segments = used.navmesh_segments;
         }
 
         Ok(result)
@@ -1912,6 +2022,17 @@ fn canonical_quat_arr(q: Quat) -> [f32; 4] {
     ]
 }
 
+#[inline]
+fn nav_world_cache_key(nav_world: &NavWorld) -> Option<(usize, StateHash)> {
+    let topology_hash = nav_world.topology_hash()?;
+    let ptr = match nav_world {
+        NavWorld::None => return None,
+        NavWorld::Grid2D(grid) => Arc::as_ptr(grid) as usize,
+        NavWorld::Mesh3D(mesh) => Arc::as_ptr(mesh) as usize,
+    };
+    Some((ptr, topology_hash))
+}
+
 #[cfg(test)]
 mod tests {
     use tethys_assets::CookQuality;
@@ -2035,6 +2156,8 @@ mod tests {
             catalog: &catalog,
             ui_tree: None,
             scale_factor: 1.0,
+            nav_world: None,
+            nav_runtime: None,
         };
 
         let mut extractor = PresentationExtractor::new();
@@ -2500,6 +2623,8 @@ mod tests {
             catalog: &catalog,
             ui_tree: None,
             scale_factor: 1.0,
+            nav_world: None,
+            nav_runtime: None,
         };
 
         let mut extractor = PresentationExtractor::new();
@@ -2804,6 +2929,8 @@ fn fs_forward_opaque() -> @location(0) vec4<f32> {{
             catalog: &catalog,
             ui_tree: None,
             scale_factor: 1.0,
+            nav_world: None,
+            nav_runtime: None,
         };
 
         let mut extractor = PresentationExtractor::new();
@@ -3228,6 +3355,8 @@ fn fs_forward_opaque() -> @location(0) vec4<f32> {{
             catalog: &catalog,
             ui_tree: None,
             scale_factor: 1.0,
+            nav_world: None,
+            nav_runtime: None,
         };
         bridge
             .render_world_to_target(
@@ -3270,6 +3399,8 @@ fn fs_forward_opaque() -> @location(0) vec4<f32> {{
             catalog: &catalog,
             ui_tree: None,
             scale_factor: 1.0,
+            nav_world: None,
+            nav_runtime: None,
         };
         bridge
             .render_world_to_target(
@@ -3313,6 +3444,8 @@ fn fs_forward_opaque() -> @location(0) vec4<f32> {{
             catalog: &catalog,
             ui_tree: None,
             scale_factor: 1.0,
+            nav_world: None,
+            nav_runtime: None,
         };
         bridge
             .render_world_to_target(
@@ -3404,6 +3537,8 @@ fn fs_forward_opaque() -> @location(0) vec4<f32> {{
             catalog: &catalog,
             ui_tree: None,
             scale_factor: 1.0,
+            nav_world: None,
+            nav_runtime: None,
         };
         bridge
             .render_world_to_target(
@@ -3617,6 +3752,8 @@ fn fs_forward_opaque() -> @location(0) vec4<f32> {{
             catalog: &preview_catalog,
             ui_tree: None,
             scale_factor: 1.0,
+            nav_world: None,
+            nav_runtime: None,
         };
         bridge
             .render_world_to_target(
@@ -3735,5 +3872,295 @@ fn fs_forward_opaque() -> @location(0) vec4<f32> {{
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn debug_toggles_show_navmesh_maps_to_argus_overlay_kind() {
+        let mut toggles = DebugToggles::default();
+        assert!(!toggles.show_navmesh);
+        assert!(
+            !toggles
+                .active_overlay_kinds()
+                .contains(&ArgusOverlayKind::Navmesh)
+        );
+        toggles.show_navmesh = true;
+        assert!(
+            toggles
+                .active_overlay_kinds()
+                .contains(&ArgusOverlayKind::Navmesh)
+        );
+    }
+
+    #[test]
+    fn scene_render_bridge_caches_static_navmesh_edges_and_appends_dynamic_paths() {
+        let _lavapipe_guard = crate::LAVAPIPE_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let device = match RenderDevice::new_offscreen(
+            RenderDeviceConfig::default()
+                .with_preference(tethys_render::AdapterPreference::SoftwareFallback),
+        ) {
+            Ok(d) => d,
+            Err(err) => {
+                if std::env::var("TETHYS_REQUIRE_LAVAPIPE").ok().as_deref() == Some("1") {
+                    panic!("Lavapipe required but unavailable: {err}");
+                }
+                return;
+            }
+        };
+
+        let (width, height) = (160, 120);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let target = OffscreenTarget::new(&device, width, height, format).expect("OffscreenTarget");
+        let mut bridge = SceneRenderBridge::new(&device, format).expect("SceneRenderBridge");
+        let mut extractor = PresentationExtractor::new();
+        assert_eq!(bridge.navmesh_cache_rebuild_count(), 0);
+
+        use tethys_core::math::Vec2;
+        use tethys_sim::{
+            NavAgent, NavAgentFlags, NavGrid2D, NavGrid2DConfig, NavQueryConfig,
+            StaticColliderSet2D, StaticColliderSpec2D, step_navigation_tick,
+        };
+
+        let mut b1 = StaticColliderSet2D::builder();
+        b1.add_collider(StaticColliderSpec2D::cuboid(
+            Vec2::new(0.0, 0.0),
+            Vec2::new(0.5, 0.5),
+        ));
+        let nav1 = NavWorld::from(
+            NavGrid2D::from_static_colliders(
+                &b1.build().unwrap(),
+                NavGrid2DConfig {
+                    cell_size: 1.0,
+                    plane: PhysicsPlane::XY,
+                    bounds_min: Some([-4.0, -4.0]),
+                    bounds_max: Some([4.0, 4.0]),
+                    ..NavGrid2DConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+
+        let mut b2 = StaticColliderSet2D::builder();
+        b2.add_collider(StaticColliderSpec2D::cuboid(
+            Vec2::new(1.5, 0.5),
+            Vec2::new(0.75, 0.5),
+        ));
+        let nav2 = NavWorld::from(
+            NavGrid2D::from_static_colliders(
+                &b2.build().unwrap(),
+                NavGrid2DConfig {
+                    cell_size: 1.0,
+                    plane: PhysicsPlane::XY,
+                    bounds_min: Some([-4.0, -4.0]),
+                    bounds_max: Some([4.0, 4.0]),
+                    ..NavGrid2DConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+
+        let mut world = World::with_seed(0);
+        register_sim_defaults(
+            &mut world,
+            SimClock::new(1, 60).unwrap(),
+            WorldProfileConfig::pure_2d(PhysicsPlane::XY),
+        )
+        .unwrap();
+        let agent_entity = world.spawn_named("agent").unwrap();
+        world
+            .insert(
+                agent_entity,
+                Transform3D::from_translation(Vec3::new(-3.0, -2.0, 0.0)),
+            )
+            .unwrap();
+        world
+            .insert(
+                agent_entity,
+                NavAgent {
+                    target: [3.0, -2.0, 0.0],
+                    desired_velocity: [0.0; 3],
+                    max_speed: 4.0,
+                    arrival_radius: 0.35,
+                    repath_interval_ticks: 15,
+                    ticks_until_repath: 0,
+                    flags: NavAgentFlags::ACTIVE | NavAgentFlags::HAS_TARGET,
+                },
+            )
+            .unwrap();
+        world.seal().unwrap();
+
+        let mut nav_runtime = NavRuntimeState::new();
+        step_navigation_tick(
+            &mut world,
+            &nav1,
+            NavQueryConfig::default(),
+            &mut nav_runtime,
+        )
+        .unwrap();
+        assert!(!nav_runtime.is_empty());
+
+        let camera_spec = CameraSpec {
+            projection: CameraProjection::Orthographic,
+            pos: [0.0, 0.0, 10.0],
+            target: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_deg: None,
+            ortho_height: Some(10.0),
+            near: 0.1,
+            far: 50.0,
+        };
+        let environment = EnvironmentSpec::default();
+        let entity_assets = BTreeMap::new();
+        let geometry = SceneGeometrySummary {
+            scene_dir: "scenes/test".to_owned(),
+            scene_id: "test".to_owned(),
+            static_colliders: Vec::new(),
+            dynamic_colliders: Vec::new(),
+        };
+        let catalog = AssetCatalog::default();
+
+        let ctx_nav1 = RenderSceneContext {
+            camera_spec: &camera_spec,
+            environment: &environment,
+            world_profile: WorldProfile::Pure2D,
+            physics_plane: PhysicsPlane::XY,
+            entity_assets: &entity_assets,
+            geometry: &geometry,
+            catalog: &catalog,
+            ui_tree: None,
+            scale_factor: 1.0,
+            nav_world: Some(&nav1),
+            nav_runtime: Some(&nav_runtime),
+        };
+
+        // Frame 0 with show_navmesh = false -> 0 rebuilds.
+        let toggles_off = DebugToggles::default();
+        bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &ctx_nav1,
+                &mut extractor,
+                0,
+                1.0,
+                &toggles_off,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .unwrap();
+        assert_eq!(bridge.navmesh_cache_rebuild_count(), 0);
+        let rgba_off = target.readback_rgba8(&device).unwrap();
+
+        // Frame 1 with show_navmesh = true -> 1 rebuild, visible overlay pixels.
+        let toggles_on = DebugToggles {
+            show_navmesh: true,
+            ..DebugToggles::default()
+        };
+        bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &ctx_nav1,
+                &mut extractor,
+                1,
+                1.0,
+                &toggles_on,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .unwrap();
+        assert_eq!(bridge.navmesh_cache_rebuild_count(), 1);
+        let rgba_nav_path1 = target.readback_rgba8(&device).unwrap();
+        assert_ne!(
+            rgba_off, rgba_nav_path1,
+            "show_navmesh=true must visibly render navmesh overlay"
+        );
+
+        // Update agent target -> replan dynamic path while keeping the exact same NavWorld!
+        world
+            .get_mut::<NavAgent>(agent_entity)
+            .unwrap()
+            .unwrap()
+            .target = [3.0, 2.5, 0.0];
+        step_navigation_tick(
+            &mut world,
+            &nav1,
+            NavQueryConfig::default(),
+            &mut nav_runtime,
+        )
+        .unwrap();
+        let ctx_nav1_path2 = RenderSceneContext {
+            camera_spec: &camera_spec,
+            environment: &environment,
+            world_profile: WorldProfile::Pure2D,
+            physics_plane: PhysicsPlane::XY,
+            entity_assets: &entity_assets,
+            geometry: &geometry,
+            catalog: &catalog,
+            ui_tree: None,
+            scale_factor: 1.0,
+            nav_world: Some(&nav1),
+            nav_runtime: Some(&nav_runtime),
+        };
+        bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &ctx_nav1_path2,
+                &mut extractor,
+                2,
+                1.0,
+                &toggles_on,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .unwrap();
+        assert_eq!(
+            bridge.navmesh_cache_rebuild_count(),
+            1,
+            "same NavWorld across frames must NOT rebuild static navmesh edges"
+        );
+        let rgba_nav_path2 = target.readback_rgba8(&device).unwrap();
+        assert_ne!(
+            rgba_nav_path1, rgba_nav_path2,
+            "updated dynamic NavAgent path must reflect immediately on the next frame"
+        );
+
+        // Switch to nav2 -> static edge cache must rebuild once (count == 2).
+        let ctx_nav2 = RenderSceneContext {
+            nav_world: Some(&nav2),
+            ..ctx_nav1_path2
+        };
+        bridge
+            .render_world_to_target(
+                &device,
+                &world,
+                &ctx_nav2,
+                &mut extractor,
+                3,
+                1.0,
+                &toggles_on,
+                target.texture(),
+                target.view(),
+                width,
+                height,
+                format,
+            )
+            .unwrap();
+        assert_eq!(
+            bridge.navmesh_cache_rebuild_count(),
+            2,
+            "switching NavWorld must rebuild static navmesh edge cache"
+        );
     }
 }
