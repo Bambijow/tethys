@@ -604,18 +604,19 @@ impl ChangeSetReviewManager {
     ///   scripts, and shaders digests match the approved state; if any differs, it aborts cleanly
     ///   with [`PlayerError::StaleRevision`] without mutating disk.
     pub fn revert_atomic(&mut self, project_root: &Path) -> PlayerResult<RevertReceipt> {
-        self.revert_atomic_internal(project_root, false)
+        self.revert_atomic_internal(project_root, false, true)
     }
 
     fn revert_atomic_internal(
         &mut self,
         project_root: &Path,
         allow_conflict_reject: bool,
+        persist_source_file: bool,
     ) -> PlayerResult<RevertReceipt> {
         match self.changeset.status {
-            ChangeSetStatus::PendingReview => self.discard_without_disk_writes(),
+            ChangeSetStatus::PendingReview => self.discard_without_disk_writes(persist_source_file),
             ChangeSetStatus::Conflict if allow_conflict_reject => {
-                self.discard_without_disk_writes()
+                self.discard_without_disk_writes(persist_source_file)
             }
             ChangeSetStatus::Approved => {
                 let Some(snapshot) = self.pre_approve_snapshot.as_ref() else {
@@ -628,7 +629,7 @@ impl ChangeSetReviewManager {
                 };
 
                 let canonical_root = canonicalize_project_root(project_root)?;
-                if let Some(ref sp) = self.source_path {
+                if persist_source_file && let Some(ref sp) = self.source_path {
                     ensure_path_not_symlink(sp)?;
                 }
 
@@ -714,7 +715,8 @@ impl ChangeSetReviewManager {
 
                 let mut updated_changeset = self.changeset.clone();
                 updated_changeset.status = ChangeSetStatus::Reverted;
-                if let Some(ref sp) = self.source_path
+                if persist_source_file
+                    && let Some(ref sp) = self.source_path
                     && let Err(persist_err) = persist_changeset_atomic(sp, &updated_changeset)
                 {
                     return Err(recover_workspace_scripts_and_shaders_or_combine(
@@ -750,11 +752,14 @@ impl ChangeSetReviewManager {
         }
     }
 
-    fn discard_without_disk_writes(&mut self) -> PlayerResult<RevertReceipt> {
+    fn discard_without_disk_writes(
+        &mut self,
+        persist_source_file: bool,
+    ) -> PlayerResult<RevertReceipt> {
         let mut updated_changeset = self.changeset.clone();
         updated_changeset.status = ChangeSetStatus::Reverted;
         updated_changeset.conflicts.clear();
-        if let Some(ref sp) = self.source_path {
+        if persist_source_file && let Some(ref sp) = self.source_path {
             ensure_path_not_symlink(sp)?;
             persist_changeset_atomic(sp, &updated_changeset)?;
         }
@@ -1953,23 +1958,99 @@ impl ChangeSetQueue {
 
     /// Rejects a `PendingReview` or `Conflict` ChangeSet with ZERO workspace disk writes, or
     /// performs symmetric optimistic-concurrency disk undo when the entry is `Approved`.
+    ///
+    /// When the entry is backed by an on-disk `source_path`, re-reads and validates the file
+    /// before writing anything so malformed/truncated or externally modified ChangeSet files are
+    /// never silently overwritten with stale in-memory state. If the file was already deleted
+    /// (`NotFound`), allows a clean discard without recreating the deleted file on disk.
     pub fn reject_by_id(
         &mut self,
         changeset_id: &str,
         project_root: &Path,
     ) -> PlayerResult<RevertReceipt> {
-        let (receipt, source_path) = {
+        let (cs, source_path) = {
+            let entry =
+                self.entries
+                    .get(changeset_id)
+                    .ok_or_else(|| PlayerError::ChangeSetState {
+                        reason: format!("changeset '{changeset_id}' not found in ChangeSetQueue"),
+                    })?;
+            if entry.status() == ChangeSetStatus::Reverted {
+                return Err(PlayerError::ChangeSetState {
+                    reason: format!(
+                        "cannot revert changeset '{}' in status {:?}",
+                        entry.changeset().changeset_id,
+                        entry.status()
+                    ),
+                });
+            }
+            (
+                entry.changeset().clone(),
+                entry.source_path().map(Path::to_path_buf),
+            )
+        };
+
+        let mut persist_source_file = true;
+        if let Some(ref sp) = source_path {
+            ensure_path_not_symlink(sp)?;
+            match ChangeSetReviewManager::load_from_path(sp) {
+                Ok(disk_mgr) => {
+                    if !changeset_matches_on_disk(&cs, disk_mgr.changeset()) {
+                        let disk_id = disk_mgr.changeset().changeset_id.as_str();
+                        if disk_id != changeset_id {
+                            return Err(PlayerError::ChangeSetState {
+                                reason: format!(
+                                    "changeset file '{}' changed id on disk from '{changeset_id}' to '{disk_id}' before revert",
+                                    sp.display()
+                                ),
+                            });
+                        }
+                        let disk_status = disk_mgr.status();
+                        let status_compatible = match cs.status {
+                            ChangeSetStatus::PendingReview => {
+                                disk_status == ChangeSetStatus::PendingReview
+                            }
+                            ChangeSetStatus::Conflict => matches!(
+                                disk_status,
+                                ChangeSetStatus::PendingReview | ChangeSetStatus::Conflict
+                            ),
+                            ChangeSetStatus::Approved => disk_status == ChangeSetStatus::Approved,
+                            ChangeSetStatus::Reverted => false,
+                        };
+                        if !status_compatible {
+                            return Err(PlayerError::ChangeSetState {
+                                reason: format!(
+                                    "changeset '{changeset_id}' changed status on disk to {disk_status:?} before revert"
+                                ),
+                            });
+                        }
+                        return Err(PlayerError::StaleRevision {
+                            expected: changeset_content_digest(&cs),
+                            actual: changeset_content_digest(disk_mgr.changeset()),
+                            operation: "revert",
+                        });
+                    }
+                }
+                Err(PlayerError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                    // File was already deleted on disk: allow clean discard without recreating it.
+                    persist_source_file = false;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let receipt = {
             let entry =
                 self.entries
                     .get_mut(changeset_id)
                     .ok_or_else(|| PlayerError::ChangeSetState {
                         reason: format!("changeset '{changeset_id}' not found in ChangeSetQueue"),
                     })?;
-            let receipt = entry.revert_atomic_internal(project_root, true)?;
-            (receipt, entry.source_path().map(Path::to_path_buf))
+            entry.revert_atomic_internal(project_root, true, persist_source_file)?
         };
 
-        if let Some(ref sp) = source_path
+        if persist_source_file
+            && let Some(ref sp) = source_path
             && let Ok(meta) = std::fs::symlink_metadata(sp)
         {
             self.file_signatures
@@ -2251,6 +2332,24 @@ pub(crate) fn changeset_content_digest(cs: &PendingChangeSet) -> String {
         .unwrap_or_default();
     let hex = blake3::hash(payload.as_bytes()).to_hex();
     format!("cs_{}", &hex[..16])
+}
+
+fn changeset_matches_on_disk(in_memory: &PendingChangeSet, on_disk: &PendingChangeSet) -> bool {
+    if on_disk == in_memory {
+        return true;
+    }
+    // `resolve_preview` and `approve_by_id` can transition a `PendingReview` entry to `Conflict`
+    // (with populated `conflicts`) strictly in memory with zero disk writes. Allow rejecting such
+    // an entry when the on-disk file is still untouched `PendingReview` with identical content.
+    if in_memory.status == ChangeSetStatus::Conflict
+        && on_disk.status == ChangeSetStatus::PendingReview
+    {
+        let mut normalized_mem = in_memory.clone();
+        normalized_mem.status = ChangeSetStatus::PendingReview;
+        normalized_mem.conflicts.clear();
+        return &normalized_mem == on_disk;
+    }
+    false
 }
 
 fn apply_changeset_in_ram(

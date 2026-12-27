@@ -1674,8 +1674,8 @@ fn explicit_external_changeset_survives_transient_parse_error_and_reloads_when_f
     assert!(queue.last_discovery_warning().is_none());
 
     // Simulate a non-atomic save / transient syntax error on the external file.
-    std::fs::write(&ext_path, "{ \"schema_version\": 1, \"changeset_id\": ")
-        .expect("write truncated external changeset");
+    let malformed_bytes = "{ \"schema_version\": 1, \"changeset_id\": ";
+    std::fs::write(&ext_path, malformed_bytes).expect("write truncated external changeset");
 
     let changed = queue
         .force_refresh(root)
@@ -1703,6 +1703,24 @@ fn explicit_external_changeset_survives_transient_parse_error_and_reloads_when_f
     assert!(
         queue.approve_by_id("cs_ext", root).is_err(),
         "approve_by_id must refuse malformed external source_path"
+    );
+    // Rejecting while disk file is corrupted must also be refused AND leave the exact malformed
+    // bytes on disk untouched (never overwrite an in-progress/malformed file with stale state)!
+    assert!(
+        queue.reject_by_id("cs_ext", root).is_err(),
+        "reject_by_id must refuse malformed external source_path"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&ext_path).expect("read malformed external changeset"),
+        malformed_bytes,
+        "reject_by_id must leave the exact malformed bytes on disk untouched"
+    );
+    assert_eq!(
+        queue
+            .get("cs_ext")
+            .expect("explicit external changeset must remain in queue")
+            .status(),
+        ChangeSetStatus::PendingReview
     );
 
     // Restore valid updated JSON to the external file -> next force_refresh reloads it cleanly!
@@ -1737,6 +1755,67 @@ fn explicit_external_changeset_survives_transient_parse_error_and_reloads_when_f
         queue.last_discovery_warning().is_none(),
         "discovery warning must clear once external file is valid again, got {:?}",
         queue.last_discovery_warning()
+    );
+
+    // Externally modifying content on disk without polling must make `reject_by_id` fail with
+    // `PLAYER_STALE_REVISION` without overwriting the updated file.
+    let cs_drifted = make_changeset(
+        "cs_ext",
+        Some("agent_ext"),
+        &rev_0,
+        "Externally edited proposal on disk",
+        vec![PatchOp::UpdateComponent {
+            layer: Some("main".to_owned()),
+            entity: "hero".to_owned(),
+            component: "Transform3D".to_owned(),
+            fields: BTreeMap::from([("pos".to_owned(), json!([9.0, 2.0, 0.0]))]),
+        }],
+    );
+    let cs_drifted_json = cs_drifted.to_canonical_json().unwrap();
+    std::fs::write(&ext_path, &cs_drifted_json).expect("write drifted external changeset");
+
+    let drift_err = queue
+        .reject_by_id("cs_ext", root)
+        .expect_err("reject_by_id must refuse externally modified source_path");
+    assert_eq!(drift_err.code(), "PLAYER_STALE_REVISION");
+    assert_eq!(
+        std::fs::read_to_string(&ext_path).expect("read drifted external changeset"),
+        cs_drifted_json,
+        "reject_by_id must not overwrite externally modified file on disk"
+    );
+
+    // Externally flipping status on disk without polling must fail with `PLAYER_CHANGESET_STATE`
+    // without overwriting the file.
+    let mut cs_external_approved = cs_drifted.clone();
+    cs_external_approved.status = ChangeSetStatus::Approved;
+    let cs_external_approved_json = cs_external_approved.to_canonical_json().unwrap();
+    std::fs::write(&ext_path, &cs_external_approved_json)
+        .expect("write externally approved changeset");
+
+    let status_err = queue
+        .reject_by_id("cs_ext", root)
+        .expect_err("reject_by_id must refuse externally status-changed source_path");
+    assert_eq!(status_err.code(), "PLAYER_CHANGESET_STATE");
+    assert_eq!(
+        std::fs::read_to_string(&ext_path).expect("read externally approved changeset"),
+        cs_external_approved_json,
+        "reject_by_id must not overwrite externally status-changed file on disk"
+    );
+
+    // If the file was already deleted on disk (`NotFound`), `reject_by_id` allows a clean discard
+    // without recreating the deleted file on disk.
+    std::fs::remove_file(&ext_path).expect("delete external changeset");
+    let discard_receipt = queue
+        .reject_by_id("cs_ext", root)
+        .expect("reject_by_id must allow clean discard when source file is already deleted");
+    assert!(!discard_receipt.disk_restored);
+    assert!(
+        !ext_path.exists(),
+        "reject_by_id must not recreate an already-deleted source file on disk"
+    );
+    assert_eq!(
+        queue.get("cs_ext").expect("entry present").status(),
+        ChangeSetStatus::Reverted
     );
 }
 
