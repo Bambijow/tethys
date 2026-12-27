@@ -1,7 +1,8 @@
-//! Isolated Presentation/Tooling-Plane monotonic wall-clock timing helper.
+//! Isolated Presentation/Tooling-Plane monotonic wall-clock timing and filesystem mtime helpers.
 //!
-//! All [`std::time::Instant`] usage in `tethys-player` is confined to this module so that every
-//! other module remains strictly free of `clippy::disallowed_types` allow attributes.
+//! All [`std::time::Instant`] and [`std::time::SystemTime`] usage in `tethys-player` is confined
+//! to this module so that every other module remains strictly free of `clippy::disallowed_types`
+//! allow attributes.
 
 /// Monotonic wall-clock stopwatch for frame pacing, UI telemetry, and interactive playback timing.
 ///
@@ -56,4 +57,21 @@ impl Default for MonotonicTimer {
     fn default() -> Self {
         Self::start()
     }
+}
+
+/// Captures a deterministic `(byte_len, optional_unix_mtime_secs_and_nanos)` change signature
+/// from filesystem [`std::fs::Metadata`] without exposing [`std::time::SystemTime`] outside
+/// [`crate::clock`].
+///
+/// Used strictly on Presentation/Tooling-Plane change-detection paths (e.g. ChangeSet queue
+/// polling) so unchanged files are not re-read or re-parsed.
+#[allow(clippy::disallowed_types)]
+#[must_use]
+pub(crate) fn file_stat_signature(meta: &std::fs::Metadata) -> (u64, Option<(u64, u32)>) {
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()));
+    (meta.len(), mtime)
 }

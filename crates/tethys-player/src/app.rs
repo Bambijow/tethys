@@ -15,7 +15,7 @@ use tethys_render::{
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::PhysicalKey;
 use winit::window::{Window, WindowId};
@@ -23,8 +23,13 @@ use winit::window::{Window, WindowId};
 use crate::changeset::ChangeSetReviewManager;
 use crate::clock::MonotonicTimer;
 use crate::error::{PlayerError, PlayerResult};
+#[cfg(not(feature = "player-overlay"))]
+use crate::input::OverlayInputGate;
 #[cfg(feature = "player-overlay")]
-use crate::overlay::{OverlaySnapshot, OverlayUiState, apply_overlay_actions, draw_overlay};
+use crate::overlay::{
+    OverlaySnapshot, OverlayUiState, apply_overlay_actions, draw_overlay,
+    overlay_input_gate_for_window_event, overlay_input_gate_from_context,
+};
 use crate::scene_bridge::SceneRenderBridge;
 use crate::session::{PlaybackMode, PlayerSession, PlayerSessionConfig};
 
@@ -573,6 +578,8 @@ impl PlayerApp {
         let frame_render_timer = MonotonicTimer::start();
         let dt_secs = self.frame_timer.reset();
         self.session.record_frame_timing(dt_secs * 1_000.0);
+        // Throttled non-per-frame ChangeSet queue poll (zero FS I/O within 500 ms interval).
+        let _ = self.session.poll_changeset_queue_if_due();
 
         let swapchain_frame = match gpu.surface.acquire_frame(gpu.device.device())? {
             SurfaceAcquireOutcome::Minimized => return Ok(()),
@@ -611,6 +618,12 @@ impl PlayerApp {
             let full_output = gpu.egui_ctx.run(raw_input, |ctx| {
                 emitted = draw_overlay(ctx, &snapshot, &mut gpu.overlay_ui_state);
             });
+            self.session
+                .set_overlay_input_gate(overlay_input_gate_from_context(
+                    &gpu.egui_ctx,
+                    false,
+                    false,
+                ));
             gpu.egui_state
                 .handle_platform_output(&gpu.window, full_output.platform_output.clone());
 
@@ -665,14 +678,13 @@ impl ApplicationHandler for PlayerApp {
         };
 
         #[cfg(feature = "player-overlay")]
-        let egui_resp = gpu.egui_state.on_window_event(&gpu.window, &event);
-        #[cfg(feature = "player-overlay")]
-        let (egui_wants_kb, egui_wants_ptr) = (
-            egui_resp.consumed || gpu.egui_ctx.wants_keyboard_input(),
-            egui_resp.consumed || gpu.egui_ctx.wants_pointer_input(),
-        );
+        let input_gate = {
+            let egui_resp = gpu.egui_state.on_window_event(&gpu.window, &event);
+            overlay_input_gate_for_window_event(&gpu.egui_ctx, &event, egui_resp.consumed)
+        };
         #[cfg(not(feature = "player-overlay"))]
-        let (egui_wants_kb, egui_wants_ptr) = (false, false);
+        let input_gate = OverlayInputGate::default();
+        self.session.set_overlay_input_gate(input_gate);
 
         match event {
             WindowEvent::CloseRequested => {
@@ -707,22 +719,26 @@ impl ApplicationHandler for PlayerApp {
                     return;
                 }
                 if let PhysicalKey::Code(code) = key_ev.physical_key {
-                    self.session
-                        .input_mut()
-                        .on_key_event(code, pressed, egui_wants_kb);
+                    let _ = self.session.apply_gated_key_event(code, pressed);
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
-                self.session
-                    .input_mut()
-                    .on_mouse_button(button, pressed, egui_wants_ptr);
+                let _ = self.session.apply_gated_mouse_button(button, pressed);
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let logical = physical_cursor_to_logical(position, gpu.window.scale_factor());
-                self.session
-                    .input_mut()
-                    .on_cursor_moved(logical, egui_wants_ptr);
+                let _ = self.session.apply_gated_cursor_moved(logical);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let scroll = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => [x, y],
+                    MouseScrollDelta::PixelDelta(p) => {
+                        let scale = gpu.window.scale_factor().max(0.25) as f32;
+                        [(p.x as f32) / scale, (p.y as f32) / scale]
+                    }
+                };
+                let _ = self.session.apply_gated_mouse_wheel(scroll);
             }
             WindowEvent::RedrawRequested => {
                 if let Err(err) = self.render_frame() {

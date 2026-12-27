@@ -102,6 +102,41 @@ pub fn map_winit_mouse_button(button: MouseButton) -> Option<PointerButton> {
     }
 }
 
+/// Snapshot of whether the interactive overlay (`egui`) currently claims pointer or keyboard
+/// focus, used to isolate gameplay/camera input events from UI interactions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OverlayInputGate {
+    /// `true` when `egui` wants pointer input, consumed the pointer event, or the pointer is
+    /// hovering over an overlay panel area (`is_pointer_over_area()`).
+    pub egui_wants_pointer: bool,
+    /// `true` when `egui` wants keyboard input or consumed the keyboard event.
+    pub egui_wants_keyboard: bool,
+}
+
+impl OverlayInputGate {
+    /// Constructs a new [`OverlayInputGate`] with explicit pointer and keyboard flags.
+    #[must_use]
+    pub const fn new(egui_wants_pointer: bool, egui_wants_keyboard: bool) -> Self {
+        Self {
+            egui_wants_pointer,
+            egui_wants_keyboard,
+        }
+    }
+
+    /// Returns `true` when gameplay/camera pointer events (`CursorMoved`, `MouseInput`,
+    /// `MouseWheel`) must be suppressed.
+    #[must_use]
+    pub const fn blocks_pointer(&self) -> bool {
+        self.egui_wants_pointer
+    }
+
+    /// Returns `true` when gameplay/camera keyboard events (`KeyboardInput`) must be suppressed.
+    #[must_use]
+    pub const fn blocks_keyboard(&self) -> bool {
+        self.egui_wants_keyboard
+    }
+}
+
 /// Stuck-key-safe interactive input accumulator converting `winit` keyboard, pointer button, and
 /// cursor motion events into canonical [`TickInputFrame`] batches.
 ///
@@ -114,6 +149,7 @@ pub struct InputState {
     held_buttons: BTreeSet<PointerButton>,
     cursor_pos: [f32; 2],
     pending_pointer_move: Option<[f32; 2]>,
+    pending_scroll_delta: [f32; 2],
     pending_events: Vec<InputEvent>,
 }
 
@@ -140,6 +176,112 @@ impl InputState {
     #[must_use]
     pub const fn cursor_pos(&self) -> [f32; 2] {
         self.cursor_pos
+    }
+
+    /// Returns the accumulated gameplay/camera scroll wheel delta `[dx, dy]` accepted while
+    /// `!egui_wants_pointer`.
+    #[must_use]
+    pub const fn pending_scroll_delta(&self) -> [f32; 2] {
+        self.pending_scroll_delta
+    }
+
+    /// Takes and resets the accumulated gameplay/camera scroll wheel delta `[dx, dy]`.
+    #[must_use]
+    pub fn take_scroll_delta(&mut self) -> [f32; 2] {
+        let delta = self.pending_scroll_delta;
+        self.pending_scroll_delta = [0.0, 0.0];
+        delta
+    }
+
+    /// Accumulates a mouse wheel scroll delta `[dx, dy]` for gameplay/camera controls when both
+    /// components are finite and `!egui_consumed`.
+    pub fn on_mouse_wheel(&mut self, delta: [f32; 2], egui_consumed: bool) -> bool {
+        if egui_consumed || !delta[0].is_finite() || !delta[1].is_finite() {
+            return false;
+        }
+        self.pending_scroll_delta[0] =
+            canonicalize_zero_f32(self.pending_scroll_delta[0] + delta[0]);
+        self.pending_scroll_delta[1] =
+            canonicalize_zero_f32(self.pending_scroll_delta[1] + delta[1]);
+        true
+    }
+
+    /// Handles a keyboard event gated by [`OverlayInputGate`], returning `true` if the event was
+    /// forwarded to gameplay (or processed as a stuck-key release) and `false` if a new press was
+    /// blocked by `gate.egui_wants_keyboard`.
+    pub fn on_gated_key_event(
+        &mut self,
+        key: WinitKeyCode,
+        pressed: bool,
+        gate: OverlayInputGate,
+    ) -> bool {
+        self.on_key_event(key, pressed, gate.blocks_keyboard());
+        !(pressed && gate.blocks_keyboard())
+    }
+
+    /// Handles a mouse button event gated by [`OverlayInputGate`], returning `true` if the event
+    /// was forwarded to gameplay (or processed as a release) and `false` if a new press was
+    /// blocked by `gate.egui_wants_pointer`.
+    pub fn on_gated_mouse_button(
+        &mut self,
+        button: MouseButton,
+        pressed: bool,
+        gate: OverlayInputGate,
+    ) -> bool {
+        self.on_mouse_button(button, pressed, gate.blocks_pointer());
+        !(pressed && gate.blocks_pointer())
+    }
+
+    /// Handles a cursor move event gated by [`OverlayInputGate`], returning `true` if accepted
+    /// and `false` if suppressed by `gate.egui_wants_pointer` (or non-finite coordinates).
+    pub fn on_gated_cursor_moved(&mut self, pos: [f32; 2], gate: OverlayInputGate) -> bool {
+        if gate.blocks_pointer() || !pos[0].is_finite() || !pos[1].is_finite() {
+            return false;
+        }
+        self.on_cursor_moved(pos, false);
+        true
+    }
+
+    /// Handles a mouse wheel event gated by [`OverlayInputGate`], returning `true` if accepted
+    /// and `false` if suppressed by `gate.egui_wants_pointer`.
+    pub fn on_gated_mouse_wheel(&mut self, delta: [f32; 2], gate: OverlayInputGate) -> bool {
+        self.on_mouse_wheel(delta, gate.blocks_pointer())
+    }
+
+    /// Releases latched keyboard keys when keyboard focus transitions to `egui` and releases
+    /// latched pointer buttons when pointer focus transitions to `egui`, preventing stuck inputs
+    /// when focus shifts from the game viewport to an overlay widget.
+    pub fn on_overlay_focus_changed(&mut self, prev: OverlayInputGate, next: OverlayInputGate) {
+        if !prev.egui_wants_keyboard && next.egui_wants_keyboard {
+            self.clear_latched_keys();
+        }
+        if !prev.egui_wants_pointer && next.egui_wants_pointer {
+            self.clear_latched_buttons();
+        }
+    }
+
+    /// Releases all currently latched keyboard keys in deterministic order.
+    pub fn clear_latched_keys(&mut self) {
+        let keys = core::mem::take(&mut self.held_keys);
+        for code in keys {
+            self.push_release_event(InputEvent::Key {
+                code,
+                state: InputButtonState::Released,
+            });
+        }
+    }
+
+    /// Releases all currently latched pointer buttons in deterministic order.
+    pub fn clear_latched_buttons(&mut self) {
+        let buttons = core::mem::take(&mut self.held_buttons);
+        let pos = self.cursor_pos;
+        for button in buttons {
+            self.push_release_event(InputEvent::PointerButton {
+                button,
+                state: InputButtonState::Released,
+                pos,
+            });
+        }
     }
 
     /// Returns `true` if any input events are queued awaiting [`Self::drain_tick_input`].
@@ -233,22 +375,8 @@ impl InputState {
     ///
     /// Calling `clear_latched` when nothing is held is an idempotent no-op.
     pub fn clear_latched(&mut self) {
-        let keys = core::mem::take(&mut self.held_keys);
-        for code in keys {
-            self.push_release_event(InputEvent::Key {
-                code,
-                state: InputButtonState::Released,
-            });
-        }
-        let buttons = core::mem::take(&mut self.held_buttons);
-        let pos = self.cursor_pos;
-        for button in buttons {
-            self.push_release_event(InputEvent::PointerButton {
-                button,
-                state: InputButtonState::Released,
-                pos,
-            });
-        }
+        self.clear_latched_keys();
+        self.clear_latched_buttons();
     }
 
     /// Queues synthetic [`InputButtonState::Released`] events for every key, pointer button, or
@@ -332,6 +460,7 @@ impl InputState {
     /// dumped into the first live tick on `resume()` or `take_control()`.
     pub fn discard_pending_non_release_events(&mut self) {
         self.pending_pointer_move = None;
+        self.pending_scroll_delta = [0.0, 0.0];
         self.pending_events
             .retain(|event| matches!(event.button_state(), Some(InputButtonState::Released)));
     }
@@ -340,6 +469,7 @@ impl InputState {
     /// resetting into a brand-new simulation timeline after full scene reload).
     pub fn discard_pending(&mut self) {
         self.pending_pointer_move = None;
+        self.pending_scroll_delta = [0.0, 0.0];
         self.pending_events.clear();
     }
 
@@ -626,6 +756,51 @@ mod tests {
                     gamepad_id: 0,
                     button: GamepadButton::South,
                     state: InputButtonState::Released,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn overlay_input_gate_blocks_pointer_wheel_keyboard_and_releases_latched_on_focus_shift() {
+        let mut input = InputState::new();
+        let blocked_ptr = OverlayInputGate::new(true, false);
+        let blocked_both = OverlayInputGate::new(true, true);
+        let open = OverlayInputGate::default();
+
+        // Pointer & wheel blocked when egui wants pointer; keyboard still open.
+        assert!(!input.on_gated_cursor_moved([100.0, 200.0], blocked_ptr));
+        assert!(!input.on_gated_mouse_button(MouseButton::Left, true, blocked_ptr));
+        assert!(!input.on_gated_mouse_wheel([0.0, 4.0], blocked_ptr));
+        assert!(input.on_gated_key_event(WinitKeyCode::KeyW, true, blocked_ptr));
+        assert_eq!(input.cursor_pos(), [0.0, 0.0]);
+        assert_eq!(input.pending_scroll_delta(), [0.0, 0.0]);
+        assert!(input.held_keys().contains(&SimKeyCode::KeyW));
+
+        // Open gate accepts pointer, wheel, and mouse press.
+        assert!(input.on_gated_cursor_moved([50.0, 60.0], open));
+        assert!(input.on_gated_mouse_button(MouseButton::Right, true, open));
+        assert!(input.on_gated_mouse_wheel([1.5, -2.5], open));
+        assert_eq!(input.take_scroll_delta(), [1.5, -2.5]);
+        assert_eq!(input.pending_scroll_delta(), [0.0, 0.0]);
+        let _ = input.drain_tick_input(0);
+
+        // Shifting focus to UI releases latched keyboard keys and mouse buttons cleanly.
+        input.on_overlay_focus_changed(open, blocked_both);
+        assert!(input.held_keys().is_empty());
+        assert!(input.held_buttons().is_empty());
+        let frame = input.drain_tick_input(1);
+        assert_eq!(
+            frame.events,
+            vec![
+                InputEvent::Key {
+                    code: SimKeyCode::KeyW,
+                    state: InputButtonState::Released,
+                },
+                InputEvent::PointerButton {
+                    button: PointerButton::Secondary,
+                    state: InputButtonState::Released,
+                    pos: [50.0, 60.0],
                 },
             ]
         );

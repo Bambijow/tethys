@@ -973,6 +973,7 @@ fn assert_overlay_layouts_across_resolutions_and_dpi(session: &PlayerSession) {
                 removed_lines: 1,
                 unified_hunks: vec!["@@ -1,3 +1,4 @@\n-old\n+new\n".to_owned()],
             }],
+            shaders: Vec::new(),
         }),
         can_approve: true,
         can_revert: true,

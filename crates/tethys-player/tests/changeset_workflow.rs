@@ -16,7 +16,7 @@ use tethys_player::{
     ScriptDiffKind, blake3_scripts_digest, load_project_scripts,
 };
 use tethys_scene::{
-    ComponentMap, EntityAssetBindings, PatchOp, ProjectWorkspace, ScenePatch,
+    ComponentMap, EntityAssetBindings, PatchOp, ProjectWorkspace, SceneErrorCode, ScenePatch,
     format_canonical_serializable,
 };
 use tethys_sim::{ColliderFlags, Transform3D, UiDocument, UiNodeSpec};
@@ -304,6 +304,12 @@ fn build_primary_changeset(
         removed_scripts: BTreeSet::new(),
         approved_rev: None,
         approved_scripts_digest: None,
+        agent_id: None,
+        base_shaders_digest: None,
+        shader_puts: BTreeMap::new(),
+        removed_shaders: BTreeSet::new(),
+        approved_shaders_digest: None,
+        conflicts: Vec::new(),
     }
 }
 
@@ -507,6 +513,12 @@ fn changeset_preview_semantic_diff_atomic_approve_stale_reject_and_revert() {
             removed_scripts: BTreeSet::new(),
             approved_rev: None,
             approved_scripts_digest: None,
+            agent_id: None,
+            base_shaders_digest: None,
+            shader_puts: BTreeMap::new(),
+            removed_shaders: BTreeSet::new(),
+            approved_shaders_digest: None,
+            conflicts: Vec::new(),
         };
         let err = match ChangeSetReviewManager::from_pending(bad_cs.clone(), None) {
             Err(e) => e,
@@ -519,11 +531,11 @@ fn changeset_preview_semantic_diff_atomic_approve_stale_reject_and_revert() {
             "PLAYER_PATH_ESCAPE",
             "expected PLAYER_PATH_ESCAPE for '{bad_path}', got {err}"
         );
-        // Also ensure direct validation rejects it cleanly.
+        // Also ensure direct `tethys_scene::PendingChangeSet::validate_invariants` rejects it cleanly.
         let val_err = bad_cs
             .validate_invariants()
             .expect_err("validate_invariants must reject traversal");
-        assert_eq!(val_err.code(), "PLAYER_PATH_ESCAPE");
+        assert_eq!(val_err.code, SceneErrorCode::ErrInvalidPath);
         bad_cs.script_puts.clear();
     }
 
@@ -554,6 +566,12 @@ fn changeset_preview_semantic_diff_atomic_approve_stale_reject_and_revert() {
             removed_scripts: BTreeSet::new(),
             approved_rev: None,
             approved_scripts_digest: None,
+            agent_id: None,
+            base_shaders_digest: None,
+            shader_puts: BTreeMap::new(),
+            removed_shaders: BTreeSet::new(),
+            approved_shaders_digest: None,
+            conflicts: Vec::new(),
         };
 
         let mut symlink_mgr =
