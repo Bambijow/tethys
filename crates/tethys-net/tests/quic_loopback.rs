@@ -1846,3 +1846,148 @@ fn zero_data_events_after_peer_disconnected_on_local_kick_and_remote_close() {
         );
     }
 }
+
+#[test]
+fn large_farewell_flushes_intact_while_peer_continuously_streams_without_stop_sending() {
+    let rt = build_test_runtime();
+    let (mut server, mut client, server_peer, client_peer) =
+        setup_loopback_pair(&rt, BridgeConfig::default(), BridgeConfig::default());
+
+    // Warm up the client -> server reliable stream so the server already holds an open,
+    // unfinished `RecvStream` when `disconnect_peer` executes.
+    let mut server_saw_warmup = false;
+    let mut scratch = Vec::new();
+    for seq in 0..8u32 {
+        let mut frame = vec![0x5Au8; 4 * 1024];
+        frame[..4].copy_from_slice(&seq.to_be_bytes());
+        client
+            .send_reliable(server_peer, ChannelId::GAMEPLAY, Bytes::from(frame))
+            .expect("client warmup send_reliable");
+    }
+    drive_until(&rt, 400, || {
+        scratch.clear();
+        server.poll(&mut scratch).expect("poll server warmup");
+        for ev in scratch.drain(..) {
+            if let NetEvent::Reliable { from, channel, .. } = ev {
+                if from == client_peer && channel == ChannelId::GAMEPLAY {
+                    server_saw_warmup = true;
+                }
+            }
+        }
+        server_saw_warmup
+    });
+
+    // Queue continuous client -> server reliable traffic right before the server kicks.
+    let mut next_seq = 8u32;
+    for _ in 0..24 {
+        let mut frame = vec![0xA5u8; 4 * 1024];
+        frame[..4].copy_from_slice(&next_seq.to_be_bytes());
+        next_seq += 1;
+        let _ = client.send_reliable(server_peer, ChannelId::GAMEPLAY, Bytes::from(frame));
+    }
+
+    // Server sends a 256 KiB deterministic farewell frame and immediately disconnects the client.
+    let farewell_bytes: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
+    let expected_farewell = Bytes::from(farewell_bytes);
+    server
+        .send_reliable(client_peer, ChannelId::RESYNC, expected_farewell.clone())
+        .expect("server send 256 KiB farewell");
+    server
+        .disconnect_peer(client_peer, "large farewell while peer streaming")
+        .expect("server disconnect_peer");
+
+    let mut server_saw_disconnected = false;
+    let mut server_data_after_disconnect = 0usize;
+    let mut client_saw_disconnected = false;
+    let mut client_dc_reason = String::new();
+    let mut client_farewell: Option<Bytes> = None;
+    let mut post_dc_ticks = 0usize;
+    let mut client_scratch = Vec::new();
+
+    for _ in 0..400 {
+        if !client_saw_disconnected {
+            for _ in 0..4 {
+                let mut frame = vec![0xA5u8; 4 * 1024];
+                frame[..4].copy_from_slice(&next_seq.to_be_bytes());
+                next_seq += 1;
+                let _ = client.send_reliable(server_peer, ChannelId::GAMEPLAY, Bytes::from(frame));
+            }
+            let _ = client.send_datagram(server_peer, Bytes::from(next_seq.to_be_bytes().to_vec()));
+        }
+
+        rt.block_on(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        });
+
+        scratch.clear();
+        server.poll(&mut scratch).expect("poll server");
+        for ev in scratch.drain(..) {
+            match ev {
+                NetEvent::PeerDisconnected { peer, .. } if peer == client_peer => {
+                    server_saw_disconnected = true;
+                }
+                NetEvent::Datagram { from, .. } | NetEvent::Reliable { from, .. }
+                    if from == client_peer && server_saw_disconnected =>
+                {
+                    server_data_after_disconnect += 1;
+                }
+                _ => {}
+            }
+        }
+
+        client_scratch.clear();
+        client.poll(&mut client_scratch).expect("poll client");
+        for ev in client_scratch.drain(..) {
+            match ev {
+                NetEvent::Reliable {
+                    from,
+                    channel,
+                    payload,
+                } => {
+                    assert_eq!(from, server_peer);
+                    assert_eq!(channel, ChannelId::RESYNC);
+                    client_farewell = Some(payload);
+                }
+                NetEvent::PeerDisconnected { peer, reason } if peer == server_peer => {
+                    client_saw_disconnected = true;
+                    client_dc_reason = reason;
+                }
+                _ => {}
+            }
+        }
+
+        if server_saw_disconnected && client_saw_disconnected {
+            post_dc_ticks += 1;
+            if post_dc_ticks >= 30 {
+                break;
+            }
+        }
+    }
+
+    assert!(
+        server_saw_disconnected,
+        "server must observe PeerDisconnected for kicked peer"
+    );
+    assert_eq!(
+        server_data_after_disconnect, 0,
+        "server must emit zero Datagram or Reliable events from peer after PeerDisconnected"
+    );
+    assert!(
+        client_saw_disconnected,
+        "client must observe PeerDisconnected after farewell flush"
+    );
+    assert!(
+        client_dc_reason.contains("large farewell while peer streaming"),
+        "expected server graceful close reason (not STOP_SENDING error), got: {client_dc_reason:?}"
+    );
+    assert_eq!(
+        client_farewell.as_ref().map(Bytes::len),
+        Some(256 * 1024),
+        "client must receive the complete 256 KiB farewell frame"
+    );
+    assert_eq!(
+        client_farewell,
+        Some(expected_farewell),
+        "client must receive the 256 KiB farewell payload intact"
+    );
+}

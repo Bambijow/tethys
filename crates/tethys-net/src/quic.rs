@@ -648,12 +648,14 @@ impl NetTransport for QuicTransport {
 }
 
 struct PeerReaderTasks {
+    aborted: bool,
     handles: Vec<JoinHandle<()>>,
     abort_handles: Vec<tokio::task::AbortHandle>,
 }
 
 /// Coordinates per-peer inbound reader tasks (datagram reader, stream acceptor, and
-/// per-stream readers) so all readers are stopped before `PeerDisconnected` is emitted.
+/// per-stream readers) so inbound delivery stops immediately on local disconnect without
+/// dropping unfinished `RecvStream`s before outbound flush completes.
 struct PeerReaderControl {
     closed: AtomicBool,
     tasks: Mutex<PeerReaderTasks>,
@@ -664,6 +666,7 @@ impl PeerReaderControl {
         Self {
             closed: AtomicBool::new(false),
             tasks: Mutex::new(PeerReaderTasks {
+                aborted: false,
                 handles: Vec::new(),
                 abort_handles: Vec::new(),
             }),
@@ -674,6 +677,15 @@ impl PeerReaderControl {
         self.closed.load(Ordering::Acquire)
     }
 
+    /// Marks the peer closed for inbound event delivery without aborting live reader tasks.
+    ///
+    /// Readers and stream acceptors continue draining and discarding incoming bytes without
+    /// pushing to `inbound_tx` and without dropping unfinished `RecvStream`s while outbound
+    /// streams finish flushing (preventing `quinn` from transmitting `STOP_SENDING(0)`).
+    fn mark_closed(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
     fn spawn_tracked<F>(&self, rt: &Handle, fut: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
@@ -682,7 +694,7 @@ impl PeerReaderControl {
             .tasks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if self.closed.load(Ordering::Acquire) {
+        if guard.aborted {
             return;
         }
         guard.handles.retain(|h| !h.is_finished());
@@ -698,6 +710,7 @@ impl PeerReaderControl {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.closed.store(true, Ordering::Release);
+        guard.aborted = true;
         for abort_handle in guard.abort_handles.drain(..) {
             abort_handle.abort();
         }
@@ -718,6 +731,10 @@ impl PeerReaderControl {
     /// Waits briefly for reader tasks on a closed QUIC connection to drain already-buffered
     /// frames, then marks closed, aborts any remaining tasks, and awaits their completion.
     async fn drain_and_close(&self, drain_timeout: Duration) {
+        if self.is_closed() {
+            self.close_and_join().await;
+            return;
+        }
         let deadline = tokio::time::Instant::now() + drain_timeout;
         loop {
             let batch = {
@@ -729,6 +746,7 @@ impl PeerReaderControl {
                 guard.abort_handles.retain(|h| !h.is_finished());
                 if guard.handles.is_empty() {
                     self.closed.store(true, Ordering::Release);
+                    guard.aborted = true;
                     return;
                 }
                 std::mem::take(&mut guard.handles)
@@ -752,6 +770,13 @@ impl PeerReaderControl {
             }
         }
     }
+}
+
+/// Reads and discards remaining bytes from `recv` until peer FIN/reset or task abort so
+/// dropping an unfinished `RecvStream` never transmits `STOP_SENDING(0)` during graceful flush.
+async fn drain_recv_stream(mut recv: RecvStream) {
+    let mut discard = [0u8; 4096];
+    while let Ok(Some(_)) = recv.read(&mut discard).await {}
 }
 
 struct ChannelWriterHandle {
@@ -858,9 +883,11 @@ async fn run_channel_writer(
             None => match conn.open_uni().await {
                 Ok(stream) => send.insert(stream),
                 Err(err) => {
-                    let reason = format!("failed to open QUIC uni stream for {channel}: {err}");
-                    conn.close(VarInt::from_u32(2), reason.as_bytes());
-                    let _ = peer_closed_tx.send((peer_id, reason)).await;
+                    if conn.close_reason().is_none() {
+                        let reason = format!("failed to open QUIC uni stream for {channel}: {err}");
+                        conn.close(VarInt::from_u32(2), reason.as_bytes());
+                        let _ = peer_closed_tx.send((peer_id, reason)).await;
+                    }
                     return;
                 }
             },
@@ -871,9 +898,12 @@ async fn run_channel_writer(
         header[2..6].copy_from_slice(&payload_len.to_be_bytes());
         let mut chunks = [Bytes::copy_from_slice(&header), payload];
         if let Err(err) = stream.write_all_chunks(&mut chunks).await {
-            let reason = format!("failed to write reliable QUIC frame on {channel}: {err}");
-            conn.close(VarInt::from_u32(2), reason.as_bytes());
-            let _ = peer_closed_tx.send((peer_id, reason)).await;
+            if !matches!(err, quinn::WriteError::ConnectionLost(_)) && conn.close_reason().is_none()
+            {
+                let reason = format!("failed to write reliable QUIC frame on {channel}: {err}");
+                conn.close(VarInt::from_u32(2), reason.as_bytes());
+                let _ = peer_closed_tx.send((peer_id, reason)).await;
+            }
             return;
         }
     }
@@ -1021,14 +1051,18 @@ async fn run_server_loop(
                             match writer.tx.try_send(payload) {
                                 Ok(()) => {}
                                 Err(mpsc::error::TrySendError::Full(_)) => {
-                                    evict_reason = Some(format!(
-                                        "slow peer evicted: outbound queue full on {channel}"
-                                    ));
+                                    if entry.conn.close_reason().is_none() {
+                                        evict_reason = Some(format!(
+                                            "slow peer evicted: outbound queue full on {channel}"
+                                        ));
+                                    }
                                 }
                                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                                    evict_reason = Some(format!(
-                                        "reliable channel writer closed on {channel}"
-                                    ));
+                                    if entry.conn.close_reason().is_none() {
+                                        evict_reason = Some(format!(
+                                            "reliable channel writer closed on {channel}"
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -1049,14 +1083,15 @@ async fn run_server_loop(
                     OutboundCommand::Disconnect { peer, reason } => {
                         if let Some(entry) = peers.remove(&peer) {
                             let (conn, readers, handles) = entry.into_graceful_parts();
-                            // Abort and join peer readers BEFORE queuing `PeerDisconnected`
-                            // so no datagram or reliable frame can arrive afterward while
-                            // outbound streams finish flushing.
-                            readers.close_and_join().await;
+                            // Mark readers closed immediately so they keep draining incoming
+                            // streams without pushing to `inbound_tx` and without dropping
+                            // unfinished `RecvStream`s (which would emit `STOP_SENDING(0)`).
+                            readers.mark_closed();
                             let close_reason = reason.clone();
                             rt.spawn(async move {
                                 flush_handles_bounded(handles).await;
                                 conn.close(VarInt::from_u32(0), close_reason.as_bytes());
+                                readers.close_and_join().await;
                             });
                             if inbound_tx
                                 .send(NetEvent::PeerDisconnected { peer, reason })
@@ -1174,12 +1209,22 @@ async fn run_client_loop(
                             });
                             let evict_reason = match writer.tx.try_send(payload) {
                                 Ok(()) => None,
-                                Err(mpsc::error::TrySendError::Full(_)) => Some(format!(
-                                    "reliable channel writer queue full on {channel}"
-                                )),
-                                Err(mpsc::error::TrySendError::Closed(_)) => Some(format!(
-                                    "reliable channel writer closed on {channel}"
-                                )),
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    if conn.close_reason().is_none() {
+                                        Some(format!(
+                                            "reliable channel writer queue full on {channel}"
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    if conn.close_reason().is_none() {
+                                        Some(format!("reliable channel writer closed on {channel}"))
+                                    } else {
+                                        None
+                                    }
+                                }
                             };
                             if let Some(reason) = evict_reason {
                                 readers.close_and_join().await;
@@ -1197,9 +1242,10 @@ async fn run_client_loop(
                     }
                     OutboundCommand::Disconnect { peer, reason } => {
                         if peer == server_peer_id {
-                            readers.close_and_join().await;
+                            readers.mark_closed();
                             flush_channel_writers(channel_writers).await;
                             conn.close(VarInt::from_u32(0), reason.as_bytes());
+                            readers.close_and_join().await;
                             let _ = inbound_tx.send(NetEvent::PeerDisconnected { peer, reason }).await;
                             break;
                         }
@@ -1228,7 +1274,7 @@ fn spawn_peer_readers(
     readers.spawn_tracked(&rt, async move {
         while let Ok(payload) = dgram_conn.read_datagram().await {
             if dgram_readers.is_closed() {
-                break;
+                continue;
             }
             if payload.len() <= max_datagram_bytes {
                 let _ = dgram_tx.try_send(NetEvent::Datagram {
@@ -1247,7 +1293,8 @@ fn spawn_peer_readers(
     readers.spawn_tracked(&rt, async move {
         while let Ok(recv) = uni_conn.accept_uni().await {
             if uni_readers.is_closed() {
-                break;
+                uni_readers.spawn_tracked(&uni_rt, drain_recv_stream(recv));
+                continue;
             }
             let stream_tx = uni_tx.clone();
             let stream_conn = uni_conn.clone();
@@ -1262,13 +1309,16 @@ fn spawn_peer_readers(
                 )
                 .await
                 {
-                    if matches!(
-                        err,
-                        NetError::PayloadTooLarge { .. } | NetError::Protocol(_)
-                    ) {
-                        stream_conn.close(VarInt::from_u32(2), b"reliable frame protocol error");
-                    } else if stream_conn.close_reason().is_none() {
-                        stream_conn.close(VarInt::from_u32(2), b"reliable stream read error");
+                    if !stream_readers.is_closed() {
+                        if matches!(
+                            err,
+                            NetError::PayloadTooLarge { .. } | NetError::Protocol(_)
+                        ) {
+                            stream_conn
+                                .close(VarInt::from_u32(2), b"reliable frame protocol error");
+                        } else if stream_conn.close_reason().is_none() {
+                            stream_conn.close(VarInt::from_u32(2), b"reliable stream read error");
+                        }
                     }
                 }
             });
@@ -1300,6 +1350,7 @@ async fn read_reliable_uni_stream(
     let hard_max = max_reliable_bytes.min(MAX_RELIABLE_FRAME_BYTES);
     loop {
         if readers.is_closed() {
+            drain_recv_stream(recv).await;
             return Ok(());
         }
         let mut header = [0u8; RELIABLE_HEADER_LEN];
@@ -1307,15 +1358,26 @@ async fn read_reliable_uni_stream(
             Ok(()) => {}
             Err(ReadExactError::FinishedEarly(0)) => return Ok(()),
             Err(ReadExactError::FinishedEarly(n)) => {
+                if readers.is_closed() {
+                    return Ok(());
+                }
                 return Err(NetError::Protocol(format!(
                     "truncated reliable stream header ({n} of {RELIABLE_HEADER_LEN} bytes)"
                 )));
             }
             Err(ReadExactError::ReadError(err)) => {
+                if readers.is_closed() {
+                    return Ok(());
+                }
                 return Err(NetError::Transport(format!(
                     "reliable stream read error: {err}"
                 )));
             }
+        }
+
+        if readers.is_closed() {
+            drain_recv_stream(recv).await;
+            return Ok(());
         }
 
         let channel = ChannelId(u16::from_be_bytes([header[0], header[1]]));
@@ -1341,6 +1403,7 @@ async fn read_reliable_uni_stream(
         }
 
         if readers.is_closed() {
+            drain_recv_stream(recv).await;
             return Ok(());
         }
         if inbound_tx
@@ -1352,6 +1415,9 @@ async fn read_reliable_uni_stream(
             .await
             .is_err()
         {
+            if readers.is_closed() {
+                drain_recv_stream(recv).await;
+            }
             return Ok(());
         }
     }
@@ -1614,6 +1680,9 @@ impl NetTransport for QuicRelayClient {
                     assigned_peer,
                     existing_peers,
                 }) => {
+                    if self.closed {
+                        continue;
+                    }
                     self.local_peer_id = assigned_peer;
                     for peer in existing_peers {
                         if peer != assigned_peer && self.connected_peers.insert(peer) {
@@ -1622,6 +1691,9 @@ impl NetTransport for QuicRelayClient {
                     }
                 }
                 Ok(RelayInbound::Event(event)) => {
+                    if self.closed {
+                        continue;
+                    }
                     match &event {
                         NetEvent::PeerConnected { peer } => {
                             if *peer != self.local_peer_id {
@@ -1640,6 +1712,9 @@ impl NetTransport for QuicRelayClient {
                     out_events.push(event);
                 }
                 Ok(RelayInbound::Disconnected(reason)) => {
+                    if self.closed {
+                        continue;
+                    }
                     self.closed = true;
                     let remaining: Vec<PeerId> = self.connected_peers.iter().copied().collect();
                     self.connected_peers.clear();
@@ -1705,9 +1780,12 @@ async fn run_relay_writer(
 ) {
     while let Some(frame) = rx.recv().await {
         if let Err(err) = send_stream.write_all(&frame).await {
-            let reason = format!("failed to write reliable relay frame: {err}");
-            conn.close(VarInt::from_u32(2), reason.as_bytes());
-            let _ = closed_tx.send(reason).await;
+            if !matches!(err, quinn::WriteError::ConnectionLost(_)) && conn.close_reason().is_none()
+            {
+                let reason = format!("failed to write reliable relay frame: {err}");
+                conn.close(VarInt::from_u32(2), reason.as_bytes());
+                let _ = closed_tx.send(reason).await;
+            }
             return;
         }
     }
@@ -1889,7 +1967,7 @@ async fn run_relay_client_loop(
     readers.spawn_tracked(&rt, async move {
         while let Ok(raw) = dgram_conn.read_datagram().await {
             if dgram_readers.is_closed() {
-                break;
+                continue;
             }
             if let Ok((from, payload)) = decode_relay_datagram(&raw) {
                 if payload.len() <= max_datagram_bytes {
@@ -1928,7 +2006,8 @@ async fn run_relay_client_loop(
     readers.spawn_tracked(&rt, async move {
         while let Ok(recv) = uni_conn.accept_uni().await {
             if uni_readers.is_closed() {
-                break;
+                uni_readers.spawn_tracked(&uni_rt, drain_recv_stream(recv));
+                continue;
             }
             let tx = uni_tx.clone();
             let c = uni_conn.clone();
@@ -1964,9 +2043,10 @@ async fn run_relay_client_loop(
     loop {
         tokio::select! {
             _ = wait_shutdown(&mut shutdown_rx) => {
-                let _ = readers.close_and_abort();
+                readers.mark_closed();
                 finish_relay_writer(writer_tx, writer_handle).await;
                 conn.close(VarInt::from_u32(0), b"relay shutdown");
+                readers.close_and_join().await;
                 endpoint.close(VarInt::from_u32(0), b"relay shutdown");
                 break;
             }
@@ -1981,9 +2061,10 @@ async fn run_relay_client_loop(
             }
             cmd = outbound_rx.recv() => {
                 let Some(cmd) = cmd else {
-                    let _ = readers.close_and_abort();
+                    readers.mark_closed();
                     finish_relay_writer(writer_tx, writer_handle).await;
                     conn.close(VarInt::from_u32(0), b"relay client dropped");
+                    readers.close_and_join().await;
                     endpoint.close(VarInt::from_u32(0), b"relay client dropped");
                     break;
                 };
@@ -2014,10 +2095,18 @@ async fn run_relay_client_loop(
                         let send_err = match writer_tx.try_send(encoded) {
                             Ok(()) => None,
                             Err(mpsc::error::TrySendError::Full(_)) => {
-                                Some("relay reliable writer queue full".to_owned())
+                                if conn.close_reason().is_none() {
+                                    Some("relay reliable writer queue full".to_owned())
+                                } else {
+                                    None
+                                }
                             }
                             Err(mpsc::error::TrySendError::Closed(_)) => {
-                                Some("relay reliable writer closed".to_owned())
+                                if conn.close_reason().is_none() {
+                                    Some("relay reliable writer closed".to_owned())
+                                } else {
+                                    None
+                                }
                             }
                         };
                         if let Some(reason) = send_err {
@@ -2031,9 +2120,10 @@ async fn run_relay_client_loop(
                         }
                     }
                     RelayOutbound::Leave { reason } => {
-                        readers.close_and_join().await;
+                        readers.mark_closed();
                         finish_relay_writer(writer_tx, writer_handle).await;
                         conn.close(VarInt::from_u32(0), reason.as_bytes());
+                        readers.close_and_join().await;
                         let _ = inbound_tx.send(RelayInbound::Disconnected(reason)).await;
                         endpoint.close(VarInt::from_u32(0), b"relay leave");
                         break;
@@ -2057,11 +2147,13 @@ async fn pump_relay_stream(
 ) {
     loop {
         if readers.is_closed() {
+            drain_recv_stream(recv).await;
             return;
         }
         match read_relay_frame(&mut recv, max_reliable_bytes).await {
             Ok(Some(msg)) => {
                 if readers.is_closed() {
+                    drain_recv_stream(recv).await;
                     return;
                 }
                 match msg {
@@ -2071,6 +2163,9 @@ async fn pump_relay_stream(
                             .await
                             .is_err()
                         {
+                            if readers.is_closed() {
+                                drain_recv_stream(recv).await;
+                            }
                             return;
                         }
                     }
@@ -2083,6 +2178,9 @@ async fn pump_relay_stream(
                             .await
                             .is_err()
                         {
+                            if readers.is_closed() {
+                                drain_recv_stream(recv).await;
+                            }
                             return;
                         }
                     }
@@ -2118,6 +2216,9 @@ async fn pump_relay_stream(
                             .await
                             .is_err()
                         {
+                            if readers.is_closed() {
+                                drain_recv_stream(recv).await;
+                            }
                             return;
                         }
                     }
@@ -2131,7 +2232,7 @@ async fn pump_relay_stream(
                 }
             }
             Ok(None) => {
-                if is_control_stream {
+                if !readers.is_closed() && is_control_stream {
                     let reason = "relay control stream closed unexpectedly".to_owned();
                     conn.close(VarInt::from_u32(2), b"relay control stream EOF");
                     let _ = closed_tx.send(reason).await;
@@ -2139,9 +2240,13 @@ async fn pump_relay_stream(
                 return;
             }
             Err(err) => {
-                let reason = format!("relay stream error: {err}");
-                conn.close(VarInt::from_u32(2), b"relay frame protocol error");
-                let _ = closed_tx.send(reason).await;
+                if readers.is_closed() {
+                    drain_recv_stream(recv).await;
+                } else {
+                    let reason = format!("relay stream error: {err}");
+                    conn.close(VarInt::from_u32(2), b"relay frame protocol error");
+                    let _ = closed_tx.send(reason).await;
+                }
                 return;
             }
         }
