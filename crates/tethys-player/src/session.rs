@@ -849,6 +849,11 @@ impl PlayerSession {
                 PlaybackMode::Paused { .. } => None,
             },
             scale_factor,
+            nav_world: Some(self.booted.sim.nav_world()),
+            nav_runtime: match self.mode {
+                PlaybackMode::Live => Some(self.booted.sim.nav_runtime()),
+                PlaybackMode::Paused { .. } => None,
+            },
         };
         let (counters, som) = match self.mode {
             PlaybackMode::Live => bridge.render_sim_to_target(

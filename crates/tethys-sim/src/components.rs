@@ -1178,6 +1178,22 @@ pub fn anim_clip_id(clip_name: &str) -> u32 {
     flipbook_clip_id(clip_name)
 }
 
+/// Deterministically hashes an animation marker event name into a 32-bit BLAKE3-LE identifier.
+///
+/// Matches [`anim_clip_id`]: trims surrounding whitespace, maps empty strings to `0`, and maps
+/// any non-empty string to a deterministic non-zero `u32` in `1..=u32::MAX`.
+pub fn anim_event_id(name: &str) -> u32 {
+    flipbook_clip_id(name)
+}
+
+/// Deterministically hashes a simulation socket joint name into a 32-bit BLAKE3-LE identifier.
+///
+/// Matches [`anim_clip_id`]: trims surrounding whitespace, maps empty strings to `0`, and maps
+/// any non-empty string to a deterministic non-zero `u32` in `1..=u32::MAX`.
+pub fn anim_socket_id(name: &str) -> u32 {
+    flipbook_clip_id(name)
+}
+
 /// Deterministic 16-byte POD 3D skeletal animation playback state component.
 ///
 /// # Pause Freeze Determinism Contract
@@ -1290,6 +1306,409 @@ impl PointLight {
                 label: "PointLight::range",
             }
             .into());
+        }
+        Ok(())
+    }
+}
+
+/// Bitflag indicating [`AnimPlayer`] is actively advancing during `SimPhase::AnimationTick`.
+pub const ANIM_PLAYER_FLAG_PLAYING: u32 = 1 << 0;
+
+/// Bitflag indicating [`AnimPlayer`] wraps modulo clip duration instead of stopping at the end.
+pub const ANIM_PLAYER_FLAG_LOOP: u32 = 1 << 1;
+
+/// Bitflag set on [`AnimPlayer`] once a non-looping clip reaches its terminal tick.
+pub const ANIM_PLAYER_FLAG_FINISHED: u32 = 1 << 2;
+
+/// Maximum number of full looping clip wraps permitted within a single simulation tick.
+pub const MAX_LOOPS_PER_TICK: u32 = 4;
+
+/// Deterministic 20-byte POD fixed-point animation playback component (`ComponentId(11)`).
+///
+/// Advances in Q16 fixed-point ticks (`1/65536` tick resolution) during `SimPhase::AnimationTick`,
+/// emitting sorted [`AnimEvent`] markers across crossed tick boundaries and driving deterministic
+/// `sim_socket: true` bone pose evaluation for [`SocketAttach`] entities.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct AnimPlayer {
+    /// Deterministic clip handle (`anim_clip_id(name)`, `0` = no clip).
+    pub clip_handle: u32,
+    /// Whole animation tick position within the active clip.
+    pub time_ticks: u32,
+    /// Playback speed multiplier (`1.0` = 1 animation tick per simulation tick).
+    pub speed: f32,
+    /// Fixed-point fractional tick accumulator in `0..65536` (`1/65536` tick units).
+    pub sub_tick_q16: u32,
+    /// Bitmask of `ANIM_PLAYER_FLAG_*` flags.
+    pub flags: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<AnimPlayer>() == 20);
+    assert!(core::mem::align_of::<AnimPlayer>() == 4);
+};
+
+impl SimComponent for AnimPlayer {
+    const COMPONENT_ID: ComponentId = ComponentId(11);
+    const NAME: &'static str = "AnimPlayer";
+}
+
+impl Default for AnimPlayer {
+    fn default() -> Self {
+        Self {
+            clip_handle: 0,
+            time_ticks: 0,
+            speed: 1.0,
+            sub_tick_q16: 0,
+            flags: ANIM_PLAYER_FLAG_PLAYING,
+        }
+    }
+}
+
+impl AnimPlayer {
+    /// Constructs a playing [`AnimPlayer`] for `clip_handle` at tick `0` with `speed = 1.0`.
+    pub const fn new(clip_handle: u32) -> Self {
+        Self {
+            clip_handle,
+            time_ticks: 0,
+            speed: 1.0,
+            sub_tick_q16: 0,
+            flags: ANIM_PLAYER_FLAG_PLAYING,
+        }
+    }
+
+    /// Constructs a playing [`AnimPlayer`] for a clip name hashed via [`anim_clip_id`].
+    pub fn from_clip_name(name: &str) -> Self {
+        Self::new(anim_clip_id(name))
+    }
+
+    /// Returns a copy with [`ANIM_PLAYER_FLAG_LOOP`] set or cleared.
+    pub const fn with_loop(mut self, looping: bool) -> Self {
+        if looping {
+            self.flags |= ANIM_PLAYER_FLAG_LOOP;
+        } else {
+            self.flags &= !ANIM_PLAYER_FLAG_LOOP;
+        }
+        self
+    }
+
+    /// Returns a copy with [`ANIM_PLAYER_FLAG_PLAYING`] set or cleared.
+    pub const fn with_playing(mut self, playing: bool) -> Self {
+        if playing {
+            self.flags |= ANIM_PLAYER_FLAG_PLAYING;
+        } else {
+            self.flags &= !ANIM_PLAYER_FLAG_PLAYING;
+        }
+        self
+    }
+
+    /// Returns a copy with [`Self::speed`] updated, canonicalizing `-0.0` to `+0.0`.
+    pub fn with_speed(mut self, speed: f32) -> Self {
+        self.speed = canonicalize_zero_f32(speed);
+        self
+    }
+
+    /// Updates [`Self::speed`] in place, canonicalizing `-0.0` to `+0.0`.
+    pub fn set_speed(&mut self, speed: f32) {
+        self.speed = canonicalize_zero_f32(speed);
+    }
+
+    /// Starts playing `clip_handle` from tick `0`, clearing [`ANIM_PLAYER_FLAG_FINISHED`] and
+    /// setting [`ANIM_PLAYER_FLAG_PLAYING`].
+    pub fn play(&mut self, clip_handle: u32, looping: bool) {
+        self.clip_handle = clip_handle;
+        self.time_ticks = 0;
+        self.sub_tick_q16 = 0;
+        self.flags = ANIM_PLAYER_FLAG_PLAYING | if looping { ANIM_PLAYER_FLAG_LOOP } else { 0 };
+    }
+
+    /// Returns `true` if [`ANIM_PLAYER_FLAG_PLAYING`] is set.
+    #[inline]
+    pub const fn is_playing(&self) -> bool {
+        (self.flags & ANIM_PLAYER_FLAG_PLAYING) != 0
+    }
+
+    /// Returns `true` if [`ANIM_PLAYER_FLAG_LOOP`] is set.
+    #[inline]
+    pub const fn is_looping(&self) -> bool {
+        (self.flags & ANIM_PLAYER_FLAG_LOOP) != 0
+    }
+
+    /// Returns `true` if [`ANIM_PLAYER_FLAG_FINISHED`] is set.
+    #[inline]
+    pub const fn is_finished(&self) -> bool {
+        (self.flags & ANIM_PLAYER_FLAG_FINISHED) != 0
+    }
+
+    /// Normalizes `-0.0` on [`Self::speed`] to `+0.0` in place.
+    pub fn canonicalize(&mut self) {
+        self.speed = canonicalize_zero_f32(self.speed);
+    }
+}
+
+/// Maximum supported `SocketAttach -> SocketAttach` attachment depth within a single tick.
+pub const MAX_ATTACH_DEPTH: usize = 4;
+
+/// Bitflag marking a [`SocketAttach`] binding as active (default set).
+pub const SOCKET_ATTACH_FLAG_ACTIVE: u32 = 1 << 0;
+
+/// Deterministic 16-byte POD attachment component binding an entity's [`Transform3D`] to a
+/// `sim_socket: true` bone on `target_entity` (`ComponentId(12)`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct SocketAttach {
+    /// Target entity owning the animated skeleton / socket.
+    pub target_entity: EntityId,
+    /// Deterministic socket identifier hash (see [`anim_socket_id`]).
+    pub socket_id: u32,
+    /// Activation bitflags ([`SOCKET_ATTACH_FLAG_ACTIVE`] = `1 << 0`, default active).
+    pub flags: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<SocketAttach>() == 16);
+    assert!(core::mem::align_of::<SocketAttach>() == 4);
+};
+
+impl SimComponent for SocketAttach {
+    const COMPONENT_ID: ComponentId = ComponentId(12);
+    const NAME: &'static str = "SocketAttach";
+}
+
+impl Default for SocketAttach {
+    fn default() -> Self {
+        Self {
+            target_entity: EntityId::default(),
+            socket_id: 0,
+            flags: SOCKET_ATTACH_FLAG_ACTIVE,
+        }
+    }
+}
+
+impl SocketAttach {
+    /// Constructs an active [`SocketAttach`] targeting `socket_id` on `target_entity`.
+    pub const fn new(target_entity: EntityId, socket_id: u32) -> Self {
+        Self {
+            target_entity,
+            socket_id,
+            flags: SOCKET_ATTACH_FLAG_ACTIVE,
+        }
+    }
+
+    /// Constructs an active [`SocketAttach`] targeting `socket_name` (hashed via
+    /// [`anim_socket_id`]) on `target_entity`.
+    pub fn from_socket_name(target_entity: EntityId, socket_name: &str) -> Self {
+        Self::new(target_entity, anim_socket_id(socket_name))
+    }
+
+    /// Returns a copy with [`SOCKET_ATTACH_FLAG_ACTIVE`] set or cleared.
+    pub const fn with_active(mut self, active: bool) -> Self {
+        if active {
+            self.flags |= SOCKET_ATTACH_FLAG_ACTIVE;
+        } else {
+            self.flags &= !SOCKET_ATTACH_FLAG_ACTIVE;
+        }
+        self
+    }
+
+    /// Returns `true` if [`SOCKET_ATTACH_FLAG_ACTIVE`] is set.
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        (self.flags & SOCKET_ATTACH_FLAG_ACTIVE) != 0
+    }
+}
+
+/// Bitflag constants for [`NavAgent::flags`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NavAgentFlags;
+
+impl NavAgentFlags {
+    /// No flags set.
+    pub const NONE: u32 = 0;
+    /// Agent participates in deterministic Phase 4 (`NavigationStep`) updates.
+    pub const ACTIVE: u32 = 1 << 0;
+    /// Agent has an active navigation destination in [`NavAgent::target`].
+    pub const HAS_TARGET: u32 = 1 << 1;
+    /// Agent currently holds a planned path in `NavRuntimeState`.
+    pub const HAS_PATH: u32 = 1 << 2;
+    /// Agent has arrived within [`NavAgent::arrival_radius`] of its destination.
+    pub const ARRIVED: u32 = 1 << 3;
+    /// Last pathfinding query could not reach [`NavAgent::target`] (or hit the node expansion cap).
+    pub const UNREACHABLE: u32 = 1 << 4;
+    /// Forces an immediate repath on the next `NavigationStep` tick.
+    pub const DIRTY_PATH: u32 = 1 << 5;
+}
+
+/// Deterministic 40-byte zero-padding POD navigation agent component (`ComponentId(13)`).
+///
+/// Consumed during Phase 4 (`SimPhase::NavigationStep`) to plan deterministic A* paths over
+/// `NavWorld` (`NavGrid2D` or `NavMesh3D`) and write canonical steering velocity into
+/// [`Self::desired_velocity`].
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct NavAgent {
+    /// Desired world-space destination `[x, y, z]` in meters.
+    pub target: [f32; 3],
+    /// Computed canonical steering velocity `[vx, vy, vz]` in meters/second.
+    pub desired_velocity: [f32; 3],
+    /// Maximum steering speed in meters/second (`>= 0.0`).
+    pub max_speed: f32,
+    /// Arrival tolerance radius in meters (`>= 0.0`).
+    pub arrival_radius: f32,
+    /// Fixed ticks between periodic repaths (`0` disables periodic repathing; repaths still occur
+    /// on target mutation or [`NavAgentFlags::DIRTY_PATH`]).
+    pub repath_interval_ticks: u16,
+    /// Countdown ticks remaining until the next periodic repath.
+    pub ticks_until_repath: u16,
+    /// Bitmask of [`NavAgentFlags`].
+    pub flags: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<NavAgent>() == 40);
+    assert!(core::mem::align_of::<NavAgent>() == 4);
+};
+
+impl SimComponent for NavAgent {
+    const COMPONENT_ID: ComponentId = ComponentId(13);
+    const NAME: &'static str = "NavAgent";
+}
+
+impl Default for NavAgent {
+    fn default() -> Self {
+        Self {
+            target: [0.0, 0.0, 0.0],
+            desired_velocity: [0.0, 0.0, 0.0],
+            max_speed: 4.0,
+            arrival_radius: 0.35,
+            repath_interval_ticks: 15,
+            ticks_until_repath: 0,
+            flags: NavAgentFlags::ACTIVE,
+        }
+    }
+}
+
+impl NavAgent {
+    /// Creates an active [`NavAgent`] targeting `target` with [`NavAgentFlags::HAS_TARGET`] and
+    /// [`NavAgentFlags::DIRTY_PATH`] set.
+    pub fn with_target(mut self, target: [f32; 3]) -> Self {
+        self.set_target(target);
+        self
+    }
+
+    /// Sets [`Self::target`] (canonicalizing `-0.0 -> +0.0`), sets [`NavAgentFlags::HAS_TARGET`]
+    /// and [`NavAgentFlags::DIRTY_PATH`], and clears [`NavAgentFlags::ARRIVED`] and
+    /// [`NavAgentFlags::UNREACHABLE`].
+    pub fn set_target(&mut self, target: [f32; 3]) {
+        self.target = canonical_f32_array(target);
+        self.flags |= NavAgentFlags::HAS_TARGET | NavAgentFlags::DIRTY_PATH;
+        self.flags &= !(NavAgentFlags::ARRIVED | NavAgentFlags::UNREACHABLE);
+    }
+
+    /// Clears [`NavAgentFlags::HAS_TARGET`], [`NavAgentFlags::HAS_PATH`],
+    /// [`NavAgentFlags::ARRIVED`], [`NavAgentFlags::UNREACHABLE`], and
+    /// [`NavAgentFlags::DIRTY_PATH`], and zeroes [`Self::desired_velocity`].
+    pub fn clear_target(&mut self) {
+        self.flags &= !(NavAgentFlags::HAS_TARGET
+            | NavAgentFlags::HAS_PATH
+            | NavAgentFlags::ARRIVED
+            | NavAgentFlags::UNREACHABLE
+            | NavAgentFlags::DIRTY_PATH);
+        self.desired_velocity = [0.0, 0.0, 0.0];
+    }
+
+    /// Returns a copy with [`Self::max_speed`] updated (canonicalizing `-0.0`).
+    pub fn with_max_speed(mut self, max_speed: f32) -> Self {
+        self.max_speed = canonicalize_zero_f32(max_speed);
+        self
+    }
+
+    /// Returns a copy with [`Self::arrival_radius`] updated (canonicalizing `-0.0`).
+    pub fn with_arrival_radius(mut self, arrival_radius: f32) -> Self {
+        self.arrival_radius = canonicalize_zero_f32(arrival_radius);
+        self
+    }
+
+    /// Returns a copy with [`Self::repath_interval_ticks`] updated.
+    pub const fn with_repath_interval_ticks(mut self, ticks: u16) -> Self {
+        self.repath_interval_ticks = ticks;
+        self
+    }
+
+    /// Returns a copy with [`Self::flags`] replaced.
+    pub const fn with_flags(mut self, flags: u32) -> Self {
+        self.flags = flags;
+        self
+    }
+
+    /// Returns `true` if all bits in `flag` are set.
+    #[inline]
+    pub const fn has_flag(&self, flag: u32) -> bool {
+        (self.flags & flag) == flag
+    }
+
+    /// Returns `true` if [`NavAgentFlags::ACTIVE`] is set.
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        (self.flags & NavAgentFlags::ACTIVE) != 0
+    }
+
+    /// Returns `true` if [`NavAgentFlags::HAS_TARGET`] is set.
+    #[inline]
+    pub const fn has_target(&self) -> bool {
+        (self.flags & NavAgentFlags::HAS_TARGET) != 0
+    }
+
+    /// Returns `true` if [`NavAgentFlags::HAS_PATH`] is set.
+    #[inline]
+    pub const fn has_path(&self) -> bool {
+        (self.flags & NavAgentFlags::HAS_PATH) != 0
+    }
+
+    /// Returns `true` if [`NavAgentFlags::ARRIVED`] is set.
+    #[inline]
+    pub const fn is_arrived(&self) -> bool {
+        (self.flags & NavAgentFlags::ARRIVED) != 0
+    }
+
+    /// Returns `true` if [`NavAgentFlags::UNREACHABLE`] is set.
+    #[inline]
+    pub const fn is_unreachable(&self) -> bool {
+        (self.flags & NavAgentFlags::UNREACHABLE) != 0
+    }
+
+    /// Returns `true` if [`NavAgentFlags::DIRTY_PATH`] is set.
+    #[inline]
+    pub const fn is_dirty_path(&self) -> bool {
+        (self.flags & NavAgentFlags::DIRTY_PATH) != 0
+    }
+
+    /// Normalizes all `-0.0` float fields to `+0.0` in place.
+    pub fn canonicalize(&mut self) {
+        self.target = canonical_f32_array(self.target);
+        self.desired_velocity = canonical_f32_array(self.desired_velocity);
+        self.max_speed = canonicalize_zero_f32(self.max_speed);
+        self.arrival_radius = canonicalize_zero_f32(self.arrival_radius);
+    }
+
+    /// Validates that all floating-point parameters are finite and non-negative where required.
+    pub fn validate(&self) -> SimResult<()> {
+        let _ = ensure_finite_vec3(Vec3::from_array(self.target), "NavAgent::target")?;
+        let _ = ensure_finite_vec3(
+            Vec3::from_array(self.desired_velocity),
+            "NavAgent::desired_velocity",
+        )?;
+        let speed = ensure_finite_f32(self.max_speed, "NavAgent::max_speed")?;
+        let radius = ensure_finite_f32(self.arrival_radius, "NavAgent::arrival_radius")?;
+        if speed < 0.0 {
+            return Err(SimError::InvalidNavigationConfig {
+                reason: "NavAgent::max_speed must be non-negative",
+            });
+        }
+        if radius < 0.0 {
+            return Err(SimError::InvalidNavigationConfig {
+                reason: "NavAgent::arrival_radius must be non-negative",
+            });
         }
         Ok(())
     }
@@ -1892,7 +2311,53 @@ impl UiInputTraceEvent {
     }
 }
 
-/// Registers all 11 native `tethys-sim` components, 2 native resources, and 4 native events on an
+/// Deterministic 32-byte zero-padding POD animation marker event (`EventId(4)`).
+///
+/// Emitted during `SimPhase::AnimationTick` in strict canonical order
+/// `((entity.index, entity.generation), anim_tick, clip_handle, event_id)` whenever an active
+/// [`AnimPlayer`] crosses an authored marker tick boundary.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct AnimEvent {
+    /// Entity whose [`AnimPlayer`] crossed the marker boundary.
+    pub entity: EntityId,
+    /// Active clip handle on the emitting [`AnimPlayer`].
+    pub clip_handle: u32,
+    /// Deterministic 32-bit BLAKE3-LE marker identifier (see [`anim_event_id`]).
+    pub event_id: u32,
+    /// Animation tick at which the marker was authored inside the clip.
+    pub anim_tick: u32,
+    /// Reserved event bitflags (always `0` by default).
+    pub flags: u32,
+    /// Simulation tick (`SimClock::tick()`) on which the event was emitted.
+    pub sim_tick: u64,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<AnimEvent>() == 32);
+    assert!(core::mem::align_of::<AnimEvent>() == 8);
+};
+
+impl SimEvent for AnimEvent {
+    const EVENT_ID: EventId = EventId(4);
+    const NAME: &'static str = "AnimEvent";
+}
+
+impl AnimEvent {
+    /// Returns the canonical deterministic total-order sort key
+    /// `((entity.index, entity.generation), anim_tick, clip_handle, event_id)`.
+    #[inline]
+    pub const fn sort_key(&self) -> ((u32, u32), u32, u32, u32) {
+        (
+            (self.entity.index, self.entity.generation),
+            self.anim_tick,
+            self.clip_handle,
+            self.event_id,
+        )
+    }
+}
+
+/// Registers all 14 native `tethys-sim` components, 2 native resources, and 5 native events on an
 /// unsealed [`World`] in deterministic order.
 pub fn register_sim_defaults(
     world: &mut World,
@@ -1914,6 +2379,9 @@ pub fn register_sim_defaults(
     world.register_component::<Camera3D>()?;
     world.register_component::<SkeletalAnimState>()?;
     world.register_component::<PointLight>()?;
+    world.register_component::<AnimPlayer>()?;
+    world.register_component::<SocketAttach>()?;
+    world.register_component::<NavAgent>()?;
 
     world.register_resource(clock)?;
     world.register_resource(profile)?;
@@ -1922,6 +2390,7 @@ pub fn register_sim_defaults(
     world.register_event::<CharacterCollisionEvent>()?;
     world.register_event::<UiInputTraceEvent>()?;
     world.register_event::<AudioCmd>()?;
+    world.register_event::<AnimEvent>()?;
 
     Ok(())
 }
@@ -1975,6 +2444,12 @@ mod tests {
             (16, 8)
         );
         assert_eq!((size_of::<PointLight>(), align_of::<PointLight>()), (24, 4));
+        assert_eq!((size_of::<AnimPlayer>(), align_of::<AnimPlayer>()), (20, 4));
+        assert_eq!(
+            (size_of::<SocketAttach>(), align_of::<SocketAttach>()),
+            (16, 4)
+        );
+        assert_eq!((size_of::<NavAgent>(), align_of::<NavAgent>()), (40, 4));
         assert_eq!((size_of::<SimClock>(), align_of::<SimClock>()), (16, 8));
         assert_eq!(
             (
@@ -2001,6 +2476,7 @@ mod tests {
             ),
             (32, 8)
         );
+        assert_eq!((size_of::<AnimEvent>(), align_of::<AnimEvent>()), (32, 8));
     }
 
     #[test]
@@ -2219,9 +2695,9 @@ mod tests {
         register_sim_defaults(&mut world, SimClock::HZ_60, WorldProfileConfig::side_25d()).unwrap();
         world.seal().unwrap();
 
-        assert_eq!(world.component_registry().len(), 11);
+        assert_eq!(world.component_registry().len(), 14);
         assert_eq!(world.resources().len(), 2);
-        assert_eq!(world.event_store().len(), 4);
+        assert_eq!(world.event_store().len(), 5);
 
         let clock = world.resource::<SimClock>().unwrap();
         assert_eq!(clock.tick(), 0);

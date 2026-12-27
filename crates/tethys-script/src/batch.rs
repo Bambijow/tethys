@@ -1,6 +1,6 @@
-//! Zero-GC cached Luau `buffer` batch query API (`world:query` and `world:collisions`),
-//! reentrancy guard, `(len, ComponentId)` driving-column selection, stale-tail zeroing, and
-//! pooled transactional write staging.
+//! Zero-GC cached Luau `buffer` batch query API (`world:query`, `world:collisions`, and
+//! `world:anim_events`), reentrancy guard, `(len, ComponentId)` driving-column selection,
+//! stale-tail zeroing, and pooled transactional write staging.
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tethys_ecs::{ComponentColumn, ComponentId, EntityId, World};
-use tethys_sim::CollisionEvent;
+use tethys_sim::{AnimEvent, CollisionEvent};
 
 use crate::error::{ScriptError, ScriptResult};
 use crate::schema::{ComponentCatalog, ComponentLayout, PodFieldType};
@@ -19,6 +19,13 @@ pub const ENTITY_BATCH_STRIDE: usize = 8;
 
 /// Byte stride of each packed [`CollisionEvent`] row in `world:collisions().buffer`.
 pub const COLLISION_EVENT_STRIDE: usize = 36;
+
+/// Byte stride of each packed [`AnimEvent`] row in `world:anim_events().buffer`.
+pub const ANIM_EVENT_STRIDE: usize = 32;
+
+const _: () = {
+    assert!(core::mem::size_of::<AnimEvent>() == ANIM_EVENT_STRIDE);
+};
 
 /// Minimum initial byte capacity allocated for cached Luau `buffer` instances.
 const INITIAL_BUFFER_CAPACITY: usize = 64;
@@ -272,6 +279,15 @@ pub struct BatchBufferCache {
     collisions_view_epoch: u64,
     collisions_realloc_epoch: u64,
 
+    anim_events_buffer_key: mlua::RegistryKey,
+    anim_events_offsets_key: mlua::RegistryKey,
+    anim_events_view_key: mlua::RegistryKey,
+    anim_events_capacity_bytes: usize,
+    anim_events_prev_valid_byte_len: usize,
+    anim_events_last_count: usize,
+    anim_events_view_epoch: u64,
+    anim_events_realloc_epoch: u64,
+
     queried_ids_scratch: Vec<ComponentId>,
     entities_scratch: Vec<EntityId>,
     #[cfg(not(target_endian = "little"))]
@@ -279,6 +295,7 @@ pub struct BatchBufferCache {
     comp_in_scratch: Vec<Vec<u8>>,
     comp_out_scratch: Vec<u8>,
     collision_bytes_scratch: Vec<u8>,
+    anim_event_bytes_scratch: Vec<u8>,
     zero_scratch: Vec<u8>,
 }
 
@@ -292,6 +309,10 @@ impl core::fmt::Debug for BatchBufferCache {
             )
             .field("cached_component_count", &self.components.len())
             .field("collisions_capacity_bytes", &self.collisions_capacity_bytes)
+            .field(
+                "anim_events_capacity_bytes",
+                &self.anim_events_capacity_bytes,
+            )
             .finish()
     }
 }
@@ -365,6 +386,19 @@ impl BatchBufferCache {
         let collisions_offsets_key = lua.create_registry_value(collisions_offsets)?;
         let collisions_view_key = lua.create_registry_value(collisions_view)?;
 
+        let anim_events_buf = lua.create_buffer_with_capacity(INITIAL_BUFFER_CAPACITY)?;
+        let anim_events_offsets = build_anim_event_offsets_table(lua)?;
+        let anim_events_view = lua.create_table_with_capacity(0, 4)?;
+        anim_events_view.raw_set("count", 0usize)?;
+        anim_events_view.raw_set("stride", ANIM_EVENT_STRIDE)?;
+        anim_events_view.raw_set("buffer", anim_events_buf.clone())?;
+        anim_events_view.raw_set("offsets", anim_events_offsets.clone())?;
+        anim_events_view.set_readonly(true);
+
+        let anim_events_buffer_key = lua.create_registry_value(anim_events_buf)?;
+        let anim_events_offsets_key = lua.create_registry_value(anim_events_offsets)?;
+        let anim_events_view_key = lua.create_registry_value(anim_events_view)?;
+
         Ok(Self {
             realloc_epoch: 1,
             entities_buffer_key,
@@ -381,6 +415,14 @@ impl BatchBufferCache {
             collisions_last_count: 0,
             collisions_view_epoch: 1,
             collisions_realloc_epoch: 1,
+            anim_events_buffer_key,
+            anim_events_offsets_key,
+            anim_events_view_key,
+            anim_events_capacity_bytes: INITIAL_BUFFER_CAPACITY,
+            anim_events_prev_valid_byte_len: 0,
+            anim_events_last_count: 0,
+            anim_events_view_epoch: 1,
+            anim_events_realloc_epoch: 1,
             queried_ids_scratch: Vec::with_capacity(8),
             entities_scratch: Vec::new(),
             #[cfg(not(target_endian = "little"))]
@@ -388,6 +430,7 @@ impl BatchBufferCache {
             comp_in_scratch: Vec::new(),
             comp_out_scratch: Vec::new(),
             collision_bytes_scratch: Vec::new(),
+            anim_event_bytes_scratch: Vec::new(),
             zero_scratch: vec![0u8; INITIAL_BUFFER_CAPACITY],
         })
     }
@@ -428,6 +471,18 @@ impl BatchBufferCache {
         self.collisions_prev_valid_byte_len
     }
 
+    /// Returns the allocated capacity in bytes of the cached `world:anim_events()` Luau `buffer`.
+    #[inline]
+    pub fn anim_event_buffer_capacity(&self) -> usize {
+        self.anim_events_capacity_bytes
+    }
+
+    /// Returns the last valid byte length populated in the cached `world:anim_events()` Luau `buffer`.
+    #[inline]
+    pub fn anim_event_prev_valid_bytes(&self) -> usize {
+        self.anim_events_prev_valid_byte_len
+    }
+
     /// Marks all cached buffers for full slack zeroing after an aborted/rolled-back system so no
     /// out-of-bounds buffer writes from a failed script can leak into subsequent invocations.
     pub(crate) fn mark_rollback_dirty(&mut self) {
@@ -436,6 +491,7 @@ impl BatchBufferCache {
             entry.prev_valid_byte_len = entry.capacity_bytes;
         }
         self.collisions_prev_valid_byte_len = self.collisions_capacity_bytes;
+        self.anim_events_prev_valid_byte_len = self.anim_events_capacity_bytes;
     }
 
     /// Marks the cached `entities` buffer and every queried component buffer for full tail
@@ -1139,6 +1195,81 @@ impl BatchBufferCache {
         self.collisions_last_count = count;
         Ok(view_tbl)
     }
+
+    /// Builds the frozen `world:anim_events()` batch view from `world.events::<AnimEvent>()`
+    /// (`iter_current()`) with stale-tail zeroing and cached frozen view-table reuse.
+    pub(crate) fn build_anim_events_view(
+        &mut self,
+        lua: &mlua::Lua,
+        world: &World,
+    ) -> mlua::Result<mlua::Table> {
+        self.anim_event_bytes_scratch.clear();
+        let mut count = 0usize;
+
+        if let Ok(queue) = world.events::<AnimEvent>() {
+            for ev in queue.iter_current() {
+                let base = count * ANIM_EVENT_STRIDE;
+                self.anim_event_bytes_scratch
+                    .resize(base + ANIM_EVENT_STRIDE, 0);
+                let dst = &mut self.anim_event_bytes_scratch[base..base + ANIM_EVENT_STRIDE];
+                dst[0..4].copy_from_slice(&ev.entity.index.to_le_bytes());
+                dst[4..8].copy_from_slice(&ev.entity.generation.to_le_bytes());
+                dst[8..12].copy_from_slice(&ev.clip_handle.to_le_bytes());
+                dst[12..16].copy_from_slice(&ev.event_id.to_le_bytes());
+                dst[16..20].copy_from_slice(&ev.anim_tick.to_le_bytes());
+                dst[20..24].copy_from_slice(&ev.flags.to_le_bytes());
+                dst[24..32].copy_from_slice(&ev.sim_tick.to_le_bytes());
+                count += 1;
+            }
+        }
+
+        let new_bytes = count * ANIM_EVENT_STRIDE;
+        let buf = if new_bytes > self.anim_events_capacity_bytes {
+            let next_cap = next_buffer_capacity(self.anim_events_capacity_bytes, new_bytes);
+            let new_buf = lua.create_buffer_with_capacity(next_cap)?;
+            if new_bytes > 0 {
+                new_buf.write_bytes(0, &self.anim_event_bytes_scratch[..new_bytes]);
+            }
+            lua.replace_registry_value(&mut self.anim_events_buffer_key, new_buf.clone())?;
+            self.anim_events_capacity_bytes = next_cap;
+            self.anim_events_prev_valid_byte_len = next_cap;
+            self.anim_events_realloc_epoch = self.anim_events_realloc_epoch.wrapping_add(1);
+            new_buf
+        } else {
+            let existing: mlua::Buffer = lua.registry_value(&self.anim_events_buffer_key)?;
+            if new_bytes > 0 {
+                existing.write_bytes(0, &self.anim_event_bytes_scratch[..new_bytes]);
+            }
+            if new_bytes < self.anim_events_prev_valid_byte_len {
+                let tail_len = self.anim_events_prev_valid_byte_len - new_bytes;
+                self.ensure_zero_scratch(tail_len);
+                existing.write_bytes(new_bytes, &self.zero_scratch[..tail_len]);
+            }
+            self.anim_events_prev_valid_byte_len = self.anim_events_capacity_bytes;
+            existing
+        };
+
+        let view_tbl: mlua::Table = lua.registry_value(&self.anim_events_view_key)?;
+        if self.anim_events_view_epoch == self.anim_events_realloc_epoch
+            && self.anim_events_last_count == count
+            && view_tbl.is_readonly()
+        {
+            return Ok(view_tbl);
+        }
+
+        view_tbl.set_readonly(false);
+        view_tbl.raw_set("count", count)?;
+        if self.anim_events_view_epoch != self.anim_events_realloc_epoch {
+            let offsets_tbl: mlua::Table = lua.registry_value(&self.anim_events_offsets_key)?;
+            view_tbl.raw_set("stride", ANIM_EVENT_STRIDE)?;
+            view_tbl.raw_set("buffer", buf)?;
+            view_tbl.raw_set("offsets", offsets_tbl)?;
+            self.anim_events_view_epoch = self.anim_events_realloc_epoch;
+        }
+        view_tbl.set_readonly(true);
+        self.anim_events_last_count = count;
+        Ok(view_tbl)
+    }
 }
 
 /// Active phase state temporarily leased into [`SharedPhaseBridge`] during `ScriptRuntime::run_phase`
@@ -1311,6 +1442,31 @@ pub(crate) fn execute_bridged_collisions(
     cache_mut.build_collisions_view(lua, world)
 }
 
+/// Executes `world:anim_events()` via [`SharedPhaseBridge`].
+pub(crate) fn execute_bridged_anim_events(
+    lua: &mlua::Lua,
+    bridge: &SharedPhaseBridge,
+) -> mlua::Result<mlua::Table> {
+    let mut guard = bridge
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !guard.active {
+        return Err(mlua::Error::RuntimeError(
+            "world:anim_events cannot be called outside system execution".to_owned(),
+        ));
+    }
+    let ActivePhaseState {
+        ref world,
+        ref mut batch_cache,
+        ..
+    } = *guard;
+    let cache_mut = batch_cache
+        .as_mut()
+        .expect("BatchBufferCache must be present during active phase lease");
+    cache_mut.build_anim_events_view(lua, world)
+}
+
 #[inline]
 fn copy_full_column_dense_data(
     col: &ComponentColumn,
@@ -1450,6 +1606,20 @@ fn build_collision_offsets_table(lua: &mlua::Lua) -> mlua::Result<mlua::Table> {
     tbl.set("normal_y", 24usize)?;
     tbl.set("normal_z", 28usize)?;
     tbl.set("penetration", 32usize)?;
+    tbl.set_readonly(true);
+    Ok(tbl)
+}
+
+fn build_anim_event_offsets_table(lua: &mlua::Lua) -> mlua::Result<mlua::Table> {
+    let tbl = lua.create_table_with_capacity(0, 8)?;
+    tbl.set("anim_tick", 16usize)?;
+    tbl.set("clip_handle", 8usize)?;
+    tbl.set("entity", 0usize)?;
+    tbl.set("entity_generation", 4usize)?;
+    tbl.set("entity_index", 0usize)?;
+    tbl.set("event_id", 12usize)?;
+    tbl.set("flags", 20usize)?;
+    tbl.set("sim_tick", 24usize)?;
     tbl.set_readonly(true);
     Ok(tbl)
 }
@@ -2148,5 +2318,105 @@ return M
                 "rollback #{rollback_iter} replay hash divergence"
             );
         }
+    }
+
+    #[test]
+    fn anim_events_batch_view_packs_events_with_module_scope_helpers_and_zeroes_tail() {
+        use tethys_sim::{
+            ANIM_PLAYER_FLAG_FINISHED, ANIM_PLAYER_FLAG_LOOP, ANIM_PLAYER_FLAG_PLAYING,
+            SKELETAL_ANIM_FLAG_LOOP, anim_clip_id, anim_event_id, anim_socket_id,
+        };
+
+        let (mut world, catalog) = setup_world_and_catalog();
+        let ent = world.spawn();
+        let attack_clip = anim_clip_id("attack");
+        let hitbox_open = anim_event_id("hitbox_open");
+        let hand_r = anim_socket_id("hand_r");
+
+        world
+            .send_event(AnimEvent {
+                entity: ent,
+                clip_handle: attack_clip,
+                event_id: hitbox_open,
+                anim_tick: 9,
+                flags: 3,
+                sim_tick: 42,
+            })
+            .unwrap();
+
+        let src = format!(
+            r#"--!strict
+local HITBOX_OPEN: number = tethys.anim.event_id("hitbox_open")
+local HAND_R: number = tethys.anim.socket_id("hand_r")
+local ATTACK_CLIP: number = tethys.anim.clip_id("attack")
+local FLAG_LOOP_COMPAT: number = tethys.anim.FLAG_LOOP
+local PLAYER_PLAYING: number = tethys.anim.PLAYER_FLAG_PLAYING
+local PLAYER_LOOP: number = tethys.anim.PLAYER_FLAG_LOOP
+local PLAYER_FINISHED: number = tethys.anim.PLAYER_FLAG_FINISHED
+
+local M = {{}}
+
+function M.on_post_physics(world, cmd)
+    assert(FLAG_LOOP_COMPAT == {skeletal_loop})
+    assert(PLAYER_PLAYING == {player_playing})
+    assert(PLAYER_LOOP == {player_loop})
+    assert(PLAYER_FINISHED == {player_finished})
+    assert(HITBOX_OPEN == {hitbox_open})
+    assert(HAND_R == {hand_r})
+    assert(ATTACK_CLIP == {attack_clip})
+
+    local ev = world:anim_events()
+    assert(ev.stride == 32)
+    assert(table.isfrozen(ev))
+    assert(table.isfrozen(ev.offsets))
+
+    if ev.count == 1 then
+        local b = ev.buffer
+        local o = ev.offsets
+        assert(buffer.readu32(b, o.entity_index) == {ent_index})
+        assert(buffer.readu32(b, o.entity_generation) == {ent_gen})
+        assert(buffer.readu32(b, o.entity) == {ent_index})
+        assert(buffer.readu32(b, o.clip_handle) == ATTACK_CLIP)
+        assert(buffer.readu32(b, o.event_id) == HITBOX_OPEN)
+        assert(buffer.readu32(b, o.anim_tick) == 9)
+        assert(buffer.readu32(b, o.flags) == 3)
+        assert(buffer.readu32(b, o.sim_tick) == 42)
+        cmd:guard("anim_event_seen", true, {{ anim_tick = 9 }})
+    else
+        assert(ev.count == 0)
+        -- Stale tail bytes from previous tick must be zeroed.
+        assert(buffer.readu32(ev.buffer, ev.offsets.event_id) == 0)
+        assert(buffer.readu32(ev.buffer, ev.offsets.anim_tick) == 0)
+        assert(buffer.readu32(ev.buffer, ev.offsets.sim_tick) == 0)
+        cmd:guard("anim_event_cleared", true, {{ count = 0 }})
+    end
+end
+
+return M
+"#,
+            skeletal_loop = SKELETAL_ANIM_FLAG_LOOP,
+            player_playing = ANIM_PLAYER_FLAG_PLAYING,
+            player_loop = ANIM_PLAYER_FLAG_LOOP,
+            player_finished = ANIM_PLAYER_FLAG_FINISHED,
+            hitbox_open = hitbox_open,
+            hand_r = hand_r,
+            attack_clip = attack_clip,
+            ent_index = ent.index,
+            ent_gen = ent.generation,
+        );
+
+        let mut rt = ScriptRuntime::new(catalog, ScriptVmConfig::default()).unwrap();
+        rt.load_script("anim_events.luau", ScriptPhase::PostPhysics, &src)
+            .unwrap();
+
+        rt.run_post_physics(&mut world).unwrap();
+        assert_eq!(rt.guards().entries().len(), 1);
+        assert_eq!(rt.guards().entries()[0].guard, "anim_event_seen");
+
+        // Swap event buffers so current-tick anim events shrink from 1 -> 0.
+        world.swap_event_buffers().unwrap();
+        rt.run_post_physics(&mut world).unwrap();
+        assert_eq!(rt.guards().entries().len(), 2);
+        assert_eq!(rt.guards().entries()[1].guard, "anim_event_cleared");
     }
 }

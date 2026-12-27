@@ -23,7 +23,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tethys_assets::AssetCatalog;
-use tethys_core::math::{Quat, Vec3, canonicalize_zero_f32};
+use tethys_core::math::{Quat, Vec2, Vec3, canonicalize_zero_f32};
 use tethys_core::{FixedTick, StateHash};
 use tethys_ecs::{ComponentId, EntityId, SimComponent, World};
 use tethys_scene::{
@@ -34,17 +34,21 @@ use tethys_script::{
     register_script_events,
 };
 use tethys_sim::{
-    CharacterController2D, CharacterController3D, Collider, ColliderShapeKind, InputButtonState,
-    InputEvent, PhysicsPlane, RigidBody, RigidBodyType, Rotation2D, SimClock, StaticColliders,
-    TickInputFrame, UiDocument, WorldProfile, WorldProfileConfig, decompose_quat_2d,
+    CharacterController2D, CharacterController3D, Collider, ColliderShapeKind,
+    DEFAULT_MAX_EXPANDED_NODES, FixedMainSchedule, FixedMainScheduleBuilder, FnSystem,
+    InputButtonState, InputEvent, NavAgent, NavAgentFlags, NavGrid2D, NavGrid2DConfig, NavMesh3D,
+    NavMesh3DConfig, NavQueryConfig, NavWorld, PhysicsPlane, RigidBody, RigidBodyType, Rotation2D,
+    SimClock, SimPhase, SimWorld, StaticColliderSet2D, StaticColliders, TARGET_DIRTY_EPSILON,
+    TickInputFrame, Transform3D, UiDocument, WorldProfile, WorldProfileConfig, decompose_quat_2d,
     register_sim_defaults,
 };
 
 pub(crate) use crate::bootstrap::resolve_world_pose_3d as resolve_live_world_pose_3d;
 use crate::bootstrap::{
-    BootstrappedSim, SceneGeometrySummary, build_scene_sim_with_assets,
+    BootstrapRuntimeResources, BootstrappedSim, ColliderShapeSummary, SceneGeometrySummary,
+    build_anim_library_with_assets, build_default_nav_world, build_scene_sim_internal,
     build_static_colliders_and_geometry_with_assets, extract_scene_geometry_with_assets,
-    quat_normalize_algebraic,
+    quat_normalize_algebraic, scene_needs_default_nav,
 };
 use crate::decode::decode_component_field;
 use crate::error::{ArgusError, ArgusResult, validate_and_canonicalize_input_frame};
@@ -197,6 +201,81 @@ impl TimelineEntry {
     }
 }
 
+/// Mapping from autonomous navigation steering vectors to logical input action names for
+/// [`NavBotScenario`].
+///
+/// - `move_x`: analog `[-1, 1]` along `+X`.
+/// - `move_y`: analog `[-1, 1]` along `+Y` (`PhysicsPlane::XY`) or `+Z` (`PhysicsPlane::XZ` / `Full3D`).
+/// - `move_left` / `move_right`: digital `1.0` when `dir_x < -0.25` / `dir_x > 0.25`.
+/// - `move_up` / `move_down`: digital `1.0` for `+Y` / `-Y` (`XY` / `Full3D`) or `-Z` / `+Z` (`XZ`).
+/// - `move_forward` / `move_backward`: digital `1.0` for `-Z` / `+Z` (`XZ` / `Full3D`) or `+Y` / `-Y` (`XY`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NavBotActionMapping {
+    /// Optional horizontal/X movement action (analog `[-1, 1]`, or pair with left/right).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_x: Option<String>,
+    /// Optional vertical/Y or Z movement action (analog `[-1, 1]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_y: Option<String>,
+    /// Optional digital left (`-X`) movement action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_left: Option<String>,
+    /// Optional digital right (`+X`) movement action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_right: Option<String>,
+    /// Optional digital up movement action (`+Y` in XY / Full3D, `-Z` in XZ).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_up: Option<String>,
+    /// Optional digital down movement action (`-Y` in XY / Full3D, `+Z` in XZ).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_down: Option<String>,
+    /// Optional digital forward movement action (`-Z` in XZ / Full3D, `+Y` in XY).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_forward: Option<String>,
+    /// Optional digital backward movement action (`+Z` in XZ / Full3D, `-Y` in XY).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_backward: Option<String>,
+}
+
+/// Autonomous deterministic navigation bot configuration for [`PlayScenario::NavBot`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NavBotScenario {
+    /// Semantic entity name of the controlled bot entity.
+    pub entity: String,
+    /// Optional semantic name of a target entity (tracks live position each tick).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_entity: Option<String>,
+    /// Optional static world-space target position `[x, y, z]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_pos: Option<[f32; 3]>,
+    /// Optional locomotion speed in m/s (default `4.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_speed: Option<f32>,
+    /// Arrival tolerance radius in meters (default `0.35`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrival_radius: Option<f32>,
+    /// Periodic repath interval in ticks (default `15`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repath_interval_ticks: Option<u16>,
+    /// Optional agent collision radius override (defaults to inferred from entity Collider, fallback `0.35`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_radius: Option<f32>,
+    /// Optional 3D agent height override (defaults to inferred from entity Collider, fallback `1.8`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_height: Option<f32>,
+    /// Optional grid/navmesh cell size in meters (default `0.5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_size: Option<f32>,
+    /// Optional max A* node expansion cap (default [`DEFAULT_MAX_EXPANDED_NODES`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_expanded_nodes: Option<u32>,
+    /// Optional mapping from steering vector to logical input actions. When `None`, the bot
+    /// directly drives the entity via `NavAgent` + `CharacterController2D`/`CharacterController3D`/
+    /// `RigidBody`/`Transform3D` locomotion cleanly on every tick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_mapping: Option<NavBotActionMapping>,
+}
+
 /// Input driving scenario for [`critic_play`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -216,6 +295,8 @@ pub enum PlayScenario {
         /// Raw `THRP` v1 binary payload.
         bytes: Vec<u8>,
     },
+    /// Autonomous deterministic navigation bot steering an entity toward a target entity or point.
+    NavBot(NavBotScenario),
 }
 
 /// Validated finite 3D axis-aligned bounding box (`min[i] <= max[i]`).
@@ -748,9 +829,16 @@ pub struct RecordedRun {
     pub entity_ids: BTreeMap<String, EntityId>,
     /// Original [`PlayInvariant`] specifications evaluated during the run.
     pub invariants: Vec<PlayInvariant>,
+    /// Immutable navigation spatial structure active during the playtest (`NavWorld::None` when
+    /// no navigation world was configured).
+    pub nav_world: NavWorld,
+    /// Per-tick canonical world-space bot trajectory `[x, y, z]` (`0..=ticks_executed`) recorded
+    /// for the retained seed during [`PlayScenario::NavBot`] runs (empty for non-bot scenarios).
+    pub bot_path: Vec<[f32; 3]>,
     fixed_tick: FixedTick,
     component_schema: Option<ComponentSchemaFile>,
     aborted_mid_tick: bool,
+    is_direct_nav_bot: bool,
 }
 
 impl RecordedRun {
@@ -778,6 +866,11 @@ impl RecordedRun {
     /// Passes `None` for `final_state_hash` when the retained seed aborted mid-tick so an
     /// aborted run never embeds an unverified hash.
     pub fn export_replay(&self) -> ArgusResult<ReplayFile> {
+        if self.is_direct_nav_bot {
+            return Err(ArgusError::InvalidReplay {
+                reason: "direct-mode NavBot runs (action_mapping = None) do not record input frames and cannot be exported as input-only .tethys-replay files; configure action_mapping to export a deterministic replay".to_owned(),
+            });
+        }
         let final_hash = if self.aborted_mid_tick {
             None
         } else {
@@ -820,14 +913,38 @@ pub fn critic_play(
 }
 
 /// Executes a bounded, cooperatively cancellable headless playtest across one or more seeds in
-/// parallel on `rayon`, hydrating bound cooked `.tcol` static colliders from `assets` when
-/// `shared_static` is `None`.
+/// parallel on `rayon`, hydrating bound cooked `.tcol` static colliders and `.tskel`/`.tanim`
+/// animation libraries from `assets` when provided.
 pub fn critic_play_with_assets(
     workspace: &ProjectWorkspace,
     scripts: &BTreeMap<String, String>,
     request: &PlayRequest,
     shared_static: Option<Arc<StaticColliders>>,
     assets: Option<&AssetCatalog>,
+    cancel: Option<&AtomicBool>,
+) -> ArgusResult<PlayOutcome> {
+    critic_play_with_resources(
+        workspace,
+        scripts,
+        request,
+        shared_static,
+        assets,
+        &BootstrapRuntimeResources::default(),
+        cancel,
+    )
+}
+
+/// Executes a bounded, cooperatively cancellable headless playtest across one or more seeds in
+/// parallel on `rayon`, supporting optional pre-built [`tethys_sim::AnimLibrary`], [`NavWorld`],
+/// and [`NavQueryConfig`] injection via [`BootstrapRuntimeResources`].
+#[allow(clippy::too_many_arguments)]
+pub fn critic_play_with_resources(
+    workspace: &ProjectWorkspace,
+    scripts: &BTreeMap<String, String>,
+    request: &PlayRequest,
+    shared_static: Option<Arc<StaticColliders>>,
+    assets: Option<&AssetCatalog>,
+    resources: &BootstrapRuntimeResources,
     cancel: Option<&AtomicBool>,
 ) -> ArgusResult<PlayOutcome> {
     check_cancelled(cancel, || "critic.play cancelled before startup".to_owned())?;
@@ -845,7 +962,7 @@ pub fn critic_play_with_assets(
     request.budgets.validate(request.max_ticks)?;
 
     let decoded_replay = match &request.scenario {
-        PlayScenario::Timeline { .. } => None,
+        PlayScenario::Timeline { .. } | PlayScenario::NavBot(_) => None,
         PlayScenario::Replay { replay } => {
             // Validate wire invariants & float finiteness up front.
             let _ = replay.to_bytes()?;
@@ -907,11 +1024,85 @@ pub fn critic_play_with_assets(
         None => build_static_colliders_and_geometry_with_assets(workspace, &scene_dir, assets)?,
     };
 
+    // Pre-build shared `Arc<AnimLibrary>` ONCE before `par_iter` so worker threads never re-read
+    // cooked `.tskel`/`.tanim` artifacts from disk.
+    let shared_anim_library = match &resources.anim_library {
+        Some(lib) => Some(Arc::clone(lib)),
+        None => match assets {
+            Some(catalog) => {
+                let hydrated = build_anim_library_with_assets(workspace, &scene_dir, catalog)?;
+                (!hydrated.is_empty()).then_some(hydrated)
+            }
+            None => None,
+        },
+    };
+
+    // Validate `PlayScenario::NavBot` and pre-build shared `NavWorld` ONCE before `par_iter`.
+    let compiled_nav_bot = match &request.scenario {
+        PlayScenario::NavBot(cfg) => Some(compile_nav_bot(
+            cfg, workspace, &scene_dir, &geometry, profile,
+        )?),
+        _ => None,
+    };
+
+    let default_sim_nav = || -> ArgusResult<NavWorld> {
+        match &resources.nav_world {
+            Some(nw) => Ok(nw.clone()),
+            None if scene_needs_default_nav(workspace, &scene_dir, scripts) => {
+                build_default_nav_world(&static_colliders, profile)
+            }
+            None => Ok(NavWorld::None),
+        }
+    };
+
+    let (bot_nav_world, sim_nav_world, sim_nav_query_config, recorded_nav_world) =
+        if let Some(ref bot) = compiled_nav_bot {
+            let built_bot_nav = match &resources.nav_world {
+                Some(nw) => nw.clone(),
+                None => build_nav_world_for_bot(&static_colliders, profile, bot)?,
+            };
+            if bot.action_mapping.is_none() {
+                let qcfg = NavQueryConfig {
+                    max_expanded_nodes: bot.max_expanded_nodes,
+                    ..resources.nav_query_config.unwrap_or_default()
+                };
+                (
+                    built_bot_nav.clone(),
+                    built_bot_nav.clone(),
+                    Some(qcfg),
+                    built_bot_nav,
+                )
+            } else {
+                let sim_nw = default_sim_nav()?;
+                (
+                    built_bot_nav.clone(),
+                    sim_nw,
+                    resources.nav_query_config,
+                    built_bot_nav,
+                )
+            }
+        } else {
+            let sim_nw = default_sim_nav()?;
+            (
+                NavWorld::None,
+                sim_nw.clone(),
+                resources.nav_query_config,
+                sim_nw,
+            )
+        };
+
+    let worker_resources = BootstrapRuntimeResources {
+        anim_library: shared_anim_library,
+        nav_world: Some(sim_nav_world),
+        nav_query_config: sim_nav_query_config,
+    };
+
     // Pre-compile sparse input frames ONCE before `par_iter`.
     let compiled_inputs = match (&request.scenario, decoded_replay.as_ref()) {
         (PlayScenario::Timeline { entries }, _) => {
             compile_timeline_entries(entries, request.max_ticks)?
         }
+        (PlayScenario::NavBot(_), _) => CompiledInputSchedule { frames: Vec::new() },
         (_, Some(replay)) => compile_replay_frames(replay, request.max_ticks)?,
         _ => unreachable!(),
     };
@@ -948,7 +1139,10 @@ pub fn critic_play_with_assets(
                 scene_dir: &scene_dir,
                 shared_static: &static_colliders,
                 assets,
+                worker_resources: &worker_resources,
                 compiled_inputs: &compiled_inputs,
+                compiled_nav_bot: compiled_nav_bot.as_ref(),
+                bot_nav_world: &bot_nav_world,
                 compiled_invariants: &compiled_invariants,
                 budgets: &request.budgets,
                 recorder_config,
@@ -974,7 +1168,10 @@ pub fn critic_play_with_assets(
                         scene_dir: &scene_dir,
                         shared_static: &static_colliders,
                         assets,
+                        worker_resources: &worker_resources,
                         compiled_inputs: &compiled_inputs,
+                        compiled_nav_bot: compiled_nav_bot.as_ref(),
+                        bot_nav_world: &bot_nav_world,
                         compiled_invariants: &compiled_invariants,
                         budgets: &request.budgets,
                         recorder_config,
@@ -1049,6 +1246,11 @@ pub fn critic_play_with_assets(
         failed_assertions,
     };
 
+    let is_direct_nav_bot = matches!(
+        &request.scenario,
+        PlayScenario::NavBot(cfg) if cfg.action_mapping.is_none()
+    );
+
     let recorded_run = RecordedRun {
         report: report.clone(),
         retained_seed,
@@ -1060,9 +1262,12 @@ pub fn critic_play_with_assets(
         dt_secs,
         entity_ids: retained_winner.entity_ids,
         invariants: request.invariants.clone(),
+        nav_world: recorded_nav_world,
+        bot_path: retained_winner.bot_path,
         fixed_tick,
         component_schema: workspace.component_schema.clone(),
         aborted_mid_tick: retained_winner.aborted_mid_tick,
+        is_direct_nav_bot,
     };
 
     Ok(PlayOutcome {
@@ -1121,6 +1326,7 @@ struct RetainedRecorderCandidate {
     recorder: FlightRecorder,
     catalog: ComponentCatalog,
     entity_ids: BTreeMap<String, EntityId>,
+    bot_path: Vec<[f32; 3]>,
     base_rev: String,
 }
 
@@ -1153,7 +1359,10 @@ struct SeedExecContext<'a> {
     scene_dir: &'a str,
     shared_static: &'a Arc<StaticColliders>,
     assets: Option<&'a AssetCatalog>,
+    worker_resources: &'a BootstrapRuntimeResources,
     compiled_inputs: &'a CompiledInputSchedule,
+    compiled_nav_bot: Option<&'a CompiledNavBot>,
+    bot_nav_world: &'a NavWorld,
     compiled_invariants: &'a [CompiledInvariant],
     budgets: &'a PlayBudgets,
     recorder_config: FlightRecorderConfig,
@@ -1202,16 +1411,44 @@ fn execute_single_seed(
 
     // Normal recorded pass uses `checkpoint_slots = 0` because `FlightRecorder` captures POD ECS
     // keyframes/deltas directly without allocating Rapier physics snapshot pools.
-    let mut booted = build_scene_sim_with_assets(
+    let direct_bot_schedule = match ctx.compiled_nav_bot {
+        Some(bot) if bot.action_mapping.is_none() => Some(build_direct_nav_bot_schedule(bot)?),
+        _ => None,
+    };
+    let mut booted = build_scene_sim_internal(
         ctx.workspace,
         ctx.scripts,
         ctx.scene_dir,
         seed,
         Some(Arc::clone(ctx.shared_static)),
         ctx.assets,
+        ctx.worker_resources,
+        direct_bot_schedule,
         0,
         None,
     )?;
+
+    if let Some(bot) = ctx.compiled_nav_bot
+        && bot.action_mapping.is_none()
+    {
+        initialize_direct_nav_bot_agent(&mut booted.sim, bot)?;
+    }
+
+    let mut action_bot_driver = ctx
+        .compiled_nav_bot
+        .filter(|bot| bot.action_mapping.is_some())
+        .map(|_| NavBotInputDriver::new());
+
+    let mut bot_path: Vec<[f32; 3]> = if ctx.compiled_nav_bot.is_some() {
+        Vec::with_capacity((ctx.max_ticks as usize).saturating_add(1).min(65_536))
+    } else {
+        Vec::new()
+    };
+    if let Some(bot) = ctx.compiled_nav_bot
+        && let Some(pos) = sample_named_entity_pos(booted.sim.world(), &bot.entity)?
+    {
+        bot_path.push(pos);
+    }
 
     let mut recorder = FlightRecorder::new(ctx.recorder_config)?;
     recorder.record_initial(booted.sim.world_mut())?;
@@ -1258,14 +1495,30 @@ fn execute_single_seed(
             })?;
         }
 
-        let input_frame = ctx
-            .compiled_inputs
-            .next_for_tick(step_idx, &mut input_cursor);
+        let input_frame =
+            if let (Some(bot), Some(driver)) = (ctx.compiled_nav_bot, action_bot_driver.as_mut()) {
+                driver.compute_tick_input(
+                    step_idx,
+                    booted.sim.world(),
+                    bot,
+                    ctx.bot_nav_world,
+                    ctx.profile,
+                )?
+            } else {
+                ctx.compiled_inputs
+                    .next_for_tick(step_idx, &mut input_cursor)
+            };
 
         match recorder.step_and_record(&mut booted.sim, &mut booted.scripts, input_frame) {
             Ok(post_tick) => {
                 ticks_executed = post_tick;
                 last_clean_state_hash = booted.sim.state_hash();
+
+                if let Some(bot) = ctx.compiled_nav_bot
+                    && let Some(pos) = sample_named_entity_pos(booted.sim.world(), &bot.entity)?
+                {
+                    bot_path.push(pos);
+                }
 
                 let tick_fuel = sum_tick_script_fuel(&booted, ctx.loaded_script_paths);
                 if tick_fuel > max_script_fuel_observed {
@@ -1442,6 +1695,7 @@ fn execute_single_seed(
                 recorder,
                 catalog: booted.catalog,
                 entity_ids: booted.hydrated.entity_ids,
+                bot_path,
                 base_rev: booted.base_rev,
             });
         }
@@ -1479,17 +1733,34 @@ fn run_hot_vm_single_slot_rollback_check(
     expected_abort: Option<(u64, &'static str)>,
     ctx: SeedExecContext<'_>,
 ) -> ArgusResult<RollbackCheckOutcome> {
-    let mut rb = build_scene_sim_with_assets(
+    let direct_bot_schedule = match ctx.compiled_nav_bot {
+        Some(bot) if bot.action_mapping.is_none() => Some(build_direct_nav_bot_schedule(bot)?),
+        _ => None,
+    };
+    let mut rb = build_scene_sim_internal(
         ctx.workspace,
         ctx.scripts,
         ctx.scene_dir,
         seed,
         Some(Arc::clone(ctx.shared_static)),
         ctx.assets,
+        ctx.worker_resources,
+        direct_bot_schedule,
         1,
         None,
     )?;
     debug_assert_eq!(rb.sim.checkpoint_capacity(), 1);
+
+    if let Some(bot) = ctx.compiled_nav_bot
+        && bot.action_mapping.is_none()
+    {
+        initialize_direct_nav_bot_agent(&mut rb.sim, bot)?;
+    }
+
+    let mut action_bot_driver = ctx
+        .compiled_nav_bot
+        .filter(|bot| bot.action_mapping.is_some())
+        .map(|_| NavBotInputDriver::new());
 
     let interval = u64::from(rollback_every_n_ticks.max(1));
     let k_rb_max = (interval / 2).clamp(1, 5);
@@ -1519,14 +1790,27 @@ fn run_hot_vm_single_slot_rollback_check(
             if k_rb > 0 {
                 rb.sim.capture_checkpoint(0)?;
                 let saved_input = rb.scripts.snapshot_input_state();
+                let saved_driver = action_bot_driver.clone();
 
                 let mut lookahead_cursor = main_cursor;
+                let mut lookahead_driver = action_bot_driver.clone();
                 for offset in 0..k_rb {
                     let la_tick = step_idx + offset;
-                    if let Some(frame) = ctx
-                        .compiled_inputs
-                        .next_for_tick(la_tick, &mut lookahead_cursor)
+                    let la_frame = if let (Some(bot), Some(driver)) =
+                        (ctx.compiled_nav_bot, lookahead_driver.as_mut())
                     {
+                        driver.compute_tick_input(
+                            la_tick,
+                            rb.sim.world(),
+                            bot,
+                            ctx.bot_nav_world,
+                            ctx.profile,
+                        )?
+                    } else {
+                        ctx.compiled_inputs
+                            .next_for_tick(la_tick, &mut lookahead_cursor)
+                    };
+                    if let Some(frame) = la_frame {
                         rb.sim.stage_input_frame(frame);
                     }
                     if let Err(err) = rb.scripts.step_sim_world(&mut rb.sim) {
@@ -1554,6 +1838,7 @@ fn run_hot_vm_single_slot_rollback_check(
                 // `ScriptRuntime` instance!
                 rb.sim.restore_checkpoint(0)?;
                 rb.scripts.restore_input_state(&saved_input);
+                action_bot_driver = saved_driver;
                 rb.scripts.clear_guards();
                 rb.scripts.clear_audio_cmds();
                 rollbacks_performed = rollbacks_performed.saturating_add(1);
@@ -1564,10 +1849,20 @@ fn run_hot_vm_single_slot_rollback_check(
             }
         }
 
-        if let Some(frame) = ctx
-            .compiled_inputs
-            .next_for_tick(step_idx, &mut main_cursor)
-        {
+        let main_frame =
+            if let (Some(bot), Some(driver)) = (ctx.compiled_nav_bot, action_bot_driver.as_mut()) {
+                driver.compute_tick_input(
+                    step_idx,
+                    rb.sim.world(),
+                    bot,
+                    ctx.bot_nav_world,
+                    ctx.profile,
+                )?
+            } else {
+                ctx.compiled_inputs
+                    .next_for_tick(step_idx, &mut main_cursor)
+            };
+        if let Some(frame) = main_frame {
             rb.sim.stage_input_frame(frame);
         }
         if let Err(err) = rb.scripts.step_sim_world(&mut rb.sim) {
@@ -1624,10 +1919,20 @@ fn run_hot_vm_single_slot_rollback_check(
     }
 
     if let Some((abort_post_tick, expected_code)) = expected_abort {
-        if let Some(frame) = ctx
-            .compiled_inputs
-            .next_for_tick(target_ticks, &mut main_cursor)
-        {
+        let abort_frame =
+            if let (Some(bot), Some(driver)) = (ctx.compiled_nav_bot, action_bot_driver.as_mut()) {
+                driver.compute_tick_input(
+                    target_ticks,
+                    rb.sim.world(),
+                    bot,
+                    ctx.bot_nav_world,
+                    ctx.profile,
+                )?
+            } else {
+                ctx.compiled_inputs
+                    .next_for_tick(target_ticks, &mut main_cursor)
+            };
+        if let Some(frame) = abort_frame {
             rb.sim.stage_input_frame(frame);
         }
         return match rb.scripts.step_sim_world(&mut rb.sim) {
@@ -1774,6 +2079,857 @@ fn count_dynamic_bodies(world: &World) -> u32 {
         }
     }
     dynamic_count
+}
+
+// =============================================================================
+// Autonomous Navigation Bot (`PlayScenario::NavBot`)
+// =============================================================================
+
+const DEFAULT_NAV_BOT_SPEED_MPS: f32 = 4.0;
+const DEFAULT_NAV_BOT_ARRIVAL_RADIUS_M: f32 = 0.35;
+const DEFAULT_NAV_BOT_REPATH_INTERVAL_TICKS: u16 = 15;
+const DEFAULT_NAV_BOT_AGENT_RADIUS_M: f32 = 0.35;
+const DEFAULT_NAV_BOT_AGENT_HEIGHT_M: f32 = 1.8;
+const DEFAULT_NAV_BOT_CELL_SIZE_M: f32 = 0.5;
+const NAV_BOT_DIGITAL_THRESHOLD: f32 = 0.25;
+const NAV_BOT_ANALOG_DEADZONE: f32 = 1.0e-4;
+
+#[derive(Clone, Debug)]
+struct CompiledNavBot {
+    entity: String,
+    target_entity: Option<String>,
+    target_pos: Option<[f32; 3]>,
+    move_speed: f32,
+    arrival_radius: f32,
+    repath_interval_ticks: u16,
+    agent_radius: f32,
+    agent_height: f32,
+    cell_size: f32,
+    max_expanded_nodes: u32,
+    action_mapping: Option<NavBotActionMapping>,
+    initial_bot_pos: [f32; 3],
+    initial_target_pos: Option<[f32; 3]>,
+}
+
+#[inline]
+fn canonical_pos3(p: [f32; 3]) -> [f32; 3] {
+    [
+        canonicalize_zero_f32(p[0]),
+        canonicalize_zero_f32(p[1]),
+        canonicalize_zero_f32(p[2]),
+    ]
+}
+
+#[inline]
+fn max_axis_diff(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0])
+        .abs()
+        .max((a[1] - b[1]).abs())
+        .max((a[2] - b[2]).abs())
+}
+
+fn validate_positive_finite_opt(val: Option<f32>, default: f32, field: &str) -> ArgusResult<f32> {
+    let raw = val.unwrap_or(default);
+    if !raw.is_finite() || raw <= 0.0 {
+        return Err(ArgusError::InvalidConfig {
+            reason: format!("NavBotScenario::{field} must be finite and > 0.0, got {raw}"),
+        });
+    }
+    Ok(canonicalize_zero_f32(raw))
+}
+
+fn validate_action_mapping(map: &NavBotActionMapping) -> ArgusResult<()> {
+    let fields: [(&str, Option<&String>); 8] = [
+        ("move_x", map.move_x.as_ref()),
+        ("move_y", map.move_y.as_ref()),
+        ("move_left", map.move_left.as_ref()),
+        ("move_right", map.move_right.as_ref()),
+        ("move_up", map.move_up.as_ref()),
+        ("move_down", map.move_down.as_ref()),
+        ("move_forward", map.move_forward.as_ref()),
+        ("move_backward", map.move_backward.as_ref()),
+    ];
+    let mut any_set = false;
+    for (name, opt) in fields {
+        if let Some(action) = opt {
+            if action.trim().is_empty() {
+                return Err(ArgusError::InvalidConfig {
+                    reason: format!("NavBotActionMapping::{name} must not be empty"),
+                });
+            }
+            any_set = true;
+        }
+    }
+    if !any_set {
+        return Err(ArgusError::InvalidConfig {
+            reason: "NavBotActionMapping must configure at least one movement action".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn infer_bot_collider_dims(
+    entity_name: &str,
+    geometry: &SceneGeometrySummary,
+    profile: WorldProfileConfig,
+) -> (f32, f32) {
+    let Some(col) = geometry
+        .dynamic_colliders
+        .iter()
+        .find(|c| c.entity_name == entity_name)
+    else {
+        return (
+            DEFAULT_NAV_BOT_AGENT_RADIUS_M,
+            DEFAULT_NAV_BOT_AGENT_HEIGHT_M,
+        );
+    };
+    let is_xy = profile.is_2d() && matches!(profile.plane(), Ok(PhysicsPlane::XY));
+    let radius = match col.shape {
+        ColliderShapeSummary::Ball | ColliderShapeSummary::CapsuleY => col.half_extents[0],
+        ColliderShapeSummary::CapsuleX => col.half_extents[1],
+        ColliderShapeSummary::Cuboid => {
+            if is_xy {
+                col.half_extents[0].max(col.half_extents[1])
+            } else {
+                col.half_extents[0].max(col.half_extents[2])
+            }
+        }
+    };
+    let height = match col.shape {
+        ColliderShapeSummary::Ball => 2.0 * col.half_extents[0],
+        ColliderShapeSummary::CapsuleY => 2.0 * (col.half_extents[1] + col.half_extents[0]),
+        ColliderShapeSummary::CapsuleX | ColliderShapeSummary::Cuboid => 2.0 * col.half_extents[1],
+    };
+    let clean_radius = if radius.is_finite() && radius > 0.0 {
+        canonicalize_zero_f32(radius)
+    } else {
+        DEFAULT_NAV_BOT_AGENT_RADIUS_M
+    };
+    let clean_height = if height.is_finite() && height > 0.0 {
+        canonicalize_zero_f32(height)
+    } else {
+        DEFAULT_NAV_BOT_AGENT_HEIGHT_M
+    };
+    (clean_radius, clean_height)
+}
+
+fn resolve_entity_initial_pos(
+    resolved_entities: &[tethys_scene::ResolvedEntity],
+    entity_name: &str,
+    geometry: &SceneGeometrySummary,
+) -> Option<[f32; 3]> {
+    if let Some(col) = geometry
+        .dynamic_colliders
+        .iter()
+        .chain(geometry.static_colliders.iter())
+        .find(|c| c.entity_name == entity_name)
+    {
+        return Some(canonical_pos3(col.world_position));
+    }
+    let ent = resolved_entities.iter().find(|e| e.id == entity_name)?;
+    if let Some(tf_fields) = ent.components.get(Transform3D::NAME)
+        && let Some(pos_arr) = tf_fields.get("pos").and_then(Value::as_array)
+        && pos_arr.len() == 3
+    {
+        let x = pos_arr[0].as_f64()? as f32;
+        let y = pos_arr[1].as_f64()? as f32;
+        let z = pos_arr[2].as_f64()? as f32;
+        if x.is_finite() && y.is_finite() && z.is_finite() {
+            return Some(canonical_pos3([x, y, z]));
+        }
+    }
+    Some([0.0, 0.0, 0.0])
+}
+
+fn compile_nav_bot(
+    cfg: &NavBotScenario,
+    workspace: &ProjectWorkspace,
+    scene_dir: &str,
+    geometry: &SceneGeometrySummary,
+    profile: WorldProfileConfig,
+) -> ArgusResult<CompiledNavBot> {
+    if cfg.entity.trim().is_empty() {
+        return Err(ArgusError::InvalidConfig {
+            reason: "NavBotScenario::entity must not be empty".to_owned(),
+        });
+    }
+    if cfg.target_entity.is_none() && cfg.target_pos.is_none() {
+        return Err(ArgusError::InvalidConfig {
+            reason: "NavBotScenario requires target_entity and/or target_pos".to_owned(),
+        });
+    }
+    if let Some(ref target_ent) = cfg.target_entity
+        && target_ent.trim().is_empty()
+    {
+        return Err(ArgusError::InvalidConfig {
+            reason: "NavBotScenario::target_entity must not be empty when provided".to_owned(),
+        });
+    }
+
+    let clean_target_pos = match cfg.target_pos {
+        Some(pos) => {
+            for (axis, &v) in pos.iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(ArgusError::InvalidConfig {
+                        reason: format!(
+                            "NavBotScenario::target_pos[{axis}] must be finite, got {v}"
+                        ),
+                    });
+                }
+            }
+            Some(canonical_pos3(pos))
+        }
+        None => None,
+    };
+
+    let move_speed =
+        validate_positive_finite_opt(cfg.move_speed, DEFAULT_NAV_BOT_SPEED_MPS, "move_speed")?;
+    let arrival_radius = validate_positive_finite_opt(
+        cfg.arrival_radius,
+        DEFAULT_NAV_BOT_ARRIVAL_RADIUS_M,
+        "arrival_radius",
+    )?;
+    let (inferred_radius, inferred_height) =
+        infer_bot_collider_dims(&cfg.entity, geometry, profile);
+    let agent_radius =
+        validate_positive_finite_opt(cfg.agent_radius, inferred_radius, "agent_radius")?;
+    let agent_height =
+        validate_positive_finite_opt(cfg.agent_height, inferred_height, "agent_height")?;
+    let cell_size =
+        validate_positive_finite_opt(cfg.cell_size, DEFAULT_NAV_BOT_CELL_SIZE_M, "cell_size")?;
+    let max_expanded_nodes = cfg.max_expanded_nodes.unwrap_or(DEFAULT_MAX_EXPANDED_NODES);
+    if max_expanded_nodes == 0 {
+        return Err(ArgusError::InvalidConfig {
+            reason: "NavBotScenario::max_expanded_nodes must be >= 1".to_owned(),
+        });
+    }
+    if let Some(ref map) = cfg.action_mapping {
+        validate_action_mapping(map)?;
+    }
+
+    let resolved_entities = workspace.resolve_scene_entities(scene_dir)?;
+    if !resolved_entities.iter().any(|e| e.id == cfg.entity) {
+        return Err(ArgusError::EntityNotFound {
+            entity: cfg.entity.clone(),
+        });
+    }
+    if let Some(ref target_entity) = cfg.target_entity
+        && !resolved_entities.iter().any(|e| e.id == *target_entity)
+    {
+        return Err(ArgusError::EntityNotFound {
+            entity: target_entity.clone(),
+        });
+    }
+    let initial_bot_pos = resolve_entity_initial_pos(&resolved_entities, &cfg.entity, geometry)
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let initial_target_pos = cfg
+        .target_entity
+        .as_deref()
+        .and_then(|t| resolve_entity_initial_pos(&resolved_entities, t, geometry))
+        .or(clean_target_pos);
+
+    Ok(CompiledNavBot {
+        entity: cfg.entity.clone(),
+        target_entity: cfg.target_entity.clone(),
+        target_pos: clean_target_pos,
+        move_speed,
+        arrival_radius,
+        repath_interval_ticks: cfg
+            .repath_interval_ticks
+            .unwrap_or(DEFAULT_NAV_BOT_REPATH_INTERVAL_TICKS),
+        agent_radius,
+        agent_height,
+        cell_size,
+        max_expanded_nodes,
+        action_mapping: cfg.action_mapping.clone(),
+        initial_bot_pos,
+        initial_target_pos,
+    })
+}
+
+fn project_point_2d(pos: [f32; 3], plane: PhysicsPlane) -> [f32; 2] {
+    match plane {
+        PhysicsPlane::XY => [pos[0], pos[1]],
+        PhysicsPlane::XZ => [pos[0], pos[2]],
+    }
+}
+
+fn build_nav_world_for_bot(
+    static_colliders: &StaticColliders,
+    profile: WorldProfileConfig,
+    bot: &CompiledNavBot,
+) -> ArgusResult<NavWorld> {
+    match profile.world_profile()? {
+        WorldProfile::Pure2D | WorldProfile::Side25D | WorldProfile::Hd2D => {
+            let plane = profile.plane()?;
+            let margin = 2.0_f32.max(bot.agent_radius * 2.0 + bot.cell_size * 2.0);
+            let bot_2d = project_point_2d(bot.initial_bot_pos, plane);
+            let mut min_u = bot_2d[0];
+            let mut min_v = bot_2d[1];
+            let mut max_u = bot_2d[0];
+            let mut max_v = bot_2d[1];
+            if let Some(tpos) = bot.initial_target_pos {
+                let t2 = project_point_2d(tpos, plane);
+                min_u = min_u.min(t2[0]);
+                min_v = min_v.min(t2[1]);
+                max_u = max_u.max(t2[0]);
+                max_v = max_v.max(t2[1]);
+            }
+
+            let empty_set;
+            let set2 = match static_colliders {
+                StaticColliders::Dim2(set) => {
+                    for entry in set.entries() {
+                        if entry.is_sensor() || entry.is_one_way() {
+                            continue;
+                        }
+                        min_u = min_u.min(entry.aabb_min[0]);
+                        min_v = min_v.min(entry.aabb_min[1]);
+                        max_u = max_u.max(entry.aabb_max[0]);
+                        max_v = max_v.max(entry.aabb_max[1]);
+                    }
+                    set.as_ref()
+                }
+                StaticColliders::None => {
+                    empty_set = StaticColliderSet2D::builder().build()?;
+                    &empty_set
+                }
+                StaticColliders::Dim3(_) => {
+                    return Err(ArgusError::InvalidConfig {
+                        reason: "2D world profile received Dim3 static colliders".to_owned(),
+                    });
+                }
+            };
+
+            let cfg = NavGrid2DConfig {
+                cell_size: bot.cell_size,
+                agent_radius: bot.agent_radius,
+                plane,
+                bounds_min: Some([
+                    canonicalize_zero_f32(min_u - margin),
+                    canonicalize_zero_f32(min_v - margin),
+                ]),
+                bounds_max: Some([
+                    canonicalize_zero_f32(max_u + margin),
+                    canonicalize_zero_f32(max_v + margin),
+                ]),
+                bounds_margin: margin,
+                ..NavGrid2DConfig::default()
+            };
+            let grid = NavGrid2D::from_static_colliders(set2, cfg)?;
+            Ok(NavWorld::Grid2D(Arc::new(grid)))
+        }
+        WorldProfile::Full3D => match static_colliders {
+            StaticColliders::Dim3(set3) => {
+                let default_step = NavMesh3DConfig::default().max_step_height;
+                let max_step_height = default_step.min(bot.agent_height * 0.45);
+                let cfg = NavMesh3DConfig {
+                    cell_size: bot.cell_size,
+                    agent_radius: bot.agent_radius,
+                    agent_height: bot.agent_height,
+                    max_step_height,
+                    ..NavMesh3DConfig::default()
+                };
+                let mesh = NavMesh3D::from_static_colliders(set3, cfg)?;
+                Ok(NavWorld::Mesh3D(Arc::new(mesh)))
+            }
+            StaticColliders::None => Ok(NavWorld::None),
+            StaticColliders::Dim2(_) => Err(ArgusError::InvalidConfig {
+                reason: "Full3D world profile received Dim2 static colliders".to_owned(),
+            }),
+        },
+    }
+}
+
+fn sample_named_entity_pos(world: &World, entity_name: &str) -> ArgusResult<Option<[f32; 3]>> {
+    let Some(entity) = world.entity_by_name(entity_name) else {
+        return Ok(None);
+    };
+    if !world.is_alive(entity) {
+        return Ok(None);
+    }
+    let (pos, _) = resolve_live_world_pose_3d(world, entity)?;
+    Ok(Some(canonical_pos3(pos)))
+}
+
+fn resolve_bot_target_world_pos(
+    world: &World,
+    target_entity: Option<&str>,
+    target_pos: Option<[f32; 3]>,
+) -> Option<[f32; 3]> {
+    if let Some(name) = target_entity
+        && let Ok(Some(pos)) = sample_named_entity_pos(world, name)
+    {
+        return Some(pos);
+    }
+    target_pos
+}
+
+fn initialize_direct_nav_bot_agent(sim: &mut SimWorld, bot: &CompiledNavBot) -> ArgusResult<()> {
+    let bot_id =
+        sim.world()
+            .entity_by_name(&bot.entity)
+            .ok_or_else(|| ArgusError::EntityNotFound {
+                entity: bot.entity.clone(),
+            })?;
+    let initial_target =
+        resolve_bot_target_world_pos(sim.world(), bot.target_entity.as_deref(), bot.target_pos);
+    let mut agent = sim
+        .world()
+        .get::<NavAgent>(bot_id)?
+        .copied()
+        .unwrap_or_default();
+    agent.max_speed = bot.move_speed;
+    agent.arrival_radius = bot.arrival_radius;
+    agent.repath_interval_ticks = bot.repath_interval_ticks;
+    agent.flags |= NavAgentFlags::ACTIVE;
+    if let Some(target) = initial_target {
+        agent.set_target(target);
+    }
+    sim.world_mut().insert(bot_id, agent)?;
+    Ok(())
+}
+
+fn build_direct_nav_bot_schedule(bot: &CompiledNavBot) -> ArgusResult<FixedMainSchedule> {
+    let mut builder = FixedMainScheduleBuilder::new();
+
+    let entity_sync = bot.entity.clone();
+    let target_entity_sync = bot.target_entity.clone();
+    let target_pos_sync = bot.target_pos;
+    let move_speed_sync = bot.move_speed;
+    let arrival_radius_sync = bot.arrival_radius;
+    let repath_interval_sync = bot.repath_interval_ticks;
+
+    builder.add_system(
+        SimPhase::ScriptPrePhysics,
+        FnSystem::new("argus_nav_bot_sync_target", move |world: &mut World| {
+            let Some(bot_id) = world.entity_by_name(&entity_sync) else {
+                return Ok(());
+            };
+            if !world.is_alive(bot_id) {
+                return Ok(());
+            }
+            if let Some(target) =
+                resolve_bot_target_world_pos(world, target_entity_sync.as_deref(), target_pos_sync)
+                && let Some(agent) = world.get_mut::<NavAgent>(bot_id)?
+            {
+                let diff = max_axis_diff(agent.target, target);
+                agent.max_speed = move_speed_sync;
+                agent.arrival_radius = arrival_radius_sync;
+                agent.repath_interval_ticks = repath_interval_sync;
+                agent.flags |= NavAgentFlags::ACTIVE;
+                if !agent.has_target() || diff > TARGET_DIRTY_EPSILON {
+                    agent.set_target(target);
+                }
+            }
+            Ok(())
+        }),
+    );
+
+    let entity_move = bot.entity.clone();
+    builder.add_system(
+        SimPhase::NavigationStep,
+        FnSystem::new(
+            "argus_nav_bot_apply_locomotion",
+            move |world: &mut World| apply_direct_nav_bot_locomotion(world, &entity_move),
+        ),
+    );
+
+    Ok(builder.build()?)
+}
+
+fn apply_direct_nav_bot_locomotion(
+    world: &mut World,
+    entity_name: &str,
+) -> tethys_sim::SimResult<()> {
+    let Some(bot_id) = world.entity_by_name(entity_name) else {
+        return Ok(());
+    };
+    if !world.is_alive(bot_id) {
+        return Ok(());
+    }
+    let Some(agent) = world.get::<NavAgent>(bot_id)?.copied() else {
+        return Ok(());
+    };
+    if !agent.is_active() {
+        return Ok(());
+    }
+
+    let dt = world.resource::<SimClock>()?.dt_secs_f32()?;
+    let profile = *world.resource::<WorldProfileConfig>()?;
+    let vel = canonical_pos3(agent.desired_velocity);
+
+    if let Some(ctrl_copy) = world.get::<CharacterController2D>(bot_id)?.copied() {
+        let plane = profile.plane()?;
+        let (vx, vy) = match plane {
+            PhysicsPlane::XY => (vel[0], vel[1]),
+            PhysicsPlane::XZ => (vel[0], vel[2]),
+        };
+        let mut ctrl = ctrl_copy;
+        ctrl.set_desired_translation(Vec2::new(vx * dt, vy * dt));
+        ctrl.set_velocity(Vec2::new(vx, vy));
+        if let Some(slot) = world.get_mut::<CharacterController2D>(bot_id)? {
+            *slot = ctrl;
+        }
+        return Ok(());
+    }
+
+    if let Some(ctrl_copy) = world.get::<CharacterController3D>(bot_id)?.copied() {
+        let mut ctrl = ctrl_copy;
+        let gravity_y = profile.gravity[1];
+        let (vy_eff, dy) = if vel[1].abs() > 1.0e-6 {
+            (vel[1], vel[1] * dt)
+        } else if gravity_y < 0.0 && !ctrl.is_grounded() {
+            let next_vy = (ctrl.velocity[1] + gravity_y * dt).clamp(-50.0, 50.0);
+            (next_vy, next_vy * dt)
+        } else {
+            (0.0, 0.0)
+        };
+        ctrl.set_desired_translation(Vec3::new(vel[0] * dt, dy, vel[2] * dt));
+        ctrl.set_velocity(Vec3::new(vel[0], vy_eff, vel[2]));
+        if let Some(slot) = world.get_mut::<CharacterController3D>(bot_id)? {
+            *slot = ctrl;
+        }
+        return Ok(());
+    }
+
+    if let Some(rb_copy) = world.get::<RigidBody>(bot_id)?.copied() {
+        if rb_copy.body_type == RigidBodyType::Dynamic as u8 {
+            let mut rb = rb_copy;
+            match profile.world_profile()? {
+                WorldProfile::Pure2D | WorldProfile::Side25D | WorldProfile::Hd2D => {
+                    match profile.plane()? {
+                        PhysicsPlane::XY => {
+                            rb.linear_velocity[0] = vel[0];
+                            rb.linear_velocity[1] = vel[1];
+                            rb.linear_velocity[2] = 0.0;
+                        }
+                        PhysicsPlane::XZ => {
+                            rb.linear_velocity[0] = vel[0];
+                            rb.linear_velocity[1] = 0.0;
+                            rb.linear_velocity[2] = vel[2];
+                        }
+                    }
+                }
+                WorldProfile::Full3D => {
+                    rb.linear_velocity[0] = vel[0];
+                    rb.linear_velocity[2] = vel[2];
+                    if profile.gravity[1] == 0.0 || vel[1].abs() > 1.0e-6 {
+                        rb.linear_velocity[1] = vel[1];
+                    }
+                }
+            }
+            if let Some(slot) = world.get_mut::<RigidBody>(bot_id)? {
+                *slot = rb;
+            }
+            return Ok(());
+        } else if rb_copy.body_type == RigidBodyType::KinematicVelocityBased as u8 {
+            let mut rb = rb_copy;
+            rb.linear_velocity = vel;
+            if let Some(slot) = world.get_mut::<RigidBody>(bot_id)? {
+                *slot = rb;
+            }
+            return Ok(());
+        }
+    }
+
+    if let Some(tf) = world.get_mut::<Transform3D>(bot_id)? {
+        tf.pos[0] = canonicalize_zero_f32(tf.pos[0] + vel[0] * dt);
+        tf.pos[1] = canonicalize_zero_f32(tf.pos[1] + vel[1] * dt);
+        tf.pos[2] = canonicalize_zero_f32(tf.pos[2] + vel[2] * dt);
+    }
+    Ok(())
+}
+
+/// Deterministic, rollback-cloneable input generator for action-mapped [`PlayScenario::NavBot`].
+#[derive(Clone, Debug)]
+struct NavBotInputDriver {
+    waypoints: Vec<[f32; 3]>,
+    waypoint_cursor: usize,
+    last_planned_target: Option<[f32; 3]>,
+    ticks_until_repath: u16,
+    prev_actions: BTreeMap<String, f32>,
+}
+
+impl NavBotInputDriver {
+    fn new() -> Self {
+        Self {
+            waypoints: Vec::new(),
+            waypoint_cursor: 0,
+            last_planned_target: None,
+            ticks_until_repath: 0,
+            prev_actions: BTreeMap::new(),
+        }
+    }
+
+    fn compute_tick_input(
+        &mut self,
+        tick: u64,
+        world: &World,
+        bot: &CompiledNavBot,
+        nav_world: &NavWorld,
+        profile: WorldProfileConfig,
+    ) -> ArgusResult<Option<TickInputFrame>> {
+        let Some(ref mapping) = bot.action_mapping else {
+            return Ok(None);
+        };
+        let active_plane: Option<PhysicsPlane> = if profile.is_2d() {
+            Some(profile.plane()?)
+        } else {
+            None
+        };
+        let vertical_tol_3d = nav_world
+            .as_mesh_3d()
+            .map_or(bot.agent_height, |m| m.config().agent_height);
+
+        let mut next_actions: BTreeMap<String, f32> = BTreeMap::new();
+
+        if let Some(pos) = sample_named_entity_pos(world, &bot.entity)?
+            && let Some(target) =
+                resolve_bot_target_world_pos(world, bot.target_entity.as_deref(), bot.target_pos)
+        {
+            let target_dirty = match self.last_planned_target {
+                None => true,
+                Some(prev) => max_axis_diff(target, prev) > TARGET_DIRTY_EPSILON,
+            };
+            if self.last_planned_target.is_some() && bot.repath_interval_ticks > 0 {
+                self.ticks_until_repath = self.ticks_until_repath.saturating_sub(1);
+            }
+            let timer_due = bot.repath_interval_ticks > 0 && self.ticks_until_repath == 0;
+            if self.last_planned_target.is_none()
+                || target_dirty
+                || timer_due
+                || self.waypoints.is_empty()
+            {
+                let qcfg = NavQueryConfig {
+                    max_expanded_nodes: bot.max_expanded_nodes,
+                    ..NavQueryConfig::default()
+                };
+                let res = nav_world.find_path_with_config(pos, target, qcfg);
+                if !res.waypoints.is_empty() && !res.cap_reached {
+                    self.waypoints = res.waypoints;
+                } else {
+                    self.waypoints.clear();
+                }
+                self.waypoint_cursor = 0;
+                self.last_planned_target = Some(target);
+                self.ticks_until_repath = bot.repath_interval_ticks;
+            }
+
+            if !self.waypoints.is_empty() {
+                while self.waypoint_cursor + 1 < self.waypoints.len()
+                    && nav_bot_within_waypoint(
+                        pos,
+                        self.waypoints[self.waypoint_cursor],
+                        bot.arrival_radius,
+                        active_plane,
+                        vertical_tol_3d,
+                    )
+                {
+                    self.waypoint_cursor += 1;
+                }
+
+                let wp = self.waypoints[self.waypoint_cursor];
+                let at_last = self.waypoint_cursor + 1 == self.waypoints.len();
+                if !(at_last
+                    && nav_bot_within_waypoint(
+                        pos,
+                        wp,
+                        bot.arrival_radius,
+                        active_plane,
+                        vertical_tol_3d,
+                    ))
+                {
+                    let dir = nav_bot_unit_dir(pos, wp, active_plane);
+                    populate_mapped_actions(mapping, dir, active_plane, &mut next_actions);
+                }
+            }
+        }
+
+        // Emit sparse canonicalized edge transitions (`Pressed`, `Repeated`, `Released`) in strict
+        // `BTreeMap` action-name order.
+        let mut events: Vec<InputEvent> = Vec::new();
+        for (action, &prev_val) in &self.prev_actions {
+            match next_actions.get(action) {
+                None => events.push(InputEvent::Action {
+                    name: action.clone(),
+                    value: 0.0,
+                    state: InputButtonState::Released,
+                }),
+                Some(&next_val) if prev_val.to_bits() != next_val.to_bits() => {
+                    events.push(InputEvent::Action {
+                        name: action.clone(),
+                        value: next_val,
+                        state: InputButtonState::Repeated,
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+        for (action, &next_val) in &next_actions {
+            if !self.prev_actions.contains_key(action) {
+                events.push(InputEvent::Action {
+                    name: action.clone(),
+                    value: next_val,
+                    state: InputButtonState::Pressed,
+                });
+            }
+        }
+
+        self.prev_actions = next_actions;
+
+        if events.is_empty() {
+            Ok(None)
+        } else {
+            let mut frame = TickInputFrame { tick, events };
+            validate_and_canonicalize_input_frame(&mut frame)?;
+            Ok(Some(frame))
+        }
+    }
+}
+
+#[inline]
+fn nav_bot_within_waypoint(
+    pos: [f32; 3],
+    wp: [f32; 3],
+    arrival_radius: f32,
+    plane: Option<PhysicsPlane>,
+    vertical_tol_3d: f32,
+) -> bool {
+    let r_sq = arrival_radius * arrival_radius;
+    match plane {
+        Some(PhysicsPlane::XY) => {
+            let dx = wp[0] - pos[0];
+            let dy = wp[1] - pos[1];
+            dx * dx + dy * dy <= r_sq
+        }
+        Some(PhysicsPlane::XZ) => {
+            let dx = wp[0] - pos[0];
+            let dz = wp[2] - pos[2];
+            dx * dx + dz * dz <= r_sq
+        }
+        None => {
+            let dx = wp[0] - pos[0];
+            let dy = (wp[1] - pos[1]).abs();
+            let dz = wp[2] - pos[2];
+            (dx * dx + dz * dz) <= r_sq && dy <= vertical_tol_3d
+        }
+    }
+}
+
+#[inline]
+fn nav_bot_unit_dir(pos: [f32; 3], wp: [f32; 3], plane: Option<PhysicsPlane>) -> [f32; 3] {
+    match plane {
+        Some(PhysicsPlane::XY) => {
+            let dx = wp[0] - pos[0];
+            let dy = wp[1] - pos[1];
+            let len_sq = dx * dx + dy * dy;
+            if len_sq <= 1.0e-12 {
+                [0.0, 0.0, 0.0]
+            } else {
+                let inv = 1.0 / len_sq.sqrt();
+                [
+                    canonicalize_zero_f32(dx * inv),
+                    canonicalize_zero_f32(dy * inv),
+                    0.0,
+                ]
+            }
+        }
+        Some(PhysicsPlane::XZ) | None => {
+            let dx = wp[0] - pos[0];
+            let dz = wp[2] - pos[2];
+            let len_sq = dx * dx + dz * dz;
+            if len_sq <= 1.0e-12 {
+                [0.0, 0.0, 0.0]
+            } else {
+                let inv = 1.0 / len_sq.sqrt();
+                [
+                    canonicalize_zero_f32(dx * inv),
+                    0.0,
+                    canonicalize_zero_f32(dz * inv),
+                ]
+            }
+        }
+    }
+}
+
+#[inline]
+fn quantize_analog_action(v: f32) -> f32 {
+    canonicalize_zero_f32((v.clamp(-1.0, 1.0) * 1000.0).round() / 1000.0)
+}
+
+fn populate_mapped_actions(
+    mapping: &NavBotActionMapping,
+    dir: [f32; 3],
+    plane: Option<PhysicsPlane>,
+    out: &mut BTreeMap<String, f32>,
+) {
+    let dir_x = dir[0];
+    let dir_y = dir[1];
+    let dir_z = dir[2];
+
+    if let Some(ref action) = mapping.move_x {
+        let q = quantize_analog_action(dir_x);
+        if q.abs() > NAV_BOT_ANALOG_DEADZONE {
+            out.insert(action.clone(), q);
+        }
+    }
+    if let Some(ref action) = mapping.move_y {
+        let raw_y = match plane {
+            Some(PhysicsPlane::XY) => dir_y,
+            Some(PhysicsPlane::XZ) | None => dir_z,
+        };
+        let q = quantize_analog_action(raw_y);
+        if q.abs() > NAV_BOT_ANALOG_DEADZONE {
+            out.insert(action.clone(), q);
+        }
+    }
+    if let Some(ref action) = mapping.move_left
+        && dir_x < -NAV_BOT_DIGITAL_THRESHOLD
+    {
+        out.insert(action.clone(), 1.0);
+    }
+    if let Some(ref action) = mapping.move_right
+        && dir_x > NAV_BOT_DIGITAL_THRESHOLD
+    {
+        out.insert(action.clone(), 1.0);
+    }
+    if let Some(ref action) = mapping.move_up {
+        let active = match plane {
+            Some(PhysicsPlane::XY) | None => dir_y > NAV_BOT_DIGITAL_THRESHOLD,
+            Some(PhysicsPlane::XZ) => dir_z < -NAV_BOT_DIGITAL_THRESHOLD,
+        };
+        if active {
+            out.insert(action.clone(), 1.0);
+        }
+    }
+    if let Some(ref action) = mapping.move_down {
+        let active = match plane {
+            Some(PhysicsPlane::XY) | None => dir_y < -NAV_BOT_DIGITAL_THRESHOLD,
+            Some(PhysicsPlane::XZ) => dir_z > NAV_BOT_DIGITAL_THRESHOLD,
+        };
+        if active {
+            out.insert(action.clone(), 1.0);
+        }
+    }
+    if let Some(ref action) = mapping.move_forward {
+        let active = match plane {
+            Some(PhysicsPlane::XY) => dir_y > NAV_BOT_DIGITAL_THRESHOLD,
+            Some(PhysicsPlane::XZ) | None => dir_z < -NAV_BOT_DIGITAL_THRESHOLD,
+        };
+        if active {
+            out.insert(action.clone(), 1.0);
+        }
+    }
+    if let Some(ref action) = mapping.move_backward {
+        let active = match plane {
+            Some(PhysicsPlane::XY) => dir_y < -NAV_BOT_DIGITAL_THRESHOLD,
+            Some(PhysicsPlane::XZ) | None => dir_z > NAV_BOT_DIGITAL_THRESHOLD,
+        };
+        if active {
+            out.insert(action.clone(), 1.0);
+        }
+    }
 }
 
 // =============================================================================

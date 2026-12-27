@@ -1620,6 +1620,8 @@ fn ac4_fast_preview_deferred_sdf_hollow_bounds_non_blackout_hotswap_and_unload_s
         catalog: &preview_catalog,
         ui_tree: None,
         scale_factor: 1.0,
+        nav_world: None,
+        nav_runtime: None,
     };
     bridge
         .set_gi3d_config(Gi3dConfig {
@@ -2112,6 +2114,8 @@ fn ac5_weblite_strict_bypass_20_shader_slang_core_parity_and_mcp_gi_probes() {
         catalog: &wl_no_sdf_catalog,
         ui_tree: None,
         scale_factor: 1.0,
+        nav_world: None,
+        nav_runtime: None,
     };
     wl_bridge
         .render_world_to_target(

@@ -523,6 +523,7 @@ fn draw_debug_hud(
                 changed |= ui
                     .checkbox(&mut toggles.show_set_of_mark, "Set-of-Mark")
                     .changed();
+                changed |= ui.checkbox(&mut toggles.show_navmesh, "Navmesh").changed();
                 changed |= ui.checkbox(&mut toggles.show_metrics, "Metrics").changed();
                 changed |= ui.checkbox(&mut toggles.tsr_enabled, "TSR").changed();
             });
@@ -1220,7 +1221,14 @@ mod tests {
                 "{label}: unexpected overlap or clipping with TSR/Motion/Reactive/GI Probes controls: {:?}",
                 ui_state.last_layout
             );
-            for expected in ["TSR", "Motion", "Reactive", "GI Probes", "Overdraw"] {
+            for expected in [
+                "Navmesh",
+                "TSR",
+                "Motion",
+                "Reactive",
+                "GI Probes",
+                "Overdraw",
+            ] {
                 assert!(
                     last_texts.iter().any(|t| t == expected),
                     "{label}: expected debug HUD control '{expected}' to be rendered, got {last_texts:?}"

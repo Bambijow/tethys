@@ -298,7 +298,7 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "critic.play".to_owned(),
-            description: "Run a bounded, parallel multi-seed headless simulation playtest with programmable invariants, resource budgets, and FlightRecorder retention.".to_owned(),
+            description: "Run a bounded, parallel multi-seed headless simulation playtest with programmable invariants, resource budgets, and FlightRecorder retention. Supports scenario kinds: timeline, replay, replay_bytes, and nav_bot.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -306,7 +306,10 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "session_id": { "type": "string" },
                     "scene": { "type": "string" },
-                    "scenario": { "type": "object" },
+                    "scenario": {
+                        "type": "object",
+                        "description": "Playtest scenario specification (kind: \"timeline\" | \"replay\" | \"replay_bytes\" | \"nav_bot\")."
+                    },
                     "seeds": {
                         "type": "array",
                         "items": { "type": "integer", "minimum": 0 }
@@ -371,7 +374,7 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "argus.screenshot".to_owned(),
-            description: "Lazily wake an offscreen wgpu renderer (hardware GPU or Lavapipe fallback) to render a deterministic single-frame PNG or lossless WebP capture of a recorded playtest run at an exact tick with optional Set-of-Mark, collider wireframe, velocity vector overlays, and DebugView modes.".to_owned(),
+            description: "Lazily wake an offscreen wgpu renderer (hardware GPU or Lavapipe fallback) to render a deterministic single-frame PNG or lossless WebP capture of a recorded playtest run at an exact tick with optional Set-of-Mark, collider wireframe, velocity vector, and navmesh overlays, and DebugView modes.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -412,7 +415,7 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                         "type": "array",
                         "items": {
                             "type": "string",
-                            "enum": ["set_of_mark", "colliders", "velocities"]
+                            "enum": ["set_of_mark", "colliders", "velocities", "navmesh"]
                         },
                         "default": []
                     },
@@ -1459,7 +1462,7 @@ fn resolve_play_scene_hint(session: &SimSession, args: &CriticPlayArgs) -> Optio
         PlayScenario::ReplayBytes { bytes } => ReplayFile::from_bytes(bytes)
             .ok()
             .map(|decoded| decoded.scene),
-        PlayScenario::Timeline { .. } => {
+        PlayScenario::Timeline { .. } | PlayScenario::NavBot(_) => {
             if !session.scene.is_empty() {
                 Some(session.scene.clone())
             } else {
@@ -1504,7 +1507,9 @@ fn handle_critic_play(
 
             let effective_request_scene = match (&args.scene, &args.scenario) {
                 (Some(s), _) => Some(s.clone()),
-                (None, PlayScenario::Timeline { .. }) if !session.scene.is_empty() => {
+                (None, PlayScenario::Timeline { .. } | PlayScenario::NavBot(_))
+                    if !session.scene.is_empty() =>
+                {
                     Some(session.scene.clone())
                 }
                 (None, _) => None,
@@ -1778,10 +1783,11 @@ fn parse_screenshot_overlays(raw: Option<Vec<String>>) -> McpResult<BTreeSet<Arg
             "set_of_mark" => ArgusOverlayKind::SetOfMark,
             "colliders" => ArgusOverlayKind::Colliders,
             "velocities" => ArgusOverlayKind::Velocities,
+            "navmesh" => ArgusOverlayKind::Navmesh,
             other => {
                 return Err(McpError::InvalidParams {
                     reason: format!(
-                        "invalid argus.screenshot overlay '{other}' (expected 'set_of_mark', 'colliders', or 'velocities')"
+                        "invalid argus.screenshot overlay '{other}' (expected 'set_of_mark', 'colliders', 'velocities', or 'navmesh')"
                     ),
                 });
             }
@@ -1887,6 +1893,8 @@ fn handle_argus_screenshot(
         scene,
         catalog,
         session_compiled_shaders,
+        nav_world,
+        bot_path,
     ) = pool.with_session(&sim_id, transport_id, |session, _cancel| {
         let (run, catalog) = session.get_run_with_catalog(&args.run_id)?;
         let world_profile = run
@@ -1946,6 +1954,8 @@ fn handle_argus_screenshot(
             run.report.scene.clone(),
             catalog,
             session.compiled_shaders.clone(),
+            (!run.nav_world.is_none()).then(|| run.nav_world.clone()),
+            run.bot_path.clone(),
         ))
     })?;
 
@@ -1989,6 +1999,8 @@ fn handle_argus_screenshot(
         format,
         temporal_prefix,
         upscaler_mode,
+        nav_world,
+        bot_path,
     };
 
     // 4. Lazily acquire/initialize the offscreen `wgpu` engine (with NO `SimSession` lock held)
@@ -4865,6 +4877,75 @@ den = 60
         assert_ne!(
             gi_shot.structured["image_blake3"], final_shot.structured["image_blake3"],
             "gi_probes screenshot must render visible probe spheres distinct from final view"
+        );
+    }
+
+    #[test]
+    fn nav_bot_scene_hint_and_navmesh_overlay_schema_and_parser() {
+        let defs = list_tool_definitions();
+        let screenshot_def = defs
+            .iter()
+            .find(|d| d.name == "argus.screenshot")
+            .expect("argus.screenshot tool definition");
+        let overlay_enum = screenshot_def.input_schema["properties"]["overlays"]["items"]["enum"]
+            .as_array()
+            .expect("overlays enum array");
+        assert!(
+            overlay_enum.iter().any(|v| v == "navmesh"),
+            "argus.screenshot overlays schema must include 'navmesh': {overlay_enum:?}"
+        );
+
+        let parsed =
+            parse_screenshot_overlays(Some(vec!["set_of_mark".to_owned(), "navmesh".to_owned()]))
+                .expect("parse navmesh overlay");
+        assert!(parsed.contains(&ArgusOverlayKind::SetOfMark));
+        assert!(parsed.contains(&ArgusOverlayKind::Navmesh));
+
+        let err = parse_screenshot_overlays(Some(vec!["bogus_overlay".to_owned()]))
+            .expect_err("unknown overlay must fail");
+        assert!(
+            err.to_string().contains("'navmesh'"),
+            "overlay parse error must mention 'navmesh': {err}"
+        );
+
+        let ws = build_shader_scene_workspace(None);
+        let base = SharedProjectBase::from_in_memory(ws, BTreeMap::new()).unwrap();
+        let pool = SessionPool::new(base);
+        let forked = call_tool(&pool, None, "session.fork", json!({})).unwrap();
+        let sid = forked["session_id"].as_str().unwrap().to_owned();
+        let sim_id = SimSessionId(sid.clone());
+        let nav_args = CriticPlayArgs {
+            session_id: sid,
+            scene: None,
+            scenario: PlayScenario::NavBot(tethys_argus::NavBotScenario {
+                entity: "hero".to_owned(),
+                target_entity: None,
+                target_pos: Some([4.0, 0.0, 0.0]),
+                move_speed: None,
+                arrival_radius: None,
+                repath_interval_ticks: None,
+                agent_radius: None,
+                agent_height: None,
+                cell_size: None,
+                max_expanded_nodes: None,
+                action_mapping: None,
+            }),
+            seeds: vec![1],
+            invariants: Vec::new(),
+            budgets: PlayBudgets::default(),
+            max_ticks: 10,
+            recorder_config: None,
+            limits: None,
+        };
+        let hint = pool
+            .with_session(&sim_id, None, |session, _| {
+                Ok(resolve_play_scene_hint(session, &nav_args))
+            })
+            .expect("resolve_play_scene_hint");
+        assert_eq!(
+            hint.as_deref(),
+            Some("scenes/arena"),
+            "PlayScenario::NavBot must resolve session scene hint identically to Timeline"
         );
     }
 
