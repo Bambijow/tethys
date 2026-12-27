@@ -656,6 +656,7 @@ pub struct RecordedRun {
     fixed_tick: FixedTick,
     component_schema: Option<ComponentSchemaFile>,
     aborted_mid_tick: bool,
+    is_direct_nav_bot: bool,
 }
 
 impl RecordedRun {
@@ -683,6 +684,11 @@ impl RecordedRun {
     /// Passes `None` for `final_state_hash` when the retained seed aborted mid-tick so an
     /// aborted run never embeds an unverified hash.
     pub fn export_replay(&self) -> ArgusResult<ReplayFile> {
+        if self.is_direct_nav_bot {
+            return Err(ArgusError::InvalidReplay {
+                reason: "direct-mode NavBot runs (action_mapping = None) do not record input frames and cannot be exported as input-only .tethys-replay files; configure action_mapping to export a deterministic replay".to_owned(),
+            });
+        }
         let final_hash = if self.aborted_mid_tick {
             None
         } else {
@@ -1056,6 +1062,11 @@ pub fn critic_play_with_resources(
         failed_assertions,
     };
 
+    let is_direct_nav_bot = matches!(
+        &request.scenario,
+        PlayScenario::NavBot(cfg) if cfg.action_mapping.is_none()
+    );
+
     let recorded_run = RecordedRun {
         report: report.clone(),
         retained_seed,
@@ -1072,6 +1083,7 @@ pub fn critic_play_with_resources(
         fixed_tick,
         component_schema: workspace.component_schema.clone(),
         aborted_mid_tick: retained_winner.aborted_mid_tick,
+        is_direct_nav_bot,
     };
 
     Ok(PlayOutcome {
@@ -2110,6 +2122,13 @@ fn compile_nav_bot(
     if !resolved_entities.iter().any(|e| e.id == cfg.entity) {
         return Err(ArgusError::EntityNotFound {
             entity: cfg.entity.clone(),
+        });
+    }
+    if let Some(ref target_entity) = cfg.target_entity
+        && !resolved_entities.iter().any(|e| e.id == *target_entity)
+    {
+        return Err(ArgusError::EntityNotFound {
+            entity: target_entity.clone(),
         });
     }
     let initial_bot_pos = resolve_entity_initial_pos(&resolved_entities, &cfg.entity, geometry)

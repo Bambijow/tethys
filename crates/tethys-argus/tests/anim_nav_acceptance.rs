@@ -13,10 +13,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::json;
 use tethys_argus::{
-    Aabb3, BootstrapRuntimeResources, CheckOptions, CompareOp, NavBotActionMapping, NavBotScenario,
-    PlayBudgets, PlayInvariant, PlayRequest, PlayScenario, PredicateMode,
-    build_anim_library_with_assets, critic_check, critic_play, critic_play_with_assets,
-    critic_play_with_resources,
+    Aabb3, ArgusError, BootstrapRuntimeResources, CheckOptions, CompareOp, FlightRecorder,
+    FlightRecorderConfig, NavBotActionMapping, NavBotScenario, PlayBudgets, PlayInvariant,
+    PlayRequest, PlayScenario, PredicateMode, build_anim_library_with_assets, build_scene_sim,
+    critic_check, critic_play, critic_play_with_assets, critic_play_with_resources,
+    decode_entity_components,
 };
 use tethys_assets::{
     AnimChannelTrack, AnimInterpolation, AnimMarker, AnimTargetProperty, AssetCatalog, AssetKind,
@@ -26,8 +27,8 @@ use tethys_assets::{
 use tethys_scene::ProjectWorkspace;
 use tethys_sim::{
     ANIM_PLAYER_FLAG_PLAYING, AnimClip, AnimLibrary, ColliderFlags, NavQueryConfig, NavWorld,
-    PhysicsPlane, RigidBodyType, SOCKET_ATTACH_FLAG_ACTIVE, SimAnimMarker, SimJoint, SimSkeleton,
-    anim_clip_id, anim_socket_id,
+    PhysicsPlane, RigidBodyType, SOCKET_ATTACH_FLAG_ACTIVE, SimAnimMarker, SimError, SimJoint,
+    SimSkeleton, anim_clip_id, anim_socket_id,
 };
 
 static TEST_TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
@@ -1594,4 +1595,431 @@ fn nav_bot_scenario_serde_roundtrip_and_upfront_validation() {
             "case {idx} expected ARGUS_INVALID_CONFIG, got {err}"
         );
     }
+
+    // Missing `target_entity` must fail upfront with `ArgusError::EntityNotFound` both when
+    // `target_pos` is `None` and when a fallback `target_pos` is also supplied.
+    for target_pos in [None, Some([1.0, 0.0, 0.0])] {
+        let req = PlayRequest {
+            scene: Some("scenes/labyrinth".to_owned()),
+            scenario: PlayScenario::NavBot(NavBotScenario {
+                entity: "hero".to_owned(),
+                target_entity: Some("missing_goal_typo".to_owned()),
+                target_pos,
+                move_speed: None,
+                arrival_radius: None,
+                repath_interval_ticks: None,
+                agent_radius: None,
+                agent_height: None,
+                cell_size: None,
+                max_expanded_nodes: None,
+                action_mapping: None,
+            }),
+            seeds: vec![0],
+            max_ticks: 10,
+            invariants: Vec::new(),
+            budgets: PlayBudgets::default(),
+            recorder_config: None,
+            limits: None,
+        };
+        let err = critic_play(&ws, &scripts, &req, None, None).unwrap_err();
+        assert!(
+            matches!(err, ArgusError::EntityNotFound { ref entity } if entity == "missing_goal_typo"),
+            "expected EntityNotFound for missing target_entity (target_pos={target_pos:?}), got {err:?}"
+        );
+    }
+}
+
+/// Regression test for Fix 1: conflicting cross-asset `AnimClip` handles in
+/// `build_anim_library_with_assets` are rejected with `SimError::InvalidAnimation` mentioning both
+/// asset IDs and the clip name, while identical cross-asset clip + skeleton definitions
+/// deduplicate cleanly.
+#[test]
+fn cross_asset_anim_clip_conflict_rejected_and_identical_deduplicates() {
+    let tmp = TempDirGuard::new("cross_asset_clip_check");
+    let root = &tmp.0;
+
+    let project_toml = r#"
+schema_version = 1
+name = "clip_conflict_test"
+profile = "Full3D"
+physics_plane = "XY"
+gravity = [0.0, 0.0, 0.0]
+entry_scene = "scenes/arena/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+"#;
+    let scene_json = r#"{
+        "schema_version": 1,
+        "id": "arena",
+        "camera": {
+            "projection": "perspective",
+            "pos": [0.0, 4.0, 8.0],
+            "target": [0.0, 0.0, 0.0],
+            "fov_deg": 55.0
+        },
+        "layers": ["actors"],
+        "ui": []
+    }"#;
+    let actors_layer = r#"{
+        "schema_version": 1,
+        "name": "actors",
+        "entities": [
+            {
+                "id": "knight_a",
+                "components": { "Transform3D": { "pos": [-2.0, 0.0, 0.0] } },
+                "assets": { "mesh": "characters/knight_a.glb" }
+            },
+            {
+                "id": "knight_b",
+                "components": { "Transform3D": { "pos": [2.0, 0.0, 0.0] } },
+                "assets": { "mesh": "characters/knight_b.glb" }
+            }
+        ]
+    }"#;
+    let files = BTreeMap::from([
+        ("project.toml".to_owned(), project_toml.to_owned()),
+        ("scenes/arena/scene.json".to_owned(), scene_json.to_owned()),
+        (
+            "scenes/arena/layers/actors.layer.json".to_owned(),
+            actors_layer.to_owned(),
+        ),
+    ]);
+    let ws = ProjectWorkspace::load_from_files(&files).unwrap();
+
+    let make_manifest = |asset_id: &str, hash: &str, dir: &str| -> AssetManifest {
+        AssetManifest {
+            asset_id: asset_id.to_owned(),
+            content_hash: hash.to_owned(),
+            kind: AssetKind::MeshRigged,
+            cook_quality: CookQuality::Final,
+            bounds_m: Some(Bounds3M::from_min_max([-0.5, 0.0, -0.5], [0.5, 1.8, 0.5])),
+            pivot: Some("bottom_center".to_owned()),
+            lods: vec![LodSummary {
+                level: 0,
+                triangles: 12,
+            }],
+            collider: None,
+            materials: vec!["armor".to_owned()],
+            skeleton: Some(SkeletonManifest {
+                bone_count: 2,
+                bones: vec!["root".to_owned(), "hand_r".to_owned()],
+                sockets: vec!["hand_r".to_owned()],
+                hierarchy_compact: "root>hand_r".to_owned(),
+            }),
+            animations: Vec::new(),
+            sprite: None,
+            texture: None,
+            audio: None,
+            cooked_artifacts: BTreeMap::from([
+                ("mesh".to_owned(), format!("{dir}/mesh.tmesh")),
+                ("skeleton".to_owned(), format!("{dir}/skeleton.tskel")),
+                ("animations".to_owned(), format!("{dir}/animations.tanim")),
+            ]),
+            warnings: Vec::new(),
+        }
+    };
+
+    let shared_skel = CookedSkeleton {
+        joints: vec![
+            CookedJoint {
+                name: "root".to_owned(),
+                parent: None,
+                inverse_bind_matrix: identity_mat4_cols(),
+                is_socket: false,
+            },
+            CookedJoint {
+                name: "hand_r".to_owned(),
+                parent: Some(0),
+                inverse_bind_matrix: identity_mat4_cols(),
+                is_socket: true,
+            },
+        ],
+        sockets: vec!["hand_r".to_owned()],
+        hierarchy_compact: "root>hand_r".to_owned(),
+    };
+
+    let clip_a = CookedAnimSet {
+        clips: vec![CookedAnimClip {
+            name: "attack".to_owned(),
+            duration_s: 0.5,
+            ticks_60hz: 30,
+            looping: false,
+            markers: vec![AnimMarker {
+                name: "hit".to_owned(),
+                tick: 9,
+            }],
+            channels: Vec::new(),
+        }],
+    };
+    let clip_b_conflict = CookedAnimSet {
+        clips: vec![CookedAnimClip {
+            name: "attack".to_owned(),
+            duration_s: 0.75,
+            ticks_60hz: 45,
+            looping: false,
+            markers: vec![AnimMarker {
+                name: "hit".to_owned(),
+                tick: 15,
+            }],
+            channels: Vec::new(),
+        }],
+    };
+
+    // 1. Conflicting clip data across two distinct cooked assets must return InvalidAnimation
+    //    mentioning both asset IDs and the clip name.
+    let dir_a = ".tethys/cooked/knight_a";
+    let dir_b = ".tethys/cooked/knight_b";
+    std::fs::create_dir_all(root.join(dir_a)).unwrap();
+    std::fs::create_dir_all(root.join(dir_b)).unwrap();
+    std::fs::write(root.join(format!("{dir_a}/mesh.tmesh")), b"mesh_a").unwrap();
+    std::fs::write(root.join(format!("{dir_b}/mesh.tmesh")), b"mesh_b").unwrap();
+    shared_skel
+        .write_to_file(&root.join(format!("{dir_a}/skeleton.tskel")))
+        .unwrap();
+    shared_skel
+        .write_to_file(&root.join(format!("{dir_b}/skeleton.tskel")))
+        .unwrap();
+    clip_a
+        .write_to_file(&root.join(format!("{dir_a}/animations.tanim")))
+        .unwrap();
+    clip_b_conflict
+        .write_to_file(&root.join(format!("{dir_b}/animations.tanim")))
+        .unwrap();
+
+    let mut catalog = AssetCatalog::new(Some(root.clone()));
+    catalog
+        .upsert(make_manifest(
+            "characters/knight_a.glb",
+            "b3_1111111111111111111111111111111111111111111111111111111111111111",
+            dir_a,
+        ))
+        .unwrap();
+    catalog
+        .upsert(make_manifest(
+            "characters/knight_b.glb",
+            "b3_2222222222222222222222222222222222222222222222222222222222222222",
+            dir_b,
+        ))
+        .unwrap();
+
+    let err = build_anim_library_with_assets(&ws, "scenes/arena", &catalog).unwrap_err();
+    match err {
+        ArgusError::Sim(SimError::InvalidAnimation { reason }) => {
+            assert!(
+                reason.contains("attack"),
+                "error must mention clip name: {reason}"
+            );
+            assert!(
+                reason.contains("characters/knight_a.glb"),
+                "error must mention first asset: {reason}"
+            );
+            assert!(
+                reason.contains("characters/knight_b.glb"),
+                "error must mention second asset: {reason}"
+            );
+        }
+        other => panic!("expected ArgusError::Sim(SimError::InvalidAnimation), got {other:?}"),
+    }
+
+    // 2. Identical clip + skeleton data across two distinct cooked assets deduplicates cleanly.
+    clip_a
+        .write_to_file(&root.join(format!("{dir_b}/animations.tanim")))
+        .unwrap();
+    let lib = build_anim_library_with_assets(&ws, "scenes/arena", &catalog).unwrap();
+    let clip = lib
+        .clip_by_name("attack")
+        .expect("identical cross-asset clip must deduplicate cleanly");
+    assert_eq!(clip.duration_ticks, 30);
+    assert_eq!(clip.markers.len(), 1);
+    assert_eq!(clip.markers[0].tick, 9);
+}
+
+/// Regression test for Fix 3: direct-mode `NavBot` (`action_mapping: None`) rejects
+/// `RecordedRun::export_replay()` with `ArgusError::InvalidReplay` because it drives locomotion
+/// via an internal schedule without recording `TickInputFrame`s.
+#[test]
+fn direct_mode_nav_bot_rejects_export_replay() {
+    let ws = make_2d_labyrinth_workspace("Pure2D", "XY");
+    let scripts = BTreeMap::new();
+
+    let req = PlayRequest {
+        scene: Some("scenes/labyrinth".to_owned()),
+        scenario: PlayScenario::NavBot(NavBotScenario {
+            entity: "hero".to_owned(),
+            target_entity: Some("goal_beacon".to_owned()),
+            target_pos: None,
+            move_speed: Some(5.0),
+            arrival_radius: Some(0.35),
+            repath_interval_ticks: Some(15),
+            agent_radius: Some(0.4),
+            agent_height: None,
+            cell_size: Some(0.4),
+            max_expanded_nodes: Some(16_384),
+            action_mapping: None,
+        }),
+        seeds: vec![7],
+        max_ticks: 20,
+        invariants: Vec::new(),
+        budgets: PlayBudgets::default(),
+        recorder_config: None,
+        limits: None,
+    };
+
+    let outcome = critic_play(&ws, &scripts, &req, None, None).unwrap();
+    let err = outcome.recorded_run.export_replay().unwrap_err();
+    assert!(
+        matches!(err, ArgusError::InvalidReplay { .. }),
+        "expected ArgusError::InvalidReplay for direct-mode NavBot export_replay, got {err:?}"
+    );
+}
+
+/// Regression test for Fix 4: `FlightRecorder::step_and_record` must sync post-boot mutations to
+/// `SimWorld`'s `NavQueryConfig` into `ScriptRuntime` before running script phases (catching any
+/// regression that removes `scripts.sync_nav_from_sim(sim)` from `step_and_record`).
+#[test]
+fn step_and_record_syncs_post_boot_nav_mutations_into_scripts() {
+    let project_toml = r#"
+schema_version = 1
+name = "post_boot_nav_sync_test"
+profile = "Pure2D"
+physics_plane = "XY"
+gravity = [0.0, 0.0, 0.0]
+entry_scene = "scenes/nav/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+
+[scripts]
+pre_physics = ["scripts/nav_probe.luau"]
+"#;
+
+    let components_json = r#"{
+        "schema_version": 1,
+        "components": {
+            "NavProbe": {
+                "fields": [
+                    { "name": "waypoint_count", "type": "u32", "default": 0 }
+                ]
+            }
+        }
+    }"#;
+
+    let scene_json = r#"{
+        "schema_version": 1,
+        "id": "nav",
+        "camera": {
+            "projection": "orthographic",
+            "pos": [0.0, 0.0, 10.0],
+            "target": [0.0, 0.0, 0.0],
+            "ortho_height": 12.0
+        },
+        "layers": ["world"],
+        "ui": []
+    }"#;
+
+    let world_layer = format!(
+        r#"{{
+        "schema_version": 1,
+        "name": "world",
+        "entities": [
+            {{
+                "id": "center_wall",
+                "components": {{
+                    "Transform3D": {{ "pos": [0.0, 0.0, 0.0] }},
+                    "Collider": {{
+                        "shape_kind": 0,
+                        "flags": {static_flag},
+                        "half_extents": [0.5, 2.0, 0.5]
+                    }}
+                }}
+            }},
+            {{
+                "id": "probe",
+                "components": {{
+                    "Transform3D": {{ "pos": [-3.0, 0.0, 0.0] }},
+                    "NavProbe": {{ "waypoint_count": 0 }}
+                }}
+            }}
+        ]
+    }}"#,
+        static_flag = ColliderFlags::STATIC,
+    );
+
+    let nav_probe_luau = r#"--!strict
+local M = {}
+
+function M.on_pre_physics(world: World, _cmd: CommandBuffer): ()
+    local path = tethys.nav.find_path(-2.0, 0.0, 0.0, 2.0, 0.0, 0.0)
+    local wp_count: number = 0
+    if path ~= nil then
+        wp_count = #path
+    end
+    world:query({ "NavProbe" }, function(batch)
+        if batch.count > 0 then
+            local buf = batch.NavProbe.buffer
+            local cnt_off: number = batch.NavProbe.offsets.waypoint_count
+            buffer.writeu32(buf, cnt_off, wp_count)
+        end
+    end)
+end
+
+return M
+"#;
+
+    let files = BTreeMap::from([
+        ("project.toml".to_owned(), project_toml.to_owned()),
+        (
+            "schemas/components.json".to_owned(),
+            components_json.to_owned(),
+        ),
+        ("scenes/nav/scene.json".to_owned(), scene_json.to_owned()),
+        ("scenes/nav/layers/world.layer.json".to_owned(), world_layer),
+    ]);
+    let scripts = BTreeMap::from([(
+        "scripts/nav_probe.luau".to_owned(),
+        nav_probe_luau.to_owned(),
+    )]);
+    let ws = ProjectWorkspace::load_from_files(&files).unwrap();
+
+    let mut boot = build_scene_sim(&ws, &scripts, "scenes/nav", 1, None, 0, None).unwrap();
+    let probe_id = *boot
+        .hydrated
+        .entity_ids
+        .get("probe")
+        .expect("probe entity must exist");
+    let mut recorder = FlightRecorder::new(FlightRecorderConfig::default()).unwrap();
+
+    // Tick 1: default NavQueryConfig -> script finds a multi-waypoint detour path around the wall.
+    recorder
+        .step_and_record(&mut boot.sim, &mut boot.scripts, None)
+        .unwrap();
+    let wp_before = decode_entity_components(boot.sim.world(), probe_id, &boot.catalog)["NavProbe"]
+        ["waypoint_count"]
+        .clone();
+    assert!(
+        wp_before.as_u64().unwrap_or(0) >= 3,
+        "expected >= 3 waypoints before node cap, got {wp_before}"
+    );
+
+    // Mutate NavQueryConfig AFTER boot without manually calling `scripts.sync_nav_from_sim`.
+    boot.sim.set_nav_query_config(NavQueryConfig {
+        max_expanded_nodes: 2,
+        ..NavQueryConfig::default()
+    });
+
+    // Tick 2: `step_and_record` must sync the post-boot node cap into scripts -> `find_path` returns nil.
+    recorder
+        .step_and_record(&mut boot.sim, &mut boot.scripts, None)
+        .unwrap();
+    let wp_after = decode_entity_components(boot.sim.world(), probe_id, &boot.catalog)["NavProbe"]
+        ["waypoint_count"]
+        .clone();
+    assert_eq!(
+        wp_after,
+        json!(0),
+        "expected 0 waypoints (nil path) after post-boot max_expanded_nodes = 2 cap"
+    );
 }

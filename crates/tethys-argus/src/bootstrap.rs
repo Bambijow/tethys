@@ -1886,7 +1886,7 @@ pub fn build_anim_library_with_assets(
     let mut builder = AnimLibrary::builder();
     let mut seen_hashes: BTreeSet<String> = BTreeSet::new();
     let mut used_skeleton_ids: BTreeSet<u32> = BTreeSet::new();
-    let mut seen_global_clip_handles: BTreeSet<u32> = BTreeSet::new();
+    let mut seen_global_clips: BTreeMap<u32, RegisteredClipCheck> = BTreeMap::new();
 
     for mesh_ref in &mesh_refs {
         let Some(entry) = assets.get_entry(mesh_ref) else {
@@ -1910,6 +1910,7 @@ pub fn build_anim_library_with_assets(
         })?;
 
         let mut skel_id_opt: Option<u32> = None;
+        let mut skel_joints_opt: Option<Vec<SimJointIbmInput>> = None;
         if let Some(rel) = skel_rel {
             let full_path = resolve_cooked_artifact_path(root, rel, &entry.manifest.asset_id)?;
             let cooked_skel = CookedSkeleton::read_from_file(&full_path).map_err(|err| {
@@ -1949,6 +1950,7 @@ pub fn build_anim_library_with_assets(
             )?;
             builder.add_skeleton(sim_skel)?;
             skel_id_opt = Some(skel_id);
+            skel_joints_opt = Some(joint_inputs);
         }
 
         if let Some(rel) = anim_rel {
@@ -1972,10 +1974,6 @@ pub fn build_anim_library_with_assets(
                             cooked_clip.name, rel
                         ),
                     }));
-                }
-                if !seen_global_clip_handles.insert(handle) {
-                    // Another asset in the same scene already registered this clip handle.
-                    continue;
                 }
 
                 let markers: Vec<SimAnimMarker> = cooked_clip
@@ -2014,6 +2012,35 @@ pub fn build_anim_library_with_assets(
                     });
                 }
 
+                if let Some(prev) = seen_global_clips.get(&handle) {
+                    if prev.matches(
+                        duration_ticks,
+                        cooked_clip.duration_s,
+                        cooked_clip.looping,
+                        &markers,
+                        &channels,
+                        skel_joints_opt.as_deref(),
+                    ) {
+                        continue;
+                    }
+                    return Err(ArgusError::Sim(SimError::InvalidAnimation {
+                        reason: format!(
+                            "conflicting AnimClip '{}' (handle 0x{handle:08x}) between assets '{}' and '{}'; rename one clip or use identical clip+skeleton data",
+                            cooked_clip.name, prev.asset_id, entry.manifest.asset_id
+                        ),
+                    }));
+                }
+
+                let check_entry = RegisteredClipCheck {
+                    asset_id: entry.manifest.asset_id.clone(),
+                    duration_ticks,
+                    duration_s_bits: cooked_clip.duration_s.to_bits(),
+                    looping: cooked_clip.looping,
+                    markers: markers.clone(),
+                    channels: channels.clone(),
+                    skeleton_joints: skel_joints_opt.clone(),
+                };
+
                 let sim_clip = AnimClip::new(
                     cooked_clip.name.clone(),
                     duration_ticks,
@@ -2024,11 +2051,78 @@ pub fn build_anim_library_with_assets(
                     channels,
                 )?;
                 builder.add_clip(sim_clip)?;
+                seen_global_clips.insert(handle, check_entry);
             }
         }
     }
 
     Ok(builder.build_arc()?)
+}
+
+struct RegisteredClipCheck {
+    asset_id: String,
+    duration_ticks: u32,
+    duration_s_bits: u32,
+    looping: bool,
+    markers: Vec<SimAnimMarker>,
+    channels: Vec<SimAnimChannel>,
+    skeleton_joints: Option<Vec<SimJointIbmInput>>,
+}
+
+impl RegisteredClipCheck {
+    fn matches(
+        &self,
+        duration_ticks: u32,
+        duration_s: f32,
+        looping: bool,
+        markers: &[SimAnimMarker],
+        channels: &[SimAnimChannel],
+        skeleton_joints: Option<&[SimJointIbmInput]>,
+    ) -> bool {
+        if self.duration_ticks != duration_ticks
+            || self.duration_s_bits != duration_s.to_bits()
+            || self.looping != looping
+            || self.markers != markers
+            || self.channels.len() != channels.len()
+        {
+            return false;
+        }
+        let channels_match = self.channels.iter().zip(channels.iter()).all(|(a, b)| {
+            a.joint_index == b.joint_index
+                && a.property == b.property
+                && a.interpolation == b.interpolation
+                && a.times_s.len() == b.times_s.len()
+                && a.times_s
+                    .iter()
+                    .zip(b.times_s.iter())
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+                && a.values.len() == b.values.len()
+                && a.values
+                    .iter()
+                    .zip(b.values.iter())
+                    .all(|(x, y)| x.to_bits() == y.to_bits())
+        });
+        if !channels_match {
+            return false;
+        }
+        match (self.skeleton_joints.as_deref(), skeleton_joints) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.len() == b.len()
+                    && a.iter().zip(b.iter()).all(|(ja, jb)| {
+                        ja.name == jb.name
+                            && ja.parent == jb.parent
+                            && ja.is_socket == jb.is_socket
+                            && ja
+                                .inverse_bind_matrix
+                                .iter()
+                                .zip(jb.inverse_bind_matrix.iter())
+                                .all(|(x, y)| x.to_bits() == y.to_bits())
+                    })
+            }
+            _ => false,
+        }
+    }
 }
 
 fn deterministic_skeleton_id(content_hash: &str) -> u32 {
