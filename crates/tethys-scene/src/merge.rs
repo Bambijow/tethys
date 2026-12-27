@@ -1763,8 +1763,14 @@ fn merge_component_maps(
                     }
                 } else if h.eff == i.eff {
                     ctx.record_merged(file, entity_id, Some(comp_name), None);
-                    if !m_is_inherited || !h.raw.is_empty() {
-                        out_map.insert(comp_name.to_owned(), h.raw);
+                    let chosen_raw =
+                        if h.inherited != m_is_inherited && i.inherited == m_is_inherited {
+                            i.raw
+                        } else {
+                            h.raw
+                        };
+                    if !m_is_inherited || !chosen_raw.is_empty() {
+                        out_map.insert(comp_name.to_owned(), chosen_raw);
                     }
                 } else {
                     ctx.push_conflict(
@@ -1951,6 +1957,36 @@ fn merge_component_maps(
     Ok((out_map, out_removed))
 }
 
+fn push_deleted_parent_override_conflict(
+    parent_fields: &BTreeMap<String, Value>,
+    raw_fields: &BTreeMap<String, Value>,
+    from_head: bool,
+    file: &str,
+    entity_id: Option<&str>,
+    comp_name: &str,
+    ctx: &mut MergeCtx,
+) -> SceneResult<()> {
+    let baseline = canonicalize_field_map(parent_fields, file)?;
+    let raw = canonicalize_field_map(raw_fields, file)?;
+    let eff = overlay_fields(&baseline, &raw);
+    let eff_json = field_map_to_json(&eff);
+    let (head_val, incoming_val) = if from_head {
+        (eff_json, Value::Null)
+    } else {
+        (Value::Null, eff_json)
+    };
+    ctx.push_conflict(
+        file,
+        entity_id,
+        Some(comp_name),
+        None,
+        Value::Null,
+        head_val,
+        incoming_val,
+    );
+    Ok(())
+}
+
 /// Reconciles a child prefab or prefab-instantiated entity taken wholesale from one side (`head`
 /// or `incoming`) against the merged parent prefab: drops now-redundant `removed_components`
 /// entries on convergent removal, and emits a deterministic `FieldConflict` if the child overrode
@@ -1991,27 +2027,118 @@ fn reconcile_whole_child_against_merged_parent(
         if let Some(parent_fields) = side_parent.components.get(comp_name)
             && !merged_parent.components.contains_key(comp_name)
         {
-            let baseline = canonicalize_field_map(parent_fields, file)?;
-            let raw = canonicalize_field_map(raw_fields, file)?;
-            let eff = overlay_fields(&baseline, &raw);
-            let eff_json = field_map_to_json(&eff);
-            let (head_val, incoming_val) = if from_head {
-                (eff_json, Value::Null)
-            } else {
-                (Value::Null, eff_json)
-            };
-            ctx.push_conflict(
+            push_deleted_parent_override_conflict(
+                parent_fields,
+                raw_fields,
+                from_head,
                 file,
                 entity_id,
-                Some(comp_name),
-                None,
-                Value::Null,
-                head_val,
-                incoming_val,
-            );
+                comp_name,
+                ctx,
+            )?;
         }
     }
 
+    Ok(())
+}
+
+fn reconcile_whole_scene_against_merged_parents(
+    scene_dir: &str,
+    scene: &mut LoadedScene,
+    from_head: bool,
+    side_resolved: &BTreeMap<String, ResolvedPrefab>,
+    merged_resolved: &BTreeMap<String, ResolvedPrefab>,
+    ctx: &mut MergeCtx,
+) -> SceneResult<()> {
+    for (layer_name, layer_doc) in &mut scene.layers {
+        let layer_file = format!("{scene_dir}/layers/{layer_name}.layer.json");
+        for entity in &mut layer_doc.entities {
+            if let Some(prefab_ref) = entity.prefab.as_deref() {
+                reconcile_whole_child_against_merged_parent(
+                    &entity.overrides,
+                    &mut entity.removed_components,
+                    prefab_ref,
+                    from_head,
+                    side_resolved,
+                    merged_resolved,
+                    &layer_file,
+                    Some(&entity.id),
+                    ctx,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reconcile_convergent_scene_against_merged_parents(
+    scene_dir: &str,
+    scene: &mut LoadedScene,
+    resolved_views: ResolvedPrefabViews<'_>,
+    ctx: &mut MergeCtx,
+) -> SceneResult<()> {
+    for (layer_name, layer_doc) in &mut scene.layers {
+        let layer_file = format!("{scene_dir}/layers/{layer_name}.layer.json");
+        for entity in &mut layer_doc.entities {
+            let Some(prefab_ref) = entity.prefab.as_deref() else {
+                continue;
+            };
+            let head_parent = lookup_resolved_prefab(prefab_ref, resolved_views.head);
+            let incoming_parent = lookup_resolved_prefab(prefab_ref, resolved_views.incoming);
+            let Some(merged_parent) = lookup_resolved_prefab(prefab_ref, resolved_views.merged)
+            else {
+                continue;
+            };
+
+            let stale_removed: Vec<String> = entity
+                .removed_components
+                .iter()
+                .filter(|comp| {
+                    !merged_parent.components.contains_key(*comp)
+                        && (head_parent.is_some_and(|p| p.components.contains_key(*comp))
+                            || incoming_parent.is_some_and(|p| p.components.contains_key(*comp)))
+                })
+                .cloned()
+                .collect();
+            for comp in stale_removed {
+                entity.removed_components.remove(&comp);
+                ctx.record_merged(&layer_file, Some(&entity.id), Some(&comp), None);
+            }
+
+            for (comp_name, raw_fields) in &entity.overrides {
+                if merged_parent.components.contains_key(comp_name) {
+                    continue;
+                }
+                let hp_fields = head_parent.and_then(|p| p.components.get(comp_name));
+                let ip_fields = incoming_parent.and_then(|p| p.components.get(comp_name));
+                match (hp_fields, ip_fields) {
+                    (Some(parent_fields), None) => {
+                        push_deleted_parent_override_conflict(
+                            parent_fields,
+                            raw_fields,
+                            true,
+                            &layer_file,
+                            Some(&entity.id),
+                            comp_name,
+                            ctx,
+                        )?;
+                    }
+                    (None, Some(parent_fields)) => {
+                        push_deleted_parent_override_conflict(
+                            parent_fields,
+                            raw_fields,
+                            false,
+                            &layer_file,
+                            Some(&entity.id),
+                            comp_name,
+                            ctx,
+                        )?;
+                    }
+                    (Some(_), Some(_)) | (None, None) => {}
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2381,17 +2508,42 @@ fn merge_scenes(
         ) {
             (None, None, None) => {}
             (None, Some(h), None) => {
-                out.insert(scene_dir.to_owned(), h.clone());
+                let mut scene = h.clone();
+                reconcile_whole_scene_against_merged_parents(
+                    scene_dir,
+                    &mut scene,
+                    true,
+                    resolved_views.head,
+                    resolved_views.merged,
+                    ctx,
+                )?;
+                out.insert(scene_dir.to_owned(), scene);
             }
             (None, None, Some(i)) => {
-                out.insert(scene_dir.to_owned(), i.clone());
+                let mut scene = i.clone();
+                reconcile_whole_scene_against_merged_parents(
+                    scene_dir,
+                    &mut scene,
+                    false,
+                    resolved_views.incoming,
+                    resolved_views.merged,
+                    ctx,
+                )?;
+                out.insert(scene_dir.to_owned(), scene);
                 ctx.record_merged(&scene_file, None, None, None);
             }
             (None, Some(h), Some(i)) => {
                 let hv = to_canonical_value(h).map_err(|e| e.with_file_if_absent(&scene_file))?;
                 let iv = to_canonical_value(i).map_err(|e| e.with_file_if_absent(&scene_file))?;
                 if hv == iv {
-                    out.insert(scene_dir.to_owned(), h.clone());
+                    let mut scene = h.clone();
+                    reconcile_convergent_scene_against_merged_parents(
+                        scene_dir,
+                        &mut scene,
+                        resolved_views,
+                        ctx,
+                    )?;
+                    out.insert(scene_dir.to_owned(), scene);
                     ctx.record_merged(&scene_file, None, None, None);
                 } else {
                     ctx.push_conflict(&scene_file, None, None, None, Value::Null, hv, iv);
@@ -6272,6 +6424,419 @@ den = 60
         assert_eq!(
             door_b.components["Transform3D"]["pos"],
             json!([9.0, 2.0, -3.0])
+        );
+    }
+
+    fn make_new_level_02_scene(entity: EntitySpec) -> LoadedScene {
+        let mut scene = SceneDocument {
+            schema_version: crate::SCENE_SCHEMA_VERSION,
+            id: "level_02".to_owned(),
+            camera: CameraSpec::default(),
+            environment: EnvironmentSpec::default(),
+            layers: vec!["layers/gameplay.layer.json".to_owned()],
+            ui: Vec::new(),
+        };
+        scene.camera.pos = [0.0, 5.0, 10.0];
+        let layer = LayerDocument {
+            schema_version: LAYER_SCHEMA_VERSION,
+            name: "gameplay".to_owned(),
+            entities: vec![entity],
+        };
+        LoadedScene {
+            scene,
+            layers: BTreeMap::from([("gameplay".to_owned(), layer)]),
+        }
+    }
+
+    #[test]
+    fn new_scene_prefab_instance_override_conflicts_when_other_side_removes_prefab_component() {
+        let base = build_base_workspace();
+
+        let mut side_remove_prefab_health = base.clone();
+        side_remove_prefab_health
+            .prefabs
+            .get_mut("prefabs/enemy.prefab.json")
+            .unwrap()
+            .components
+            .remove("Health");
+        side_remove_prefab_health
+            .validate_and_canonicalize()
+            .unwrap();
+
+        let goblin_l2 = EntitySpec {
+            id: "goblin_l2".to_owned(),
+            parent: None,
+            prefab: Some("prefabs/enemy.prefab.json".to_owned()),
+            components: BTreeMap::new(),
+            overrides: BTreeMap::from([(
+                "Health".to_owned(),
+                BTreeMap::from([("hp".to_owned(), json!(40))]),
+            )]),
+            removed_components: BTreeSet::new(),
+            assets: EntityAssetBindings::default(),
+        };
+
+        let mut side_add_scene_override = base.clone();
+        side_add_scene_override.scenes.insert(
+            "scenes/level_02".to_owned(),
+            make_new_level_02_scene(goblin_l2.clone()),
+        );
+        side_add_scene_override.validate_and_canonicalize().unwrap();
+
+        // 1. Head adds new scene overriding `Health`, incoming removes `Health` from prefab.
+        let conflicts_hi =
+            three_way_merge_workspaces(&base, &side_add_scene_override, &side_remove_prefab_health)
+                .unwrap()
+                .expect_err("new scene prefab override vs parent prefab removal must conflict");
+        assert_eq!(conflicts_hi.len(), 1);
+        assert_eq!(
+            conflicts_hi[0].path,
+            "scenes/level_02/layers/gameplay.layer.json::goblin_l2.Health"
+        );
+        assert_eq!(conflicts_hi[0].base, Value::Null);
+        assert_eq!(conflicts_hi[0].head, json!({"hp": 40, "max_hp": 100}));
+        assert_eq!(conflicts_hi[0].incoming, Value::Null);
+
+        // 2. Symmetric: head removes `Health` from prefab, incoming adds new scene overriding it.
+        let conflicts_ih =
+            three_way_merge_workspaces(&base, &side_remove_prefab_health, &side_add_scene_override)
+                .unwrap()
+                .expect_err(
+                    "parent prefab removal vs incoming new scene prefab override must conflict",
+                );
+        assert_eq!(conflicts_ih.len(), 1);
+        assert_eq!(
+            conflicts_ih[0].path,
+            "scenes/level_02/layers/gameplay.layer.json::goblin_l2.Health"
+        );
+        assert_eq!(conflicts_ih[0].base, Value::Null);
+        assert_eq!(conflicts_ih[0].head, Value::Null);
+        assert_eq!(conflicts_ih[0].incoming, json!({"hp": 40, "max_hp": 100}));
+
+        // 3. Both sides add identical `scenes/level_02` while one side removes `Health` from prefab.
+        let mut side_both_scene_and_remove_health = side_remove_prefab_health.clone();
+        side_both_scene_and_remove_health.scenes.insert(
+            "scenes/level_02".to_owned(),
+            make_new_level_02_scene(goblin_l2),
+        );
+        side_both_scene_and_remove_health
+            .validate_and_canonicalize()
+            .unwrap();
+
+        let conflicts_conv_hi = three_way_merge_workspaces(
+            &base,
+            &side_add_scene_override,
+            &side_both_scene_and_remove_health,
+        )
+        .unwrap()
+        .expect_err(
+            "identical new scene with prefab override vs parent removal on incoming must conflict",
+        );
+        assert_eq!(conflicts_conv_hi.len(), 1);
+        assert_eq!(
+            conflicts_conv_hi[0].path,
+            "scenes/level_02/layers/gameplay.layer.json::goblin_l2.Health"
+        );
+        assert_eq!(conflicts_conv_hi[0].head, json!({"hp": 40, "max_hp": 100}));
+        assert_eq!(conflicts_conv_hi[0].incoming, Value::Null);
+
+        let conflicts_conv_ih = three_way_merge_workspaces(
+            &base,
+            &side_both_scene_and_remove_health,
+            &side_add_scene_override,
+        )
+        .unwrap()
+        .expect_err(
+            "identical new scene with prefab override vs parent removal on head must conflict",
+        );
+        assert_eq!(conflicts_conv_ih.len(), 1);
+        assert_eq!(
+            conflicts_conv_ih[0].path,
+            "scenes/level_02/layers/gameplay.layer.json::goblin_l2.Health"
+        );
+        assert_eq!(conflicts_conv_ih[0].head, Value::Null);
+        assert_eq!(
+            conflicts_conv_ih[0].incoming,
+            json!({"hp": 40, "max_hp": 100})
+        );
+    }
+
+    #[test]
+    fn new_scene_prefab_instance_removed_components_converges_with_parent_prefab_removal() {
+        let base = build_base_workspace();
+
+        let mut side_remove_prefab_health = base.clone();
+        side_remove_prefab_health
+            .prefabs
+            .get_mut("prefabs/enemy.prefab.json")
+            .unwrap()
+            .components
+            .remove("Health");
+        side_remove_prefab_health
+            .validate_and_canonicalize()
+            .unwrap();
+
+        let goblin_l2_removed = EntitySpec {
+            id: "goblin_l2".to_owned(),
+            parent: None,
+            prefab: Some("prefabs/enemy.prefab.json".to_owned()),
+            components: BTreeMap::new(),
+            overrides: BTreeMap::new(),
+            removed_components: BTreeSet::from(["Health".to_owned()]),
+            assets: EntityAssetBindings::default(),
+        };
+
+        let mut side_add_scene_removed = base.clone();
+        side_add_scene_removed.scenes.insert(
+            "scenes/level_02".to_owned(),
+            make_new_level_02_scene(goblin_l2_removed),
+        );
+        side_add_scene_removed.validate_and_canonicalize().unwrap();
+
+        // 1. Head adds new scene with `removed_components: ["Health"]`, incoming removes `Health` from prefab.
+        let outcome_hi =
+            three_way_merge_workspaces(&base, &side_add_scene_removed, &side_remove_prefab_health)
+                .unwrap()
+                .expect(
+                    "new scene removed_components + parent prefab removal must converge cleanly",
+                );
+        assert!(
+            !outcome_hi.workspace.prefabs["prefabs/enemy.prefab.json"]
+                .components
+                .contains_key("Health")
+        );
+        let merged_goblin_hi = outcome_hi.workspace.scenes["scenes/level_02"].layers["gameplay"]
+            .entities
+            .iter()
+            .find(|e| e.id == "goblin_l2")
+            .unwrap();
+        assert!(merged_goblin_hi.removed_components.is_empty());
+        let resolved_hi = outcome_hi
+            .workspace
+            .resolve_scene_entities("scenes/level_02")
+            .unwrap();
+        assert!(
+            !resolved_hi
+                .iter()
+                .find(|e| e.id == "goblin_l2")
+                .unwrap()
+                .components
+                .contains_key("Health")
+        );
+
+        // 2. Symmetric: head removes `Health` from prefab, incoming adds new scene with `removed_components: ["Health"]`.
+        let outcome_ih = three_way_merge_workspaces(
+            &base,
+            &side_remove_prefab_health,
+            &side_add_scene_removed,
+        )
+        .unwrap()
+        .expect(
+            "parent prefab removal + incoming new scene removed_components must converge cleanly",
+        );
+        let merged_goblin_ih = outcome_ih.workspace.scenes["scenes/level_02"].layers["gameplay"]
+            .entities
+            .iter()
+            .find(|e| e.id == "goblin_l2")
+            .unwrap();
+        assert!(merged_goblin_ih.removed_components.is_empty());
+        let resolved_ih = outcome_ih
+            .workspace
+            .resolve_scene_entities("scenes/level_02")
+            .unwrap();
+        assert!(
+            !resolved_ih
+                .iter()
+                .find(|e| e.id == "goblin_l2")
+                .unwrap()
+                .components
+                .contains_key("Health")
+        );
+    }
+
+    #[test]
+    fn convergent_not_present_present_present_preserves_agreed_effective_value_both_directions() {
+        // Case A: `m_is_inherited == true` while one side authored the component directly
+        // (`inherited == false`, stripping schema-default `hp: 100`) and the other side added
+        // `Health: { hp: 50, max_hp: 50 }` to `enemy.prefab` while overriding `goblin_01` to the
+        // exact same effective value `{ hp: 100, max_hp: 250 }`.
+        let mut base = build_base_workspace();
+        base.prefabs
+            .get_mut("prefabs/enemy.prefab.json")
+            .unwrap()
+            .components
+            .remove("Health");
+        base.validate_and_canonicalize().unwrap();
+
+        let mut side_direct = base.clone();
+        find_entity_mut(&mut side_direct, "gameplay", "goblin_01")
+            .overrides
+            .insert(
+                "Health".to_owned(),
+                BTreeMap::from([
+                    ("hp".to_owned(), json!(100)),
+                    ("max_hp".to_owned(), json!(250)),
+                ]),
+            );
+        side_direct.validate_and_canonicalize().unwrap();
+        assert!(
+            !find_entity(&side_direct, "gameplay", "goblin_01").overrides["Health"]
+                .contains_key("hp"),
+            "direct side must strip schema-default `hp: 100` during canonicalization"
+        );
+
+        let mut side_inherited = base.clone();
+        side_inherited
+            .prefabs
+            .get_mut("prefabs/enemy.prefab.json")
+            .unwrap()
+            .components
+            .insert(
+                "Health".to_owned(),
+                BTreeMap::from([
+                    ("hp".to_owned(), json!(50)),
+                    ("max_hp".to_owned(), json!(50)),
+                ]),
+            );
+        find_entity_mut(&mut side_inherited, "gameplay", "goblin_01")
+            .overrides
+            .insert(
+                "Health".to_owned(),
+                BTreeMap::from([
+                    ("hp".to_owned(), json!(100)),
+                    ("max_hp".to_owned(), json!(250)),
+                ]),
+            );
+        side_inherited.validate_and_canonicalize().unwrap();
+        assert_eq!(
+            find_entity(&side_inherited, "gameplay", "goblin_01").overrides["Health"]["hp"],
+            json!(100)
+        );
+
+        // Direction 1: (head = side_direct, incoming = side_inherited)
+        let outcome_ab = three_way_merge_workspaces(&base, &side_direct, &side_inherited)
+            .unwrap()
+            .expect("convergent effective Health must auto-merge (direct vs inherited)");
+        let resolved_ab = outcome_ab
+            .workspace
+            .resolve_scene_entities("scenes/level_01")
+            .unwrap();
+        let health_ab = &resolved_ab
+            .iter()
+            .find(|e| e.id == "goblin_01")
+            .unwrap()
+            .components["Health"];
+        assert_eq!(health_ab["hp"], json!(100));
+        assert_eq!(health_ab["max_hp"], json!(250));
+
+        // Direction 2 (swapped): (head = side_inherited, incoming = side_direct)
+        let outcome_ba = three_way_merge_workspaces(&base, &side_inherited, &side_direct)
+            .unwrap()
+            .expect("convergent effective Health must auto-merge (inherited vs direct)");
+        let resolved_ba = outcome_ba
+            .workspace
+            .resolve_scene_entities("scenes/level_01")
+            .unwrap();
+        let health_ba = &resolved_ba
+            .iter()
+            .find(|e| e.id == "goblin_01")
+            .unwrap()
+            .components["Health"];
+        assert_eq!(health_ba["hp"], json!(100));
+        assert_eq!(health_ba["max_hp"], json!(250));
+        assert_eq!(
+            outcome_ab.workspace.serialize_canonical_files().unwrap(),
+            outcome_ba.workspace.serialize_canonical_files().unwrap()
+        );
+
+        // Case B: `m_is_inherited == false` while one side restored an inherited component
+        // (`inherited == true`, empty raw map) and the other side removed it from the prefab and
+        // added the exact same effective values directly (`inherited == false`, explicit raw map).
+        let mut base_b = build_base_workspace();
+        base_b
+            .prefabs
+            .get_mut("prefabs/enemy.prefab.json")
+            .unwrap()
+            .components
+            .insert(
+                "Health".to_owned(),
+                BTreeMap::from([
+                    ("hp".to_owned(), json!(50)),
+                    ("max_hp".to_owned(), json!(200)),
+                ]),
+            );
+        find_entity_mut(&mut base_b, "gameplay", "goblin_01")
+            .removed_components
+            .insert("Health".to_owned());
+        base_b.validate_and_canonicalize().unwrap();
+
+        let mut side_restore_inherited = base_b.clone();
+        find_entity_mut(&mut side_restore_inherited, "gameplay", "goblin_01")
+            .removed_components
+            .remove("Health");
+        side_restore_inherited.validate_and_canonicalize().unwrap();
+
+        let mut side_remove_prefab_add_direct = base_b.clone();
+        side_remove_prefab_add_direct
+            .prefabs
+            .get_mut("prefabs/enemy.prefab.json")
+            .unwrap()
+            .components
+            .remove("Health");
+        let gob_direct =
+            find_entity_mut(&mut side_remove_prefab_add_direct, "gameplay", "goblin_01");
+        gob_direct.removed_components.remove("Health");
+        gob_direct.overrides.insert(
+            "Health".to_owned(),
+            BTreeMap::from([
+                ("hp".to_owned(), json!(50)),
+                ("max_hp".to_owned(), json!(200)),
+            ]),
+        );
+        side_remove_prefab_add_direct
+            .validate_and_canonicalize()
+            .unwrap();
+
+        let outcome_b1 = three_way_merge_workspaces(
+            &base_b,
+            &side_restore_inherited,
+            &side_remove_prefab_add_direct,
+        )
+        .unwrap()
+        .expect("convergent effective Health must auto-merge when m_is_inherited is false");
+        let resolved_b1 = outcome_b1
+            .workspace
+            .resolve_scene_entities("scenes/level_01")
+            .unwrap();
+        let health_b1 = &resolved_b1
+            .iter()
+            .find(|e| e.id == "goblin_01")
+            .unwrap()
+            .components["Health"];
+        assert_eq!(health_b1["hp"], json!(50));
+        assert_eq!(health_b1["max_hp"], json!(200));
+
+        let outcome_b2 = three_way_merge_workspaces(
+            &base_b,
+            &side_remove_prefab_add_direct,
+            &side_restore_inherited,
+        )
+        .unwrap()
+        .expect("swapped convergent effective Health must auto-merge when m_is_inherited is false");
+        let resolved_b2 = outcome_b2
+            .workspace
+            .resolve_scene_entities("scenes/level_01")
+            .unwrap();
+        let health_b2 = &resolved_b2
+            .iter()
+            .find(|e| e.id == "goblin_01")
+            .unwrap()
+            .components["Health"];
+        assert_eq!(health_b2["hp"], json!(50));
+        assert_eq!(health_b2["max_hp"], json!(200));
+        assert_eq!(
+            outcome_b1.workspace.serialize_canonical_files().unwrap(),
+            outcome_b2.workspace.serialize_canonical_files().unwrap()
         );
     }
 }
