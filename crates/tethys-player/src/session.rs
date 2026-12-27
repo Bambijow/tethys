@@ -396,7 +396,7 @@ impl PlayerSession {
             active_scripts,
             active_shaders,
             changeset_diff,
-            last_changeset_notice,
+            mut last_changeset_notice,
         ) = match selected_changeset_id.as_deref() {
             Some(id)
                 if changeset_queue
@@ -453,9 +453,12 @@ impl PlayerSession {
                 baseline_scripts.clone(),
                 baseline_shaders.clone(),
                 None,
-                changeset_queue.last_discovery_warning().map(str::to_owned),
+                None,
             ),
         };
+        if let Some(warn) = changeset_queue.last_discovery_warning() {
+            last_changeset_notice = Some(append_discovery_warning(last_changeset_notice, warn));
+        }
         let selected_changeset_snapshot = selected_changeset_id
             .as_deref()
             .and_then(|id| changeset_queue.get(id))
@@ -891,7 +894,7 @@ impl PlayerSession {
             });
         };
 
-        let (next_workspace, next_scripts, next_shaders, next_diff, next_notice) = if status
+        let (next_workspace, next_scripts, next_shaders, next_diff, mut next_notice) = if status
             == ChangeSetStatus::PendingReview
         {
             match self.changeset_queue.resolve_preview(target_id)? {
@@ -946,13 +949,25 @@ impl PlayerSession {
 
         let next_compared_id = if self.compared_changeset_id.as_deref() == Some(target_id) {
             None
-        } else {
-            if let Some(right_id) = self.compared_changeset_id.clone() {
-                let _ = self
-                    .changeset_queue
-                    .ensure_comparison_cached(target_id, &right_id)?;
+        } else if let Some(right_id) = self.compared_changeset_id.clone() {
+            match self
+                .changeset_queue
+                .ensure_comparison_cached(target_id, &right_id)
+            {
+                Ok(_) => Some(right_id),
+                Err(err) => {
+                    let cmp_notice = format!("Cleared comparison against '{right_id}': {err}");
+                    next_notice = Some(match next_notice {
+                        Some(existing) if !existing.is_empty() => {
+                            format!("{existing}; {cmp_notice}")
+                        }
+                        _ => cmp_notice,
+                    });
+                    None
+                }
             }
-            self.compared_changeset_id.clone()
+        } else {
+            None
         };
 
         // Reload the runtime cleanly BEFORE committing any `active_*` or selection fields so a
@@ -992,12 +1007,12 @@ impl PlayerSession {
             return Ok(());
         }
 
-        self.compared_changeset_id = Some(target_id.to_owned());
         if let Some(left_id) = self.selected_changeset_id.clone() {
             let _ = self
                 .changeset_queue
                 .ensure_comparison_cached(&left_id, target_id)?;
         }
+        self.compared_changeset_id = Some(target_id.to_owned());
         Ok(())
     }
 
@@ -1101,6 +1116,10 @@ impl PlayerSession {
     /// rebuilds its RAM preview (or resets to disk head + clears selection with a visible notice
     /// if preview fails) so preview never diverges from the selected queue entry.
     pub fn poll_changeset_queue_with_interval(&mut self, interval_ms: u64) -> PlayerResult<bool> {
+        let prev_warn = self
+            .changeset_queue
+            .last_discovery_warning()
+            .map(str::to_owned);
         let changed = self
             .changeset_queue
             .refresh_if_due(&self.project_root, interval_ms)?;
@@ -1142,11 +1161,11 @@ impl PlayerSession {
                 }
             }
         }
-        if let Some(warn) = self.changeset_queue.last_discovery_warning()
-            && self.last_changeset_notice.is_none()
-        {
-            self.last_changeset_notice = Some(warn.to_owned());
-        }
+        self.last_changeset_notice = reconcile_discovery_warning_notice(
+            self.last_changeset_notice.take(),
+            prev_warn.as_deref(),
+            self.changeset_queue.last_discovery_warning(),
+        );
         Ok(changed)
     }
 
@@ -2171,6 +2190,44 @@ fn extract_scene_meta(
         physics_plane,
         fixed_dt_secs,
     })
+}
+
+fn append_discovery_warning(notice: Option<String>, warn: &str) -> String {
+    match notice {
+        Some(existing) if !existing.is_empty() => {
+            if existing == warn || existing.contains(warn) {
+                existing
+            } else {
+                format!("{existing} (Warning: {warn})")
+            }
+        }
+        _ => warn.to_owned(),
+    }
+}
+
+fn reconcile_discovery_warning_notice(
+    notice: Option<String>,
+    prev_warn: Option<&str>,
+    current_warn: Option<&str>,
+) -> Option<String> {
+    let stripped = match (notice, prev_warn) {
+        (Some(existing), Some(prev)) => {
+            if existing == prev {
+                None
+            } else {
+                let suffix = format!(" (Warning: {prev})");
+                existing
+                    .strip_suffix(&suffix)
+                    .map(str::to_owned)
+                    .or(Some(existing))
+            }
+        }
+        (other, _) => other,
+    };
+    match current_warn {
+        Some(warn) => Some(append_discovery_warning(stripped, warn)),
+        None => stripped,
+    }
 }
 
 fn collect_scene_entity_assets(

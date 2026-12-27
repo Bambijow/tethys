@@ -1638,3 +1638,305 @@ fn select_changeset_failure_keeps_live_sim_intact_and_head_change_clears_compari
         "head change on Revert must clear compared_changeset_id"
     );
 }
+
+#[test]
+fn explicit_external_changeset_survives_transient_parse_error_and_reloads_when_fixed() {
+    let dir = TempSwarmProject::new("explicit_external_transient_parse_err");
+    let root = dir.path();
+    let (base_ws, _, _) = write_swarm_project(root);
+    let rev_0 = base_ws.revision_hash().expect("rev_0");
+
+    // Stage an external `--changeset` file strictly OUTSIDE `.tethys/changesets/`.
+    let ext_dir = root.join("external_staging");
+    std::fs::create_dir_all(&ext_dir).expect("create external staging dir");
+    let ext_path = ext_dir.join("agent_ext.changeset.json");
+
+    let cs_initial = make_changeset(
+        "cs_ext",
+        Some("agent_ext"),
+        &rev_0,
+        "Initial external proposal",
+        vec![PatchOp::UpdateComponent {
+            layer: Some("main".to_owned()),
+            entity: "hero".to_owned(),
+            component: "Transform3D".to_owned(),
+            fields: BTreeMap::from([("pos".to_owned(), json!([4.0, 2.0, 0.0]))]),
+        }],
+    );
+    std::fs::write(&ext_path, cs_initial.to_canonical_json().unwrap())
+        .expect("write initial external changeset");
+
+    let mut queue = ChangeSetQueue::discover_all(root).expect("discover_all");
+    let mgr = tethys_player::ChangeSetReviewManager::load_from_path(&ext_path)
+        .expect("load external changeset");
+    queue.insert_manager(mgr);
+    assert!(queue.get("cs_ext").is_some());
+    assert!(queue.last_discovery_warning().is_none());
+
+    // Simulate a non-atomic save / transient syntax error on the external file.
+    std::fs::write(&ext_path, "{ \"schema_version\": 1, \"changeset_id\": ")
+        .expect("write truncated external changeset");
+
+    let changed = queue
+        .force_refresh(root)
+        .expect("force_refresh must isolate transient parse error");
+    assert!(
+        !changed,
+        "transient parse error on explicit external changeset must not evict it"
+    );
+    assert_eq!(
+        queue
+            .get("cs_ext")
+            .expect("explicit external changeset must remain in queue")
+            .changeset()
+            .summary,
+        "Initial external proposal"
+    );
+    let warning = queue
+        .last_discovery_warning()
+        .expect("discovery warning must be recorded for corrupted external file");
+    assert!(
+        warning.contains("agent_ext.changeset.json"),
+        "expected external filename in warning, got: {warning}"
+    );
+    // Approving while disk file is corrupted must still be refused (re-reads source_path).
+    assert!(
+        queue.approve_by_id("cs_ext", root).is_err(),
+        "approve_by_id must refuse malformed external source_path"
+    );
+
+    // Restore valid updated JSON to the external file -> next force_refresh reloads it cleanly!
+    let cs_restored = make_changeset(
+        "cs_ext",
+        Some("agent_ext"),
+        &rev_0,
+        "Restored and updated external proposal",
+        vec![PatchOp::UpdateComponent {
+            layer: Some("main".to_owned()),
+            entity: "hero".to_owned(),
+            component: "Transform3D".to_owned(),
+            fields: BTreeMap::from([("pos".to_owned(), json!([7.5, 2.0, 0.0]))]),
+        }],
+    );
+    std::fs::write(&ext_path, cs_restored.to_canonical_json().unwrap())
+        .expect("write restored external changeset");
+
+    let reloaded = queue
+        .force_refresh(root)
+        .expect("force_refresh after restore must succeed");
+    assert!(reloaded, "restored external changeset should reload");
+    assert_eq!(
+        queue
+            .get("cs_ext")
+            .expect("restored external changeset must be present")
+            .changeset()
+            .summary,
+        "Restored and updated external proposal"
+    );
+    assert!(
+        queue.last_discovery_warning().is_none(),
+        "discovery warning must clear once external file is valid again, got {:?}",
+        queue.last_discovery_warning()
+    );
+}
+
+#[test]
+fn session_open_with_staged_preview_and_malformed_file_surfaces_both_preview_and_warning() {
+    let dir = TempSwarmProject::new("preview_plus_discovery_warning");
+    let root = dir.path();
+    let (base_ws, _, _) = write_swarm_project(root);
+    let rev_0 = base_ws.revision_hash().expect("rev_0");
+
+    let cs_good = make_changeset(
+        "cs_good",
+        Some("agent_good"),
+        &rev_0,
+        "Move hero cleanly",
+        vec![PatchOp::UpdateComponent {
+            layer: Some("main".to_owned()),
+            entity: "hero".to_owned(),
+            component: "Transform3D".to_owned(),
+            fields: BTreeMap::from([("pos".to_owned(), json!([2.5, 2.0, 0.0]))]),
+        }],
+    );
+    let good_path = write_changeset_file(root, "002_good.changeset.json", &cs_good);
+    let broken_path = root
+        .join(DEFAULT_CHANGESETS_DIR)
+        .join("001_broken.changeset.json");
+    std::fs::write(
+        &broken_path,
+        "{ \"schema_version\": 1, \"changeset_id\": \"broken\", ",
+    )
+    .expect("write malformed changeset");
+
+    let staged_mgr = tethys_player::ChangeSetReviewManager::load_from_path(&good_path)
+        .expect("load good changeset");
+    let mut cfg = PlayerSessionConfig::new(root);
+    cfg.prefer_silent_audio = true;
+    let mut session =
+        PlayerSession::open(cfg, Some(staged_mgr)).expect("open session with staged preview");
+
+    assert_eq!(session.selected_changeset_id(), Some("cs_good"));
+    assert_eq!(find_entity_pos(&session, "hero"), Some([2.5, 2.0, 0.0]));
+
+    let notice = session
+        .last_changeset_notice()
+        .expect("boot notice must be present");
+    assert!(
+        notice.contains("Previewing ChangeSet 'cs_good'"),
+        "notice must include preview summary, got: {notice}"
+    );
+    assert!(
+        notice.contains("Warning:") && notice.contains("001_broken.changeset.json"),
+        "notice must also include discovery warning, got: {notice}"
+    );
+
+    // Polling again must not duplicate the warning suffix.
+    let _ = session
+        .poll_changeset_queue_with_interval(0)
+        .expect("poll with malformed file");
+    let polled_notice = session
+        .last_changeset_notice()
+        .expect("polled notice must be present");
+    assert_eq!(
+        polled_notice.matches("(Warning:").count(),
+        1,
+        "poll must not duplicate warning suffix, got: {polled_notice}"
+    );
+
+    // Once the malformed file is removed, polling clears the warning suffix while keeping preview.
+    std::fs::remove_file(&broken_path).expect("remove broken file");
+    let _ = session
+        .poll_changeset_queue_with_interval(0)
+        .expect("poll after removing malformed file");
+    let cleaned_notice = session
+        .last_changeset_notice()
+        .expect("preview notice should remain after warning clears");
+    assert!(
+        cleaned_notice.contains("Previewing ChangeSet 'cs_good'"),
+        "preview notice should remain, got: {cleaned_notice}"
+    );
+    assert!(
+        !cleaned_notice.contains("001_broken.changeset.json"),
+        "stale discovery warning should be cleared, got: {cleaned_notice}"
+    );
+}
+
+#[test]
+fn failing_compare_target_never_blocks_selecting_valid_changesets() {
+    let dir = TempSwarmProject::new("failing_compare_target");
+    let root = dir.path();
+    let (base_ws, _, _) = write_swarm_project(root);
+    let rev_0 = base_ws.revision_hash().expect("rev_0");
+
+    let cs_a = make_changeset(
+        "cs_a",
+        Some("agent_a"),
+        &rev_0,
+        "Move hero cleanly",
+        vec![PatchOp::UpdateComponent {
+            layer: Some("main".to_owned()),
+            entity: "hero".to_owned(),
+            component: "Transform3D".to_owned(),
+            fields: BTreeMap::from([("pos".to_owned(), json!([3.5, 2.0, 0.0]))]),
+        }],
+    );
+    let cs_b = make_changeset(
+        "cs_b",
+        Some("agent_b"),
+        &rev_0,
+        "Move beacon cleanly",
+        vec![PatchOp::UpdateComponent {
+            layer: Some("main".to_owned()),
+            entity: "beacon".to_owned(),
+            component: "Transform3D".to_owned(),
+            fields: BTreeMap::from([("pos".to_owned(), json!([9.5, 2.0, 0.0]))]),
+        }],
+    );
+    let cs_broken_cmp = make_changeset(
+        "cs_broken_cmp",
+        Some("agent_broken"),
+        &rev_0,
+        "Patch targeting nonexistent entity",
+        vec![PatchOp::UpdateComponent {
+            layer: Some("main".to_owned()),
+            entity: "nonexistent_entity".to_owned(),
+            component: "Transform3D".to_owned(),
+            fields: BTreeMap::from([("pos".to_owned(), json!([1.0, 1.0, 0.0]))]),
+        }],
+    );
+
+    write_changeset_file(root, "001_a.changeset.json", &cs_a);
+    write_changeset_file(root, "002_b.changeset.json", &cs_b);
+    write_changeset_file(root, "003_broken_cmp.changeset.json", &cs_broken_cmp);
+
+    let mut cfg = PlayerSessionConfig::new(root);
+    cfg.prefer_silent_audio = true;
+    let mut session = PlayerSession::open(cfg, None).expect("open session");
+
+    // 1. With `cs_a` selected and `cs_b` compared, setting a broken compare target must fail
+    //    WITHOUT overwriting `compared_changeset_id`.
+    session.select_changeset(Some("cs_a")).expect("select cs_a");
+    session
+        .set_compare_changeset(Some("cs_b"))
+        .expect("compare cs_b");
+    assert!(
+        session
+            .set_compare_changeset(Some("cs_broken_cmp"))
+            .is_err(),
+        "setting a broken compare target while a selection is active must return Err"
+    );
+    assert_eq!(
+        session.compared_changeset_id(),
+        Some("cs_b"),
+        "failed set_compare_changeset must not overwrite previous compared_changeset_id"
+    );
+
+    session
+        .set_compare_changeset(None)
+        .expect("clear compare target");
+    assert!(
+        session
+            .set_compare_changeset(Some("cs_broken_cmp"))
+            .is_err(),
+        "broken compare target must fail before storing compared_changeset_id"
+    );
+    assert_eq!(
+        session.compared_changeset_id(),
+        None,
+        "failed set_compare_changeset must leave compared_changeset_id as None"
+    );
+    session
+        .select_changeset(Some("cs_b"))
+        .expect("selecting cs_b must remain unblocked");
+    assert_eq!(session.selected_changeset_id(), Some("cs_b"));
+
+    // 2. If `compared_changeset_id` is set to `cs_broken_cmp` while no selection is active,
+    //    selecting a valid ChangeSet must still succeed, clearing `compared_changeset_id` with a
+    //    concise notice instead of aborting `select_changeset`.
+    session
+        .select_changeset(None)
+        .expect("clear selection back to disk head");
+    session
+        .set_compare_changeset(Some("cs_broken_cmp"))
+        .expect("set compare target before any selection is active");
+    assert_eq!(session.compared_changeset_id(), Some("cs_broken_cmp"));
+
+    session
+        .select_changeset(Some("cs_a"))
+        .expect("failing compare target must not block selecting valid cs_a");
+    assert_eq!(session.selected_changeset_id(), Some("cs_a"));
+    assert_eq!(find_entity_pos(&session, "hero"), Some([3.5, 2.0, 0.0]));
+    assert_eq!(
+        session.compared_changeset_id(),
+        None,
+        "failing compare target must be cleared on select_changeset"
+    );
+    let notice = session
+        .last_changeset_notice()
+        .expect("select_changeset should record cleared-comparison notice");
+    assert!(
+        notice.contains("Previewing ChangeSet 'cs_a'") && notice.contains("cs_broken_cmp"),
+        "expected preview + cleared comparison notice, got: {notice}"
+    );
+}

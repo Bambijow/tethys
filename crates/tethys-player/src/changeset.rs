@@ -1146,6 +1146,11 @@ impl ChangeSetQueue {
                 self.file_signatures.insert(path.to_path_buf(), sig);
                 self.skipped_files
                     .insert(path.to_path_buf(), err.to_string());
+                if let Some(old_id) = self.path_to_id.get(path)
+                    && self.explicit_ids.contains(old_id)
+                {
+                    return false;
+                }
                 if let Some(old_id) = self.path_to_id.remove(path) {
                     let is_same_source = self
                         .entries
