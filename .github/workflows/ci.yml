@@ -84,6 +84,13 @@ jobs:
           cargo check -p tethys-net --target wasm32-unknown-unknown --all-features --locked
           cargo check -p tethys-net --target wasm32-unknown-unknown --no-default-features --locked
 
+      - name: Check tethys-relay release binary size (< 5 MiB)
+        run: |
+          cargo build --release -p tethys-relay --locked
+          RELAY_BYTES="$(stat -c%s target/release/tethys-relay)"
+          echo "tethys-relay release binary size: ${RELAY_BYTES} bytes"
+          test "${RELAY_BYTES}" -lt 5242880
+
       - name: Check tethys-player standalone egui-stripped build
         env:
           TETHYS_REQUIRE_LAVAPIPE: "1"

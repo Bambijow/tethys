@@ -630,6 +630,7 @@ fn slow_consumer_evicted_without_stalling_healthy_peers() {
     cfg.max_reliable_bytes = 64 * 1024;
     cfg.max_outbound_msgs_per_peer = 8;
     cfg.max_outbound_bytes_per_peer = 256 * 1024;
+    cfg.max_inbound_bytes_per_sec = 16 * 1024 * 1024;
     cfg.write_timeout = Duration::from_millis(500);
 
     let server =
@@ -892,6 +893,203 @@ fn inbound_rate_limit_evicts_flooding_peer() {
 
     flooder.shutdown();
     observer.shutdown();
+    rt.block_on(server.shutdown());
+}
+
+#[test]
+fn inbound_byte_rate_limit_evicts_abusive_broadcaster_without_impacting_healthy_peers() {
+    let rt = make_runtime();
+    let cert = make_cert();
+
+    let mut cfg = RelayConfig::new(cert.clone());
+    cfg.max_reliable_bytes = 64 * 1024;
+    // Allow 256 KiB/s forwarded per sender while keeping the message cap high so only the
+    // byte-rate limiter fires. With 2 healthy recipients, each 64 KiB broadcast charges 128 KiB.
+    cfg.max_inbound_bytes_per_sec = 256 * 1024;
+    cfg.max_inbound_msgs_per_sec = 2_000;
+    cfg.max_outbound_bytes_per_peer = 2 * 1024 * 1024;
+
+    let server =
+        RelayServer::bind(loopback_addr(), cfg, rt.handle().clone()).expect("bind relay server");
+    let addr = server.local_addr();
+
+    let mut abuser = QuicRelayClient::connect(
+        addr,
+        "byte-rate-room",
+        8,
+        None,
+        client_config(&cert),
+        rt.handle().clone(),
+    )
+    .expect("connect abuser");
+    let mut healthy_a = QuicRelayClient::connect(
+        addr,
+        "byte-rate-room",
+        8,
+        None,
+        client_config(&cert),
+        rt.handle().clone(),
+    )
+    .expect("connect healthy_a");
+    let mut healthy_b = QuicRelayClient::connect(
+        addr,
+        "byte-rate-room",
+        8,
+        None,
+        client_config(&cert),
+        rt.handle().clone(),
+    )
+    .expect("connect healthy_b");
+
+    let mut ev_abuser = Vec::new();
+    let mut ev_a = Vec::new();
+    let mut ev_b = Vec::new();
+    let mut peers_a = Vec::new();
+    let mut peers_b = Vec::new();
+    drive_until(&rt, 300, || {
+        abuser.poll(&mut ev_abuser).expect("poll abuser");
+        healthy_a.poll(&mut ev_a).expect("poll healthy_a");
+        healthy_b.poll(&mut ev_b).expect("poll healthy_b");
+        peers_a.clear();
+        peers_b.clear();
+        healthy_a.connected_peers(&mut peers_a);
+        healthy_b.connected_peers(&mut peers_b);
+        abuser.is_joined()
+            && healthy_a.is_joined()
+            && healthy_b.is_joined()
+            && peers_a.len() == 2
+            && peers_b.len() == 2
+    });
+
+    let abuser_id = abuser.local_peer_id();
+    let id_a = healthy_a.local_peer_id();
+    let id_b = healthy_b.local_peer_id();
+    ev_abuser.clear();
+    ev_a.clear();
+    ev_b.clear();
+
+    // Flood large 64 KiB broadcasts (128 KiB charged per frame across 2 recipients).
+    // The 3rd broadcast exceeds 256 KiB/s and must immediately evict `abuser`.
+    for seq in 0u32..12 {
+        let mut buf = vec![0xDEu8; 64 * 1024];
+        buf[..4].copy_from_slice(&seq.to_be_bytes());
+        let _ = abuser.send_reliable(PeerId::NONE, ChannelId::GAMEPLAY, Bytes::from(buf));
+    }
+
+    let mut abuser_disconnected = false;
+    let mut a_saw_abuser_left = false;
+    let mut b_saw_abuser_left = false;
+
+    drive_until(&rt, 300, || {
+        abuser.poll(&mut ev_abuser).expect("poll abuser");
+        healthy_a.poll(&mut ev_a).expect("poll healthy_a");
+        healthy_b.poll(&mut ev_b).expect("poll healthy_b");
+
+        for ev in ev_abuser.drain(..) {
+            if matches!(ev, NetEvent::PeerDisconnected { .. }) {
+                abuser_disconnected = true;
+            }
+        }
+        for ev in ev_a.drain(..) {
+            if let NetEvent::PeerDisconnected { peer, reason } = ev {
+                assert_ne!(
+                    peer, id_b,
+                    "healthy peer B must not be disconnected (reason: {reason})"
+                );
+                if peer == abuser_id {
+                    a_saw_abuser_left = true;
+                }
+            }
+        }
+        for ev in ev_b.drain(..) {
+            if let NetEvent::PeerDisconnected { peer, reason } = ev {
+                assert_ne!(
+                    peer, id_a,
+                    "healthy peer A must not be disconnected (reason: {reason})"
+                );
+                if peer == abuser_id {
+                    b_saw_abuser_left = true;
+                }
+            }
+        }
+
+        abuser_disconnected && a_saw_abuser_left && b_saw_abuser_left
+    });
+
+    let stats = server.stats();
+    assert!(
+        stats.total_peers_evicted_rate_limit >= 1,
+        "server must record inbound byte rate-limit eviction"
+    );
+    assert_eq!(
+        stats.total_peers_evicted_slow, 0,
+        "healthy polling peers must never be evicted as slow consumers"
+    );
+    assert_eq!(server.peer_count(), 2);
+    assert_eq!(server.room_count(), 1);
+
+    // Verify healthy peers A and B remain connected and exchange frames cleanly.
+    healthy_a
+        .send_reliable(
+            id_b,
+            ChannelId::CONTROL,
+            Bytes::from_static(b"healthy-a-to-b"),
+        )
+        .expect("healthy_a send_reliable");
+    healthy_b
+        .send_reliable(
+            id_a,
+            ChannelId::CONTROL,
+            Bytes::from_static(b"healthy-b-to-a"),
+        )
+        .expect("healthy_b send_reliable");
+    healthy_a
+        .send_datagram(id_b, Bytes::from_static(b"healthy-a-dgram"))
+        .expect("healthy_a send_datagram");
+
+    let mut b_got_rel = false;
+    let mut a_got_rel = false;
+    let mut b_got_dgram = false;
+    drive_until(&rt, 300, || {
+        healthy_a.poll(&mut ev_a).expect("poll healthy_a");
+        healthy_b.poll(&mut ev_b).expect("poll healthy_b");
+        for ev in ev_a.drain(..) {
+            match ev {
+                NetEvent::Reliable { from, payload, .. }
+                    if from == id_b && payload.as_ref() == b"healthy-b-to-a" =>
+                {
+                    a_got_rel = true;
+                }
+                NetEvent::PeerDisconnected { peer, reason } => {
+                    panic!("healthy_a unexpectedly observed disconnect for {peer}: {reason}");
+                }
+                _ => {}
+            }
+        }
+        for ev in ev_b.drain(..) {
+            match ev {
+                NetEvent::Reliable { from, payload, .. }
+                    if from == id_a && payload.as_ref() == b"healthy-a-to-b" =>
+                {
+                    b_got_rel = true;
+                }
+                NetEvent::Datagram { from, payload }
+                    if from == id_a && payload.as_ref() == b"healthy-a-dgram" =>
+                {
+                    b_got_dgram = true;
+                }
+                NetEvent::PeerDisconnected { peer, reason } => {
+                    panic!("healthy_b unexpectedly observed disconnect for {peer}: {reason}");
+                }
+                _ => {}
+            }
+        }
+        a_got_rel && b_got_rel && b_got_dgram
+    });
+
+    abuser.shutdown();
+    healthy_a.shutdown();
+    healthy_b.shutdown();
     rt.block_on(server.shutdown());
 }
 

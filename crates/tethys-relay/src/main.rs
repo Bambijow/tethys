@@ -17,7 +17,7 @@ use tethys_net::relay_protocol::{
     MAX_DATAGRAM_BYTES, MAX_PEERS_PER_ROOM, MAX_RELIABLE_FRAME_BYTES,
 };
 use tethys_relay::{
-    DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_MAX_INBOUND_MSGS_PER_SEC,
+    DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_MAX_INBOUND_BYTES_PER_SEC, DEFAULT_MAX_INBOUND_MSGS_PER_SEC,
     DEFAULT_MAX_OUTBOUND_BYTES_PER_PEER, DEFAULT_MAX_OUTBOUND_MSGS_PER_PEER,
     DEFAULT_MAX_PEERS_PER_ROOM, DEFAULT_MAX_ROOMS, DEFAULT_WRITE_TIMEOUT_MS, RelayConfig,
     RelayServer, cert_sha256_fingerprint,
@@ -34,6 +34,7 @@ struct CliOptions {
     max_outbound_bytes_per_peer: usize,
     max_outbound_msgs_per_peer: usize,
     max_inbound_msgs_per_sec: u32,
+    max_inbound_bytes_per_sec: usize,
     idle_timeout_secs: u64,
     write_timeout_ms: u64,
     cert_der: Option<PathBuf>,
@@ -54,6 +55,7 @@ impl Default for CliOptions {
             max_outbound_bytes_per_peer: DEFAULT_MAX_OUTBOUND_BYTES_PER_PEER,
             max_outbound_msgs_per_peer: DEFAULT_MAX_OUTBOUND_MSGS_PER_PEER,
             max_inbound_msgs_per_sec: DEFAULT_MAX_INBOUND_MSGS_PER_SEC,
+            max_inbound_bytes_per_sec: DEFAULT_MAX_INBOUND_BYTES_PER_SEC,
             idle_timeout_secs: DEFAULT_IDLE_TIMEOUT_SECS,
             write_timeout_ms: DEFAULT_WRITE_TIMEOUT_MS,
             cert_der: None,
@@ -87,6 +89,7 @@ OPTIONS:
     --max-outbound-bytes-per-peer <N>      Outbound byte budget per peer [default: {DEFAULT_MAX_OUTBOUND_BYTES_PER_PEER}]
     --max-outbound-msgs-per-peer <N>       Outbound frame queue capacity per peer [default: {DEFAULT_MAX_OUTBOUND_MSGS_PER_PEER}]
     --max-inbound-msgs-per-sec <N>         Inbound message rate cap per peer [default: {DEFAULT_MAX_INBOUND_MSGS_PER_SEC}]
+    --max-inbound-bytes-per-sec <N>        Inbound byte rate cap per peer [default: {DEFAULT_MAX_INBOUND_BYTES_PER_SEC}]
     --idle-timeout-secs <N>                QUIC idle timeout in seconds [default: {DEFAULT_IDLE_TIMEOUT_SECS}]
     --write-timeout-ms <N>                 Per-frame outbound write timeout in ms [default: {DEFAULT_WRITE_TIMEOUT_MS}]
     --cert-der <PATH>                      Path to DER-encoded X.509 certificate
@@ -170,6 +173,10 @@ where
             "--max-inbound-msgs-per-sec" => {
                 let raw = take_val("--max-inbound-msgs-per-sec")?;
                 opts.max_inbound_msgs_per_sec = parse_value("--max-inbound-msgs-per-sec", &raw)?;
+            }
+            "--max-inbound-bytes-per-sec" => {
+                let raw = take_val("--max-inbound-bytes-per-sec")?;
+                opts.max_inbound_bytes_per_sec = parse_value("--max-inbound-bytes-per-sec", &raw)?;
             }
             "--idle-timeout-secs" => {
                 let raw = take_val("--idle-timeout-secs")?;
@@ -302,6 +309,7 @@ async fn main() -> ExitCode {
     config.max_outbound_bytes_per_peer = opts.max_outbound_bytes_per_peer;
     config.max_outbound_msgs_per_peer = opts.max_outbound_msgs_per_peer;
     config.max_inbound_msgs_per_sec = opts.max_inbound_msgs_per_sec;
+    config.max_inbound_bytes_per_sec = opts.max_inbound_bytes_per_sec;
     config.idle_timeout = Duration::from_secs(opts.idle_timeout_secs);
     config.write_timeout = Duration::from_millis(opts.write_timeout_ms);
 
@@ -356,6 +364,8 @@ mod tests {
             "64".to_owned(),
             "--max-inbound-msgs-per-sec".to_owned(),
             "500".to_owned(),
+            "--max-inbound-bytes-per-sec".to_owned(),
+            "1048576".to_owned(),
             "--idle-timeout-secs".to_owned(),
             "15".to_owned(),
             "--write-timeout-ms".to_owned(),
@@ -375,6 +385,7 @@ mod tests {
         assert_eq!(opts.max_outbound_bytes_per_peer, 524288);
         assert_eq!(opts.max_outbound_msgs_per_peer, 64);
         assert_eq!(opts.max_inbound_msgs_per_sec, 500);
+        assert_eq!(opts.max_inbound_bytes_per_sec, 1_048_576);
         assert_eq!(opts.idle_timeout_secs, 15);
         assert_eq!(opts.write_timeout_ms, 750);
         assert!(opts.ephemeral_self_signed);

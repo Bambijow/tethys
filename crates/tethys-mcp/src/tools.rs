@@ -319,7 +319,50 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     "max_ticks": { "type": "integer", "minimum": 0 },
                     "recorder_config": { "type": "object" },
                     "limits": { "type": "object" },
-                    "network_sim": { "type": "object" }
+                    "network_sim": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "rtt_ms": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 10000
+                            },
+                            "jitter_ms": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 5000
+                            },
+                            "packet_loss_pct": {
+                                "type": "number",
+                                "minimum": 0.0,
+                                "maximum": 100.0
+                            },
+                            "reorder_pct": {
+                                "type": "number",
+                                "minimum": 0.0,
+                                "maximum": 100.0
+                            },
+                            "duplicate_pct": {
+                                "type": "number",
+                                "minimum": 0.0,
+                                "maximum": 100.0
+                            },
+                            "peer_count": {
+                                "type": "integer",
+                                "minimum": 2,
+                                "maximum": 16
+                            },
+                            "channel_mode": {
+                                "type": "string",
+                                "enum": ["reliable_ordered", "unreliable_datagram"]
+                            },
+                            "seed_override": {
+                                "type": "integer",
+                                "minimum": 0
+                            }
+                        }
+                    }
                 }
             }),
         },
@@ -5282,6 +5325,51 @@ den = 60
         assert_eq!(
             neg_rtt_rpc["result"]["structuredContent"]["code"],
             "ERR_INVALID_PARAMS"
+        );
+
+        // 4. Verify `critic.play` inputSchema exposes the complete strict nested `network_sim` schema.
+        let play_def = list_tool_definitions()
+            .into_iter()
+            .find(|t| t.name == "critic.play")
+            .expect("critic.play tool definition");
+        let net_schema = &play_def.input_schema["properties"]["network_sim"];
+        assert_eq!(net_schema["type"], "object");
+        assert_eq!(net_schema["additionalProperties"], false);
+        let props = net_schema["properties"]
+            .as_object()
+            .expect("network_sim properties");
+        assert_eq!(props.len(), 8);
+        assert_eq!(
+            props["rtt_ms"],
+            json!({ "type": "integer", "minimum": 0, "maximum": 10000 })
+        );
+        assert_eq!(
+            props["jitter_ms"],
+            json!({ "type": "integer", "minimum": 0, "maximum": 5000 })
+        );
+        assert_eq!(
+            props["packet_loss_pct"],
+            json!({ "type": "number", "minimum": 0.0, "maximum": 100.0 })
+        );
+        assert_eq!(
+            props["reorder_pct"],
+            json!({ "type": "number", "minimum": 0.0, "maximum": 100.0 })
+        );
+        assert_eq!(
+            props["duplicate_pct"],
+            json!({ "type": "number", "minimum": 0.0, "maximum": 100.0 })
+        );
+        assert_eq!(
+            props["peer_count"],
+            json!({ "type": "integer", "minimum": 2, "maximum": 16 })
+        );
+        assert_eq!(
+            props["channel_mode"],
+            json!({ "type": "string", "enum": ["reliable_ordered", "unreliable_datagram"] })
+        );
+        assert_eq!(
+            props["seed_override"],
+            json!({ "type": "integer", "minimum": 0 })
         );
     }
 }

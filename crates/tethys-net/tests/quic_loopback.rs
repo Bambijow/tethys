@@ -1991,3 +1991,344 @@ fn large_farewell_flushes_intact_while_peer_continuously_streams_without_stop_se
         "client must receive the 256 KiB farewell payload intact"
     );
 }
+
+#[test]
+fn client_and_relay_client_surface_backpressure_on_stalled_receiver_without_self_disconnect() {
+    let rt = build_test_runtime();
+
+    // Case 1: Direct `QuicTransport` client driving the Tokio runtime while the server stops
+    // polling. Once QUIC stream flow control + per-channel in-flight cap saturate, `send_reliable`
+    // must return `Err(NetError::Backpressure(_))` with ZERO disconnect, and resume cleanly when
+    // the server polls again.
+    {
+        let server_bridge = BridgeConfig {
+            max_inbound_events: 2,
+            max_outbound_commands: 16,
+        };
+        let client_bridge = BridgeConfig {
+            max_inbound_events: 64,
+            max_outbound_commands: 4,
+        };
+        let (mut server, mut client, server_peer, client_peer) =
+            setup_loopback_pair(&rt, server_bridge, client_bridge);
+
+        // Stop polling `server` while actively driving the Tokio runtime and sending 64 KiB
+        // reliable frames from `client`.
+        let mut sent_seqs: Vec<u32> = Vec::new();
+        let mut hit_backpressure = false;
+        let mut scratch = Vec::new();
+
+        for seq in 0u32..400 {
+            let mut buf = vec![0x5Eu8; 64 * 1024];
+            buf[..4].copy_from_slice(&seq.to_be_bytes());
+            match client.send_reliable(server_peer, ChannelId::GAMEPLAY, Bytes::from(buf)) {
+                Ok(()) => sent_seqs.push(seq),
+                Err(NetError::Backpressure(_)) => {
+                    hit_backpressure = true;
+                }
+                Err(other) => panic!("unexpected direct client send_reliable error: {other:?}"),
+            }
+
+            // Actively drive the Tokio runtime every iteration so frames actually enter the
+            // writer task and saturate QUIC flow control (not just the sync command channel).
+            rt.block_on(async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            });
+
+            scratch.clear();
+            client.poll(&mut scratch).expect("poll client");
+            for ev in scratch.drain(..) {
+                if let NetEvent::PeerDisconnected { peer, reason } = ev {
+                    panic!(
+                        "direct client must NEVER self-disconnect on backpressure (peer {peer}: {reason})"
+                    );
+                }
+            }
+
+            if hit_backpressure {
+                break;
+            }
+        }
+
+        assert!(
+            hit_backpressure,
+            "direct client must surface NetError::Backpressure when receiver stalls"
+        );
+        // Keep driving the runtime briefly while saturated and confirm ZERO disconnect.
+        for _ in 0..10 {
+            rt.block_on(async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            });
+            scratch.clear();
+            client
+                .poll(&mut scratch)
+                .expect("poll client while saturated");
+            for ev in scratch.drain(..) {
+                if let NetEvent::PeerDisconnected { peer, reason } = ev {
+                    panic!("direct client disconnected while saturated (peer {peer}: {reason})");
+                }
+            }
+        }
+        let mut peers = Vec::new();
+        client.connected_peers(&mut peers);
+        assert_eq!(peers, vec![server_peer]);
+
+        // Resume polling `server`: all accepted frames must arrive in strict FIFO order.
+        let mut received_seqs: Vec<u32> = Vec::with_capacity(sent_seqs.len());
+        drive_until(&rt, 600, || {
+            scratch.clear();
+            server.poll(&mut scratch).expect("poll server recovery");
+            for ev in scratch.drain(..) {
+                match ev {
+                    NetEvent::Reliable {
+                        from,
+                        channel,
+                        payload,
+                    } => {
+                        assert_eq!(from, client_peer);
+                        assert_eq!(channel, ChannelId::GAMEPLAY);
+                        received_seqs.push(u32::from_be_bytes([
+                            payload[0], payload[1], payload[2], payload[3],
+                        ]));
+                    }
+                    NetEvent::PeerDisconnected { peer, reason } => {
+                        panic!("server unexpectedly observed disconnect for {peer}: {reason}");
+                    }
+                    _ => {}
+                }
+            }
+            scratch.clear();
+            client.poll(&mut scratch).expect("poll client recovery");
+            for ev in scratch.drain(..) {
+                if let NetEvent::PeerDisconnected { peer, reason } = ev {
+                    panic!("client unexpectedly disconnected during recovery ({peer}: {reason})");
+                }
+            }
+            received_seqs.len() == sent_seqs.len()
+        });
+        assert_eq!(received_seqs, sent_seqs);
+
+        // Subsequent send after recovery must succeed cleanly.
+        let recovery_payload = Bytes::from_static(b"post-backpressure-ok");
+        client
+            .send_reliable(server_peer, ChannelId::GAMEPLAY, recovery_payload.clone())
+            .expect("client send_reliable must succeed after receiver resumes polling");
+        let mut got_recovery = false;
+        drive_until(&rt, 400, || {
+            scratch.clear();
+            server
+                .poll(&mut scratch)
+                .expect("poll server post-recovery");
+            for ev in scratch.drain(..) {
+                if let NetEvent::Reliable { payload, .. } = ev {
+                    if payload == recovery_payload {
+                        got_recovery = true;
+                    }
+                }
+            }
+            got_recovery
+        });
+    }
+
+    // Case 2: `QuicRelayClient` driving the Tokio runtime while the relay pauses reading its
+    // control stream. Must surface `Err(NetError::Backpressure(_))` with ZERO disconnect, then
+    // recover cleanly once the relay resumes reading.
+    {
+        let cert = generate_self_signed_cert(&["localhost", "127.0.0.1"])
+            .expect("generate self-signed cert");
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("tls 1.3")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(
+                    cert.cert_der.clone(),
+                )],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_der.clone()),
+                ),
+            )
+            .expect("server cert");
+        tls_cfg.alpn_protocols = vec![TETHYS_QUIC_ALPN.to_vec()];
+        let quic_crypto =
+            quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg).expect("crypto");
+        let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+        let mut tcfg = quinn::TransportConfig::default();
+        tcfg.stream_receive_window(quinn::VarInt::from_u32(128 * 1024));
+        tcfg.receive_window(quinn::VarInt::from_u32(256 * 1024));
+        server_cfg.transport_config(Arc::new(tcfg));
+
+        let relay_endpoint = {
+            let _guard = rt.enter();
+            quinn::Endpoint::server(
+                server_cfg,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            )
+            .expect("bind mock relay")
+        };
+        let relay_addr = relay_endpoint.local_addr().expect("relay addr");
+
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+        rt.spawn(async move {
+            let Some(inc) = relay_endpoint.accept().await else {
+                return;
+            };
+            let conn = inc.await.expect("accept relay conn");
+            let (mut send, mut recv) = conn.accept_bi().await.expect("accept relay bidi");
+
+            // Read JoinRoom and send RoomJoined.
+            let mut hdr = [0u8; 11];
+            recv.read_exact(&mut hdr).await.expect("read join header");
+            let body_len = u32::from_be_bytes([hdr[7], hdr[8], hdr[9], hdr[10]]) as usize;
+            let mut buf = vec![0u8; 11 + body_len];
+            buf[..11].copy_from_slice(&hdr);
+            recv.read_exact(&mut buf[11..])
+                .await
+                .expect("read join body");
+            let _ = decode_client_frame(&buf).expect("decode JoinRoom");
+
+            let joined = encode_relay_frame(&RelayToClient::RoomJoined {
+                assigned_peer: PeerId(7),
+                room_id: "bp-room".to_owned(),
+                existing_peers: vec![PeerId(3)],
+            })
+            .expect("encode RoomJoined");
+            send.write_all(&joined).await.expect("send RoomJoined");
+
+            // Pause reading completely until the test signals recovery.
+            let _ = resume_rx.await;
+
+            // Drain all reliable frames and echo back any frame carrying `b"relay-recovery-ok"`.
+            loop {
+                let mut fhdr = [0u8; 11];
+                if recv.read_exact(&mut fhdr).await.is_err() {
+                    break;
+                }
+                let flen = u32::from_be_bytes([fhdr[7], fhdr[8], fhdr[9], fhdr[10]]) as usize;
+                let mut fbuf = vec![0u8; 11 + flen];
+                fbuf[..11].copy_from_slice(&fhdr);
+                if flen > 0 && recv.read_exact(&mut fbuf[11..]).await.is_err() {
+                    break;
+                }
+                if let Ok(ClientToRelay::SendReliable {
+                    channel, payload, ..
+                }) = decode_client_frame(&fbuf)
+                {
+                    if payload.as_ref() == b"relay-recovery-ok" {
+                        let echo = encode_relay_frame(&RelayToClient::Reliable {
+                            from: PeerId(3),
+                            channel,
+                            payload,
+                        })
+                        .expect("encode recovery echo");
+                        let _ = send.write_all(&echo).await;
+                        break;
+                    }
+                }
+            }
+            let _ = conn.closed().await;
+            drop(relay_endpoint);
+        });
+
+        let mut client_cfg = QuicClientConfig::with_pinned_cert("localhost", cert.cert_der);
+        client_cfg.bridge = BridgeConfig {
+            max_inbound_events: 64,
+            max_outbound_commands: 4,
+        };
+        let mut relay_client = QuicRelayClient::connect(
+            relay_addr,
+            "bp-room",
+            8,
+            None,
+            client_cfg,
+            rt.handle().clone(),
+        )
+        .expect("connect relay client");
+
+        let mut scratch = Vec::new();
+        drive_until(&rt, 400, || {
+            scratch.clear();
+            relay_client.poll(&mut scratch).expect("poll relay client");
+            relay_client.is_joined()
+        });
+
+        let mut hit_backpressure = false;
+        for seq in 0u32..200 {
+            let mut buf = vec![0x7Au8; 64 * 1024];
+            buf[..4].copy_from_slice(&seq.to_be_bytes());
+            match relay_client.send_reliable(PeerId(3), ChannelId::GAMEPLAY, Bytes::from(buf)) {
+                Ok(()) => {}
+                Err(NetError::Backpressure(_)) => {
+                    hit_backpressure = true;
+                }
+                Err(other) => panic!("unexpected relay client send_reliable error: {other:?}"),
+            }
+
+            rt.block_on(async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            });
+
+            scratch.clear();
+            relay_client.poll(&mut scratch).expect("poll relay client");
+            for ev in scratch.drain(..) {
+                if let NetEvent::PeerDisconnected { peer, reason } = ev {
+                    panic!(
+                        "relay client must NEVER self-disconnect on backpressure (peer {peer}: {reason})"
+                    );
+                }
+            }
+
+            if hit_backpressure {
+                break;
+            }
+        }
+
+        assert!(
+            hit_backpressure,
+            "relay client must surface NetError::Backpressure when relay pauses reading"
+        );
+        let mut peers = Vec::new();
+        relay_client.connected_peers(&mut peers);
+        assert_eq!(peers, vec![PeerId(3)]);
+
+        // Unblock the mock relay so buffered frames drain, then send a recovery probe.
+        let _ = resume_tx.send(());
+        let mut sent_recovery = false;
+        let mut got_recovery = false;
+        drive_until(&rt, 600, || {
+            if !sent_recovery
+                && relay_client
+                    .send_reliable(
+                        PeerId(3),
+                        ChannelId::CONTROL,
+                        Bytes::from_static(b"relay-recovery-ok"),
+                    )
+                    .is_ok()
+            {
+                sent_recovery = true;
+            }
+            scratch.clear();
+            relay_client
+                .poll(&mut scratch)
+                .expect("poll relay client recovery");
+            for ev in scratch.drain(..) {
+                match ev {
+                    NetEvent::Reliable { from, payload, .. }
+                        if from == PeerId(3) && payload.as_ref() == b"relay-recovery-ok" =>
+                    {
+                        got_recovery = true;
+                    }
+                    NetEvent::PeerDisconnected { peer, reason } => {
+                        panic!("relay client disconnected during recovery ({peer}: {reason})");
+                    }
+                    _ => {}
+                }
+            }
+            got_recovery
+        });
+
+        relay_client.shutdown();
+    }
+}

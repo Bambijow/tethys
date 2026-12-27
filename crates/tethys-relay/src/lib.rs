@@ -61,6 +61,8 @@ pub const DEFAULT_MAX_OUTBOUND_BYTES_PER_PEER: usize = 2 * 1024 * 1024;
 pub const DEFAULT_MAX_OUTBOUND_MSGS_PER_PEER: usize = 256;
 /// Default maximum inbound messages per second accepted from a single peer.
 pub const DEFAULT_MAX_INBOUND_MSGS_PER_SEC: u32 = 2_000;
+/// Default maximum inbound forwarded bytes per second accepted from a single peer (`4 MiB/s`).
+pub const DEFAULT_MAX_INBOUND_BYTES_PER_SEC: usize = 4 * 1024 * 1024;
 /// Default QUIC idle timeout in seconds.
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 30;
 /// Default per-frame outbound write timeout in milliseconds.
@@ -138,6 +140,11 @@ pub struct RelayConfig {
     pub max_outbound_msgs_per_peer: usize,
     /// Maximum inbound messages (frames + datagrams) per second per peer (`>= 1`).
     pub max_inbound_msgs_per_sec: u32,
+    /// Maximum inbound forwarded bytes per second per peer (`>= max_reliable_bytes + 25`).
+    ///
+    /// Broadcasts are charged `payload.len() * recipient_count.max(1)` so fan-out amplification
+    /// cannot bypass the sender byte cap to evict healthy recipients.
+    pub max_inbound_bytes_per_sec: usize,
     /// QUIC connection idle timeout.
     pub idle_timeout: Duration,
     /// Per-frame outbound QUIC stream write timeout before slow-consumer eviction.
@@ -158,6 +165,7 @@ impl RelayConfig {
             max_outbound_bytes_per_peer: DEFAULT_MAX_OUTBOUND_BYTES_PER_PEER,
             max_outbound_msgs_per_peer: DEFAULT_MAX_OUTBOUND_MSGS_PER_PEER,
             max_inbound_msgs_per_sec: DEFAULT_MAX_INBOUND_MSGS_PER_SEC,
+            max_inbound_bytes_per_sec: DEFAULT_MAX_INBOUND_BYTES_PER_SEC,
             idle_timeout: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
             write_timeout: Duration::from_millis(DEFAULT_WRITE_TIMEOUT_MS),
             handshake_timeout: Duration::from_secs(DEFAULT_HANDSHAKE_TIMEOUT_SECS),
@@ -213,6 +221,12 @@ impl RelayConfig {
                 "RelayConfig::max_inbound_msgs_per_sec must be >= 1".to_owned(),
             ));
         }
+        if self.max_inbound_bytes_per_sec < min_outbound_bytes {
+            return Err(NetError::InvalidConfig(format!(
+                "RelayConfig::max_inbound_bytes_per_sec ({}) must be >= max_reliable_bytes + {RELAY_RELIABLE_FRAME_OVERHEAD} ({min_outbound_bytes})",
+                self.max_inbound_bytes_per_sec
+            )));
+        }
         if self.idle_timeout.is_zero() {
             return Err(NetError::InvalidConfig(
                 "RelayConfig::idle_timeout must be > 0".to_owned(),
@@ -243,7 +257,8 @@ pub struct RelayStats {
     pub total_connections_accepted: u64,
     /// Cumulative count of peers evicted due to slow-consumer backpressure or write timeout.
     pub total_peers_evicted_slow: u64,
-    /// Cumulative count of peers evicted due to exceeding `max_inbound_msgs_per_sec`.
+    /// Cumulative count of peers evicted due to exceeding `max_inbound_msgs_per_sec` or
+    /// `max_inbound_bytes_per_sec`.
     pub total_peers_evicted_rate_limit: u64,
 }
 
@@ -743,13 +758,20 @@ impl RelayState {
         result
     }
 
+    /// Routes an encoded reliable frame to the target peer(s) after charging the sender's
+    /// inbound byte rate limiter.
+    ///
+    /// Returns `false` (without forwarding to any recipient) if the sender exceeded
+    /// `max_inbound_bytes_per_sec`.
     fn route_reliable(
         &self,
         room_id: &str,
         from: PeerId,
         target: RelayTarget,
+        payload_len: usize,
         encoded_frame: Bytes,
-    ) {
+        rate_limiter: &InboundRateLimiter,
+    ) -> bool {
         let mut conns_to_close: Vec<(Connection, u32, &'static [u8])> = Vec::new();
         {
             let mut guard = self
@@ -757,10 +779,25 @@ impl RelayState {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let Some(room) = guard.rooms.get(room_id) else {
-                return;
+                return true;
             };
             if !room.peers.contains_key(&from) {
-                return;
+                return true;
+            }
+
+            let charged_bytes = match target {
+                RelayTarget::Peer(_) => payload_len,
+                RelayTarget::Broadcast => {
+                    let recipient_count = room
+                        .peers
+                        .iter()
+                        .filter(|(id, h)| **id != from && !h.evicted.load(Ordering::Acquire))
+                        .count();
+                    payload_len.saturating_mul(recipient_count.max(1))
+                }
+            };
+            if !rate_limiter.record_bytes_and_allow(charged_bytes) {
+                return false;
             }
 
             let mut slow_peers: Vec<PeerId> = Vec::new();
@@ -798,6 +835,7 @@ impl RelayState {
         for (c, code, reason) in conns_to_close {
             c.close(VarInt::from_u32(code), reason);
         }
+        true
     }
 
     fn enqueue_to_self(&self, room_id: &str, peer_id: PeerId, encoded_frame: Bytes) {
@@ -1018,28 +1056,32 @@ fn sync_room_metrics(guard: &RoomsState, metrics: &RelayMetrics) {
     metrics.active_peers.store(peer_count, Ordering::Release);
 }
 
-/// Per-peer 1-second inbound message counter reset via `tokio::time::interval`.
+/// Per-peer 1-second inbound message and byte counters reset via `tokio::time::interval`.
 struct InboundRateLimiter {
-    count: AtomicU32,
-    limit: u32,
+    msg_count: AtomicU32,
+    msg_limit: u32,
+    byte_count: AtomicUsize,
+    byte_limit: usize,
 }
 
 impl InboundRateLimiter {
-    fn new(limit: u32) -> Self {
+    fn new(msg_limit: u32, byte_limit: usize) -> Self {
         Self {
-            count: AtomicU32::new(0),
-            limit,
+            msg_count: AtomicU32::new(0),
+            msg_limit,
+            byte_count: AtomicUsize::new(0),
+            byte_limit,
         }
     }
 
-    /// Records one inbound message and returns `true` if within the per-second budget.
-    fn record_and_allow(&self) -> bool {
-        let mut cur = self.count.load(Ordering::Acquire);
+    /// Records one inbound message and returns `true` if within the per-second message budget.
+    fn record_msg_and_allow(&self) -> bool {
+        let mut cur = self.msg_count.load(Ordering::Acquire);
         loop {
-            if cur >= self.limit {
+            if cur >= self.msg_limit {
                 return false;
             }
-            match self.count.compare_exchange_weak(
+            match self.msg_count.compare_exchange_weak(
                 cur,
                 cur + 1,
                 Ordering::AcqRel,
@@ -1051,8 +1093,32 @@ impl InboundRateLimiter {
         }
     }
 
+    /// Records `bytes` of inbound traffic and returns `true` if within the per-second byte budget.
+    fn record_bytes_and_allow(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let mut cur = self.byte_count.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_add(bytes);
+            if next > self.byte_limit {
+                return false;
+            }
+            match self.byte_count.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     fn reset(&self) {
-        self.count.store(0, Ordering::Release);
+        self.msg_count.store(0, Ordering::Release);
+        self.byte_count.store(0, Ordering::Release);
     }
 }
 
@@ -1271,6 +1337,7 @@ async fn handle_connection(
     let peer_id = joined.peer_id;
     let rate_limiter = Arc::new(InboundRateLimiter::new(
         state.config.max_inbound_msgs_per_sec,
+        state.config.max_inbound_bytes_per_sec,
     ));
 
     let writer_handle = rt.spawn(run_peer_writer(
@@ -1391,7 +1458,7 @@ async fn run_peer_stream_reader(
     loop {
         match read_client_frame(&mut recv_stream, max_dgram, max_reliable).await {
             Ok(Some(msg)) => {
-                if !rate_limiter.record_and_allow() {
+                if !rate_limiter.record_msg_and_allow() {
                     state.remove_and_evict_peer(
                         &room_id,
                         peer_id,
@@ -1407,7 +1474,8 @@ async fn run_peer_stream_reader(
                         channel,
                         payload,
                     } => {
-                        if payload.len() > max_reliable {
+                        let payload_len = payload.len();
+                        if payload_len > max_reliable {
                             state.remove_and_evict_peer(
                                 &room_id,
                                 peer_id,
@@ -1422,11 +1490,28 @@ async fn run_peer_stream_reader(
                             channel,
                             payload,
                         }) {
-                            state.route_reliable(&room_id, peer_id, target, encoded);
+                            if !state.route_reliable(
+                                &room_id,
+                                peer_id,
+                                target,
+                                payload_len,
+                                encoded,
+                                &rate_limiter,
+                            ) {
+                                state.remove_and_evict_peer(
+                                    &room_id,
+                                    peer_id,
+                                    EvictKind::RateLimited,
+                                    APP_CLOSE_RATE_LIMITED,
+                                    b"inbound byte rate limit exceeded",
+                                );
+                                return;
+                            }
                         }
                     }
                     ClientToRelay::SendDatagram { target, payload } => {
-                        if payload.len() > max_dgram {
+                        let payload_len = payload.len();
+                        if payload_len > max_dgram {
                             state.remove_and_evict_peer(
                                 &room_id,
                                 peer_id,
@@ -1436,8 +1521,24 @@ async fn run_peer_stream_reader(
                             );
                             return;
                         }
+                        let targets = state.collect_datagram_targets(&room_id, peer_id, target);
+                        let charged_bytes = match target {
+                            RelayTarget::Peer(_) => payload_len,
+                            RelayTarget::Broadcast => {
+                                payload_len.saturating_mul(targets.len().max(1))
+                            }
+                        };
+                        if !rate_limiter.record_bytes_and_allow(charged_bytes) {
+                            state.remove_and_evict_peer(
+                                &room_id,
+                                peer_id,
+                                EvictKind::RateLimited,
+                                APP_CLOSE_RATE_LIMITED,
+                                b"inbound byte rate limit exceeded",
+                            );
+                            return;
+                        }
                         if let Ok(encoded) = encode_relay_datagram(peer_id, &payload) {
-                            let targets = state.collect_datagram_targets(&room_id, peer_id, target);
                             for dest_conn in targets {
                                 let _ = dest_conn.send_datagram(encoded.clone());
                             }
@@ -1505,7 +1606,7 @@ async fn run_peer_datagram_reader(
     let max_wire_dgram = RELAY_DATAGRAM_HEADER_LEN + max_dgram;
 
     while let Ok(raw) = conn.read_datagram().await {
-        if !rate_limiter.record_and_allow() {
+        if !rate_limiter.record_msg_and_allow() {
             state.remove_and_evict_peer(
                 &room_id,
                 peer_id,
@@ -1517,16 +1618,61 @@ async fn run_peer_datagram_reader(
         }
         // Pre-allocation length cap check on raw QUIC datagram before decoding.
         if raw.len() > max_wire_dgram {
+            if !rate_limiter.record_bytes_and_allow(raw.len()) {
+                state.remove_and_evict_peer(
+                    &room_id,
+                    peer_id,
+                    EvictKind::RateLimited,
+                    APP_CLOSE_RATE_LIMITED,
+                    b"inbound byte rate limit exceeded",
+                );
+                return;
+            }
             continue;
         }
         let Ok((target, payload)) = decode_client_datagram(&raw) else {
+            if !rate_limiter.record_bytes_and_allow(raw.len()) {
+                state.remove_and_evict_peer(
+                    &room_id,
+                    peer_id,
+                    EvictKind::RateLimited,
+                    APP_CLOSE_RATE_LIMITED,
+                    b"inbound byte rate limit exceeded",
+                );
+                return;
+            }
             continue;
         };
-        if payload.len() > max_dgram {
+        let payload_len = payload.len();
+        if payload_len > max_dgram {
+            if !rate_limiter.record_bytes_and_allow(payload_len) {
+                state.remove_and_evict_peer(
+                    &room_id,
+                    peer_id,
+                    EvictKind::RateLimited,
+                    APP_CLOSE_RATE_LIMITED,
+                    b"inbound byte rate limit exceeded",
+                );
+                return;
+            }
             continue;
         }
+        let targets = state.collect_datagram_targets(&room_id, peer_id, target);
+        let charged_bytes = match target {
+            RelayTarget::Peer(_) => payload_len,
+            RelayTarget::Broadcast => payload_len.saturating_mul(targets.len().max(1)),
+        };
+        if !rate_limiter.record_bytes_and_allow(charged_bytes) {
+            state.remove_and_evict_peer(
+                &room_id,
+                peer_id,
+                EvictKind::RateLimited,
+                APP_CLOSE_RATE_LIMITED,
+                b"inbound byte rate limit exceeded",
+            );
+            return;
+        }
         if let Ok(encoded) = encode_relay_datagram(peer_id, &payload) {
-            let targets = state.collect_datagram_targets(&room_id, peer_id, target);
             for dest_conn in targets {
                 let _ = dest_conn.send_datagram(encoded.clone());
             }
@@ -1674,6 +1820,22 @@ mod tests {
         assert!(
             exact.validate().is_ok(),
             "max_outbound_bytes_per_peer == max_reliable_bytes + 25 must pass validation"
+        );
+
+        let mut bad_in_bytes = valid.clone();
+        bad_in_bytes.max_reliable_bytes = 64 * 1024;
+        bad_in_bytes.max_inbound_bytes_per_sec = bad_in_bytes.max_reliable_bytes + 24;
+        assert!(
+            bad_in_bytes.validate().is_err(),
+            "max_inbound_bytes_per_sec < max_reliable_bytes + 25 must fail validation"
+        );
+
+        let mut exact_in_bytes = valid;
+        exact_in_bytes.max_reliable_bytes = 64 * 1024;
+        exact_in_bytes.max_inbound_bytes_per_sec = exact_in_bytes.max_reliable_bytes + 25;
+        assert!(
+            exact_in_bytes.validate().is_ok(),
+            "max_inbound_bytes_per_sec == max_reliable_bytes + 25 must pass validation"
         );
     }
 

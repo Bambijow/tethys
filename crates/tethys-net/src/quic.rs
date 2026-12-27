@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -376,6 +376,70 @@ fn map_outbound_send_err<T>(err: mpsc::error::TrySendError<T>, prefix: &str) -> 
     }
 }
 
+/// RAII permit tracking one in-flight outbound reliable frame on a client or relay client.
+///
+/// Acquired before enqueuing into the bounded outbound command channel and released immediately
+/// once the writer task finishes writing the frame (or on enqueue/write error or shutdown).
+#[derive(Debug)]
+struct InflightFramePermit {
+    counter: Arc<AtomicUsize>,
+}
+
+impl InflightFramePermit {
+    fn try_acquire(counter: &Arc<AtomicUsize>, cap: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= cap {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return Some(Self {
+                        counter: Arc::clone(counter),
+                    });
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for InflightFramePermit {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Per-channel in-flight reliable frame tracker used in direct client mode so local send
+/// bursts surface [`NetError::Backpressure`] instead of overflowing the channel writer queue.
+struct ClientInflightTracker {
+    cap: usize,
+    per_channel: BTreeMap<ChannelId, Arc<AtomicUsize>>,
+}
+
+impl ClientInflightTracker {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            per_channel: BTreeMap::new(),
+        }
+    }
+
+    fn try_acquire(&mut self, channel: ChannelId) -> Option<InflightFramePermit> {
+        let counter = self
+            .per_channel
+            .entry(channel)
+            .or_insert_with(|| Arc::new(AtomicUsize::new(0)));
+        InflightFramePermit::try_acquire(counter, self.cap)
+    }
+}
+
+#[derive(Debug)]
+struct OutboundReliableFrame {
+    payload: Bytes,
+    _permit: Option<InflightFramePermit>,
+}
+
 /// Outbound command queued across the bounded async-to-sync bridge.
 #[derive(Debug)]
 enum OutboundCommand {
@@ -386,7 +450,7 @@ enum OutboundCommand {
     SendReliable {
         to: PeerId,
         channel: ChannelId,
-        payload: Bytes,
+        frame: OutboundReliableFrame,
     },
     Disconnect {
         peer: PeerId,
@@ -403,6 +467,7 @@ pub struct QuicTransport {
     connected_peers: BTreeSet<PeerId>,
     inbound_rx: mpsc::Receiver<NetEvent>,
     outbound_tx: mpsc::Sender<OutboundCommand>,
+    client_inflight: Option<ClientInflightTracker>,
     endpoint: Endpoint,
     shutdown_tx: watch::Sender<bool>,
     closed: bool,
@@ -450,6 +515,7 @@ impl QuicTransport {
             connected_peers: BTreeSet::new(),
             inbound_rx,
             outbound_tx,
+            client_inflight: None,
             endpoint,
             shutdown_tx,
             closed: false,
@@ -509,6 +575,7 @@ impl QuicTransport {
             connected_peers: BTreeSet::new(),
             inbound_rx,
             outbound_tx,
+            client_inflight: Some(ClientInflightTracker::new(channel_queue_cap)),
             endpoint,
             shutdown_tx,
             closed: false,
@@ -581,11 +648,23 @@ impl NetTransport for QuicTransport {
         if !self.connected_peers.contains(&to) {
             return Err(NetError::UnknownPeer(to));
         }
+        let permit = match self.client_inflight.as_mut() {
+            Some(tracker) => Some(tracker.try_acquire(channel).ok_or_else(|| {
+                NetError::Backpressure(format!(
+                    "QUIC client reliable channel {channel} in-flight limit ({}) reached",
+                    tracker.cap
+                ))
+            })?),
+            None => None,
+        };
         self.outbound_tx
             .try_send(OutboundCommand::SendReliable {
                 to,
                 channel,
-                payload,
+                frame: OutboundReliableFrame {
+                    payload,
+                    _permit: permit,
+                },
             })
             .map_err(|err| map_outbound_send_err(err, "QUIC"))
     }
@@ -770,7 +849,7 @@ async fn drain_recv_stream(mut recv: RecvStream) {
 }
 
 struct ChannelWriterHandle {
-    tx: mpsc::Sender<Bytes>,
+    tx: mpsc::Sender<OutboundReliableFrame>,
     handle: JoinHandle<()>,
 }
 
@@ -849,12 +928,12 @@ async fn run_channel_writer(
     conn: Connection,
     peer_id: PeerId,
     channel: ChannelId,
-    mut rx: mpsc::Receiver<Bytes>,
+    mut rx: mpsc::Receiver<OutboundReliableFrame>,
     peer_closed_tx: mpsc::Sender<(PeerId, String)>,
 ) {
     let mut send: Option<SendStream> = None;
 
-    while let Some(payload) = rx.recv().await {
+    while let Some(OutboundReliableFrame { payload, _permit }) = rx.recv().await {
         let payload_len = match u32::try_from(payload.len()) {
             Ok(len) => len,
             Err(_) => {
@@ -896,6 +975,7 @@ async fn run_channel_writer(
             }
             return;
         }
+        drop(_permit);
     }
 
     // Sender dropped during graceful disconnect: finish the uni stream and await peer ACK
@@ -1025,7 +1105,7 @@ async fn run_server_loop(
                             let _ = entry.conn.send_datagram(payload);
                         }
                     }
-                    OutboundCommand::SendReliable { to, channel, payload } => {
+                    OutboundCommand::SendReliable { to, channel, frame } => {
                         let mut evict_reason: Option<String> = None;
                         if let Some(entry) = peers.get_mut(&to) {
                             let writer = entry.channel_writers.entry(channel).or_insert_with(|| {
@@ -1038,7 +1118,7 @@ async fn run_server_loop(
                                     peer_closed_tx.clone(),
                                 )
                             });
-                            match writer.tx.try_send(payload) {
+                            match writer.tx.try_send(frame) {
                                 Ok(()) => {}
                                 Err(mpsc::error::TrySendError::Full(_)) => {
                                     if entry.conn.close_reason().is_none() {
@@ -1185,7 +1265,7 @@ async fn run_client_loop(
                             let _ = conn.send_datagram(payload);
                         }
                     }
-                    OutboundCommand::SendReliable { to, channel, payload } => {
+                    OutboundCommand::SendReliable { to, channel, frame } => {
                         if to == server_peer_id {
                             let writer = channel_writers.entry(channel).or_insert_with(|| {
                                 spawn_channel_writer(
@@ -1197,13 +1277,22 @@ async fn run_client_loop(
                                     peer_closed_tx.clone(),
                                 )
                             });
-                            let evict_reason = match writer.tx.try_send(payload) {
+                            let closed_reason = match writer.tx.try_send(frame) {
                                 Ok(()) => None,
-                                Err(mpsc::error::TrySendError::Full(_)) => {
-                                    if conn.close_reason().is_none() {
-                                        Some(format!(
-                                            "reliable channel writer queue full on {channel}"
-                                        ))
+                                Err(mpsc::error::TrySendError::Full(frame)) => {
+                                    // Unreachable because per-channel in-flight permits <= channel_queue_cap;
+                                    // never self-disconnect or drop reliable frames on client backpressure.
+                                    let send_res = tokio::select! {
+                                        _ = wait_shutdown(&mut shutdown_rx) => {
+                                            let _ = readers.close_and_abort();
+                                            abort_channel_writers(channel_writers);
+                                            conn.close(VarInt::from_u32(0), b"client shutdown");
+                                            break;
+                                        }
+                                        res = writer.tx.send(frame) => res,
+                                    };
+                                    if send_res.is_err() && conn.close_reason().is_none() {
+                                        Some(format!("reliable channel writer closed on {channel}"))
                                     } else {
                                         None
                                     }
@@ -1216,7 +1305,7 @@ async fn run_client_loop(
                                     }
                                 }
                             };
-                            if let Some(reason) = evict_reason {
+                            if let Some(reason) = closed_reason {
                                 readers.close_and_join().await;
                                 abort_channel_writers(channel_writers);
                                 conn.close(VarInt::from_u32(3), reason.as_bytes());
@@ -1435,10 +1524,17 @@ enum RelayOutbound {
         target: RelayTarget,
         channel: ChannelId,
         payload: Bytes,
+        permit: InflightFramePermit,
     },
     Leave {
         reason: String,
     },
+}
+
+/// Encoded reliable relay frame paired with its RAII in-flight permit.
+struct RelayWriterFrame {
+    bytes: Bytes,
+    _permit: InflightFramePermit,
 }
 
 /// Synchronous [`NetTransport`] client that connects over QUIC to a `tethys-relay` server.
@@ -1460,6 +1556,8 @@ pub struct QuicRelayClient {
     connected_peers: BTreeSet<PeerId>,
     inbound_rx: mpsc::Receiver<RelayInbound>,
     outbound_tx: mpsc::Sender<RelayOutbound>,
+    inflight_reliable: Arc<AtomicUsize>,
+    max_inflight_reliable: usize,
     shutdown_tx: watch::Sender<bool>,
     closed: bool,
 }
@@ -1554,6 +1652,8 @@ impl QuicRelayClient {
             connected_peers: BTreeSet::new(),
             inbound_rx,
             outbound_tx,
+            inflight_reliable: Arc::new(AtomicUsize::new(0)),
+            max_inflight_reliable: channel_queue_cap,
             shutdown_tx,
             closed: false,
         })
@@ -1640,11 +1740,20 @@ impl NetTransport for QuicRelayClient {
             });
         }
         let target = self.resolve_target(to)?;
+        let permit =
+            InflightFramePermit::try_acquire(&self.inflight_reliable, self.max_inflight_reliable)
+                .ok_or_else(|| {
+                NetError::Backpressure(format!(
+                    "QUIC relay client in-flight reliable frame limit ({}) reached",
+                    self.max_inflight_reliable
+                ))
+            })?;
         self.outbound_tx
             .try_send(RelayOutbound::SendReliable {
                 target,
                 channel,
                 payload,
+                permit,
             })
             .map_err(|err| map_outbound_send_err(err, "QUIC relay"))
     }
@@ -1744,11 +1853,11 @@ impl NetTransport for QuicRelayClient {
 async fn run_relay_writer(
     conn: Connection,
     mut send_stream: SendStream,
-    mut rx: mpsc::Receiver<Bytes>,
+    mut rx: mpsc::Receiver<RelayWriterFrame>,
     closed_tx: mpsc::Sender<String>,
 ) {
-    while let Some(frame) = rx.recv().await {
-        if let Err(err) = send_stream.write_all(&frame).await {
+    while let Some(RelayWriterFrame { bytes, _permit }) = rx.recv().await {
+        if let Err(err) = send_stream.write_all(&bytes).await {
             if !matches!(err, quinn::WriteError::ConnectionLost(_)) && conn.close_reason().is_none()
             {
                 let reason = format!("failed to write reliable relay frame: {err}");
@@ -1757,6 +1866,7 @@ async fn run_relay_writer(
             }
             return;
         }
+        drop(_permit);
     }
 
     // Sender dropped during graceful leave/shutdown: send `LeaveRoom`, finish the stream,
@@ -1769,7 +1879,10 @@ async fn run_relay_writer(
     }
 }
 
-async fn finish_relay_writer(writer_tx: mpsc::Sender<Bytes>, mut writer_handle: JoinHandle<()>) {
+async fn finish_relay_writer(
+    writer_tx: mpsc::Sender<RelayWriterFrame>,
+    mut writer_handle: JoinHandle<()>,
+) {
     drop(writer_tx);
     if tokio::time::timeout(
         GRACEFUL_STREAM_FLUSH_TIMEOUT + Duration::from_millis(50),
@@ -1921,7 +2034,7 @@ async fn run_relay_client_loop(
 
     // Dedicated bounded writer for the relay reliable control stream so datagrams
     // are never HoL-blocked by reliable stream writes.
-    let (writer_tx, writer_rx) = mpsc::channel::<Bytes>(channel_queue_cap);
+    let (writer_tx, writer_rx) = mpsc::channel::<RelayWriterFrame>(channel_queue_cap);
     let writer_handle = rt.spawn(run_relay_writer(
         conn.clone(),
         send_stream,
@@ -2043,7 +2156,12 @@ async fn run_relay_client_loop(
                             let _ = conn.send_datagram(encoded);
                         }
                     }
-                    RelayOutbound::SendReliable { target, channel, payload } => {
+                    RelayOutbound::SendReliable {
+                        target,
+                        channel,
+                        payload,
+                        permit,
+                    } => {
                         let encoded = match encode_client_frame(&ClientToRelay::SendReliable {
                             target,
                             channel,
@@ -2061,11 +2179,28 @@ async fn run_relay_client_loop(
                                 break;
                             }
                         };
-                        let send_err = match writer_tx.try_send(encoded) {
+                        let frame = RelayWriterFrame {
+                            bytes: encoded,
+                            _permit: permit,
+                        };
+                        let closed_reason = match writer_tx.try_send(frame) {
                             Ok(()) => None,
-                            Err(mpsc::error::TrySendError::Full(_)) => {
-                                if conn.close_reason().is_none() {
-                                    Some("relay reliable writer queue full".to_owned())
+                            Err(mpsc::error::TrySendError::Full(frame)) => {
+                                // Unreachable because in-flight permits <= channel_queue_cap;
+                                // never self-disconnect or drop reliable frames on client backpressure.
+                                let send_res = tokio::select! {
+                                    _ = wait_shutdown(&mut shutdown_rx) => {
+                                        readers.mark_closed();
+                                        finish_relay_writer(writer_tx, writer_handle).await;
+                                        conn.close(VarInt::from_u32(0), b"relay shutdown");
+                                        readers.close_and_join().await;
+                                        endpoint.close(VarInt::from_u32(0), b"relay shutdown");
+                                        break;
+                                    }
+                                    res = writer_tx.send(frame) => res,
+                                };
+                                if send_res.is_err() && conn.close_reason().is_none() {
+                                    Some("relay reliable writer closed".to_owned())
                                 } else {
                                     None
                                 }
@@ -2078,13 +2213,13 @@ async fn run_relay_client_loop(
                                 }
                             }
                         };
-                        if let Some(reason) = send_err {
+                        if let Some(reason) = closed_reason {
                             readers.close_and_join().await;
                             drop(writer_tx);
                             writer_handle.abort();
                             conn.close(VarInt::from_u32(3), reason.as_bytes());
                             let _ = inbound_tx.send(RelayInbound::Disconnected(reason)).await;
-                            endpoint.close(VarInt::from_u32(3), b"relay writer overflow");
+                            endpoint.close(VarInt::from_u32(3), b"relay writer closed");
                             break;
                         }
                     }
