@@ -34,7 +34,8 @@ use tethys_sim::{
 use crate::changeset::{
     ApproveReceipt, ChangeSetComparisonReport, ChangeSetPreviewOutcome, ChangeSetQueue,
     ChangeSetReviewManager, ChangeSetStatus, DEFAULT_QUEUE_REFRESH_INTERVAL_MS, FieldConflict,
-    RevertReceipt, SemanticDiffReport, load_project_scripts, load_project_shaders,
+    PendingChangeSet, RevertReceipt, SemanticDiffReport, changeset_content_digest,
+    load_project_scripts, load_project_shaders,
 };
 use crate::clock::MonotonicTimer;
 use crate::error::{PlayerError, PlayerResult};
@@ -318,6 +319,7 @@ pub struct PlayerSession {
     active_shaders: BTreeMap<String, String>,
     changeset_queue: ChangeSetQueue,
     selected_changeset_id: Option<String>,
+    selected_changeset_snapshot: Option<PendingChangeSet>,
     compared_changeset_id: Option<String>,
     changeset_diff: Option<SemanticDiffReport>,
     last_changeset_notice: Option<String>,
@@ -451,9 +453,13 @@ impl PlayerSession {
                 baseline_scripts.clone(),
                 baseline_shaders.clone(),
                 None,
-                None,
+                changeset_queue.last_discovery_warning().map(str::to_owned),
             ),
         };
+        let selected_changeset_snapshot = selected_changeset_id
+            .as_deref()
+            .and_then(|id| changeset_queue.get(id))
+            .map(|mgr| mgr.changeset().clone());
 
         let meta = extract_scene_meta(&active_workspace, config.scene.as_deref())?;
         let static_colliders_cache = StaticCollidersCache::new();
@@ -511,6 +517,7 @@ impl PlayerSession {
             active_shaders,
             changeset_queue,
             selected_changeset_id,
+            selected_changeset_snapshot,
             compared_changeset_id: None,
             changeset_diff,
             last_changeset_notice,
@@ -862,15 +869,19 @@ impl PlayerSession {
     ///   from a prior preview are despawned and stale `EntityAssetBindings` handles are released.
     pub fn select_changeset(&mut self, id: Option<&str>) -> PlayerResult<()> {
         let Some(target_id) = id else {
+            let next_workspace = self.baseline_workspace.clone();
+            let next_scripts = self.baseline_scripts.clone();
+            let next_shaders = self.baseline_shaders.clone();
+            self.reload_runtime_clean_slate_for(&next_workspace, &next_scripts)?;
             self.selected_changeset_id = None;
+            self.selected_changeset_snapshot = None;
             self.compared_changeset_id = None;
-            self.active_workspace = self.baseline_workspace.clone();
-            self.active_scripts = self.baseline_scripts.clone();
-            self.active_shaders = self.baseline_shaders.clone();
+            self.active_workspace = next_workspace;
+            self.active_scripts = next_scripts;
+            self.active_shaders = next_shaders;
             self.changeset_diff = None;
             self.last_changeset_notice =
                 Some("Cleared ChangeSet preview; viewing canonical disk workspace".to_owned());
-            self.reload_active_runtime_clean_slate()?;
             return Ok(());
         };
 
@@ -880,7 +891,9 @@ impl PlayerSession {
             });
         };
 
-        if status == ChangeSetStatus::PendingReview {
+        let (next_workspace, next_scripts, next_shaders, next_diff, next_notice) = if status
+            == ChangeSetStatus::PendingReview
+        {
             match self.changeset_queue.resolve_preview(target_id)? {
                 ChangeSetPreviewOutcome::Clean {
                     workspace,
@@ -890,58 +903,73 @@ impl PlayerSession {
                     auto_merged,
                     ..
                 } => {
-                    self.active_workspace = *workspace;
-                    self.active_scripts = scripts;
-                    self.active_shaders = shaders;
-                    self.changeset_diff = Some(diff);
-                    self.last_changeset_notice = Some(if auto_merged {
+                    let notice = if auto_merged {
                         format!(
                             "Previewing 3-way merged ChangeSet '{target_id}' in memory (zero disk writes)"
                         )
                     } else {
                         format!("Previewing ChangeSet '{target_id}' in memory (zero disk writes)")
-                    });
+                    };
+                    (*workspace, scripts, shaders, Some(diff), Some(notice))
                 }
-                ChangeSetPreviewOutcome::Conflict { conflicts } => {
-                    self.active_workspace = self.baseline_workspace.clone();
-                    self.active_scripts = self.baseline_scripts.clone();
-                    self.active_shaders = self.baseline_shaders.clone();
-                    self.changeset_diff = None;
-                    self.last_changeset_notice = Some(format!(
+                ChangeSetPreviewOutcome::Conflict { conflicts } => (
+                    self.baseline_workspace.clone(),
+                    self.baseline_scripts.clone(),
+                    self.baseline_shaders.clone(),
+                    None,
+                    Some(format!(
                         "ChangeSet '{target_id}' has {} merge conflict(s) against disk head",
                         conflicts.len()
-                    ));
-                }
-                ChangeSetPreviewOutcome::StaleBase { expected, actual } => {
-                    self.active_workspace = self.baseline_workspace.clone();
-                    self.active_scripts = self.baseline_scripts.clone();
-                    self.active_shaders = self.baseline_shaders.clone();
-                    self.changeset_diff = None;
-                    self.last_changeset_notice = Some(format!(
+                    )),
+                ),
+                ChangeSetPreviewOutcome::StaleBase { expected, actual } => (
+                    self.baseline_workspace.clone(),
+                    self.baseline_scripts.clone(),
+                    self.baseline_shaders.clone(),
+                    None,
+                    Some(format!(
                         "ChangeSet '{target_id}' is stale (base '{expected}' != disk '{actual}')"
-                    ));
-                }
+                    )),
+                ),
             }
         } else {
-            self.active_workspace = self.baseline_workspace.clone();
-            self.active_scripts = self.baseline_scripts.clone();
-            self.active_shaders = self.baseline_shaders.clone();
-            self.changeset_diff = self.changeset_queue.get_cached_diff(target_id).cloned();
-            self.last_changeset_notice = Some(format!(
-                "Selected ChangeSet '{target_id}' (status: {status:?})"
-            ));
-        }
+            (
+                self.baseline_workspace.clone(),
+                self.baseline_scripts.clone(),
+                self.baseline_shaders.clone(),
+                self.changeset_queue.get_cached_diff(target_id).cloned(),
+                Some(format!(
+                    "Selected ChangeSet '{target_id}' (status: {status:?})"
+                )),
+            )
+        };
 
+        let next_compared_id = if self.compared_changeset_id.as_deref() == Some(target_id) {
+            None
+        } else {
+            if let Some(right_id) = self.compared_changeset_id.clone() {
+                let _ = self
+                    .changeset_queue
+                    .ensure_comparison_cached(target_id, &right_id)?;
+            }
+            self.compared_changeset_id.clone()
+        };
+
+        // Reload the runtime cleanly BEFORE committing any `active_*` or selection fields so a
+        // failed preview leaves the previous live simulation state completely intact.
+        self.reload_runtime_clean_slate_for(&next_workspace, &next_scripts)?;
+
+        self.active_workspace = next_workspace;
+        self.active_scripts = next_scripts;
+        self.active_shaders = next_shaders;
+        self.changeset_diff = next_diff;
+        self.last_changeset_notice = next_notice;
         self.selected_changeset_id = Some(target_id.to_owned());
-        if self.compared_changeset_id.as_deref() == Some(target_id) {
-            self.compared_changeset_id = None;
-        } else if let Some(right_id) = self.compared_changeset_id.clone() {
-            let _ = self
-                .changeset_queue
-                .ensure_comparison_cached(target_id, &right_id)?;
-        }
-
-        self.reload_active_runtime_clean_slate()?;
+        self.selected_changeset_snapshot = self
+            .changeset_queue
+            .get(target_id)
+            .map(|mgr| mgr.changeset().clone());
+        self.compared_changeset_id = next_compared_id;
         Ok(())
     }
 
@@ -977,11 +1005,45 @@ impl PlayerSession {
     /// authority, 3-way merging if needed, and enforcing post-merge `critic.check`), then reloads
     /// the session cleanly from disk.
     pub fn approve_changeset_by_id(&mut self, id: &str) -> PlayerResult<ApproveReceipt> {
-        let receipt = self.changeset_queue.approve_by_id(id, &self.project_root)?;
-        self.selected_changeset_id = Some(id.to_owned());
-        if self.compared_changeset_id.as_deref() == Some(id) {
-            self.compared_changeset_id = None;
+        // Guard against preview-vs-queue drift if the queue was refreshed out-of-band without
+        // rebuilding the selected RAM preview.
+        if self.selected_changeset_id.as_deref() == Some(id)
+            && let Some(previewed) = self.selected_changeset_snapshot.clone()
+            && let Some(current) = self.changeset_queue.get(id).map(|m| m.changeset().clone())
+            && current != previewed
+        {
+            let expected = changeset_content_digest(&previewed);
+            let actual = changeset_content_digest(&current);
+            let _ = self.rebuild_selected_preview_or_reset(id);
+            return Err(PlayerError::StaleRevision {
+                expected,
+                actual,
+                operation: "approve",
+            });
         }
+
+        let receipt = match self.changeset_queue.approve_by_id(id, &self.project_root) {
+            Ok(receipt) => receipt,
+            Err(err) => {
+                if self.selected_changeset_id.as_deref() == Some(id) {
+                    let queue_snapshot =
+                        self.changeset_queue.get(id).map(|m| m.changeset().clone());
+                    if queue_snapshot != self.selected_changeset_snapshot {
+                        let _ = self.rebuild_selected_preview_or_reset(id);
+                    }
+                }
+                return Err(err);
+            }
+        };
+
+        self.selected_changeset_id = Some(id.to_owned());
+        self.selected_changeset_snapshot = self
+            .changeset_queue
+            .get(id)
+            .map(|mgr| mgr.changeset().clone());
+        // Head changed: clear comparison target so UI never stays stuck on `Uncompare` with an
+        // empty invalidated comparison drawer.
+        self.compared_changeset_id = None;
         let notice = format!(
             "Approved ChangeSet '{}' (rev {})",
             receipt.changeset_id, receipt.approved_rev
@@ -1006,8 +1068,14 @@ impl PlayerSession {
             )
         };
 
-        if self.compared_changeset_id.as_deref() == Some(id) {
+        if receipt.disk_restored || self.compared_changeset_id.as_deref() == Some(id) {
             self.compared_changeset_id = None;
+        }
+        if self.selected_changeset_id.as_deref() == Some(id) {
+            self.selected_changeset_snapshot = self
+                .changeset_queue
+                .get(id)
+                .map(|mgr| mgr.changeset().clone());
         }
 
         if receipt.disk_restored || self.selected_changeset_id.as_deref() == Some(id) {
@@ -1028,22 +1096,56 @@ impl PlayerSession {
 
     /// Throttled non-per-frame poll of `<project_root>/.tethys/changesets/` with a custom
     /// interval in milliseconds.
+    ///
+    /// Whenever the currently selected ChangeSet's on-disk content or status changed, cleanly
+    /// rebuilds its RAM preview (or resets to disk head + clears selection with a visible notice
+    /// if preview fails) so preview never diverges from the selected queue entry.
     pub fn poll_changeset_queue_with_interval(&mut self, interval_ms: u64) -> PlayerResult<bool> {
         let changed = self
             .changeset_queue
             .refresh_if_due(&self.project_root, interval_ms)?;
         if changed {
-            if let Some(ref sel) = self.selected_changeset_id
-                && self.changeset_queue.get(sel).is_none()
-            {
-                self.selected_changeset_id = None;
-                self.changeset_diff = None;
+            if let Some(sel) = self.selected_changeset_id.clone() {
+                match self
+                    .changeset_queue
+                    .get(&sel)
+                    .map(|m| m.changeset().clone())
+                {
+                    None => {
+                        let notice = format!(
+                            "Selected ChangeSet '{sel}' was removed on disk; reset to canonical disk workspace"
+                        );
+                        self.reset_preview_to_disk_head(notice)?;
+                    }
+                    Some(current_cs)
+                        if self.selected_changeset_snapshot.as_ref() != Some(&current_cs) =>
+                    {
+                        self.rebuild_selected_preview_or_reset(&sel)?;
+                    }
+                    Some(_) => {}
+                }
             }
-            if let Some(ref cmp) = self.compared_changeset_id
-                && self.changeset_queue.get(cmp).is_none()
-            {
-                self.compared_changeset_id = None;
+            if let Some(cmp) = self.compared_changeset_id.clone() {
+                if self.changeset_queue.get(&cmp).is_none() {
+                    self.compared_changeset_id = None;
+                } else if let Some(sel) = self.selected_changeset_id.clone()
+                    && self
+                        .changeset_queue
+                        .get_cached_comparison(&sel, &cmp)
+                        .is_none()
+                    && self
+                        .changeset_queue
+                        .ensure_comparison_cached(&sel, &cmp)
+                        .is_err()
+                {
+                    self.compared_changeset_id = None;
+                }
             }
+        }
+        if let Some(warn) = self.changeset_queue.last_discovery_warning()
+            && self.last_changeset_notice.is_none()
+        {
+            self.last_changeset_notice = Some(warn.to_owned());
         }
         Ok(changed)
     }
@@ -1592,13 +1694,48 @@ impl PlayerSession {
         }
     }
 
-    fn reload_active_runtime_clean_slate(&mut self) -> PlayerResult<()> {
+    fn rebuild_selected_preview_or_reset(&mut self, id: &str) -> PlayerResult<()> {
+        if self.changeset_queue.get(id).is_none() {
+            let notice = format!(
+                "Selected ChangeSet '{id}' was removed on disk; reset to canonical disk workspace"
+            );
+            return self.reset_preview_to_disk_head(notice);
+        }
+        if let Err(err) = self.select_changeset(Some(id)) {
+            let notice = format!(
+                "Selected ChangeSet '{id}' changed on disk and preview failed ({err}); reset to canonical disk workspace"
+            );
+            return self.reset_preview_to_disk_head(notice);
+        }
+        Ok(())
+    }
+
+    fn reset_preview_to_disk_head(&mut self, notice: String) -> PlayerResult<()> {
+        let next_workspace = self.baseline_workspace.clone();
+        let next_scripts = self.baseline_scripts.clone();
+        let next_shaders = self.baseline_shaders.clone();
+        self.reload_runtime_clean_slate_for(&next_workspace, &next_scripts)?;
+        self.active_workspace = next_workspace;
+        self.active_scripts = next_scripts;
+        self.active_shaders = next_shaders;
+        self.selected_changeset_id = None;
+        self.selected_changeset_snapshot = None;
+        self.compared_changeset_id = None;
+        self.changeset_diff = None;
+        self.last_changeset_notice = Some(notice);
+        Ok(())
+    }
+
+    fn reload_runtime_clean_slate_for(
+        &mut self,
+        workspace: &ProjectWorkspace,
+        scripts: &BTreeMap<String, String>,
+    ) -> PlayerResult<()> {
         let preferred_scene = self.scene_dir.clone();
-        let target_scene = self
-            .active_workspace
+        let target_scene = workspace
             .lookup_scene(&preferred_scene)
             .map(|_| preferred_scene);
-        self.reload_scene_runtime(target_scene.as_deref(), self.seed)?;
+        self.reload_scene_runtime_for(workspace, scripts, target_scene.as_deref(), self.seed)?;
         self.mode = PlaybackMode::Live;
         self.accumulator_secs = 0.0;
         self.reset_audio_and_discontinuity_for_scene_reload(false)?;
@@ -1610,22 +1747,27 @@ impl PlayerSession {
         diff: Option<SemanticDiffReport>,
         notice: String,
     ) -> PlayerResult<()> {
-        self.baseline_workspace = ProjectWorkspace::load_from_dir(&self.project_root)?;
-        self.baseline_scripts = load_project_scripts(&self.project_root)?;
-        self.baseline_shaders = load_project_shaders(&self.project_root)?;
+        let next_workspace = ProjectWorkspace::load_from_dir(&self.project_root)?;
+        let next_scripts = load_project_scripts(&self.project_root)?;
+        let next_shaders = load_project_shaders(&self.project_root)?;
+        let next_catalog = Arc::new(AssetCatalog::load_from_project_root(&self.project_root)?);
         self.changeset_queue.sync_disk_head(
-            self.baseline_workspace.clone(),
-            self.baseline_scripts.clone(),
-            self.baseline_shaders.clone(),
+            next_workspace.clone(),
+            next_scripts.clone(),
+            next_shaders.clone(),
         )?;
-        self.active_workspace = self.baseline_workspace.clone();
-        self.active_scripts = self.baseline_scripts.clone();
-        self.active_shaders = self.baseline_shaders.clone();
-        self.asset_catalog = Arc::new(AssetCatalog::load_from_project_root(&self.project_root)?);
+        self.baseline_workspace = next_workspace.clone();
+        self.baseline_scripts = next_scripts.clone();
+        self.baseline_shaders = next_shaders.clone();
+        self.active_workspace = next_workspace.clone();
+        self.active_scripts = next_scripts.clone();
+        self.active_shaders = next_shaders;
+        self.asset_catalog = next_catalog;
+        self.compared_changeset_id = None;
         self.changeset_diff = diff;
         self.last_changeset_notice = Some(notice);
 
-        self.reload_active_runtime_clean_slate()
+        self.reload_runtime_clean_slate_for(&next_workspace, &next_scripts)
     }
 
     fn mute_audio_for_pause(&mut self) -> PlayerResult<()> {
@@ -1818,11 +1960,23 @@ impl PlayerSession {
         scene_override: Option<&str>,
         seed: u64,
     ) -> PlayerResult<()> {
-        let meta = extract_scene_meta(&self.active_workspace, scene_override)?;
+        let workspace = self.active_workspace.clone();
+        let scripts = self.active_scripts.clone();
+        self.reload_scene_runtime_for(&workspace, &scripts, scene_override, seed)
+    }
+
+    fn reload_scene_runtime_for(
+        &mut self,
+        workspace: &ProjectWorkspace,
+        scripts: &BTreeMap<String, String>,
+        scene_override: Option<&str>,
+        seed: u64,
+    ) -> PlayerResult<()> {
+        let meta = extract_scene_meta(workspace, scene_override)?;
         let (shared_static, scene_geometry) = self
             .static_colliders_cache
             .get_or_build_with_geometry_and_assets(
-                &self.active_workspace,
+                workspace,
                 &meta.scene_dir,
                 Some(self.asset_catalog.as_ref()),
             )?;
@@ -1830,8 +1984,8 @@ impl PlayerSession {
         let effective_checkpoint_slots =
             self.checkpoint_ring_capacity.max(MIN_CHECKPOINT_RING_SLOTS);
         let mut booted = build_scene_sim_with_assets(
-            &self.active_workspace,
-            &self.active_scripts,
+            workspace,
+            scripts,
             &meta.scene_dir,
             seed,
             Some(shared_static),
@@ -1847,7 +2001,7 @@ impl PlayerSession {
         let mut checkpoint_slots = BTreeMap::new();
         checkpoint_slots.insert(tick0, 0);
 
-        let scratch_world = booted.build_scratch_world(&self.active_workspace)?;
+        let scratch_world = booted.build_scratch_world(workspace)?;
 
         self.scene_dir = meta.scene_dir;
         self.seed = seed;

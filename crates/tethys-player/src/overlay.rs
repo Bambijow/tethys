@@ -20,18 +20,56 @@ use crate::session::{PlaybackMode, PlayerMetrics, PlayerSession};
 /// from one another.
 const PANEL_MARGIN_PT: f32 = 8.0;
 
-/// Computes an [`OverlayInputGate`] from the live [`egui::Context`] state and whether `egui_winit`
-/// consumed the current window event, blocking pointer events whenever `egui` wants pointer input
-/// OR the pointer is hovering over an overlay panel (`is_pointer_over_area()`).
+/// Computes an [`OverlayInputGate`] from the live [`egui::Context`] state and class-specific
+/// event-consumption flags (`pointer_consumed` for pointer/scroll/touch events,
+/// `keyboard_consumed` for keyboard/IME events), blocking pointer events whenever `egui`
+/// consumed a pointer event, wants pointer input, or the pointer is hovering over an overlay
+/// panel (`is_pointer_over_area()`), and blocking keyboard events only when `egui` consumed a
+/// keyboard event or explicitly wants keyboard input (`wants_keyboard_input()`).
 #[must_use]
 pub fn overlay_input_gate_from_context(
     ctx: &egui::Context,
-    event_consumed: bool,
+    pointer_consumed: bool,
+    keyboard_consumed: bool,
 ) -> OverlayInputGate {
     OverlayInputGate::new(
-        event_consumed || ctx.wants_pointer_input() || ctx.is_pointer_over_area(),
-        event_consumed || ctx.wants_keyboard_input(),
+        pointer_consumed || ctx.wants_pointer_input() || ctx.is_pointer_over_area(),
+        keyboard_consumed || ctx.wants_keyboard_input(),
     )
+}
+
+/// Computes an [`OverlayInputGate`] for a specific `winit` [`winit::event::WindowEvent`],
+/// applying `event_consumed` strictly to the matching input class (pointer/scroll/touch events
+/// gate pointer; keyboard/IME events gate keyboard) so clicking an overlay control never drops
+/// held gameplay movement keys unless `egui` specifically claims keyboard focus.
+#[must_use]
+pub fn overlay_input_gate_for_window_event(
+    ctx: &egui::Context,
+    event: &winit::event::WindowEvent,
+    event_consumed: bool,
+) -> OverlayInputGate {
+    let pointer_consumed = event_consumed
+        && matches!(
+            event,
+            winit::event::WindowEvent::MouseInput { .. }
+                | winit::event::WindowEvent::CursorMoved { .. }
+                | winit::event::WindowEvent::MouseWheel { .. }
+                | winit::event::WindowEvent::CursorEntered { .. }
+                | winit::event::WindowEvent::CursorLeft { .. }
+                | winit::event::WindowEvent::Touch(_)
+                | winit::event::WindowEvent::PinchGesture { .. }
+                | winit::event::WindowEvent::DoubleTapGesture { .. }
+                | winit::event::WindowEvent::PanGesture { .. }
+                | winit::event::WindowEvent::RotationGesture { .. }
+        );
+    let keyboard_consumed = event_consumed
+        && matches!(
+            event,
+            winit::event::WindowEvent::KeyboardInput { .. }
+                | winit::event::WindowEvent::ModifiersChanged(_)
+                | winit::event::WindowEvent::Ime(_)
+        );
+    overlay_input_gate_from_context(ctx, pointer_consumed, keyboard_consumed)
 }
 
 /// Declarative user interaction emitted by [`draw_overlay`] for application via
@@ -1753,5 +1791,83 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn clicking_overlay_with_pointer_consumed_preserves_held_gameplay_movement_key() {
+        use crate::input::InputState;
+        use tethys_sim::KeyCode as SimKeyCode;
+        use winit::event::{ElementState, MouseButton, WindowEvent};
+        use winit::keyboard::KeyCode as WinitKeyCode;
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::default_overlay_font_definitions());
+        let mut ui_state = OverlayUiState::default();
+        let snapshot = sample_overlay_snapshot(PlaybackMode::Live, false);
+        let screen_rect = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(1280.0, 720.0));
+
+        // Run a frame so overlay panels exist while `wants_keyboard_input == false`.
+        for _ in 0..2 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    ..Default::default()
+                },
+                |ctx| {
+                    let _ = draw_overlay(ctx, &snapshot, &mut ui_state);
+                },
+            );
+        }
+        assert!(
+            !ctx.wants_keyboard_input(),
+            "overlay without focused text box must not claim keyboard focus"
+        );
+
+        let mut input = InputState::new();
+        let initial_gate = overlay_input_gate_from_context(&ctx, false, false);
+        assert!(!initial_gate.egui_wants_keyboard);
+
+        // Player holds KeyW to move in the game viewport.
+        assert!(input.on_gated_key_event(WinitKeyCode::KeyW, true, initial_gate));
+        assert!(input.held_keys().contains(&SimKeyCode::KeyW));
+        let _ = input.drain_tick_input(0);
+
+        // User clicks an overlay button: `egui_winit` reports `consumed = true` for `MouseInput`,
+        // while `ctx.wants_keyboard_input()` remains `false`.
+        let click_event = WindowEvent::MouseInput {
+            device_id: winit::event::DeviceId::dummy(),
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+        };
+        let click_gate = overlay_input_gate_for_window_event(&ctx, &click_event, true);
+        assert!(
+            click_gate.egui_wants_pointer,
+            "consumed MouseInput must gate pointer events"
+        );
+        assert!(
+            !click_gate.egui_wants_keyboard,
+            "consumed MouseInput must NOT gate keyboard events when wants_keyboard_input == false"
+        );
+
+        // Focus transition only affects pointer; held KeyW MUST remain latched!
+        input.on_overlay_focus_changed(initial_gate, click_gate);
+        assert!(
+            input.held_keys().contains(&SimKeyCode::KeyW),
+            "clicking overlay must NOT drop held gameplay movement key KeyW"
+        );
+        assert!(
+            !input.has_pending_events(),
+            "no spurious KeyW release should be queued"
+        );
+        // The pointer click itself is still blocked from reaching gameplay.
+        assert!(!input.on_gated_mouse_button(MouseButton::Left, true, click_gate));
+        assert!(input.held_buttons().is_empty());
+
+        // When egui explicitly consumes a keyboard event (or claims keyboard focus), THEN the
+        // held KeyW is cleanly released.
+        let kb_gate = overlay_input_gate_from_context(&ctx, false, true);
+        assert!(kb_gate.egui_wants_keyboard);
+        input.on_overlay_focus_changed(click_gate, kb_gate);
+        assert!(input.held_keys().is_empty());
     }
 }

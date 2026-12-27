@@ -53,7 +53,7 @@ pub use input::{
 pub use overlay::{
     ChangeSetComparisonView, ChangeSetOverlayView, ChangeSetQueueItemView, OverlayAction,
     OverlayLayoutReport, OverlaySnapshot, OverlayUiState, apply_overlay_actions, draw_overlay,
-    overlay_input_gate_from_context,
+    overlay_input_gate_for_window_event, overlay_input_gate_from_context,
 };
 pub use scene_bridge::{
     DebugToggles, MAX_CACHED_GPU_MESHES, MAX_CACHED_GPU_TEXTURES, MAX_CACHED_VRAM_BYTES,

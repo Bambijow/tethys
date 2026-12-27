@@ -311,12 +311,14 @@ impl ChangeSetReviewManager {
     }
 
     /// Scans `<project_root>/.tethys/changesets/*.changeset.json` in deterministic sorted order
-    /// (ignoring hidden dotfiles and `.tmp-*` atomic spool files) and returns the latest entry
-    /// whose status is [`ChangeSetStatus::PendingReview`].
+    /// (ignoring hidden dotfiles, `.tmp-*` atomic spool files, and individually malformed files)
+    /// and returns the latest valid entry whose status is [`ChangeSetStatus::PendingReview`].
     pub fn discover_latest_pending(project_root: &Path) -> PlayerResult<Option<Self>> {
         let candidates = scan_changeset_files(project_root)?;
         for (_, path, _) in candidates.into_iter().rev() {
-            let manager = Self::load_from_path(&path)?;
+            let Ok(manager) = Self::load_from_path(&path) else {
+                continue;
+            };
             if manager.changeset.status == ChangeSetStatus::PendingReview {
                 return Ok(Some(manager));
             }
@@ -903,6 +905,9 @@ enum ResolvedAgainstHead {
     },
 }
 
+/// Composite historical snapshot key `(workspace_rev, scripts_digest, shaders_digest)`.
+type KnownSnapshotKey = (String, String, String);
+
 /// Multi-ChangeSet swarm review queue with `.tmp-*` spool filtering, throttled non-per-frame
 /// polling, bounded historical base caching (`known_bases`), 3-way semantic workspace/text
 /// merging, memoized diffs & comparisons, cross-process disk authority, and mandatory post-merge
@@ -912,11 +917,19 @@ pub struct ChangeSetQueue {
     entries: BTreeMap<String, ChangeSetReviewManager>,
     file_signatures: BTreeMap<PathBuf, FileStatSignature>,
     path_to_id: BTreeMap<PathBuf, String>,
+    explicit_ids: BTreeSet<String>,
+    skipped_files: BTreeMap<PathBuf, String>,
+    last_discovery_warning: Option<String>,
     last_poll_timer: MonotonicTimer,
 
     disk_head: KnownBaseSnapshot,
+    /// Immutable first-seen `workspace_rev -> baseline` snapshots preserved so script-only or
+    /// shader-only commits at the same `workspace_rev` never overwrite the original baseline.
     known_bases: BTreeMap<String, KnownBaseSnapshot>,
     known_base_order: VecDeque<String>,
+    /// Full snapshots indexed by `(workspace_rev, scripts_digest, shaders_digest)`.
+    known_snapshots: BTreeMap<KnownSnapshotKey, KnownBaseSnapshot>,
+    known_snapshot_order: VecDeque<KnownSnapshotKey>,
     known_scripts: BTreeMap<String, BTreeMap<String, String>>,
     known_script_order: VecDeque<String>,
     known_shaders: BTreeMap<String, BTreeMap<String, String>>,
@@ -962,10 +975,15 @@ impl ChangeSetQueue {
             entries: BTreeMap::new(),
             file_signatures: BTreeMap::new(),
             path_to_id: BTreeMap::new(),
+            explicit_ids: BTreeSet::new(),
+            skipped_files: BTreeMap::new(),
+            last_discovery_warning: None,
             last_poll_timer: MonotonicTimer::start(),
             disk_head: disk_head.clone(),
             known_bases: BTreeMap::new(),
             known_base_order: VecDeque::new(),
+            known_snapshots: BTreeMap::new(),
+            known_snapshot_order: VecDeque::new(),
             known_scripts: BTreeMap::new(),
             known_script_order: VecDeque::new(),
             known_shaders: BTreeMap::new(),
@@ -998,7 +1016,12 @@ impl ChangeSetQueue {
 
     /// Immediately scans `<project_root>/.tethys/changesets/` (strictly ignoring `.tmp-*` and
     /// hidden dotfiles), parsing only new or modified `*.changeset.json` files while preserving
-    /// unchanged entries and in-session `PreApproveSnapshot`s.
+    /// unchanged entries, explicitly staged `--changeset` entries that still exist on disk, and
+    /// in-session `PreApproveSnapshot`s.
+    ///
+    /// Per-file parse/validation failures are isolated so one malformed `*.changeset.json` file
+    /// records a non-fatal warning in [`Self::last_discovery_warning`] and never blocks valid
+    /// queue entries.
     pub fn force_refresh(&mut self, project_root: &Path) -> PlayerResult<bool> {
         let _ = self.last_poll_timer.reset();
         self.disk_poll_count = self.disk_poll_count.saturating_add(1);
@@ -1012,37 +1035,44 @@ impl ChangeSetQueue {
             if self.file_signatures.get(&path) == Some(&sig) {
                 continue;
             }
-
-            let mut loaded = ChangeSetReviewManager::load_from_path(&path)?;
-            self.files_parsed_count = self.files_parsed_count.saturating_add(1);
-            let new_id = loaded.changeset().changeset_id.clone();
-
-            // Preserve in-session `PreApproveSnapshot` when re-reading the same approved file.
-            if let Some(existing) = self.entries.get(&new_id)
-                && existing.status() == ChangeSetStatus::Approved
-                && loaded.status() == ChangeSetStatus::Approved
-                && existing.approved_rev() == loaded.approved_rev()
-                && existing.approved_scripts_digest() == loaded.approved_scripts_digest()
-                && existing.approved_shaders_digest() == loaded.approved_shaders_digest()
-            {
-                loaded.pre_approve_snapshot = existing.pre_approve_snapshot.clone();
+            if self.reload_changeset_file_isolated(&path, sig, false) {
+                changed = true;
             }
+        }
 
-            if let Some(old_id) = self.path_to_id.insert(path.clone(), new_id.clone())
-                && old_id != new_id
-            {
-                self.entries.remove(&old_id);
-                self.invalidate_caches_for_id(&old_id);
+        // Preserve explicitly staged entries (e.g. `--changeset` passed via relative path or
+        // outside `.tethys/changesets/`) while their source file still exists on disk, reloading
+        // them cleanly if their on-disk signature changed.
+        let explicit_external: Vec<(String, PathBuf)> = self
+            .explicit_ids
+            .iter()
+            .filter_map(|id| {
+                let sp = self.entries.get(id)?.source_path()?;
+                (!seen_paths.contains(sp)).then(|| (id.clone(), sp.to_path_buf()))
+            })
+            .collect();
+        for (_id, path) in explicit_external {
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    seen_paths.insert(path.clone());
+                    if !meta.file_type().is_symlink() && meta.is_file() {
+                        let sig = file_stat_signature(&meta);
+                        if self.file_signatures.get(&path) != Some(&sig)
+                            && self.reload_changeset_file_isolated(&path, sig, true)
+                        {
+                            changed = true;
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    seen_paths.insert(path);
+                }
             }
-
-            self.file_signatures.insert(path, sig);
-            self.entries.insert(new_id.clone(), loaded);
-            self.invalidate_caches_for_id(&new_id);
-            changed = true;
         }
 
         // Remove on-disk entries whose files disappeared (never evicting in-memory-only entries
-        // where `source_path.is_none()`).
+        // where `source_path.is_none()` or explicitly staged files still present on disk).
         let removed_paths: Vec<PathBuf> = self
             .file_signatures
             .keys()
@@ -1051,6 +1081,7 @@ impl ChangeSetQueue {
             .collect();
         for path in removed_paths {
             self.file_signatures.remove(&path);
+            self.skipped_files.remove(&path);
             if let Some(id) = self.path_to_id.remove(&path) {
                 let is_same_source = self
                     .entries
@@ -1059,28 +1090,113 @@ impl ChangeSetQueue {
                     .is_some_and(|sp| sp == path.as_path());
                 if is_same_source {
                     self.entries.remove(&id);
+                    self.explicit_ids.remove(&id);
                     self.invalidate_caches_for_id(&id);
                     changed = true;
                 }
             }
         }
 
+        self.last_discovery_warning = format_discovery_warning(&self.skipped_files);
         Ok(changed)
     }
 
-    /// Inserts or replaces a [`ChangeSetReviewManager`] in the queue (useful for explicitly staged
-    /// or in-memory ChangeSets without an on-disk path).
-    pub fn insert_manager(&mut self, manager: ChangeSetReviewManager) {
-        let id = manager.changeset().changeset_id.clone();
-        if let Some(sp) = manager.source_path() {
-            if let Ok(meta) = std::fs::symlink_metadata(sp) {
-                self.file_signatures
-                    .insert(sp.to_path_buf(), file_stat_signature(&meta));
+    fn reload_changeset_file_isolated(
+        &mut self,
+        path: &Path,
+        sig: FileStatSignature,
+        preserve_explicit: bool,
+    ) -> bool {
+        match ChangeSetReviewManager::load_from_path(path) {
+            Ok(mut loaded) => {
+                loaded.source_path = Some(path.to_path_buf());
+                self.skipped_files.remove(path);
+                self.files_parsed_count = self.files_parsed_count.saturating_add(1);
+                let new_id = loaded.changeset().changeset_id.clone();
+
+                // Preserve in-session `PreApproveSnapshot` when re-reading the same approved file.
+                if let Some(existing) = self.entries.get(&new_id)
+                    && existing.status() == ChangeSetStatus::Approved
+                    && loaded.status() == ChangeSetStatus::Approved
+                    && existing.approved_rev() == loaded.approved_rev()
+                    && existing.approved_scripts_digest() == loaded.approved_scripts_digest()
+                    && existing.approved_shaders_digest() == loaded.approved_shaders_digest()
+                {
+                    loaded.pre_approve_snapshot = existing.pre_approve_snapshot.clone();
+                }
+
+                let mut was_explicit = preserve_explicit;
+                if let Some(old_id) = self.path_to_id.insert(path.to_path_buf(), new_id.clone())
+                    && old_id != new_id
+                {
+                    was_explicit |= self.explicit_ids.remove(&old_id);
+                    self.entries.remove(&old_id);
+                    self.invalidate_caches_for_id(&old_id);
+                }
+                if was_explicit {
+                    self.explicit_ids.insert(new_id.clone());
+                }
+
+                self.file_signatures.insert(path.to_path_buf(), sig);
+                self.entries.insert(new_id.clone(), loaded);
+                self.invalidate_caches_for_id(&new_id);
+                true
             }
-            self.path_to_id.insert(sp.to_path_buf(), id.clone());
+            Err(err) => {
+                self.file_signatures.insert(path.to_path_buf(), sig);
+                self.skipped_files
+                    .insert(path.to_path_buf(), err.to_string());
+                if let Some(old_id) = self.path_to_id.remove(path) {
+                    let is_same_source = self
+                        .entries
+                        .get(&old_id)
+                        .and_then(ChangeSetReviewManager::source_path)
+                        .is_some_and(|sp| sp == path);
+                    if is_same_source {
+                        self.entries.remove(&old_id);
+                        self.explicit_ids.remove(&old_id);
+                        self.invalidate_caches_for_id(&old_id);
+                        return true;
+                    }
+                }
+                false
+            }
         }
+    }
+
+    /// Inserts or replaces a [`ChangeSetReviewManager`] in the queue (useful for explicitly staged
+    /// `--changeset` files or in-memory ChangeSets without an on-disk path).
+    ///
+    /// Canonicalizes `source_path` when it exists on disk and is not a symlink so subsequent
+    /// [`Self::force_refresh`] polls match discovered paths and never evict explicitly staged
+    /// ChangeSets that still exist on disk.
+    pub fn insert_manager(&mut self, mut manager: ChangeSetReviewManager) {
+        let id = manager.changeset().changeset_id.clone();
+        if let Some(sp) = manager.source_path.clone() {
+            if let Ok(meta) = std::fs::symlink_metadata(&sp) {
+                let resolved_path = if !meta.file_type().is_symlink() {
+                    std::fs::canonicalize(&sp).unwrap_or(sp)
+                } else {
+                    sp
+                };
+                manager.source_path = Some(resolved_path.clone());
+                self.file_signatures
+                    .insert(resolved_path.clone(), file_stat_signature(&meta));
+                self.path_to_id.insert(resolved_path, id.clone());
+            } else {
+                self.path_to_id.insert(sp, id.clone());
+            }
+        }
+        self.explicit_ids.insert(id.clone());
         self.entries.insert(id.clone(), manager);
         self.invalidate_caches_for_id(&id);
+    }
+
+    /// Returns the most recent non-fatal discovery warning (e.g. when a malformed or truncated
+    /// `*.changeset.json` file was skipped during [`Self::force_refresh`]), if any.
+    #[must_use]
+    pub fn last_discovery_warning(&self) -> Option<&str> {
+        self.last_discovery_warning.as_deref()
     }
 
     /// Returns all queued [`ChangeSetReviewManager`] entries sorted deterministically by
@@ -1194,17 +1310,26 @@ impl ChangeSetQueue {
 
     /// Returns the memoized 3-way merge conflicts for `changeset_id` against the current disk
     /// head (or conflicts persisted on the ChangeSet itself) with ZERO filesystem I/O.
+    ///
+    /// Approved and Reverted entries never report stale preview conflicts.
     #[must_use]
     pub fn get_cached_conflicts(&self, changeset_id: &str) -> &[FieldConflict] {
+        let Some(entry) = self.entries.get(changeset_id) else {
+            return &[];
+        };
+        if !matches!(
+            entry.status(),
+            ChangeSetStatus::PendingReview | ChangeSetStatus::Conflict
+        ) {
+            return &[];
+        }
         let key = (changeset_id.to_owned(), self.disk_head.cache_key());
         if let Some(memo) = self.diff_cache.get(&key)
             && !memo.conflicts.is_empty()
         {
             return &memo.conflicts;
         }
-        self.entries
-            .get(changeset_id)
-            .map_or(&[], ChangeSetReviewManager::conflicts)
+        entry.conflicts()
     }
 
     /// Returns the memoized `ChangeSet-to-ChangeSet` [`ChangeSetComparisonReport`] for
@@ -1330,7 +1455,9 @@ impl ChangeSetQueue {
                         conflicts: conflicts.clone(),
                     },
                 );
-                if let Some(entry) = self.entries.get_mut(changeset_id) {
+                if let Some(entry) = self.entries.get_mut(changeset_id)
+                    && entry.status() == ChangeSetStatus::PendingReview
+                {
                     entry.changeset.status = ChangeSetStatus::Conflict;
                     entry.changeset.conflicts = conflicts.clone();
                 }
@@ -1511,6 +1638,77 @@ impl ChangeSetQueue {
         }
         if let Some(ref sp) = source_path {
             ensure_path_not_symlink(sp)?;
+            // Re-read and parse the on-disk ChangeSet file BEFORE touching any workspace files so
+            // external modifications or status changes cannot be overwritten or silently committed.
+            let disk_mgr = match ChangeSetReviewManager::load_from_path(sp) {
+                Ok(mut loaded) => {
+                    loaded.source_path = Some(sp.clone());
+                    loaded
+                }
+                Err(PlayerError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(PlayerError::ChangeSetState {
+                        reason: format!(
+                            "changeset file '{}' for '{}' no longer exists on disk",
+                            sp.display(),
+                            changeset_id
+                        ),
+                    });
+                }
+                Err(err) => return Err(err),
+            };
+            if disk_mgr.changeset() != &cs {
+                let disk_id = disk_mgr.changeset().changeset_id.clone();
+                let disk_status = disk_mgr.status();
+                let expected_digest = changeset_content_digest(&cs);
+                let actual_digest = changeset_content_digest(disk_mgr.changeset());
+
+                if let Ok(meta) = std::fs::symlink_metadata(sp) {
+                    self.file_signatures
+                        .insert(sp.clone(), file_stat_signature(&meta));
+                }
+                if disk_id == changeset_id {
+                    self.entries.insert(disk_id.clone(), disk_mgr);
+                    self.path_to_id.insert(sp.clone(), disk_id.clone());
+                    self.invalidate_caches_for_id(&disk_id);
+                } else {
+                    let is_same_source = self
+                        .entries
+                        .get(changeset_id)
+                        .and_then(ChangeSetReviewManager::source_path)
+                        .is_some_and(|p| p == sp.as_path());
+                    if is_same_source {
+                        self.entries.remove(changeset_id);
+                    }
+                    if self.explicit_ids.remove(changeset_id) {
+                        self.explicit_ids.insert(disk_id.clone());
+                    }
+                    self.path_to_id.insert(sp.clone(), disk_id.clone());
+                    self.entries.insert(disk_id.clone(), disk_mgr);
+                    self.invalidate_caches_for_id(changeset_id);
+                    self.invalidate_caches_for_id(&disk_id);
+                }
+
+                if disk_id != changeset_id {
+                    return Err(PlayerError::ChangeSetState {
+                        reason: format!(
+                            "changeset file '{}' changed id on disk from '{changeset_id}' to '{disk_id}' before approve",
+                            sp.display()
+                        ),
+                    });
+                }
+                if disk_status != ChangeSetStatus::PendingReview {
+                    return Err(PlayerError::ChangeSetState {
+                        reason: format!(
+                            "changeset '{changeset_id}' changed status on disk to {disk_status:?} before approve"
+                        ),
+                    });
+                }
+                return Err(PlayerError::StaleRevision {
+                    expected: expected_digest,
+                    actual: actual_digest,
+                    operation: "approve",
+                });
+            }
         }
 
         // 1. Cross-process disk authority: reload fresh workspace, scripts, and shaders from disk.
@@ -1799,53 +1997,54 @@ impl ChangeSetQueue {
         let rev = snap.workspace_rev.clone();
         let scripts_digest = snap.scripts_digest.clone();
         let shaders_digest = snap.shaders_digest.clone();
+        let full_key: KnownSnapshotKey =
+            (rev.clone(), scripts_digest.clone(), shaders_digest.clone());
 
+        // Preserve the earliest observed baseline for a given `workspace_rev` so script-only or
+        // shader-only commits sharing `workspace_rev` never overwrite the original scripts/shaders.
         if !self.known_bases.contains_key(&rev) {
             self.known_base_order.push_back(rev.clone());
+            self.known_bases.insert(rev, snap.clone());
+            evict_bounded(
+                &mut self.known_bases,
+                &mut self.known_base_order,
+                &self.disk_head.workspace_rev,
+            );
         }
-        self.known_bases.insert(rev, snap.clone());
-        while self.known_bases.len() > MAX_KNOWN_BASES {
-            if let Some(oldest) = self.known_base_order.pop_front() {
-                if oldest == self.disk_head.workspace_rev {
-                    self.known_base_order.push_back(oldest);
-                    break;
-                }
-                self.known_bases.remove(&oldest);
-            } else {
-                break;
-            }
+
+        if !self.known_snapshots.contains_key(&full_key) {
+            self.known_snapshot_order.push_back(full_key.clone());
+            self.known_snapshots.insert(full_key, snap.clone());
+            let head_full_key = (
+                self.disk_head.workspace_rev.clone(),
+                self.disk_head.scripts_digest.clone(),
+                self.disk_head.shaders_digest.clone(),
+            );
+            evict_bounded(
+                &mut self.known_snapshots,
+                &mut self.known_snapshot_order,
+                &head_full_key,
+            );
         }
 
         if !self.known_scripts.contains_key(&scripts_digest) {
             self.known_script_order.push_back(scripts_digest.clone());
-        }
-        self.known_scripts.insert(scripts_digest, snap.scripts);
-        while self.known_scripts.len() > MAX_KNOWN_BASES {
-            if let Some(oldest) = self.known_script_order.pop_front() {
-                if oldest == self.disk_head.scripts_digest {
-                    self.known_script_order.push_back(oldest);
-                    break;
-                }
-                self.known_scripts.remove(&oldest);
-            } else {
-                break;
-            }
+            self.known_scripts.insert(scripts_digest, snap.scripts);
+            evict_bounded(
+                &mut self.known_scripts,
+                &mut self.known_script_order,
+                &self.disk_head.scripts_digest,
+            );
         }
 
         if !self.known_shaders.contains_key(&shaders_digest) {
             self.known_shader_order.push_back(shaders_digest.clone());
-        }
-        self.known_shaders.insert(shaders_digest, snap.shaders);
-        while self.known_shaders.len() > MAX_KNOWN_BASES {
-            if let Some(oldest) = self.known_shader_order.pop_front() {
-                if oldest == self.disk_head.shaders_digest {
-                    self.known_shader_order.push_back(oldest);
-                    break;
-                }
-                self.known_shaders.remove(&oldest);
-            } else {
-                break;
-            }
+            self.known_shaders.insert(shaders_digest, snap.shaders);
+            evict_bounded(
+                &mut self.known_shaders,
+                &mut self.known_shader_order,
+                &self.disk_head.shaders_digest,
+            );
         }
     }
 
@@ -1861,14 +2060,26 @@ impl ChangeSetQueue {
         head: &KnownBaseSnapshot,
     ) -> PlayerResult<ResolvedAgainstHead> {
         let ws_matches = cs.base_rev == head.workspace_rev;
-        let scripts_match = cs
-            .base_scripts_digest
-            .as_deref()
-            .is_none_or(|d| d == head.scripts_digest);
-        let shaders_match = cs
-            .base_shaders_digest
-            .as_deref()
-            .is_none_or(|d| d == head.shaders_digest);
+        let earliest_base_for_rev = self.known_bases.get(&cs.base_rev);
+        let mutates_scripts = !cs.script_puts.is_empty() || !cs.removed_scripts.is_empty();
+        let mutates_shaders = !cs.shader_puts.is_empty() || !cs.removed_shaders.is_empty();
+
+        let scripts_match = match cs.base_scripts_digest.as_deref() {
+            Some(d) => d == head.scripts_digest,
+            None => {
+                !mutates_scripts
+                    || earliest_base_for_rev
+                        .is_none_or(|base| base.scripts_digest == head.scripts_digest)
+            }
+        };
+        let shaders_match = match cs.base_shaders_digest.as_deref() {
+            Some(d) => d == head.shaders_digest,
+            None => {
+                !mutates_shaders
+                    || earliest_base_for_rev
+                        .is_none_or(|base| base.shaders_digest == head.shaders_digest)
+            }
+        };
 
         if ws_matches && scripts_match && shaders_match {
             let (workspace, scripts, shaders) =
@@ -1883,10 +2094,19 @@ impl ChangeSetQueue {
         }
 
         // Locate common base workspace, scripts, and shaders for 3-way semantic merge.
-        let base_ws_snap = if ws_matches {
-            Some(head)
+        // Prefer an exact `(workspace_rev, scripts_digest, shaders_digest)` snapshot when digests
+        // are pinned, otherwise fall back to the immutable earliest baseline for `cs.base_rev`
+        // before falling back to `head` when `ws_matches`.
+        let base_ws_snap = if let (Some(sd), Some(shd)) = (
+            cs.base_scripts_digest.as_deref(),
+            cs.base_shaders_digest.as_deref(),
+        ) {
+            self.known_snapshots
+                .get(&(cs.base_rev.clone(), sd.to_owned(), shd.to_owned()))
+                .or(earliest_base_for_rev)
+                .or_else(|| ws_matches.then_some(head))
         } else {
-            self.known_bases.get(&cs.base_rev)
+            earliest_base_for_rev.or_else(|| ws_matches.then_some(head))
         };
         let Some(base_snap) = base_ws_snap else {
             return Ok(ResolvedAgainstHead::StaleBase {
@@ -1981,6 +2201,51 @@ impl ChangeSetQueue {
             merged_paths: merged_paths.into_iter().collect(),
         })
     }
+}
+
+fn evict_bounded<K: Ord + Clone, V>(map: &mut BTreeMap<K, V>, order: &mut VecDeque<K>, keep: &K) {
+    let mut remaining = order.len();
+    while map.len() > MAX_KNOWN_BASES && remaining > 0 {
+        remaining -= 1;
+        let Some(oldest) = order.pop_front() else {
+            break;
+        };
+        if &oldest == keep {
+            order.push_back(oldest);
+            continue;
+        }
+        map.remove(&oldest);
+    }
+}
+
+fn format_discovery_warning(skipped: &BTreeMap<PathBuf, String>) -> Option<String> {
+    let count = skipped.len();
+    if count == 0 {
+        return None;
+    }
+    let (first_path, first_reason) = skipped.iter().next()?;
+    let first_name = first_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("<unknown>");
+    if count == 1 {
+        Some(format!(
+            "Skipped malformed changeset '{first_name}': {first_reason}"
+        ))
+    } else {
+        Some(format!(
+            "Skipped {count} malformed changeset files (e.g. '{first_name}': {first_reason})"
+        ))
+    }
+}
+
+pub(crate) fn changeset_content_digest(cs: &PendingChangeSet) -> String {
+    let payload = cs
+        .to_canonical_json()
+        .or_else(|_| serde_json::to_string(cs).map_err(|_| ()))
+        .unwrap_or_default();
+    let hex = blake3::hash(payload.as_bytes()).to_hex();
+    format!("cs_{}", &hex[..16])
 }
 
 fn apply_changeset_in_ram(

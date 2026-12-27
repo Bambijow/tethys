@@ -28,7 +28,7 @@ use crate::input::OverlayInputGate;
 #[cfg(feature = "player-overlay")]
 use crate::overlay::{
     OverlaySnapshot, OverlayUiState, apply_overlay_actions, draw_overlay,
-    overlay_input_gate_from_context,
+    overlay_input_gate_for_window_event, overlay_input_gate_from_context,
 };
 use crate::scene_bridge::SceneRenderBridge;
 use crate::session::{PlaybackMode, PlayerSession, PlayerSessionConfig};
@@ -619,7 +619,11 @@ impl PlayerApp {
                 emitted = draw_overlay(ctx, &snapshot, &mut gpu.overlay_ui_state);
             });
             self.session
-                .set_overlay_input_gate(overlay_input_gate_from_context(&gpu.egui_ctx, false));
+                .set_overlay_input_gate(overlay_input_gate_from_context(
+                    &gpu.egui_ctx,
+                    false,
+                    false,
+                ));
             gpu.egui_state
                 .handle_platform_output(&gpu.window, full_output.platform_output.clone());
 
@@ -676,7 +680,7 @@ impl ApplicationHandler for PlayerApp {
         #[cfg(feature = "player-overlay")]
         let input_gate = {
             let egui_resp = gpu.egui_state.on_window_event(&gpu.window, &event);
-            overlay_input_gate_from_context(&gpu.egui_ctx, egui_resp.consumed)
+            overlay_input_gate_for_window_event(&gpu.egui_ctx, &event, egui_resp.consumed)
         };
         #[cfg(not(feature = "player-overlay"))]
         let input_gate = OverlayInputGate::default();

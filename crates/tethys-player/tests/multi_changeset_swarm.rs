@@ -931,7 +931,7 @@ fn overlay_input_isolation_blocks_gameplay_pointer_wheel_and_keyboard_and_releas
                 let _ = draw_overlay(ctx, &snapshot, &mut ui_state);
             },
         );
-        let gate = overlay_input_gate_from_context(&ctx, false);
+        let gate = overlay_input_gate_from_context(&ctx, false, false);
         assert!(
             gate.egui_wants_pointer,
             "hovering over multi-ChangeSet panel must set egui_wants_pointer == true"
@@ -982,4 +982,659 @@ fn overlay_input_isolation_blocks_gameplay_pointer_wheel_and_keyboard_and_releas
     assert!(session.input().held_buttons().is_empty());
     let release_frame = session.input_mut().drain_tick_input(2);
     assert_eq!(release_frame.events.len(), 2);
+}
+
+#[test]
+fn script_and_shader_only_changesets_with_none_digest_three_way_merge_and_detect_conflicts() {
+    let dir = TempSwarmProject::new("script_shader_none_digest");
+    let root = dir.path();
+    let (base_ws, _, _) = write_swarm_project(root);
+    let rev_0 = base_ws.revision_hash().expect("rev_0");
+
+    // Seed a multi-line script with two well-separated regions so we can test both overlapping
+    // conflict detection AND disjoint 3-way merge when `base_scripts_digest` is `None`.
+    let base_script = "\
+--!strict
+local M = {}
+local TOP_SPEED = 4.0
+
+function M.alpha(): number
+    return TOP_SPEED
+end
+
+function M.middle_one(): number
+    return 1
+end
+
+function M.middle_two(): number
+    return 2
+end
+
+function M.middle_three(): number
+    return 3
+end
+
+local BOTTOM_JUMP = 6.0
+
+function M.on_pre_physics(_world: World, _cmd: CommandBuffer): ()
+    local _ = BOTTOM_JUMP
+end
+
+return M
+";
+    std::fs::write(root.join("scripts/controller.luau"), base_script).expect("write base script");
+
+    // 1. Overlapping script-only ChangeSets A and B, both with `base_rev == rev_0` and
+    //    `base_scripts_digest: None`.
+    let script_a = base_script.replace("local TOP_SPEED = 4.0", "local TOP_SPEED = 7.5");
+    let script_b_conflict = base_script.replace("local TOP_SPEED = 4.0", "local TOP_SPEED = 9.0");
+    let script_c_disjoint =
+        base_script.replace("local BOTTOM_JUMP = 6.0", "local BOTTOM_JUMP = 11.0");
+
+    let mut cs_a = make_changeset(
+        "cs_script_a",
+        Some("agent_a"),
+        &rev_0,
+        "Tune TOP_SPEED to 7.5",
+        Vec::new(),
+    );
+    cs_a.script_puts
+        .insert("scripts/controller.luau".to_owned(), script_a.clone());
+
+    let mut cs_b_conflict = make_changeset(
+        "cs_script_b_conflict",
+        Some("agent_b"),
+        &rev_0,
+        "Tune TOP_SPEED to 9.0 (conflicts with A)",
+        Vec::new(),
+    );
+    cs_b_conflict
+        .script_puts
+        .insert("scripts/controller.luau".to_owned(), script_b_conflict);
+
+    let mut cs_c_disjoint = make_changeset(
+        "cs_script_c_disjoint",
+        Some("agent_c"),
+        &rev_0,
+        "Tune BOTTOM_JUMP to 11.0 (disjoint from A)",
+        Vec::new(),
+    );
+    cs_c_disjoint
+        .script_puts
+        .insert("scripts/controller.luau".to_owned(), script_c_disjoint);
+
+    // Also test shader-only ChangeSets with `base_shaders_digest: None` editing the same shader.
+    let mut cs_sh_a = make_changeset(
+        "cs_shader_a",
+        Some("agent_sh_a"),
+        &rev_0,
+        "Update base.slang color A",
+        Vec::new(),
+    );
+    cs_sh_a.shader_puts.insert(
+        "shaders/base.slang".to_owned(),
+        "// base shader\nfloat4 shade() { return float4(0.5); }\n".to_owned(),
+    );
+
+    let mut cs_sh_b = make_changeset(
+        "cs_shader_b",
+        Some("agent_sh_b"),
+        &rev_0,
+        "Update base.slang color B (conflicts with shader A)",
+        Vec::new(),
+    );
+    cs_sh_b.shader_puts.insert(
+        "shaders/base.slang".to_owned(),
+        "// base shader\nfloat4 shade() { return float4(0.25); }\n".to_owned(),
+    );
+
+    write_changeset_file(root, "001_script_a.changeset.json", &cs_a);
+    write_changeset_file(root, "002_script_b.changeset.json", &cs_b_conflict);
+    write_changeset_file(root, "003_script_c.changeset.json", &cs_c_disjoint);
+    write_changeset_file(root, "004_shader_a.changeset.json", &cs_sh_a);
+    write_changeset_file(root, "005_shader_b.changeset.json", &cs_sh_b);
+
+    let mut queue = ChangeSetQueue::discover_all(root).expect("discover_all");
+
+    // Approve A: workspace rev stays R0, scripts advance S0 -> S1.
+    let receipt_a = queue
+        .approve_by_id("cs_script_a", root)
+        .expect("approve cs_script_a");
+    assert_eq!(receipt_a.approved_rev, rev_0);
+    assert_eq!(
+        std::fs::read_to_string(root.join("scripts/controller.luau")).unwrap(),
+        script_a
+    );
+
+    // Approving overlapping B (also base_rev == R0, base_scripts_digest == None) MUST detect
+    // conflict instead of silently overwriting A!
+    let err_b = queue
+        .approve_by_id("cs_script_b_conflict", root)
+        .expect_err("overlapping script-only cs_b must conflict");
+    assert_eq!(err_b.code(), "PLAYER_MERGE_CONFLICT");
+    assert_eq!(
+        std::fs::read_to_string(root.join("scripts/controller.luau")).unwrap(),
+        script_a,
+        "A's script edit must not be clobbered on conflict"
+    );
+
+    // Approving disjoint C (also base_rev == R0, base_scripts_digest == None) MUST 3-way merge
+    // cleanly, preserving BOTH A's TOP_SPEED=7.5 and C's BOTTOM_JUMP=11.0!
+    let _receipt_c = queue
+        .approve_by_id("cs_script_c_disjoint", root)
+        .expect("disjoint script-only cs_c must 3-way merge cleanly");
+    let merged_script = std::fs::read_to_string(root.join("scripts/controller.luau")).unwrap();
+    assert!(
+        merged_script.contains("local TOP_SPEED = 7.5"),
+        "merged script lost A's hunk: {merged_script}"
+    );
+    assert!(
+        merged_script.contains("local BOTTOM_JUMP = 11.0"),
+        "merged script lost C's hunk: {merged_script}"
+    );
+
+    // Shader-only: approve shader A then conflicting shader B -> MUST conflict with zero clobber.
+    let _ = queue
+        .approve_by_id("cs_shader_a", root)
+        .expect("approve cs_shader_a");
+    let err_sh_b = queue
+        .approve_by_id("cs_shader_b", root)
+        .expect_err("overlapping shader-only cs_sh_b must conflict");
+    assert_eq!(err_sh_b.code(), "PLAYER_MERGE_CONFLICT");
+    assert_eq!(
+        std::fs::read_to_string(root.join("shaders/base.slang")).unwrap(),
+        "// base shader\nfloat4 shade() { return float4(0.5); }\n"
+    );
+}
+
+#[test]
+fn explicit_changeset_relative_and_external_paths_survive_force_refresh_and_can_be_approved() {
+    let dir = TempSwarmProject::new("explicit_changeset_survives");
+    let root = dir.path();
+    let (base_ws, _, _) = write_swarm_project(root);
+    let rev_0 = base_ws.revision_hash().expect("rev_0");
+
+    // 1. Explicit changeset inside `.tethys/changesets/`, loaded via a genuinely relative path
+    //    (`!path.is_absolute()`) without mutating process CWD.
+    let cs_rel = make_changeset(
+        "cs_explicit_rel",
+        Some("agent_rel"),
+        &rev_0,
+        "Move hero via relative path",
+        vec![PatchOp::UpdateComponent {
+            layer: Some("main".to_owned()),
+            entity: "hero".to_owned(),
+            component: "Transform3D".to_owned(),
+            fields: BTreeMap::from([("pos".to_owned(), json!([2.5, 2.0, 0.0]))]),
+        }],
+    );
+    let abs_rel_path = write_changeset_file(root, "rel.changeset.json", &cs_rel);
+    let cwd = std::env::current_dir().expect("current_dir");
+    let mut true_relative_path = PathBuf::new();
+    for component in cwd.components() {
+        if matches!(component, std::path::Component::Normal(_)) {
+            true_relative_path.push("..");
+        }
+    }
+    for component in abs_rel_path.components() {
+        if let std::path::Component::Normal(seg) = component {
+            true_relative_path.push(seg);
+        }
+    }
+    assert!(
+        !true_relative_path.is_absolute(),
+        "expected a genuine relative path, got {}",
+        true_relative_path.display()
+    );
+    let mgr_rel = tethys_player::ChangeSetReviewManager::load_from_path(&true_relative_path)
+        .expect("load relative in-dir changeset");
+
+    // 2. Explicit changeset stored OUTSIDE `.tethys/changesets/`.
+    let external_dir = TempSwarmProject::new("explicit_changeset_external");
+    let external_path = external_dir.path().join("outside.changeset.json");
+    let cs_ext = make_changeset(
+        "cs_explicit_ext",
+        Some("agent_ext"),
+        &rev_0,
+        "Move beacon via external path",
+        vec![PatchOp::UpdateComponent {
+            layer: Some("main".to_owned()),
+            entity: "beacon".to_owned(),
+            component: "Transform3D".to_owned(),
+            fields: BTreeMap::from([("pos".to_owned(), json!([11.0, 2.0, 0.0]))]),
+        }],
+    );
+    std::fs::write(
+        &external_path,
+        cs_ext.to_canonical_json().expect("serialize cs_ext"),
+    )
+    .expect("write external changeset");
+    let mgr_ext = tethys_player::ChangeSetReviewManager::load_from_path(&external_path)
+        .expect("load external changeset");
+
+    let mut cfg = PlayerSessionConfig::new(root);
+    cfg.prefer_silent_audio = true;
+    let mut session = PlayerSession::open(cfg, Some(mgr_rel)).expect("open session with rel");
+    session.changeset_queue_mut().insert_manager(mgr_ext);
+
+    // Run multiple refreshes (simulating the 500ms poll firing repeatedly).
+    for _ in 0..3 {
+        let _ = session
+            .poll_changeset_queue_with_interval(0)
+            .expect("poll queue");
+    }
+
+    // Both explicit entries MUST survive `force_refresh`, remain selectable, and approve cleanly!
+    assert!(
+        session.changeset_queue().get("cs_explicit_rel").is_some(),
+        "non-canonical in-dir explicit changeset must not be evicted on refresh"
+    );
+    assert!(
+        session.changeset_queue().get("cs_explicit_ext").is_some(),
+        "external explicit changeset must not be evicted on refresh"
+    );
+
+    session
+        .select_changeset(Some("cs_explicit_ext"))
+        .expect("select external changeset");
+    assert_eq!(find_entity_pos(&session, "beacon"), Some([11.0, 2.0, 0.0]));
+
+    session
+        .select_changeset(Some("cs_explicit_rel"))
+        .expect("select relative changeset");
+    assert_eq!(find_entity_pos(&session, "hero"), Some([2.5, 2.0, 0.0]));
+
+    let _ = session
+        .approve_changeset_by_id("cs_explicit_rel")
+        .expect("approve cs_explicit_rel");
+    let _ = session
+        .approve_changeset_by_id("cs_explicit_ext")
+        .expect("approve cs_explicit_ext (3-way merged)");
+    assert_eq!(find_entity_pos(&session, "hero"), Some([2.5, 2.0, 0.0]));
+    assert_eq!(find_entity_pos(&session, "beacon"), Some([11.0, 2.0, 0.0]));
+}
+
+#[test]
+fn compare_on_approved_entry_never_mutates_status_to_conflict_and_revert_returns_stale_revision() {
+    let dir = TempSwarmProject::new("compare_approved_immutable");
+    let root = dir.path();
+    let (base_ws, _, _) = write_swarm_project(root);
+    let rev_0 = base_ws.revision_hash().expect("rev_0");
+
+    // Approve A (moves hero to [3, 2, 0]).
+    let cs_a = make_changeset(
+        "cs_a",
+        Some("agent_a"),
+        &rev_0,
+        "Move hero A",
+        vec![PatchOp::UpdateComponent {
+            layer: Some("main".to_owned()),
+            entity: "hero".to_owned(),
+            component: "Transform3D".to_owned(),
+            fields: BTreeMap::from([("pos".to_owned(), json!([3.0, 2.0, 0.0]))]),
+        }],
+    );
+    write_changeset_file(root, "001_a.changeset.json", &cs_a);
+
+    let mut cfg = PlayerSessionConfig::new(root);
+    cfg.prefer_silent_audio = true;
+    let mut session = PlayerSession::open(cfg, None).expect("open session");
+
+    let receipt_a = session.approve_changeset_by_id("cs_a").expect("approve A");
+    let rev_1 = receipt_a.approved_rev;
+
+    // Now stage and approve overlapping B based on `rev_1` (moves hero to [7, 2, 0]).
+    let cs_b = make_changeset(
+        "cs_b",
+        Some("agent_b"),
+        &rev_1,
+        "Move hero B (overlaps A)",
+        vec![PatchOp::UpdateComponent {
+            layer: Some("main".to_owned()),
+            entity: "hero".to_owned(),
+            component: "Transform3D".to_owned(),
+            fields: BTreeMap::from([("pos".to_owned(), json!([7.0, 2.0, 0.0]))]),
+        }],
+    );
+    write_changeset_file(root, "002_b.changeset.json", &cs_b);
+    let _ = session
+        .poll_changeset_queue_with_interval(0)
+        .expect("discover cs_b");
+    let receipt_b = session.approve_changeset_by_id("cs_b").expect("approve B");
+    let rev_2 = receipt_b.approved_rev;
+
+    // Select A and Compare A against B: read-only Compare MUST NOT downgrade A to Conflict!
+    session
+        .select_changeset(Some("cs_a"))
+        .expect("select approved A");
+    session
+        .set_compare_changeset(Some("cs_b"))
+        .expect("compare A against B");
+
+    assert_eq!(
+        session.changeset_queue().get("cs_a").unwrap().status(),
+        ChangeSetStatus::Approved,
+        "Compare MUST NEVER downgrade an Approved entry to Conflict"
+    );
+    assert!(
+        session
+            .changeset_queue()
+            .get_cached_conflicts("cs_a")
+            .is_empty(),
+        "Approved entry must not surface preview conflicts"
+    );
+
+    // Attempting to revert A now MUST fail cleanly with `PLAYER_STALE_REVISION` (never silently
+    // discard A as a Conflict entry!), preserving B's edits on disk.
+    let revert_err = session
+        .reject_changeset_by_id("cs_a")
+        .expect_err("reverting superseded approved A must return StaleRevision");
+    assert_eq!(revert_err.code(), "PLAYER_STALE_REVISION");
+    assert_eq!(
+        session.changeset_queue().get("cs_a").unwrap().status(),
+        ChangeSetStatus::Approved
+    );
+    assert_eq!(
+        ProjectWorkspace::load_from_dir(root)
+            .unwrap()
+            .revision_hash()
+            .unwrap(),
+        rev_2
+    );
+}
+
+#[test]
+fn external_changeset_file_mutation_refreshes_preview_on_poll_and_blocks_unpolled_approve() {
+    let dir = TempSwarmProject::new("preview_approve_drift");
+    let root = dir.path();
+    let (base_ws, _, _) = write_swarm_project(root);
+    let rev_0 = base_ws.revision_hash().expect("rev_0");
+
+    let cs_v1 = make_changeset(
+        "cs_drift",
+        Some("agent_a"),
+        &rev_0,
+        "v1 hero move",
+        vec![PatchOp::UpdateComponent {
+            layer: Some("main".to_owned()),
+            entity: "hero".to_owned(),
+            component: "Transform3D".to_owned(),
+            fields: BTreeMap::from([("pos".to_owned(), json!([1.0, 2.0, 0.0]))]),
+        }],
+    );
+    let cs_path = write_changeset_file(root, "001_drift.changeset.json", &cs_v1);
+
+    let mut cfg = PlayerSessionConfig::new(root);
+    cfg.prefer_silent_audio = true;
+    let mut session = PlayerSession::open(cfg, None).expect("open session");
+
+    // Preview v1.
+    session
+        .select_changeset(Some("cs_drift"))
+        .expect("select v1");
+    assert_eq!(find_entity_pos(&session, "hero"), Some([1.0, 2.0, 0.0]));
+
+    // (a) Modify the selected ChangeSet file on disk to v2, then poll -> RAM preview MUST rebuild
+    //     to reflect v2 immediately so preview never diverges from the selected entry!
+    let cs_v2 = make_changeset(
+        "cs_drift",
+        Some("agent_a"),
+        &rev_0,
+        "v2 updated hero move with longer summary",
+        vec![PatchOp::UpdateComponent {
+            layer: Some("main".to_owned()),
+            entity: "hero".to_owned(),
+            component: "Transform3D".to_owned(),
+            fields: BTreeMap::from([("pos".to_owned(), json!([4.5, 2.0, 0.0]))]),
+        }],
+    );
+    std::fs::write(&cs_path, cs_v2.to_canonical_json().unwrap()).expect("overwrite cs_v2");
+    let changed = session
+        .poll_changeset_queue_with_interval(0)
+        .expect("poll detects v2");
+    assert!(changed);
+    assert_eq!(
+        find_entity_pos(&session, "hero"),
+        Some([4.5, 2.0, 0.0]),
+        "poll must rebuild RAM preview for modified selected changeset"
+    );
+
+    // (b1) Modify file on disk to v3 WITHOUT polling, then call `approve_changeset_by_id`:
+    //      MUST refuse cleanly with `PLAYER_STALE_REVISION`, perform ZERO workspace disk writes,
+    //      NOT overwrite the v3 file on disk, and refresh memory to v3 for review!
+    let cs_v3 = make_changeset(
+        "cs_drift",
+        Some("agent_a"),
+        &rev_0,
+        "v3 external unreviewed content edit",
+        vec![PatchOp::UpdateComponent {
+            layer: Some("main".to_owned()),
+            entity: "hero".to_owned(),
+            component: "Transform3D".to_owned(),
+            fields: BTreeMap::from([("pos".to_owned(), json!([8.25, 2.0, 0.0]))]),
+        }],
+    );
+    let cs_v3_json = cs_v3.to_canonical_json().unwrap();
+    std::fs::write(&cs_path, &cs_v3_json).expect("overwrite cs_v3 without poll");
+
+    let err_content = session
+        .approve_changeset_by_id("cs_drift")
+        .expect_err("unpolled external edit must block approve");
+    assert_eq!(err_content.code(), "PLAYER_STALE_REVISION");
+    assert_eq!(
+        ProjectWorkspace::load_from_dir(root)
+            .unwrap()
+            .revision_hash()
+            .unwrap(),
+        rev_0,
+        "workspace on disk must remain completely untouched"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&cs_path).unwrap(),
+        cs_v3_json,
+        "on-disk changeset file must not be overwritten on stale approve"
+    );
+    assert_eq!(
+        find_entity_pos(&session, "hero"),
+        Some([8.25, 2.0, 0.0]),
+        "session preview should now reflect v3 for user review"
+    );
+
+    // (b2) Another process marks the file `Reverted` on disk without polling -> `approve_by_id`
+    //      MUST refuse with `PLAYER_CHANGESET_STATE` and ZERO disk writes!
+    let mut cs_v3_reverted = cs_v3.clone();
+    cs_v3_reverted.status = ChangeSetStatus::Reverted;
+    let cs_v3_reverted_json = cs_v3_reverted.to_canonical_json().unwrap();
+    std::fs::write(&cs_path, &cs_v3_reverted_json).expect("mark reverted on disk");
+
+    let err_status = session
+        .approve_changeset_by_id("cs_drift")
+        .expect_err("external status flip to Reverted must block approve");
+    assert_eq!(err_status.code(), "PLAYER_CHANGESET_STATE");
+    assert_eq!(
+        ProjectWorkspace::load_from_dir(root)
+            .unwrap()
+            .revision_hash()
+            .unwrap(),
+        rev_0
+    );
+    assert_eq!(
+        session.changeset_queue().get("cs_drift").unwrap().status(),
+        ChangeSetStatus::Reverted
+    );
+    assert_eq!(
+        std::fs::read_to_string(&cs_path).unwrap(),
+        cs_v3_reverted_json
+    );
+}
+
+#[test]
+fn discovery_isolates_malformed_changeset_files_and_surfaces_warning_notice() {
+    let dir = TempSwarmProject::new("fault_isolation");
+    let root = dir.path();
+    let (base_ws, _, _) = write_swarm_project(root);
+    let rev_0 = base_ws.revision_hash().expect("rev_0");
+
+    let cs_good = make_changeset(
+        "cs_good",
+        Some("agent_good"),
+        &rev_0,
+        "Valid hero move",
+        vec![PatchOp::UpdateComponent {
+            layer: Some("main".to_owned()),
+            entity: "hero".to_owned(),
+            component: "Transform3D".to_owned(),
+            fields: BTreeMap::from([("pos".to_owned(), json!([2.0, 2.0, 0.0]))]),
+        }],
+    );
+    write_changeset_file(root, "002_good.changeset.json", &cs_good);
+
+    let cs_dir = root.join(DEFAULT_CHANGESETS_DIR);
+    // Truncated / malformed regular changeset file (sorted BEFORE good!).
+    std::fs::write(
+        cs_dir.join("001_broken.changeset.json"),
+        "{ \"schema_version\": 1, \"changeset_id\": \"broken\", ",
+    )
+    .expect("write broken.changeset.json");
+    // `.tmp-*` atomic spool file (must be silently ignored, not even warned).
+    std::fs::write(
+        cs_dir.join(".tmp-partial.changeset.json"),
+        "{ \"truncated_tmp",
+    )
+    .expect("write .tmp-partial.changeset.json");
+
+    // 1. `ChangeSetQueue::discover_all` succeeds, ingests `cs_good`, records warning for broken.
+    let queue = ChangeSetQueue::discover_all(root).expect("discover_all must isolate broken file");
+    assert_eq!(queue.len(), 1);
+    assert!(queue.get("cs_good").is_some());
+    let warning = queue
+        .last_discovery_warning()
+        .expect("discovery warning must be populated for broken.changeset.json");
+    assert!(
+        warning.contains("001_broken.changeset.json"),
+        "expected broken filename in warning, got: {warning}"
+    );
+    assert!(
+        !warning.contains(".tmp-partial.changeset.json"),
+        ".tmp-* spool files must be ignored silently, got: {warning}"
+    );
+
+    // 2. `ChangeSetReviewManager::discover_latest_pending` also skips broken and returns cs_good.
+    let latest = tethys_player::ChangeSetReviewManager::discover_latest_pending(root)
+        .expect("discover_latest_pending must isolate broken file")
+        .expect("cs_good should be returned");
+    assert_eq!(latest.changeset().changeset_id, "cs_good");
+
+    // 3. `PlayerSession::open` succeeds, ingests `cs_good`, and exposes the warning notice.
+    let mut cfg = PlayerSessionConfig::new(root);
+    cfg.prefer_silent_audio = true;
+    let session = PlayerSession::open(cfg, None).expect("PlayerSession::open must succeed");
+    assert_eq!(session.changeset_queue().len(), 1);
+    assert!(session.changeset_queue().get("cs_good").is_some());
+    assert!(
+        session
+            .last_changeset_notice()
+            .is_some_and(|n| n.contains("001_broken.changeset.json")),
+        "expected discovery warning notice on session, got {:?}",
+        session.last_changeset_notice()
+    );
+}
+
+#[test]
+fn select_changeset_failure_keeps_live_sim_intact_and_head_change_clears_comparison() {
+    let dir = TempSwarmProject::new("atomic_select_and_compare_clear");
+    let root = dir.path();
+    let (base_ws, _, _) = write_swarm_project(root);
+    let rev_0 = base_ws.revision_hash().expect("rev_0");
+
+    let cs_a = make_changeset(
+        "cs_a",
+        Some("agent_a"),
+        &rev_0,
+        "Move hero cleanly",
+        vec![PatchOp::UpdateComponent {
+            layer: Some("main".to_owned()),
+            entity: "hero".to_owned(),
+            component: "Transform3D".to_owned(),
+            fields: BTreeMap::from([("pos".to_owned(), json!([3.5, 2.0, 0.0]))]),
+        }],
+    );
+    let cs_b = make_changeset(
+        "cs_b",
+        Some("agent_b"),
+        &rev_0,
+        "Move beacon cleanly",
+        vec![PatchOp::UpdateComponent {
+            layer: Some("main".to_owned()),
+            entity: "beacon".to_owned(),
+            component: "Transform3D".to_owned(),
+            fields: BTreeMap::from([("pos".to_owned(), json!([9.5, 2.0, 0.0]))]),
+        }],
+    );
+    // ChangeSet with a Luau syntax error in `scripts/controller.luau` so `reload_scene_runtime`
+    // fails during `select_changeset`!
+    let mut cs_bad_script = make_changeset(
+        "cs_bad_script",
+        Some("agent_bad"),
+        &rev_0,
+        "Broken Luau script",
+        Vec::new(),
+    );
+    cs_bad_script.script_puts.insert(
+        "scripts/controller.luau".to_owned(),
+        "--!strict\nfunction broken( end end end\n".to_owned(),
+    );
+
+    write_changeset_file(root, "001_a.changeset.json", &cs_a);
+    write_changeset_file(root, "002_b.changeset.json", &cs_b);
+    write_changeset_file(root, "003_bad.changeset.json", &cs_bad_script);
+
+    let mut cfg = PlayerSessionConfig::new(root);
+    cfg.prefer_silent_audio = true;
+    let mut session = PlayerSession::open(cfg, None).expect("open session");
+
+    // Select cs_a and set cs_b as comparison target.
+    session.select_changeset(Some("cs_a")).expect("select cs_a");
+    session
+        .set_compare_changeset(Some("cs_b"))
+        .expect("compare cs_b");
+    assert_eq!(session.selected_changeset_id(), Some("cs_a"));
+    assert_eq!(session.compared_changeset_id(), Some("cs_b"));
+    assert!(session.changeset_comparison().is_some());
+    assert_eq!(find_entity_pos(&session, "hero"), Some([3.5, 2.0, 0.0]));
+
+    // Selecting `cs_bad_script` fails during runtime reload -> previous live simulation,
+    // `selected_changeset_id`, `compared_changeset_id`, and `active_workspace` MUST remain intact!
+    let err = session
+        .select_changeset(Some("cs_bad_script"))
+        .expect_err("broken script changeset must fail runtime reload");
+    assert_eq!(err.code(), "PLAYER_ARGUS");
+    assert_eq!(session.selected_changeset_id(), Some("cs_a"));
+    assert_eq!(session.compared_changeset_id(), Some("cs_b"));
+    assert_eq!(find_entity_pos(&session, "hero"), Some([3.5, 2.0, 0.0]));
+
+    // Approving `cs_a` changes disk head -> `compared_changeset_id` MUST be cleared so UI never
+    // stays stuck on `Uncompare` with an empty drawer!
+    let _ = session
+        .approve_changeset_by_id("cs_a")
+        .expect("approve cs_a");
+    assert_eq!(
+        session.compared_changeset_id(),
+        None,
+        "head change on Approve must clear compared_changeset_id"
+    );
+    assert!(session.changeset_comparison().is_none());
+
+    // Re-set comparison, then revert `cs_a` (restores disk head) -> `compared_changeset_id` MUST
+    // also be cleared!
+    session
+        .set_compare_changeset(Some("cs_b"))
+        .expect("compare cs_b again");
+    assert_eq!(session.compared_changeset_id(), Some("cs_b"));
+    let _ = session.reject_changeset_by_id("cs_a").expect("revert cs_a");
+    assert_eq!(
+        session.compared_changeset_id(),
+        None,
+        "head change on Revert must clear compared_changeset_id"
+    );
 }
