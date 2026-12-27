@@ -38,10 +38,11 @@ pub use screenshot::{
 };
 pub use session::{
     AssetStore, ChangeSetCommitOutcome, ChangeSetProposeOutcome, DEFAULT_MAX_RUNS_PER_SESSION,
-    DEFAULT_MAX_SESSIONS, DynamicSlangBackend, MAX_RETAINED_COMMITTED_CHANGESETS, ScriptPutOutcome,
-    SessionPool, SharedProjectBase, SimSession, SimSessionId, SlangPreFlightValidator,
-    TransportLeaseGuard, TransportSessionId, collect_project_slang_shaders,
-    collect_slang_shaders_recursive, validate_script_path, validate_shader_path,
+    DEFAULT_MAX_SESSIONS, DynamicSlangBackend, MAX_PENDING_CHANGESETS,
+    MAX_RETAINED_COMMITTED_CHANGESETS, ScriptPutOutcome, SessionPool, SharedProjectBase,
+    SimSession, SimSessionId, SlangPreFlightValidator, TransportLeaseGuard, TransportSessionId,
+    collect_project_slang_shaders, collect_slang_shaders_recursive, validate_script_path,
+    validate_shader_path,
 };
 pub use tools::{
     DEFAULT_ASSET_SEARCH_LIMIT, DEFAULT_SCENE_QUERY_LIMIT, ToolCallOutput, ToolDefinition,

@@ -18,8 +18,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tethys_mcp::{
-    HttpServerConfig, MAX_RETAINED_COMMITTED_CHANGESETS, SessionPool, SharedProjectBase,
-    SimSessionId, call_tool, serve_http,
+    HttpServerConfig, MAX_PENDING_CHANGESETS, MAX_RETAINED_COMMITTED_CHANGESETS, SessionPool,
+    SharedProjectBase, SimSessionId, call_tool, serve_http,
 };
 use tethys_scene::{
     ChangeSetStatus, DEFAULT_CHANGESETS_DIR, PatchOp, PendingChangeSet, ProjectWorkspace,
@@ -1583,4 +1583,378 @@ fn bounded_session_memory_drops_stale_base_arcs_and_caps_finalized_changesets() 
     );
     // Double-check explicit session handle closure cleanup.
     let _unused: SimSessionId = SimSessionId::from("sim_0000");
+}
+
+#[test]
+fn pending_changesets_are_capped_and_evict_closed_session_snapshots_without_leaking_memory() {
+    let (ws_files, scripts) = swarm_fixture_files();
+    let ws = ProjectWorkspace::load_from_files(&ws_files).unwrap();
+    let base_0 = SharedProjectBase::from_in_memory(ws, scripts).unwrap();
+    let pool = SessionPool::new(base_0);
+    let cap = pool.max_pending_changesets();
+    assert_eq!(cap, MAX_PENDING_CHANGESETS);
+
+    // Keep one live session (`live_sid`) open with a pending proposal at step 0.
+    let (live_sid, _, _) = pool.fork_session(None, None, None).unwrap();
+    let _ = call_tool(
+        &pool,
+        None,
+        "scene.patch",
+        json!({
+            "session_id": live_sid.as_str(),
+            "ops": [{
+                "op": "update_component",
+                "layer": "gameplay",
+                "entity": "door_0",
+                "component": "Transform3D",
+                "fields": { "pos": [-60.0, 2.5, 0.0] }
+            }]
+        }),
+    )
+    .unwrap();
+    let live_cs = call_tool(
+        &pool,
+        None,
+        "changeset.propose",
+        json!({ "session_id": live_sid.as_str(), "summary": "live active session proposal" }),
+    )
+    .unwrap()["changeset_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Now advance `head` across `cap + 8` steps while proposing abandoned `PendingReview`
+    // ChangeSets from transports that disconnect (`reclaim_transport`) or sessions that close
+    // (`close_session`), NEVER committing the abandoned proposals.
+    let total_abandoned = cap + 8;
+    let mut abandoned_cs_ids = Vec::with_capacity(total_abandoned);
+    let mut abandoned_base_weaks = Vec::with_capacity(total_abandoned);
+
+    for step in 0..total_abandoned {
+        // First advance `head` cleanly so each abandoned proposal pins a distinct historical
+        // `SharedProjectBase` snapshot.
+        let (adv_sid, _, _) = pool.fork_session(None, None, None).unwrap();
+        let adv_y = 20.0 + (step as f64) * 0.1;
+        let _ = call_tool(
+            &pool,
+            None,
+            "scene.patch",
+            json!({
+                "session_id": adv_sid.as_str(),
+                "ops": [{
+                    "op": "update_component",
+                    "layer": "gameplay",
+                    "entity": "door_1",
+                    "component": "Transform3D",
+                    "fields": { "pos": [-50.0, adv_y, 0.0] }
+                }]
+            }),
+        )
+        .unwrap();
+        let adv_cs = call_tool(
+            &pool,
+            None,
+            "changeset.propose",
+            json!({ "session_id": adv_sid.as_str(), "summary": format!("advance {step}") }),
+        )
+        .unwrap()["changeset_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let _ = call_tool(
+            &pool,
+            None,
+            "workspace.commit_changeset",
+            json!({ "changeset_id": adv_cs }),
+        )
+        .unwrap();
+        pool.close_session(&adv_sid, None).unwrap();
+
+        // Track the current `head` snapshot, then stage an abandoned pending proposal on it.
+        abandoned_base_weaks.push(Arc::downgrade(&pool.head()));
+
+        let use_transport = step % 2 == 0;
+        let tid = if use_transport {
+            let t = pool.allocate_transport_id("http");
+            pool.register_transport(&t);
+            Some(t)
+        } else {
+            None
+        };
+        let (sid, _, _) = pool.fork_session(None, None, tid.clone()).unwrap();
+        let patch_y = 40.0 + (step as f64) * 0.25;
+        let _ = call_tool(
+            &pool,
+            tid.as_ref(),
+            "scene.patch",
+            json!({
+                "session_id": sid.as_str(),
+                "ops": [{
+                    "op": "update_component",
+                    "layer": "gameplay",
+                    "entity": "door_2",
+                    "component": "Transform3D",
+                    "fields": { "pos": [-40.0, patch_y, 0.0] }
+                }]
+            }),
+        )
+        .unwrap();
+        let abandoned_cs = call_tool(
+            &pool,
+            tid.as_ref(),
+            "changeset.propose",
+            json!({ "session_id": sid.as_str(), "summary": format!("abandoned {step}") }),
+        )
+        .unwrap()["changeset_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        abandoned_cs_ids.push(abandoned_cs);
+
+        if let Some(ref transport_id) = tid {
+            assert_eq!(pool.reclaim_transport(transport_id), 1);
+        } else {
+            pool.close_session(&sid, None).unwrap();
+        }
+
+        // Pending count MUST NEVER exceed `max_pending_changesets`.
+        assert!(
+            pool.pending_changeset_count() <= cap,
+            "pending changesets {} exceeded cap {}",
+            pool.pending_changeset_count(),
+            cap
+        );
+    }
+
+    assert_eq!(pool.pending_changeset_count(), cap);
+
+    // Live session's pending proposal MUST have been preserved while closed/reclaimed proposals
+    // were evicted first!
+    assert!(
+        pool.get_staged_changeset(&live_cs).is_some(),
+        "active session's pending changeset should survive while closed/reclaimed entries evict first"
+    );
+
+    // The oldest evicted abandoned proposals MUST be gone and their pinned `SharedProjectBase`
+    // arcs MUST have dropped to `strong_count == 0`!
+    let evicted_count = total_abandoned + 1 - cap;
+    for idx in 0..evicted_count {
+        assert!(
+            pool.get_staged_changeset(&abandoned_cs_ids[idx]).is_none(),
+            "evicted abandoned changeset #{idx} must be removed from memory"
+        );
+        assert_eq!(
+            abandoned_base_weaks[idx].strong_count(),
+            0,
+            "evicted abandoned changeset #{idx} leaked SharedProjectBase arc!"
+        );
+        let commit_evicted = call_tool(
+            &pool,
+            None,
+            "workspace.commit_changeset",
+            json!({ "changeset_id": abandoned_cs_ids[idx] }),
+        )
+        .unwrap_err();
+        assert_eq!(commit_evicted.code(), "ERR_CHANGESET_NOT_FOUND");
+    }
+
+    pool.close_session(&live_sid, None).unwrap();
+}
+
+#[test]
+fn disk_backed_pool_rejects_persist_to_disk_false_while_in_memory_pool_allows_it() {
+    // 1. Disk-backed pool MUST reject `persist_to_disk: false` with `ERR_INVALID_PARAMS` so
+    //    in-memory `head` can never diverge from disk authority.
+    let tmp = TempSwarmProject::create("reject_ram_only_commit");
+    let base_disk = SharedProjectBase::load_from_dir(tmp.path()).expect("load disk base");
+    let rev_0 = base_disk.base_rev.clone();
+    let disk_pool = SessionPool::new(base_disk);
+
+    let fork = call_tool(&disk_pool, None, "session.fork", json!({})).unwrap();
+    let sid = fork["session_id"].as_str().unwrap().to_owned();
+    let _ = call_tool(
+        &disk_pool,
+        None,
+        "scene.patch",
+        json!({
+            "session_id": sid,
+            "ops": [{
+                "op": "update_component",
+                "layer": "gameplay",
+                "entity": "door_0",
+                "component": "Transform3D",
+                "fields": { "pos": [-60.0, 6.0, 0.0] }
+            }]
+        }),
+    )
+    .unwrap();
+    let cs_id = call_tool(
+        &disk_pool,
+        None,
+        "changeset.propose",
+        json!({ "session_id": sid, "summary": "attempt ram-only commit on disk pool" }),
+    )
+    .unwrap()["changeset_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let disk_before = snapshot_tree(tmp.path(), false);
+    let err = call_tool(
+        &disk_pool,
+        None,
+        "workspace.commit_changeset",
+        json!({ "changeset_id": cs_id, "persist_to_disk": false }),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "ERR_INVALID_PARAMS");
+    assert_eq!(disk_pool.head().base_rev, rev_0);
+    assert_eq!(
+        disk_pool.get_staged_changeset(&cs_id).unwrap().status,
+        ChangeSetStatus::PendingReview
+    );
+    assert_eq!(snapshot_tree(tmp.path(), false), disk_before);
+
+    // Subsequent persisting commit on the same staged ChangeSet still succeeds cleanly!
+    let ok = call_tool(
+        &disk_pool,
+        None,
+        "workspace.commit_changeset",
+        json!({ "changeset_id": cs_id, "persist_to_disk": true }),
+    )
+    .unwrap();
+    assert_eq!(ok["status"], "approved");
+    assert_eq!(ok["persisted_to_disk"], true);
+
+    // 2. Pure in-memory pool MUST continue to accept `persist_to_disk: false` cleanly!
+    let (ws_files, scripts) = swarm_fixture_files();
+    let ws = ProjectWorkspace::load_from_files(&ws_files).unwrap();
+    let base_mem = SharedProjectBase::from_in_memory(ws, scripts).unwrap();
+    let mem_rev_0 = base_mem.base_rev.clone();
+    let mem_pool = SessionPool::new(base_mem);
+
+    let mem_fork = call_tool(&mem_pool, None, "session.fork", json!({})).unwrap();
+    let mem_sid = mem_fork["session_id"].as_str().unwrap().to_owned();
+    let _ = call_tool(
+        &mem_pool,
+        None,
+        "scene.patch",
+        json!({
+            "session_id": mem_sid,
+            "ops": [{
+                "op": "update_component",
+                "layer": "gameplay",
+                "entity": "door_0",
+                "component": "Transform3D",
+                "fields": { "pos": [-60.0, 7.0, 0.0] }
+            }]
+        }),
+    )
+    .unwrap();
+    let mem_cs = call_tool(
+        &mem_pool,
+        None,
+        "changeset.propose",
+        json!({ "session_id": mem_sid, "summary": "in-memory commit" }),
+    )
+    .unwrap()["changeset_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mem_ok = call_tool(
+        &mem_pool,
+        None,
+        "workspace.commit_changeset",
+        json!({ "changeset_id": mem_cs, "persist_to_disk": false }),
+    )
+    .unwrap();
+    assert_eq!(mem_ok["status"], "approved");
+    assert_eq!(mem_ok["persisted_to_disk"], false);
+    assert_ne!(mem_pool.head().base_rev, mem_rev_0);
+}
+
+#[test]
+fn commit_changeset_respects_external_on_disk_reverted_status_and_releases_snapshot() {
+    let tmp = TempSwarmProject::create("external_reverted");
+    let base = SharedProjectBase::load_from_dir(tmp.path()).expect("load base");
+    let rev_0 = base.base_rev.clone();
+    let weak_base_0 = Arc::downgrade(&base);
+    let pool = SessionPool::new(base);
+
+    let fork = call_tool(&pool, None, "session.fork", json!({})).unwrap();
+    let sid = fork["session_id"].as_str().unwrap().to_owned();
+    let _ = call_tool(
+        &pool,
+        None,
+        "scene.patch",
+        json!({
+            "session_id": sid,
+            "ops": [{
+                "op": "update_component",
+                "layer": "gameplay",
+                "entity": "door_0",
+                "component": "Transform3D",
+                "fields": { "pos": [-60.0, 11.5, 0.0] }
+            }]
+        }),
+    )
+    .unwrap();
+    let cs_id = call_tool(
+        &pool,
+        None,
+        "changeset.propose",
+        json!({ "session_id": sid, "summary": "to be reverted externally" }),
+    )
+    .unwrap()["changeset_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // `pool.head` (1) + `sid.fork_base` (1) + staged pending payload (1) == 3.
+    assert_eq!(weak_base_0.strong_count(), 3);
+
+    // Simulate `tethys-player` (or an external human reviewer) marking the spooled ChangeSet
+    // `Reverted` directly on disk.
+    let spool_path = tmp
+        .path()
+        .join(DEFAULT_CHANGESETS_DIR)
+        .join(format!("{cs_id}.changeset.json"));
+    let mut disk_cs: PendingChangeSet =
+        serde_json::from_str(&std::fs::read_to_string(&spool_path).unwrap()).unwrap();
+    assert_eq!(disk_cs.status, ChangeSetStatus::PendingReview);
+    disk_cs.status = ChangeSetStatus::Reverted;
+    std::fs::write(&spool_path, disk_cs.to_canonical_json().unwrap().as_bytes()).unwrap();
+
+    let disk_snapshot_after_revert = snapshot_tree(tmp.path(), false);
+
+    // `workspace.commit_changeset` MUST detect on-disk `Reverted`, refuse with `ERR_INVALID_PARAMS`,
+    // leave workspace files and the spool file completely untouched, sync in-memory status to
+    // `Reverted`, and release the heavy staged snapshot!
+    let err = call_tool(
+        &pool,
+        None,
+        "workspace.commit_changeset",
+        json!({ "changeset_id": cs_id }),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "ERR_INVALID_PARAMS");
+    assert_eq!(pool.head().base_rev, rev_0);
+    assert_eq!(
+        snapshot_tree(tmp.path(), false),
+        disk_snapshot_after_revert,
+        "refused commit must not touch workspace files or overwrite external Reverted spool file"
+    );
+
+    let still_reverted: PendingChangeSet =
+        serde_json::from_str(&std::fs::read_to_string(&spool_path).unwrap()).unwrap();
+    assert_eq!(still_reverted.status, ChangeSetStatus::Reverted);
+    assert_eq!(
+        pool.get_staged_changeset(&cs_id).unwrap().status,
+        ChangeSetStatus::Reverted
+    );
+    // Heavy staged payload dropped immediately (`pool.head` + `sid.fork_base` == 2).
+    assert_eq!(weak_base_0.strong_count(), 2);
+    assert_eq!(pool.pending_changeset_count(), 0);
+
+    pool.close_session(&SimSessionId(sid), None).unwrap();
+    assert_eq!(weak_base_0.strong_count(), 1);
 }

@@ -655,7 +655,7 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     "changeset_id": { "type": "string" },
                     "persist_to_disk": {
                         "type": "boolean",
-                        "description": "Whether to reconcile disk authority and atomically persist merged files to disk (defaults to true when disk-backed)."
+                        "description": "Whether to reconcile disk authority and atomically persist merged files to disk (defaults to true when disk-backed; false is only permitted on in-memory pools because disk-backed workspaces enforce disk authority)."
                     }
                 }
             }),

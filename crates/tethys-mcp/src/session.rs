@@ -60,6 +60,14 @@ pub const DEFAULT_MAX_RUNS_PER_SESSION: usize = 16;
 /// upon finalization regardless of this cap.
 pub const MAX_RETAINED_COMMITTED_CHANGESETS: usize = 64;
 
+/// Default minimum cap on concurrently staged `PendingReview` ChangeSet entries per
+/// [`SessionPool`] (`32`; effective pool cap is `max_sessions.max(MAX_PENDING_CHANGESETS)`).
+pub const MAX_PENDING_CHANGESETS: usize = 32;
+
+/// Temp filename suffix used during atomic ChangeSet spooling (`.tmp-<pid>-<seq>.part`),
+/// intentionally distinct from `.changeset.json` so crash leftovers are ignored by scanners.
+const SPOOL_TEMP_SUFFIX: &str = ".part";
+
 /// Process-local monotonic counter for collision-free atomic temp file creation.
 static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -1925,24 +1933,95 @@ struct StagedIncomingPayload {
 
 struct StagedChangeSetEntry {
     changeset: PendingChangeSet,
+    /// Originating simulation session ID, used to prioritize eviction of abandoned proposals once
+    /// the authoring session closes or its owning transport is reclaimed.
+    source_session_id: SimSessionId,
+    /// Optional originating transport lease ID.
+    owner_transport: Option<TransportSessionId>,
+    /// `true` once `source_session_id` has been closed/evicted or `owner_transport` reclaimed.
+    source_closed: bool,
     /// Heavy ancestor & incoming snapshots retained ONLY while `changeset.status` is
     /// [`ChangeSetStatus::PendingReview`]; dropped immediately upon transitioning to `Approved`,
-    /// `Reverted`, or `Conflict` to enforce strictly bounded session memory.
+    /// `Reverted`, or `Conflict` (or upon pending-cap eviction) to enforce strictly bounded
+    /// session memory.
     pending_payload: Option<StagedIncomingPayload>,
 }
 
 #[derive(Default)]
 struct ChangeSetStore {
     entries: BTreeMap<String, StagedChangeSetEntry>,
+    pending_order: VecDeque<String>,
     finalized_order: VecDeque<String>,
 }
 
 impl ChangeSetStore {
+    fn pending_count(&self) -> usize {
+        self.pending_order.len()
+    }
+
+    fn stage_pending(
+        &mut self,
+        changeset_id: String,
+        entry: StagedChangeSetEntry,
+        max_pending: usize,
+    ) {
+        let cap = max_pending.max(1);
+        while self.pending_order.len() >= cap {
+            // Prefer evicting the oldest pending entry whose originating session or transport
+            // has already closed/reclaimed; otherwise evict the oldest pending entry FIFO so
+            // heavy ancestor snapshots (`Arc<SharedProjectBase>`, cloned workspaces/scripts)
+            // remain strictly bounded.
+            let evict_idx = self
+                .pending_order
+                .iter()
+                .position(|id| self.entries.get(id).is_some_and(|e| e.source_closed))
+                .unwrap_or(0);
+            if let Some(evicted_id) = self.pending_order.remove(evict_idx) {
+                let _ = self.entries.remove(&evicted_id);
+            }
+        }
+        self.entries.insert(changeset_id.clone(), entry);
+        self.pending_order.push_back(changeset_id);
+    }
+
+    fn mark_session_closed(&mut self, session_id: &SimSessionId) {
+        for id in &self.pending_order {
+            if let Some(entry) = self.entries.get_mut(id)
+                && entry.source_session_id == *session_id
+            {
+                entry.source_closed = true;
+            }
+        }
+    }
+
+    fn mark_transport_reclaimed(&mut self, transport_id: &TransportSessionId) {
+        for id in &self.pending_order {
+            if let Some(entry) = self.entries.get_mut(id)
+                && entry.owner_transport.as_ref() == Some(transport_id)
+            {
+                entry.source_closed = true;
+            }
+        }
+    }
+
+    fn mark_all_sources_closed(&mut self) {
+        for id in &self.pending_order {
+            if let Some(entry) = self.entries.get_mut(id) {
+                entry.source_closed = true;
+            }
+        }
+    }
+
     fn mark_finalized(&mut self, changeset_id: &str) {
         if let Some(entry) = self.entries.get_mut(changeset_id) {
             entry.pending_payload = None;
         }
-        self.finalized_order.push_back(changeset_id.to_owned());
+        if let Some(pos) = self.pending_order.iter().position(|id| id == changeset_id) {
+            let _ = self.pending_order.remove(pos);
+        }
+        if !self.finalized_order.iter().any(|id| id == changeset_id) {
+            self.finalized_order.push_back(changeset_id.to_owned());
+        }
         while self.finalized_order.len() > MAX_RETAINED_COMMITTED_CHANGESETS {
             if let Some(oldest_id) = self.finalized_order.pop_front()
                 && self
@@ -2107,6 +2186,19 @@ impl SessionPool {
     pub fn get_staged_changeset(&self, changeset_id: &str) -> Option<PendingChangeSet> {
         let store = self.lock_changesets();
         store.entries.get(changeset_id).map(|e| e.changeset.clone())
+    }
+
+    /// Returns the maximum number of concurrently retained `PendingReview` ChangeSet entries
+    /// allowed in memory before oldest (preferring closed/reclaimed sources) entries are evicted.
+    #[inline]
+    pub fn max_pending_changesets(&self) -> usize {
+        self.max_sessions.max(MAX_PENDING_CHANGESETS)
+    }
+
+    /// Returns the current number of staged `PendingReview` ChangeSet entries held in memory.
+    pub fn pending_changeset_count(&self) -> usize {
+        let store = self.lock_changesets();
+        store.pending_count()
     }
 
     /// Returns the configured maximum concurrent [`SimSession`] capacity.
@@ -2290,17 +2382,20 @@ impl SessionPool {
         session_id: &SimSessionId,
         caller_transport: Option<&TransportSessionId>,
     ) -> McpResult<()> {
-        let mut state = self.lock_state();
-        let is_owner = state
-            .sessions
-            .get(session_id)
-            .is_some_and(|entry| entry.owner_transport.as_ref() == caller_transport);
-        if !is_owner {
-            return Err(McpError::SessionNotFound {
-                session_id: session_id.0.clone(),
-            });
+        {
+            let mut state = self.lock_state();
+            let is_owner = state
+                .sessions
+                .get(session_id)
+                .is_some_and(|entry| entry.owner_transport.as_ref() == caller_transport);
+            if !is_owner {
+                return Err(McpError::SessionNotFound {
+                    session_id: session_id.0.clone(),
+                });
+            }
+            let _ = state.evict_session(session_id);
         }
-        let _ = state.evict_session(session_id);
+        self.lock_changesets().mark_session_closed(session_id);
         Ok(())
     }
 
@@ -2309,33 +2404,39 @@ impl SessionPool {
     /// zombie session, immediately frees their pool slots, and returns the number of reclaimed
     /// sessions.
     pub fn reclaim_transport(&self, transport_id: &TransportSessionId) -> usize {
-        let mut state = self.lock_state();
-        state.live_transports.remove(transport_id);
-        let mut reclaimed = 0usize;
+        let reclaimed = {
+            let mut state = self.lock_state();
+            state.live_transports.remove(transport_id);
+            let mut reclaimed = 0usize;
 
-        if let Some(owned_ids) = state.transport_leases.remove(transport_id) {
-            for sim_id in owned_ids {
+            if let Some(owned_ids) = state.transport_leases.remove(transport_id) {
+                for sim_id in owned_ids {
+                    if let Some(entry) = state.sessions.remove(&sim_id) {
+                        entry.cancel.store(true, Ordering::SeqCst);
+                        reclaimed += 1;
+                    }
+                }
+            }
+
+            // Defensive sweep in case any entry carries `owner_transport == Some(transport_id)`.
+            let residual: Vec<SimSessionId> = state
+                .sessions
+                .iter()
+                .filter(|(_, entry)| entry.owner_transport.as_ref() == Some(transport_id))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for sim_id in residual {
                 if let Some(entry) = state.sessions.remove(&sim_id) {
                     entry.cancel.store(true, Ordering::SeqCst);
                     reclaimed += 1;
                 }
             }
-        }
 
-        // Defensive sweep in case any entry carries `owner_transport == Some(transport_id)`.
-        let residual: Vec<SimSessionId> = state
-            .sessions
-            .iter()
-            .filter(|(_, entry)| entry.owner_transport.as_ref() == Some(transport_id))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for sim_id in residual {
-            if let Some(entry) = state.sessions.remove(&sim_id) {
-                entry.cancel.store(true, Ordering::SeqCst);
-                reclaimed += 1;
-            }
-        }
+            reclaimed
+        };
 
+        self.lock_changesets()
+            .mark_transport_reclaimed(transport_id);
         reclaimed
     }
 
@@ -2343,14 +2444,18 @@ impl SessionPool {
     /// `cancel = true` on every entry and clearing all live transport registrations), returning
     /// the number of drained sessions.
     pub fn reclaim_all_sessions(&self) -> usize {
-        let mut state = self.lock_state();
-        let drained = core::mem::take(&mut state.sessions);
-        let count = drained.len();
-        state.transport_leases.clear();
-        state.live_transports.clear();
-        for (_, entry) in drained {
-            entry.cancel.store(true, Ordering::SeqCst);
-        }
+        let count = {
+            let mut state = self.lock_state();
+            let drained = core::mem::take(&mut state.sessions);
+            let count = drained.len();
+            state.transport_leases.clear();
+            state.live_transports.clear();
+            for (_, entry) in drained {
+                entry.cancel.store(true, Ordering::SeqCst);
+            }
+            count
+        };
+        self.lock_changesets().mark_all_sources_closed();
         count
     }
 
@@ -2438,13 +2543,21 @@ impl SessionPool {
     }
 
     fn evict_if_matching(&self, session_id: &SimSessionId, target_arc: &Arc<Mutex<SimSession>>) {
-        let mut state = self.lock_state();
-        let matches = state
-            .sessions
-            .get(session_id)
-            .is_some_and(|e| Arc::ptr_eq(&e.session, target_arc));
-        if matches {
-            let _ = state.evict_session(session_id);
+        let evicted = {
+            let mut state = self.lock_state();
+            let matches = state
+                .sessions
+                .get(session_id)
+                .is_some_and(|e| Arc::ptr_eq(&e.session, target_arc));
+            if matches {
+                let _ = state.evict_session(session_id);
+                true
+            } else {
+                false
+            }
+        };
+        if evicted {
+            self.lock_changesets().mark_session_closed(session_id);
         }
     }
 
@@ -2631,13 +2744,17 @@ impl SessionPool {
             let _ = spool_changeset_atomic(project_root, &changeset)?;
         }
 
-        // 7. Stage pending entry in memory.
+        // 7. Stage pending entry in memory with bounded pending-queue eviction.
         {
+            let max_pending = self.max_pending_changesets();
             let mut store = self.lock_changesets();
-            store.entries.insert(
+            store.stage_pending(
                 changeset_id.clone(),
                 StagedChangeSetEntry {
                     changeset,
+                    source_session_id: session_id.clone(),
+                    owner_transport: caller_transport.cloned(),
+                    source_closed: false,
                     pending_payload: Some(StagedIncomingPayload {
                         fork_base,
                         workspace: incoming_workspace,
@@ -2646,6 +2763,7 @@ impl SessionPool {
                         shader_profiles,
                     }),
                 },
+                max_pending,
             );
         }
 
@@ -2674,6 +2792,20 @@ impl SessionPool {
             .commit_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+
+        let mut current_head = self.head();
+
+        // Disk-backed pools enforce disk authority: permitting a RAM-only commit (`persist_to_disk
+        // = false`) would advance in-memory `head` ahead of disk, causing the next persisting
+        // commit to reload disk and silently drop the unpersisted commit during 3-way merge.
+        if persist_to_disk == Some(false) && current_head.project_root.is_some() {
+            return Err(McpError::InvalidParams {
+                reason: "persist_to_disk=false is forbidden on disk-backed workspaces because \
+                         disk-backed pools enforce disk authority; use an in-memory SessionPool \
+                         or changeset.propose for RAM-only staging"
+                    .to_owned(),
+            });
+        }
 
         // 1. Look up staged pending ChangeSet and clone payload without holding `changesets` lock
         //    across disk I/O, merge, or `critic.check`.
@@ -2719,7 +2851,44 @@ impl SessionPool {
         };
 
         let should_persist = persist_to_disk.unwrap_or(true);
-        let mut current_head = self.head();
+
+        // 1b. Cross-Process Spool Status Check: when disk-backed and `.tethys/changesets/<id>.changeset.json`
+        //     exists on disk, re-read its `status` before doing any merge or file writes. If an
+        //     external reviewer (e.g. `tethys-player`) already marked the ChangeSet `Reverted`,
+        //     `Approved`, or `Conflict` on disk, synchronize in-memory state (releasing heavy
+        //     snapshots) and refuse to commit without touching workspace files or overwriting the
+        //     spool file.
+        if let Some(ref project_root) = current_head.project_root
+            && let Some(disk_cs) = read_spooled_changeset_if_exists(project_root, changeset_id)?
+            && disk_cs.status != ChangeSetStatus::PendingReview
+        {
+            {
+                let mut store = self.lock_changesets();
+                if let Some(entry) = store.entries.get_mut(changeset_id) {
+                    entry.changeset.status = disk_cs.status;
+                    if disk_cs.approved_rev.is_some() {
+                        entry.changeset.approved_rev = disk_cs.approved_rev;
+                    }
+                    if disk_cs.approved_scripts_digest.is_some() {
+                        entry.changeset.approved_scripts_digest = disk_cs.approved_scripts_digest;
+                    }
+                    if disk_cs.approved_shaders_digest.is_some() {
+                        entry.changeset.approved_shaders_digest = disk_cs.approved_shaders_digest;
+                    }
+                    if !disk_cs.conflicts.is_empty() {
+                        entry.changeset.conflicts = disk_cs.conflicts;
+                    }
+                }
+                store.mark_finalized(changeset_id);
+            }
+            return Err(McpError::InvalidParams {
+                reason: format!(
+                    "changeset '{changeset_id}' cannot be committed because on-disk spool status \
+                     is '{:?}' (expected 'PendingReview')",
+                    disk_cs.status
+                ),
+            });
+        }
 
         // 2. Cross-Process Disk Authority Check: when disk-backed and persisting, inspect on-disk
         //    workspace/scripts/shaders fingerprint. If an external process (e.g. `tethys-player`)
@@ -3101,6 +3270,10 @@ fn ensure_safe_dir_within_root(canonical_root: &Path, rel_dir: &str) -> McpResul
     Ok(canonical_dir)
 }
 
+fn format_atomic_temp_name(tmp_prefix: &str, pid: u32, seq: u64, tmp_suffix: &str) -> String {
+    format!("{tmp_prefix}-{pid}-{seq}{tmp_suffix}")
+}
+
 fn write_atomic_file_in_dir(
     dir: &Path,
     final_name: &str,
@@ -3120,7 +3293,7 @@ fn write_atomic_file_in_dir(
 
     let pid = std::process::id();
     let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let tmp_name = format!("{tmp_prefix}-{pid}-{seq}{tmp_suffix}");
+    let tmp_name = format_atomic_temp_name(tmp_prefix, pid, seq, tmp_suffix);
     let tmp_path = dir.join(tmp_name);
 
     let write_res: std::io::Result<()> = (|| {
@@ -3160,9 +3333,101 @@ fn spool_changeset_atomic(project_root: &Path, changeset: &PendingChangeSet) -> 
         &changesets_dir,
         &final_name,
         ".tmp",
-        ".changeset.json",
+        SPOOL_TEMP_SUFFIX,
         canonical_json.as_bytes(),
     )
+}
+
+fn read_spooled_changeset_if_exists(
+    project_root: &Path,
+    changeset_id: &str,
+) -> McpResult<Option<PendingChangeSet>> {
+    if changeset_id.is_empty()
+        || changeset_id.contains('/')
+        || changeset_id.contains('\\')
+        || changeset_id.contains('\0')
+        || changeset_id == "."
+        || changeset_id == ".."
+    {
+        return Err(McpError::InvalidPath {
+            path: changeset_id.to_owned(),
+            reason: "invalid changeset_id for spool lookup".to_owned(),
+        });
+    }
+
+    let canonical_root = std::fs::canonicalize(project_root).map_err(|err| McpError::Io {
+        reason: format!(
+            "failed to canonicalize workspace root '{}': {err}",
+            project_root.display()
+        ),
+    })?;
+
+    let mut cursor = canonical_root.clone();
+    for segment in DEFAULT_CHANGESETS_DIR.split('/') {
+        cursor.push(segment);
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(McpError::InvalidPath {
+                        path: DEFAULT_CHANGESETS_DIR.to_owned(),
+                        reason: format!("symlink directory forbidden at '{segment}'"),
+                    });
+                }
+                if !meta.is_dir() {
+                    return Err(McpError::InvalidPath {
+                        path: DEFAULT_CHANGESETS_DIR.to_owned(),
+                        reason: format!("expected directory at '{segment}'"),
+                    });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(McpError::Io {
+                    reason: format!(
+                        "failed to inspect changesets directory '{DEFAULT_CHANGESETS_DIR}': {err}"
+                    ),
+                });
+            }
+        }
+    }
+
+    let file_name = format!("{changeset_id}.changeset.json");
+    let spool_path = cursor.join(&file_name);
+    let rel_spool = format!("{DEFAULT_CHANGESETS_DIR}/{file_name}");
+    match std::fs::symlink_metadata(&spool_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(McpError::InvalidPath {
+                    path: rel_spool,
+                    reason: "spooled changeset must be a regular non-symlink file".to_owned(),
+                });
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(McpError::Io {
+                reason: format!("failed to inspect spooled changeset '{rel_spool}': {err}"),
+            });
+        }
+    }
+
+    let canonical_spool = std::fs::canonicalize(&spool_path).map_err(|err| McpError::Io {
+        reason: format!("failed to canonicalize spooled changeset '{rel_spool}': {err}"),
+    })?;
+    if !canonical_spool.starts_with(&canonical_root) {
+        return Err(McpError::InvalidPath {
+            path: rel_spool,
+            reason: "spooled changeset escapes workspace root".to_owned(),
+        });
+    }
+
+    let raw = std::fs::read_to_string(&canonical_spool).map_err(|err| McpError::Io {
+        reason: format!("failed to read spooled changeset '{rel_spool}': {err}"),
+    })?;
+    let parsed: PendingChangeSet = serde_json::from_str(&raw).map_err(|err| McpError::Io {
+        reason: format!("failed to parse spooled changeset '{rel_spool}': {err}"),
+    })?;
+    Ok(Some(parsed))
 }
 
 fn write_workspace_text_file_atomic(
@@ -3247,6 +3512,119 @@ fn sync_text_map_to_disk(
     Ok(())
 }
 
+fn write_workspace_file_atomic_any_depth(
+    canonical_root: &Path,
+    rel_path: &str,
+    content: &str,
+) -> McpResult<()> {
+    let _ = validate_relative_path(rel_path, "/path").map_err(|err| McpError::InvalidPath {
+        path: rel_path.to_owned(),
+        reason: err.message,
+    })?;
+    let (parent_dir, file_name) = match rel_path.rsplit_once('/') {
+        Some((p, f)) if !p.is_empty() && !f.is_empty() => {
+            (ensure_safe_dir_within_root(canonical_root, p)?, f)
+        }
+        None if !rel_path.is_empty() => (canonical_root.to_path_buf(), rel_path),
+        _ => {
+            return Err(McpError::InvalidPath {
+                path: rel_path.to_owned(),
+                reason: "invalid workspace relative file path".to_owned(),
+            });
+        }
+    };
+    let _ = write_atomic_file_in_dir(
+        &parent_dir,
+        file_name,
+        ".tmp",
+        ".tethys",
+        content.as_bytes(),
+    )?;
+    Ok(())
+}
+
+fn rollback_text_map_best_effort(
+    canonical_root: &Path,
+    attempted_files: &BTreeMap<String, String>,
+    baseline_files: &BTreeMap<String, String>,
+    rollback_errors: &mut Vec<String>,
+) {
+    // 1. Attempt removal of EVERY newly added file regardless of individual failures.
+    for rel_path in attempted_files.keys() {
+        if !baseline_files.contains_key(rel_path)
+            && let Err(err) = remove_workspace_text_file_checked(canonical_root, rel_path)
+        {
+            rollback_errors.push(format!("remove '{rel_path}': {err}"));
+        }
+    }
+    // 2. Attempt restoration of EVERY modified or deleted baseline file regardless of individual
+    //    failures.
+    for (rel_path, baseline_content) in baseline_files {
+        if attempted_files.get(rel_path) != Some(baseline_content)
+            && let Err(err) =
+                write_workspace_text_file_atomic(canonical_root, rel_path, baseline_content)
+        {
+            rollback_errors.push(format!("restore '{rel_path}': {err}"));
+        }
+    }
+}
+
+fn rollback_commit_best_effort(
+    canonical_root: &Path,
+    prev_head: &SharedProjectBase,
+    new_head: &SharedProjectBase,
+) -> Vec<String> {
+    let mut rollback_errors = Vec::new();
+
+    if let Err(ws_err) = prev_head.workspace.save_to_dir(canonical_root) {
+        rollback_errors.push(format!("workspace save_to_dir: {ws_err}"));
+        match (
+            prev_head.workspace.serialize_canonical_files(),
+            new_head.workspace.serialize_canonical_files(),
+        ) {
+            (Ok(baseline_ws), Ok(attempted_ws)) => {
+                for rel_path in attempted_ws.keys() {
+                    if !baseline_ws.contains_key(rel_path)
+                        && let Err(err) =
+                            remove_workspace_text_file_checked(canonical_root, rel_path)
+                    {
+                        rollback_errors.push(format!("remove '{rel_path}': {err}"));
+                    }
+                }
+                for (rel_path, baseline_content) in &baseline_ws {
+                    if attempted_ws.get(rel_path) != Some(baseline_content)
+                        && let Err(err) = write_workspace_file_atomic_any_depth(
+                            canonical_root,
+                            rel_path,
+                            baseline_content,
+                        )
+                    {
+                        rollback_errors.push(format!("restore '{rel_path}': {err}"));
+                    }
+                }
+            }
+            (Err(err), _) | (_, Err(err)) => {
+                rollback_errors.push(format!("serialize workspace for rollback: {err}"));
+            }
+        }
+    }
+
+    rollback_text_map_best_effort(
+        canonical_root,
+        &new_head.scripts,
+        &prev_head.scripts,
+        &mut rollback_errors,
+    );
+    rollback_text_map_best_effort(
+        canonical_root,
+        &new_head.shaders,
+        &prev_head.shaders,
+        &mut rollback_errors,
+    );
+
+    rollback_errors
+}
+
 fn persist_commit_to_disk_with_rollback(
     project_root: &Path,
     prev_head: &SharedProjectBase,
@@ -3269,12 +3647,17 @@ fn persist_commit_to_disk_with_rollback(
     })();
 
     if let Err(cause) = apply_res {
-        // Best-effort full rollback of workspace + scripts + shaders back to `prev_head` so zero
-        // partial disk writes survive a mid-commit I/O error.
-        let _ = prev_head.workspace.save_to_dir(&canonical_root);
-        let _ = sync_text_map_to_disk(&canonical_root, &new_head.scripts, &prev_head.scripts);
-        let _ = sync_text_map_to_disk(&canonical_root, &new_head.shaders, &prev_head.shaders);
-        return Err(cause);
+        let rollback_errors = rollback_commit_best_effort(&canonical_root, prev_head, new_head);
+        if rollback_errors.is_empty() {
+            return Err(cause);
+        }
+        return Err(McpError::Io {
+            reason: format!(
+                "commit persistence failed ({cause}); rollback encountered {} error(s): {}",
+                rollback_errors.len(),
+                rollback_errors.join("; ")
+            ),
+        });
     }
 
     Ok(())
@@ -4766,5 +5149,125 @@ return M
             let err = collect_project_slang_shaders(&tmp.path).unwrap_err();
             assert_eq!(err.code(), "ERR_INVALID_PATH");
         }
+    }
+
+    #[test]
+    fn spool_temp_filename_uses_part_suffix_not_changeset_json() {
+        let tmp_name = format_atomic_temp_name(".tmp", 1234, 7, SPOOL_TEMP_SUFFIX);
+        assert_eq!(tmp_name, ".tmp-1234-7.part");
+        assert!(
+            !tmp_name.ends_with(".changeset.json"),
+            "atomic spool temp file must never end with '.changeset.json'"
+        );
+    }
+
+    #[test]
+    fn mid_commit_script_collision_runs_complete_rollback_removing_new_files_and_surfacing_errors()
+    {
+        let tmp = TempTestDir::new("commit_rollback");
+        let (files, scripts) = multi_scene_fixture();
+        let ws = ProjectWorkspace::load_from_files(&files).unwrap();
+        ws.save_to_dir(&tmp.path).unwrap();
+
+        let scripts_dir = tmp.path.join("scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        for (rel_path, src) in &scripts {
+            std::fs::write(tmp.path.join(rel_path), src.as_bytes()).unwrap();
+        }
+        // Add a baseline script that sorts BEFORE `scripts/b.luau` so the apply phase modifies
+        // it on disk before hitting the `scripts/b.luau` collision, verifying rollback restores
+        // baseline scripts even after encountering a rollback error on `scripts/b.luau`.
+        let baseline_existing_script = "--!strict\nlocal M = {}\nfunction M.on_pre_physics(_w: World, _c: CommandBuffer): ()\nend\nreturn M\n";
+        std::fs::write(
+            tmp.path.join("scripts/00_existing.luau"),
+            baseline_existing_script.as_bytes(),
+        )
+        .unwrap();
+
+        let base = SharedProjectBase::load_from_dir(&tmp.path).unwrap();
+        let rev_0 = base.base_rev.clone();
+        let pool = SessionPool::new(base);
+        let (sim_id, _, _) = pool.fork_session(None, None, None).unwrap();
+
+        // Mutate workspace, modify baseline `scripts/00_existing.luau`, and add two brand-new
+        // scripts: `scripts/a.luau` (sorts before `b.luau`, so it is written before failure) and
+        // `scripts/b.luau` (which will collide with a directory on disk).
+        pool.with_session(&sim_id, None, |session, _| {
+            let patch = ScenePatch {
+                schema_version: 1,
+                base_rev: None,
+                scene: Some("scenes/arena".to_owned()),
+                ops: vec![PatchOp::UpdateComponent {
+                    layer: Some("actors".to_owned()),
+                    entity: "hero".to_owned(),
+                    component: "Transform3D".to_owned(),
+                    fields: BTreeMap::from([("pos".to_owned(), json!([7.0, 2.0, 0.0]))]),
+                }],
+            };
+            session.apply_scene_patch(&patch)?;
+
+            let valid_helper = "--!strict\nlocal M = {}\nfunction M.on_pre_physics(_w: World, _c: CommandBuffer): ()\nend\nreturn M\n";
+            let modified_existing = "--!strict\nlocal M = {}\nfunction M.on_pre_physics(_w: World, _c: CommandBuffer): ()\n    local _x = 1\nend\nreturn M\n";
+            session.put_script(
+                "scripts/00_existing.luau",
+                modified_existing,
+                None,
+                |op| (op(), 0.1),
+            )?;
+            session.put_script("scripts/a.luau", valid_helper, None, |op| (op(), 0.1))?;
+            session.put_script("scripts/b.luau", valid_helper, None, |op| (op(), 0.1))?;
+            Ok(())
+        })
+        .unwrap();
+
+        let proposed = pool
+            .propose_changeset(&sim_id, None, "rollback test".to_owned(), None, None)
+            .unwrap();
+
+        // Inject a persistent collision at `scripts/b.luau` (an empty directory) so writing
+        // `scripts/00_existing.luau` and `scripts/a.luau` succeeds, writing `scripts/b.luau` fails
+        // mid-commit, and rolling back `scripts/b.luau` also reports a non-regular-file removal
+        // error while `scripts/a.luau`, `scripts/00_existing.luau`, and workspace files must ALL
+        // still be cleanly rolled back!
+        let colliding_b = tmp.path.join("scripts/b.luau");
+        std::fs::create_dir(&colliding_b).unwrap();
+
+        let err = pool
+            .commit_changeset(&proposed.changeset_id, None)
+            .unwrap_err();
+        assert_eq!(err.code(), "ERR_IO");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("commit persistence failed"),
+            "combined Io error must preserve commit failure context, got: {msg}"
+        );
+        assert!(
+            msg.contains("rollback encountered") && msg.contains("scripts/b.luau"),
+            "combined Io error must surface rollback failure details, got: {msg}"
+        );
+
+        // 1. Newly added `scripts/a.luau` MUST have been removed (no orphan file on disk)!
+        assert!(
+            !tmp.path.join("scripts/a.luau").exists(),
+            "orphan newly-added scripts/a.luau must be cleanly removed during rollback"
+        );
+        // 2. Modified baseline script `scripts/00_existing.luau` MUST be restored to baseline!
+        assert_eq!(
+            std::fs::read_to_string(tmp.path.join("scripts/00_existing.luau")).unwrap(),
+            baseline_existing_script,
+            "modified baseline script must be restored on rollback"
+        );
+        // 3. Workspace files on disk MUST be restored to baseline `rev_0`!
+        let reloaded_ws = ProjectWorkspace::load_from_dir(&tmp.path).unwrap();
+        assert_eq!(reloaded_ws.revision_hash().unwrap(), rev_0);
+        // 4. In-memory `pool.head()` MUST NOT have advanced and spool status remains PendingReview!
+        assert_eq!(pool.head().base_rev, rev_0);
+        let spool_path = tmp
+            .path
+            .join(DEFAULT_CHANGESETS_DIR)
+            .join(format!("{}.changeset.json", proposed.changeset_id));
+        let spooled: PendingChangeSet =
+            serde_json::from_str(&std::fs::read_to_string(&spool_path).unwrap()).unwrap();
+        assert_eq!(spooled.status, ChangeSetStatus::PendingReview);
     }
 }
