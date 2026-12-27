@@ -6,7 +6,12 @@ use std::sync::Arc;
 use tethys_core::{StateHash, StateHasher};
 use tethys_ecs::{EntityId, World, WorldKeyframe};
 
-use crate::components::{SimClock, UiInputTraceEvent, WorldProfileConfig, register_sim_defaults};
+use crate::anim::{
+    AnimLibrary, socket_world_transform as eval_socket_world_transform, step_animation_tick,
+};
+use crate::components::{
+    SimClock, Transform3D, UiInputTraceEvent, WorldProfileConfig, register_sim_defaults,
+};
 use crate::error::{SimError, SimResult};
 use crate::hierarchy::HierarchyCache;
 use crate::physics::{
@@ -69,6 +74,7 @@ pub struct SimWorldBuilder {
     ui_viewport: Option<[f32; 2]>,
     ui_text_metrics: Option<Arc<dyn TextMetricsProvider>>,
     input_action_map: InputActionMap,
+    anim_library: Option<Arc<AnimLibrary>>,
 }
 
 impl Default for SimWorldBuilder {
@@ -93,6 +99,7 @@ impl SimWorldBuilder {
             ui_viewport: None,
             ui_text_metrics: None,
             input_action_map: InputActionMap::default(),
+            anim_library: None,
         }
     }
 
@@ -172,6 +179,13 @@ impl SimWorldBuilder {
         self
     }
 
+    /// Attaches an immutable shared [`AnimLibrary`] used for Phase 3 (`AnimationTick`) playback,
+    /// marker emission, and `sim_socket: true` bone pose evaluation.
+    pub fn anim_library(mut self, library: Arc<AnimLibrary>) -> Self {
+        self.anim_library = Some(library);
+        self
+    }
+
     /// Builds an unsealed [`SimWorld`] so gameplay components, resources, or events can be
     /// registered on [`SimWorld::world_mut`] prior to calling [`SimWorld::seal`] or [`SimWorld::step`].
     ///
@@ -199,6 +213,9 @@ impl SimWorldBuilder {
         };
 
         sim.input_action_map = self.input_action_map;
+        if let Some(anim_library) = self.anim_library {
+            sim.anim_library = anim_library;
+        }
 
         if let Some(source) = self.ui_source {
             let doc = match source {
@@ -252,6 +269,7 @@ pub struct SimWorld {
     input_action_map: InputActionMap,
     staged_input: Option<TickInputFrame>,
     ui_snapshots: Vec<Option<UiCheckpointSlot>>,
+    anim_library: Arc<AnimLibrary>,
 }
 
 impl core::fmt::Debug for SimWorld {
@@ -264,6 +282,8 @@ impl core::fmt::Debug for SimWorld {
             .field("ui_router", &self.ui_router)
             .field("has_staged_input", &self.staged_input.is_some())
             .field("checkpoint_capacity", &self.ecs_keyframes.len())
+            .field("anim_clip_count", &self.anim_library.clips().len())
+            .field("anim_skeleton_count", &self.anim_library.skeletons().len())
             .finish()
     }
 }
@@ -421,6 +441,7 @@ impl SimWorld {
             input_action_map: InputActionMap::default(),
             staged_input: None,
             ui_snapshots,
+            anim_library: Arc::new(AnimLibrary::empty()),
         })
     }
 
@@ -557,6 +578,29 @@ impl SimWorld {
     #[inline]
     pub fn checkpoint_capacity(&self) -> usize {
         self.ecs_keyframes.len()
+    }
+
+    /// Replaces the immutable simulation-plane [`AnimLibrary`] used during `SimPhase::AnimationTick`
+    /// and [`Self::socket_world_transform`].
+    #[inline]
+    pub fn set_anim_library(&mut self, library: Arc<AnimLibrary>) {
+        self.anim_library = library;
+    }
+
+    /// Returns a shared reference to the active immutable [`AnimLibrary`].
+    #[inline]
+    pub fn anim_library(&self) -> &Arc<AnimLibrary> {
+        &self.anim_library
+    }
+
+    /// Queries the deterministic world-space [`Transform3D`] of `socket_id` on `entity` at its
+    /// current [`crate::AnimPlayer`] playback position, propagating any `Parent` / `SocketAttach`
+    /// chain.
+    ///
+    /// Returns `None` if `entity` is dead, lacks [`Transform3D`], [`crate::AnimPlayer`], or a
+    /// matching [`crate::SimSkeleton`] socket, or if a cycle / depth limit overflow occurs.
+    pub fn socket_world_transform(&self, entity: EntityId, socket_id: u32) -> Option<Transform3D> {
+        eval_socket_world_transform(&self.world, &self.anim_library, entity, socket_id)
     }
 
     /// Replaces the active headless [`UiTree`] from `doc` while preserving the currently
@@ -758,7 +802,9 @@ impl SimWorld {
             &mut self.ui_router,
         )?;
 
-        // Phase 3: AnimationTick.
+        // Phase 3: AnimationTick (built-in deterministic Q16 playback, AnimEvent emission,
+        // and topological SocketAttach evaluation before user AnimationTick systems).
+        step_animation_tick(&mut self.world, &self.anim_library)?;
         self.schedule
             .run_phase(SimPhase::AnimationTick, &mut self.world)?;
         on_phase(
@@ -960,6 +1006,10 @@ impl SimWorld {
                 hasher.update_bool(true);
                 frame.hash_state(&mut hasher);
             }
+        }
+        if !self.anim_library.is_empty() {
+            hasher.update_bytes(b"tethys.sim.anim_library.v1");
+            hasher.update_bytes(self.anim_library.library_hash());
         }
         hasher.finish()
     }

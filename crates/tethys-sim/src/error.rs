@@ -173,6 +173,13 @@ pub enum SimError {
         /// Static description of why the asset identifier was rejected.
         reason: &'static str,
     },
+
+    /// An animation clip, skeleton, or library definition failed validation.
+    #[error("invalid animation configuration: {reason}")]
+    InvalidAnimation {
+        /// Description of why the animation asset or configuration was rejected.
+        reason: String,
+    },
 }
 
 impl SimError {
@@ -200,6 +207,7 @@ impl SimError {
             Self::UiDepthExceeded { .. } => "SIM_UI_DEPTH_EXCEEDED",
             Self::InvalidInputConfig { .. } => "SIM_INVALID_INPUT_CONFIG",
             Self::InvalidAssetId { .. } => "SIM_INVALID_ASSET_ID",
+            Self::InvalidAnimation { .. } => "SIM_INVALID_ANIMATION",
         }
     }
 }
@@ -323,6 +331,12 @@ mod tests {
                     reason: "traversal",
                 },
                 "SIM_INVALID_ASSET_ID",
+            ),
+            (
+                SimError::InvalidAnimation {
+                    reason: "cycle".to_owned(),
+                },
+                "SIM_INVALID_ANIMATION",
             ),
         ];
 

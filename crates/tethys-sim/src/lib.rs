@@ -21,6 +21,7 @@
 
 use {bincode as _, serde as _};
 
+pub mod anim;
 pub mod audio;
 pub mod character;
 pub mod components;
@@ -31,6 +32,12 @@ pub mod schedule;
 pub mod sim_world;
 pub mod ui;
 
+pub use anim::{
+    AnimChannel, AnimClip, AnimInterpolation, AnimLibrary, AnimLibraryBuilder, AnimMarker,
+    AnimTargetProperty, Q16_ONE, SimAnimChannel, SimAnimInterpolation, SimAnimMarker,
+    SimAnimProperty, SimJoint, SimJointIbmInput, SimSkeleton, SocketChain, socket_world_transform,
+    step_animation_tick,
+};
 pub use audio::{
     AUDIO_BUS_MASTER, AUDIO_BUS_MUSIC, AUDIO_BUS_SFX, AUDIO_BUS_UI, AUDIO_CMD_EVENT_ID, AudioBus,
     AudioCmd, AudioCmdFlags, SoundTag, normalize_lexical_asset_id, sound_cue_id,
@@ -41,15 +48,17 @@ pub use character::{
     solve_character_move_2d, solve_character_move_3d, sort_character_collision_events,
 };
 pub use components::{
-    CAMERA3D_FLAG_ACTIVE, Camera3D, CharacterCollisionEvent, CharacterController2D,
+    ANIM_PLAYER_FLAG_FINISHED, ANIM_PLAYER_FLAG_LOOP, ANIM_PLAYER_FLAG_PLAYING, AnimEvent,
+    AnimPlayer, CAMERA3D_FLAG_ACTIVE, Camera3D, CharacterCollisionEvent, CharacterController2D,
     CharacterController2DFlags, CharacterController3D, CharacterController3DFlags, Collider,
     ColliderFlags, ColliderShapeKind, CollisionEvent, CollisionEventFlags, CollisionEventKind,
     DEFAULT_MAX_SLOPE_CLIMB_COS, DEFAULT_MIN_SLOPE_SLIDE_COS, FlipbookState, GlobalTransform3D,
-    POINT_LIGHT_FLAG_ACTIVE, Parent, PhysicsPlane, PointLight, RigidBody, RigidBodyFlags,
-    RigidBodyType, SKELETAL_ANIM_FLAG_LOOP, SimClock, SkeletalAnimState, Transform3D,
+    MAX_ATTACH_DEPTH, MAX_LOOPS_PER_TICK, POINT_LIGHT_FLAG_ACTIVE, Parent, PhysicsPlane,
+    PointLight, RigidBody, RigidBodyFlags, RigidBodyType, SKELETAL_ANIM_FLAG_LOOP,
+    SOCKET_ATTACH_FLAG_ACTIVE, SimClock, SkeletalAnimState, SocketAttach, Transform3D,
     UI_TRACE_NODE_NONE, UI_TRACE_OUTCOME_CONSUMED, UI_TRACE_OUTCOME_PASS_THROUGH,
-    UiInputTraceEvent, WorldProfile, WorldProfileConfig, anim_clip_id, flipbook_clip_id,
-    register_sim_defaults,
+    UiInputTraceEvent, WorldProfile, WorldProfileConfig, anim_clip_id, anim_event_id,
+    anim_socket_id, flipbook_clip_id, register_sim_defaults,
 };
 pub use error::{SimError, SimResult};
 pub use hierarchy::{HierarchyCache, HierarchyNode};
