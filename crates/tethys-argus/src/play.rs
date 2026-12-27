@@ -17,6 +17,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use bytes::Bytes;
 use rapier2d::geometry::SharedShape as SharedShape2D;
 use rapier3d::geometry::SharedShape as SharedShape3D;
 use rayon::prelude::*;
@@ -26,6 +27,10 @@ use tethys_assets::AssetCatalog;
 use tethys_core::math::{Quat, Vec3, canonicalize_zero_f32};
 use tethys_core::{FixedTick, StateHash};
 use tethys_ecs::{ComponentId, EntityId, SimComponent, World};
+use tethys_net::{
+    ChannelId, MAX_DATAGRAM_BYTES, NetEvent, NetTransport, NetworkSimConfig, PeerId, SimEndpoint,
+    SimNetwork,
+};
 use tethys_scene::{
     CameraSpec, EntityAssetBindings, EnvironmentSpec, LoadedScene, ProjectWorkspace,
 };
@@ -87,6 +92,147 @@ const fn default_cancel_check_interval() -> u64 {
 
 const fn default_rollback_every_n_ticks() -> Option<u32> {
     Some(DEFAULT_ROLLBACK_EVERY_N_TICKS)
+}
+
+const fn default_network_peer_count() -> u16 {
+    2
+}
+
+/// Transport channel mode used when routing per-tick input frames through
+/// [`tethys_net::SimNetwork`].
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayNetworkChannelMode {
+    /// Routes tick input frames across `SimNetwork` on [`ChannelId::GAMEPLAY`], experiencing
+    /// latency, jitter, retransmission penalties, and per-stream HoL blocking while guaranteeing
+    /// ordered delivery so endpoints converge.
+    #[default]
+    ReliableOrdered,
+    /// Routes tick input frames over unreliable datagrams, exercising packet loss, reordering,
+    /// and duplication where dropped or reordered inputs can produce observable endpoint
+    /// divergence.
+    UnreliableDatagram,
+}
+
+/// Deterministic multi-endpoint network simulation parameters for [`critic_play`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlayNetworkSimConfig {
+    /// Simulated round-trip time in milliseconds (one-way base delay is `rtt_ms / 2`).
+    #[serde(default)]
+    pub rtt_ms: u32,
+    /// Maximum symmetric one-way jitter in milliseconds (`[-jitter_ms, +jitter_ms]`).
+    #[serde(default)]
+    pub jitter_ms: u32,
+    /// Percentage probability `[0.0, 100.0]` of packet loss or reliable retransmission.
+    #[serde(default)]
+    pub packet_loss_pct: f32,
+    /// Percentage probability `[0.0, 100.0]` of unreliable datagram reordering.
+    #[serde(default)]
+    pub reorder_pct: f32,
+    /// Percentage probability `[0.0, 100.0]` of unreliable datagram duplication.
+    #[serde(default)]
+    pub duplicate_pct: f32,
+    /// Total simulated peers including primary sender (`2..=16`, default `2`).
+    #[serde(default = "default_network_peer_count")]
+    pub peer_count: u16,
+    /// Channel delivery semantics (`reliable_ordered` or `unreliable_datagram`).
+    #[serde(default)]
+    pub channel_mode: PlayNetworkChannelMode,
+    /// Optional explicit seed override for [`tethys_net::SimNetwork`] (defaults to the active
+    /// simulation seed when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_override: Option<u64>,
+}
+
+impl Default for PlayNetworkSimConfig {
+    fn default() -> Self {
+        Self {
+            rtt_ms: 0,
+            jitter_ms: 0,
+            packet_loss_pct: 0.0,
+            reorder_pct: 0.0,
+            duplicate_pct: 0.0,
+            peer_count: default_network_peer_count(),
+            channel_mode: PlayNetworkChannelMode::default(),
+            seed_override: None,
+        }
+    }
+}
+
+impl PlayNetworkSimConfig {
+    /// Validates all network simulation parameters, rejecting non-finite or out-of-range
+    /// percentages `[0.0, 100.0]`, invalid `peer_count` outside `2..=16`, or any
+    /// [`NetworkSimConfig::validate`] error.
+    pub fn validate(&self) -> ArgusResult<()> {
+        for (name, val) in [
+            ("packet_loss_pct", self.packet_loss_pct),
+            ("reorder_pct", self.reorder_pct),
+            ("duplicate_pct", self.duplicate_pct),
+        ] {
+            if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+                return Err(ArgusError::InvalidConfig {
+                    reason: format!(
+                        "PlayNetworkSimConfig::{name} ({val}) must be finite and within [0.0, 100.0]"
+                    ),
+                });
+            }
+        }
+        if self.peer_count < 2 || self.peer_count > 16 {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "PlayNetworkSimConfig::peer_count ({}) must be within 2..=16",
+                    self.peer_count
+                ),
+            });
+        }
+        self.to_net_sim_config(0)
+            .validate()
+            .map_err(|err| ArgusError::InvalidConfig {
+                reason: err.to_string(),
+            })?;
+        Ok(())
+    }
+
+    fn to_net_sim_config(&self, seed: u64) -> NetworkSimConfig {
+        NetworkSimConfig {
+            rtt_ms: self.rtt_ms,
+            jitter_ms: self.jitter_ms,
+            packet_loss_pct: self.packet_loss_pct,
+            reorder_pct: self.reorder_pct,
+            duplicate_pct: self.duplicate_pct,
+            seed: self.seed_override.unwrap_or(seed),
+            ..NetworkSimConfig::default()
+        }
+    }
+}
+
+/// Deterministic multi-endpoint network telemetry and convergence verification summary emitted
+/// in [`SeedRunReport::network_stats`] when [`PlayRequest::network_sim`] is enabled.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PlayNetworkStats {
+    /// Effective isolated PRNG seed (`seed ^ NET_SIM_RNG_SALT`) used by [`SimNetwork`].
+    pub effective_seed: u64,
+    /// Number of simulated peers (`1` primary + `peer_count - 1` remote endpoints).
+    pub peer_count: u16,
+    /// Total packets submitted across all simulated peers.
+    pub packets_sent: u64,
+    /// Total simulated packet drop rolls (datagram drops + reliable retransmission triggers).
+    pub packets_dropped: u64,
+    /// Total unreliable datagrams subjected to simulated reordering delay.
+    pub packets_reordered: u64,
+    /// Total duplicate unreliable datagram copies enqueued.
+    pub packets_duplicated: u64,
+    /// Total simulated retransmission rolls incurred by reliable ordered frames.
+    pub reliable_retransmits: u64,
+    /// Cumulative simulation ticks reliable frames were stalled by retransmission or HoL blocking.
+    pub reliable_hol_stall_ticks: u64,
+    /// `true` iff every remote endpoint's final [`StateHash`] matched the primary endpoint.
+    pub endpoints_converged: bool,
+    /// `true` iff any remote endpoint diverged from the primary endpoint (`!endpoints_converged`).
+    pub desync_detected: bool,
+    /// Canonical hex [`StateHash`] per endpoint in ascending [`PeerId`] order.
+    pub endpoint_state_hashes: Vec<String>,
 }
 
 mod serde_state_hash {
@@ -636,6 +782,9 @@ pub struct PlayRequest {
     /// Optional hard execution limits and cancellation poll interval.
     #[serde(default)]
     pub limits: Option<PlayLimits>,
+    /// Optional deterministic multi-endpoint [`SimNetwork`] simulation configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_sim: Option<PlayNetworkSimConfig>,
 }
 
 /// Outcome of evaluating a single [`PlayInvariant`] on one seed.
@@ -677,6 +826,10 @@ pub struct SeedRunReport {
     pub assertions: Vec<AssertionResult>,
     /// Deterministic budget violation descriptions, if any budget in [`PlayBudgets`] was exceeded.
     pub budget_violations: Vec<String>,
+    /// Deterministic multi-endpoint network telemetry and convergence summary when
+    /// [`PlayRequest::network_sim`] is enabled (`None` on legacy zero-overhead runs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_stats: Option<PlayNetworkStats>,
 }
 
 /// Aggregated multi-seed report returned inside [`PlayOutcome`].
@@ -843,6 +996,9 @@ pub fn critic_play_with_assets(
     }
 
     request.budgets.validate(request.max_ticks)?;
+    if let Some(ref net_cfg) = request.network_sim {
+        net_cfg.validate()?;
+    }
 
     let decoded_replay = match &request.scenario {
         PlayScenario::Timeline { .. } => None,
@@ -956,7 +1112,9 @@ pub fn critic_play_with_assets(
                 cancel_interval,
                 cancel,
                 profile,
+                fixed_tick,
                 loaded_script_paths: &loaded_script_paths,
+                network_sim: request.network_sim.as_ref(),
                 retained_slot: &retained_slot,
             },
         )]
@@ -982,7 +1140,9 @@ pub fn critic_play_with_assets(
                         cancel_interval,
                         cancel,
                         profile,
+                        fixed_tick,
                         loaded_script_paths: &loaded_script_paths,
+                        network_sim: request.network_sim.as_ref(),
                         retained_slot: &retained_slot,
                     },
                 )
@@ -1161,8 +1321,285 @@ struct SeedExecContext<'a> {
     cancel_interval: u64,
     cancel: Option<&'a AtomicBool>,
     profile: WorldProfileConfig,
+    fixed_tick: FixedTick,
     loaded_script_paths: &'a [String],
+    network_sim: Option<&'a PlayNetworkSimConfig>,
     retained_slot: &'a Mutex<Option<RetainedRecorderCandidate>>,
+}
+
+struct RemotePeerState {
+    peer_id: PeerId,
+    endpoint: SimEndpoint,
+    booted: BootstrappedSim,
+    ticks_executed: u64,
+    aborted: bool,
+}
+
+struct MultiEndpointNetSim {
+    net: Arc<Mutex<SimNetwork>>,
+    primary_ep: SimEndpoint,
+    remote_peers: Vec<RemotePeerState>,
+    channel_mode: PlayNetworkChannelMode,
+    peer_count: u16,
+    scratch_events: Vec<NetEvent>,
+}
+
+impl MultiEndpointNetSim {
+    fn new(
+        net_cfg: &PlayNetworkSimConfig,
+        seed: u64,
+        ctx: SeedExecContext<'_>,
+    ) -> ArgusResult<Self> {
+        let net = SimNetwork::new_shared(net_cfg.to_net_sim_config(seed)).map_err(|err| {
+            ArgusError::InvalidConfig {
+                reason: err.to_string(),
+            }
+        })?;
+        let mut primary_ep =
+            SimNetwork::create_endpoint_with_id(&net, PeerId(1)).map_err(|err| {
+                ArgusError::InvalidConfig {
+                    reason: err.to_string(),
+                }
+            })?;
+
+        let remote_count = usize::from(net_cfg.peer_count.saturating_sub(1));
+        let mut remote_peers = Vec::with_capacity(remote_count);
+        for peer_num in 2..=net_cfg.peer_count {
+            let peer_id = PeerId(u64::from(peer_num));
+            let endpoint = SimNetwork::create_endpoint_with_id(&net, peer_id).map_err(|err| {
+                ArgusError::InvalidConfig {
+                    reason: err.to_string(),
+                }
+            })?;
+            let booted = build_scene_sim_with_assets(
+                ctx.workspace,
+                ctx.scripts,
+                ctx.scene_dir,
+                seed,
+                Some(Arc::clone(ctx.shared_static)),
+                ctx.assets,
+                0,
+                None,
+            )?;
+            remote_peers.push(RemotePeerState {
+                peer_id,
+                endpoint,
+                booted,
+                ticks_executed: 0,
+                aborted: false,
+            });
+        }
+
+        let mut scratch_events = Vec::new();
+        primary_ep
+            .poll(&mut scratch_events)
+            .map_err(|err| ArgusError::InvalidConfig {
+                reason: err.to_string(),
+            })?;
+        scratch_events.clear();
+        for remote in &mut remote_peers {
+            remote
+                .endpoint
+                .poll(&mut scratch_events)
+                .map_err(|err| ArgusError::InvalidConfig {
+                    reason: err.to_string(),
+                })?;
+            scratch_events.clear();
+        }
+
+        Ok(Self {
+            net,
+            primary_ep,
+            remote_peers,
+            channel_mode: net_cfg.channel_mode,
+            peer_count: net_cfg.peer_count,
+            scratch_events,
+        })
+    }
+
+    fn send_and_step_tick(
+        &mut self,
+        payload: Bytes,
+        fixed_tick: FixedTick,
+        max_target_ticks: u64,
+    ) -> ArgusResult<()> {
+        if self.channel_mode == PlayNetworkChannelMode::UnreliableDatagram
+            && payload.len() > MAX_DATAGRAM_BYTES
+        {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "serialized tick input frame ({} bytes) exceeds MAX_DATAGRAM_BYTES ({MAX_DATAGRAM_BYTES}) in unreliable_datagram mode",
+                    payload.len()
+                ),
+            });
+        }
+
+        for remote in &self.remote_peers {
+            let send_res = match self.channel_mode {
+                PlayNetworkChannelMode::ReliableOrdered => self.primary_ep.send_reliable(
+                    remote.peer_id,
+                    ChannelId::GAMEPLAY,
+                    payload.clone(),
+                ),
+                PlayNetworkChannelMode::UnreliableDatagram => self
+                    .primary_ep
+                    .send_datagram(remote.peer_id, payload.clone()),
+            };
+            send_res.map_err(|err| ArgusError::InvalidConfig {
+                reason: err.to_string(),
+            })?;
+        }
+
+        {
+            let mut guard = self
+                .net
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.advance_tick(fixed_tick);
+        }
+
+        self.poll_and_step_remotes(max_target_ticks)
+    }
+
+    fn poll_and_step_remotes(&mut self, max_target_ticks: u64) -> ArgusResult<()> {
+        for remote in &mut self.remote_peers {
+            self.scratch_events.clear();
+            remote
+                .endpoint
+                .poll(&mut self.scratch_events)
+                .map_err(|err| ArgusError::InvalidConfig {
+                    reason: err.to_string(),
+                })?;
+            for event in self.scratch_events.drain(..) {
+                let payload = match event {
+                    NetEvent::Reliable { payload, .. } | NetEvent::Datagram { payload, .. } => {
+                        payload
+                    }
+                    NetEvent::PeerConnected { .. } | NetEvent::PeerDisconnected { .. } => continue,
+                };
+                let (_decoded_step_idx, decoded_input): (u64, Option<TickInputFrame>) =
+                    bincode::deserialize(&payload).map_err(|err| ArgusError::InvalidConfig {
+                        reason: format!("failed to decode simulated network tick envelope: {err}"),
+                    })?;
+                if remote.aborted || remote.ticks_executed >= max_target_ticks {
+                    continue;
+                }
+                if let Some(frame) = decoded_input {
+                    remote.booted.sim.stage_input_frame(frame);
+                }
+                match remote.booted.scripts.step_sim_world(&mut remote.booted.sim) {
+                    Ok(_) => {
+                        remote.booted.scripts.clear_guards();
+                        remote.booted.scripts.clear_audio_cmds();
+                        remote.ticks_executed = remote.ticks_executed.saturating_add(1);
+                    }
+                    Err(_) => {
+                        remote.booted.scripts.clear_guards();
+                        remote.booted.scripts.clear_audio_cmds();
+                        remote.aborted = true;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn has_in_flight_packets(&self) -> bool {
+        let guard = self
+            .net
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stats = guard.stats();
+        match self.channel_mode {
+            PlayNetworkChannelMode::ReliableOrdered => {
+                stats.reliable_delivered < stats.reliable_sent
+            }
+            PlayNetworkChannelMode::UnreliableDatagram => {
+                stats
+                    .datagrams_delivered
+                    .saturating_add(stats.datagrams_dropped)
+                    < stats
+                        .datagrams_sent
+                        .saturating_add(stats.packets_duplicated)
+            }
+        }
+    }
+
+    fn drain_and_finalize(
+        &mut self,
+        primary_hash: StateHash,
+        ticks_executed: u64,
+        aborted_mid_tick: bool,
+        fixed_tick: FixedTick,
+    ) -> ArgusResult<PlayNetworkStats> {
+        if !aborted_mid_tick {
+            let max_drain_ticks = ticks_executed.saturating_mul(64).max(2_048);
+            for _ in 0..max_drain_ticks {
+                if !self.has_in_flight_packets() {
+                    break;
+                }
+                {
+                    let mut guard = self
+                        .net
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.advance_tick(fixed_tick);
+                }
+                self.poll_and_step_remotes(ticks_executed)?;
+            }
+
+            // Ensure every remote endpoint stands at `ticks_executed` (stepping missing ticks
+            // with `None` input when unreliable datagrams were dropped) before comparing hashes.
+            for remote in &mut self.remote_peers {
+                while !remote.aborted && remote.ticks_executed < ticks_executed {
+                    match remote.booted.scripts.step_sim_world(&mut remote.booted.sim) {
+                        Ok(_) => {
+                            remote.booted.scripts.clear_guards();
+                            remote.booted.scripts.clear_audio_cmds();
+                            remote.ticks_executed = remote.ticks_executed.saturating_add(1);
+                        }
+                        Err(_) => {
+                            remote.booted.scripts.clear_guards();
+                            remote.booted.scripts.clear_audio_cmds();
+                            remote.aborted = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut endpoint_state_hashes = Vec::with_capacity(usize::from(self.peer_count));
+        endpoint_state_hashes.push(primary_hash.to_hex());
+        let mut endpoints_converged = true;
+        for remote in &self.remote_peers {
+            let remote_hash = remote.booted.sim.state_hash();
+            if remote_hash != primary_hash || remote.aborted {
+                endpoints_converged = false;
+            }
+            endpoint_state_hashes.push(remote_hash.to_hex());
+        }
+
+        let stats = self
+            .net
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stats()
+            .clone();
+
+        Ok(PlayNetworkStats {
+            effective_seed: stats.effective_seed,
+            peer_count: self.peer_count,
+            packets_sent: stats.packets_sent,
+            packets_dropped: stats.packets_dropped,
+            packets_reordered: stats.packets_reordered,
+            packets_duplicated: stats.packets_duplicated,
+            reliable_retransmits: stats.reliable_retransmits,
+            reliable_hol_stall_ticks: stats.reliable_hol_stall_ticks,
+            endpoints_converged,
+            desync_detected: !endpoints_converged,
+            endpoint_state_hashes,
+        })
+    }
 }
 
 fn run_seed_isolated(
@@ -1250,6 +1687,10 @@ fn execute_single_seed(
     let mut input_cursor = 0usize;
     let mut ticks_executed = 0u64;
     let mut runtime_abort_err: Option<(u64, ScriptError)> = None;
+    let mut multi_net = match ctx.network_sim {
+        Some(net_cfg) => Some(MultiEndpointNetSim::new(net_cfg, seed, ctx)?),
+        None => None,
+    };
 
     for step_idx in 0..ctx.max_ticks {
         if step_idx % ctx.cancel_interval == 0 {
@@ -1262,10 +1703,27 @@ fn execute_single_seed(
             .compiled_inputs
             .next_for_tick(step_idx, &mut input_cursor);
 
+        let serialized_net_envelope = if multi_net.is_some() {
+            let bytes = bincode::serialize(&(step_idx, &input_frame)).map_err(|err| {
+                ArgusError::InvalidConfig {
+                    reason: format!("failed to serialize simulated network tick envelope: {err}"),
+                }
+            })?;
+            Some(Bytes::from(bytes))
+        } else {
+            None
+        };
+
         match recorder.step_and_record(&mut booted.sim, &mut booted.scripts, input_frame) {
             Ok(post_tick) => {
                 ticks_executed = post_tick;
                 last_clean_state_hash = booted.sim.state_hash();
+
+                if let (Some(net_sim), Some(payload)) =
+                    (multi_net.as_mut(), serialized_net_envelope)
+                {
+                    net_sim.send_and_step_tick(payload, ctx.fixed_tick, post_tick)?;
+                }
 
                 let tick_fuel = sum_tick_script_fuel(&booted, ctx.loaded_script_paths);
                 if tick_fuel > max_script_fuel_observed {
@@ -1361,12 +1819,44 @@ fn execute_single_seed(
         }
     }
 
-    let assertions: Vec<AssertionResult> = ctx
+    let mut assertions: Vec<AssertionResult> = ctx
         .compiled_invariants
         .iter()
         .zip(trackers)
         .map(|(inv, tracker)| tracker.finalize(inv, ticks_executed))
         .collect();
+
+    let network_stats = match multi_net.as_mut() {
+        Some(net_sim) => {
+            let stats = net_sim.drain_and_finalize(
+                final_state_hash,
+                ticks_executed,
+                aborted_mid_tick,
+                ctx.fixed_tick,
+            )?;
+            if stats.desync_detected {
+                let primary_hex = final_state_hash.to_hex();
+                let mismatched = stats
+                    .endpoint_state_hashes
+                    .iter()
+                    .skip(1)
+                    .filter(|h| h.as_str() != primary_hex.as_str())
+                    .count();
+                assertions.push(AssertionResult {
+                    id: "network_endpoint_convergence".to_owned(),
+                    kind: "network_convergence".to_owned(),
+                    passed: false,
+                    fail_tick: Some(ticks_executed),
+                    detail: format!(
+                        "network endpoint state_hash diverged across {} peers at tick {}: primary={} ({mismatched} remote endpoint(s) mismatched)",
+                        stats.peer_count, ticks_executed, primary_hex
+                    ),
+                });
+            }
+            Some(stats)
+        }
+        None => None,
+    };
 
     let mut budget_violations = Vec::new();
     if let (Some(limit), Some((tick, observed))) = (
@@ -1419,6 +1909,7 @@ fn execute_single_seed(
         max_dynamic_bodies_observed,
         assertions,
         budget_violations,
+        network_stats,
     };
 
     // Single-recorder retention gate: keep `recorder` ONLY if this seed beats the current best
@@ -3647,6 +4138,7 @@ return M
                 max_seeds_limit: 8,
                 cancel_check_interval: 16,
             }),
+            network_sim: None,
         };
         assert_eq!(
             critic_play(&ws, &scripts, &req_ticks, None, None)
@@ -3669,6 +4161,7 @@ return M
                 max_seeds_limit: 4,
                 cancel_check_interval: 16,
             }),
+            network_sim: None,
         };
         assert_eq!(
             critic_play(&ws, &scripts, &req_seeds, None, None)
@@ -3692,6 +4185,7 @@ return M
                 max_seeds_limit: 8,
                 cancel_check_interval: 4,
             }),
+            network_sim: None,
         };
         assert_eq!(
             critic_play(&ws, &scripts, &req_cancel, None, Some(&cancel_flag))
@@ -3733,6 +4227,7 @@ return M
             budgets: PlayBudgets::default(),
             recorder_config: None,
             limits: None,
+            network_sim: None,
         };
 
         let out_a = critic_play(&ws, &scripts, &req_all_pass, None, None).unwrap();
@@ -3757,6 +4252,7 @@ return M
             budgets: PlayBudgets::default(),
             recorder_config: None,
             limits: None,
+            network_sim: None,
         };
         let replay_out = critic_play(&ws, &scripts, &req_replay, None, None).unwrap();
         assert_eq!(
@@ -3818,6 +4314,7 @@ return M
             budgets: PlayBudgets::default(),
             recorder_config: None,
             limits: None,
+            network_sim: None,
         };
         let fail_out = critic_play(&ws, &scripts, &req_partial_fail, None, None).unwrap();
         assert!(!fail_out.report.passed);
@@ -3908,6 +4405,7 @@ return M
             },
             recorder_config: None,
             limits: None,
+            network_sim: None,
         };
 
         let pass_out = critic_play(&ws, &scripts, &pass_req, None, None).unwrap();
@@ -3993,6 +4491,7 @@ return M
             },
             recorder_config: None,
             limits: None,
+            network_sim: None,
         };
 
         let fail_spatial_out = critic_play(&ws, &scripts, &fail_spatial_req, None, None).unwrap();
@@ -4026,6 +4525,7 @@ return M
             budgets: PlayBudgets::default(),
             recorder_config: None,
             limits: None,
+            network_sim: None,
         };
         let fail_err_out = critic_play(&ws, &scripts, &fail_err_req, None, None).unwrap();
         assert!(!fail_err_out.report.passed);
@@ -4053,6 +4553,7 @@ return M
             budgets: PlayBudgets::default(),
             recorder_config: None,
             limits: None,
+            network_sim: None,
         };
         let fail_fuel_out = critic_play(&ws, &scripts, &fail_fuel_req, None, None).unwrap();
         assert!(!fail_fuel_out.report.passed);
@@ -4104,6 +4605,7 @@ return M
                 budgets: PlayBudgets::default(),
                 recorder_config: None,
                 limits: None,
+                network_sim: None,
             },
             None,
             None,
@@ -4138,6 +4640,7 @@ return M
             budgets: PlayBudgets::default(),
             recorder_config: None,
             limits: None,
+            network_sim: None,
         };
 
         let out = critic_play(&ws, &scripts, &abort_req, None, None).unwrap();
@@ -4204,6 +4707,7 @@ return M
             budgets: PlayBudgets::default(),
             recorder_config: None,
             limits: None,
+            network_sim: None,
         };
         let orig_out = critic_play(&ws, &scripts, &orig_req, None, None).unwrap();
         let expected_hash = orig_out.report.seed_results[0].final_state_hash;
@@ -4411,6 +4915,7 @@ post_physics = []
             budgets: PlayBudgets::default(),
             recorder_config: None,
             limits: None,
+            network_sim: None,
         };
 
         let outcome = critic_play(&ws, &scripts, &req, None, None).unwrap();
@@ -4756,6 +5261,7 @@ post_physics = []
             },
             recorder_config: None,
             limits: None,
+            network_sim: None,
         };
         let err =
             critic_play_with_assets(&ws, &scripts, &invalid_req, None, None, None).unwrap_err();
@@ -4774,6 +5280,7 @@ post_physics = []
             },
             recorder_config: None,
             limits: None,
+            network_sim: None,
         };
         let out = critic_play_with_assets(&ws, &scripts, &advisory_req, None, None, None).unwrap();
         assert!(out.report.passed);

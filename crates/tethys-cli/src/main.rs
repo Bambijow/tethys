@@ -1171,6 +1171,7 @@ fn run_play<WOut: Write>(args: &PlayCliArgs, out: &mut WOut) -> Result<(), Strin
                             budgets: PlayBudgets::default(),
                             recorder_config: None,
                             limits: None,
+                            network_sim: None,
                         };
                         critic_play_with_assets(
                             &workspace,

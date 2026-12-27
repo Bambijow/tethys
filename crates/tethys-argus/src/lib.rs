@@ -45,9 +45,10 @@ pub use error::{ArgusError, ArgusResult, validate_and_canonicalize_input_frame};
 pub use play::{
     Aabb3, AssertionResult, CompareOp, DEFAULT_CANCEL_CHECK_INTERVAL, DEFAULT_MAX_SEEDS_LIMIT,
     DEFAULT_MAX_TICKS_LIMIT, DEFAULT_ROLLBACK_EVERY_N_TICKS, GpuBudgetObservation,
-    MAX_GPU_BUDGET_TICKS, PlayBudgets, PlayInvariant, PlayLimits, PlayOutcome, PlayReport,
-    PlayRequest, PlayScenario, PredicateMode, REACH_CONTACT_TOLERANCE_M, RecordedRun,
-    RecordedSceneSnapshot, SeedRunReport, TimelineEntry, critic_play, critic_play_with_assets,
+    MAX_GPU_BUDGET_TICKS, PlayBudgets, PlayInvariant, PlayLimits, PlayNetworkChannelMode,
+    PlayNetworkSimConfig, PlayNetworkStats, PlayOutcome, PlayReport, PlayRequest, PlayScenario,
+    PredicateMode, REACH_CONTACT_TOLERANCE_M, RecordedRun, RecordedSceneSnapshot, SeedRunReport,
+    TimelineEntry, critic_play, critic_play_with_assets,
 };
 pub use recorder::{
     CausalRing, DEFAULT_KEYFRAME_INTERVAL, DEFAULT_MAX_BYTES, DEFAULT_MAX_TICKS,
@@ -929,6 +930,7 @@ return M
                 budgets: PlayBudgets::default(),
                 recorder_config: None,
                 limits: None,
+                network_sim: None,
             },
             None,
             None,
