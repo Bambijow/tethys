@@ -632,3 +632,743 @@ fn quic_relay_client_handshake_datagram_and_reliable_loopback() {
         .disconnect_peer(PeerId::NONE, "done")
         .expect("leave relay room");
 }
+
+#[test]
+fn slow_stalled_peer_does_not_block_healthy_peer_and_is_evicted() {
+    let rt = build_test_runtime();
+    let cert: QuicCertPair =
+        generate_self_signed_cert(&["localhost", "127.0.0.1"]).expect("generate self-signed cert");
+    let server_cfg = QuicServerConfig::new(cert.clone());
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let mut server = QuicTransport::bind_server(bind_addr, server_cfg, rt.handle().clone())
+        .expect("bind server");
+    let server_addr = server.local_addr();
+
+    // Peer A uses a tiny inbound event queue and will stop calling `poll()`.
+    let mut cfg_a = QuicClientConfig::with_pinned_cert("localhost", cert.cert_der.clone());
+    cfg_a.bridge = BridgeConfig {
+        max_inbound_events: 2,
+        max_outbound_commands: 16,
+    };
+    let mut peer_a = QuicTransport::connect_client(server_addr, cfg_a, rt.handle().clone())
+        .expect("connect peer A");
+
+    let cfg_b = QuicClientConfig::with_pinned_cert("localhost", cert.cert_der);
+    let mut peer_b = QuicTransport::connect_client(server_addr, cfg_b, rt.handle().clone())
+        .expect("connect peer B");
+
+    let mut peer_a_id = None;
+    let mut peer_b_id = None;
+    let mut a_connected = false;
+    let mut b_connected = false;
+    let mut scratch = Vec::new();
+
+    // Connect Peer A first so we know which server-assigned PeerId belongs to Peer A.
+    drive_until(&rt, 400, || {
+        scratch.clear();
+        server.poll(&mut scratch).expect("poll server");
+        for ev in scratch.drain(..) {
+            if let NetEvent::PeerConnected { peer } = ev {
+                if peer_a_id.is_none() {
+                    peer_a_id = Some(peer);
+                } else if peer_b_id.is_none() {
+                    peer_b_id = Some(peer);
+                }
+            }
+        }
+        scratch.clear();
+        peer_a.poll(&mut scratch).expect("poll peer A");
+        for ev in scratch.drain(..) {
+            if matches!(ev, NetEvent::PeerConnected { .. }) {
+                a_connected = true;
+            }
+        }
+        scratch.clear();
+        peer_b.poll(&mut scratch).expect("poll peer B");
+        for ev in scratch.drain(..) {
+            if matches!(ev, NetEvent::PeerConnected { .. }) {
+                b_connected = true;
+            }
+        }
+        peer_a_id.is_some() && peer_b_id.is_some() && a_connected && b_connected
+    });
+
+    // Identify which server-assigned PeerId corresponds to Peer B by sending a probe from Peer B.
+    let server_peer_id = server.local_peer_id();
+    peer_b
+        .send_reliable(
+            server_peer_id,
+            ChannelId::CONTROL,
+            Bytes::from_static(b"probe-peer-b"),
+        )
+        .expect("peer B probe");
+    let mut resolved_b_id = None;
+    drive_until(&rt, 400, || {
+        scratch.clear();
+        server.poll(&mut scratch).expect("poll server for probe");
+        for ev in scratch.drain(..) {
+            if let NetEvent::Reliable { from, payload, .. } = ev {
+                if payload == Bytes::from_static(b"probe-peer-b") {
+                    resolved_b_id = Some(from);
+                }
+            }
+        }
+        resolved_b_id.is_some()
+    });
+    let id_b = resolved_b_id.expect("identified Peer B");
+    let id_a = if peer_a_id == Some(id_b) {
+        peer_b_id.expect("identified Peer A")
+    } else {
+        peer_a_id.expect("identified Peer A")
+    };
+    assert_ne!(id_a, id_b);
+
+    // From this point on, Peer A NEVER calls `poll()` again.
+    let flood_payload = Bytes::from(vec![0xCDu8; 64 * 1024]);
+    let mut peer_a_evicted = false;
+    let mut peer_a_evict_reason = String::new();
+    let mut peer_b_dgrams_received = 0usize;
+    let mut peer_b_reliable_received = 0usize;
+    let mut peer_b_sent = 0usize;
+
+    for round in 0..400usize {
+        if !peer_a_evicted {
+            for _ in 0..4 {
+                match server.send_reliable(id_a, ChannelId::RESYNC, flood_payload.clone()) {
+                    Ok(()) | Err(NetError::Backpressure(_)) => {}
+                    Err(NetError::UnknownPeer(_)) => break,
+                    Err(other) => panic!("unexpected send error to stalled Peer A: {other:?}"),
+                }
+            }
+        }
+
+        // Send both a datagram and a reliable frame to healthy Peer B during the flood.
+        if round % 5 == 0 && peer_b_sent < 20 {
+            let tag = Bytes::from(format!("b-msg-{peer_b_sent}"));
+            server
+                .send_datagram(id_b, tag.clone())
+                .expect("server send_datagram to healthy Peer B");
+            server
+                .send_reliable(id_b, ChannelId::GAMEPLAY, tag)
+                .expect("server send_reliable to healthy Peer B");
+            peer_b_sent += 1;
+        }
+
+        rt.block_on(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        });
+
+        scratch.clear();
+        server.poll(&mut scratch).expect("poll server");
+        for ev in scratch.drain(..) {
+            if let NetEvent::PeerDisconnected { peer, reason } = ev {
+                assert_ne!(peer, id_b, "healthy Peer B must never be disconnected");
+                if peer == id_a {
+                    peer_a_evicted = true;
+                    peer_a_evict_reason = reason;
+                }
+            }
+        }
+
+        scratch.clear();
+        peer_b.poll(&mut scratch).expect("poll healthy Peer B");
+        for ev in scratch.drain(..) {
+            match ev {
+                NetEvent::Datagram { from, .. } => {
+                    assert_eq!(from, server_peer_id);
+                    peer_b_dgrams_received += 1;
+                }
+                NetEvent::Reliable { from, channel, .. } => {
+                    assert_eq!(from, server_peer_id);
+                    assert_eq!(channel, ChannelId::GAMEPLAY);
+                    peer_b_reliable_received += 1;
+                }
+                NetEvent::PeerDisconnected { reason, .. } => {
+                    panic!("healthy Peer B unexpectedly disconnected: {reason}");
+                }
+                NetEvent::PeerConnected { .. } => {}
+            }
+        }
+
+        if peer_a_evicted && peer_b_reliable_received >= 10 && peer_b_dgrams_received >= 5 {
+            break;
+        }
+    }
+
+    assert!(
+        peer_a_evicted,
+        "stalled Peer A must be evicted on channel writer overflow"
+    );
+    assert!(
+        !peer_a_evict_reason.is_empty(),
+        "eviction reason must be non-empty"
+    );
+    assert!(
+        peer_b_reliable_received >= 10,
+        "healthy Peer B must keep receiving reliable frames without stalling (got {peer_b_reliable_received})"
+    );
+    assert!(
+        peer_b_dgrams_received >= 5,
+        "healthy Peer B must keep receiving datagrams without stalling (got {peer_b_dgrams_received})"
+    );
+
+    // Confirm Peer B remains healthy and receives post-eviction traffic.
+    let mut connected = Vec::new();
+    server.connected_peers(&mut connected);
+    assert_eq!(connected, vec![id_b]);
+
+    let post_dgram = Bytes::from_static(b"post-evict-dgram");
+    let post_rel = Bytes::from_static(b"post-evict-rel");
+    server
+        .send_datagram(id_b, post_dgram.clone())
+        .expect("post-eviction datagram");
+    server
+        .send_reliable(id_b, ChannelId::CONTROL, post_rel.clone())
+        .expect("post-eviction reliable");
+
+    let mut got_post_dgram = false;
+    let mut got_post_rel = false;
+    drive_until(&rt, 400, || {
+        scratch.clear();
+        peer_b.poll(&mut scratch).expect("poll Peer B");
+        for ev in scratch.drain(..) {
+            match ev {
+                NetEvent::Datagram { payload, .. } if payload == post_dgram => {
+                    got_post_dgram = true;
+                }
+                NetEvent::Reliable {
+                    channel, payload, ..
+                } if channel == ChannelId::CONTROL && payload == post_rel => {
+                    got_post_rel = true;
+                }
+                _ => {}
+            }
+        }
+        got_post_dgram && got_post_rel
+    });
+
+    drop(peer_a);
+}
+
+#[test]
+fn malicious_reliable_header_u32_max_closes_without_allocating() {
+    let rt = build_test_runtime();
+    let cert =
+        generate_self_signed_cert(&["localhost", "127.0.0.1"]).expect("generate self-signed cert");
+    let server_cfg = QuicServerConfig::new(cert.clone());
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let mut server = QuicTransport::bind_server(bind_addr, server_cfg, rt.handle().clone())
+        .expect("bind server");
+    let server_addr = server.local_addr();
+
+    // Build a raw `quinn` client to inject a crafted header with payload_len = u32::MAX.
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store
+        .add(rustls::pki_types::CertificateDer::from(cert.cert_der))
+        .expect("add server cert");
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("tls 1.3")
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    tls_cfg.alpn_protocols = vec![TETHYS_QUIC_ALPN.to_vec()];
+    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg).expect("crypto");
+    let client_cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
+
+    let raw_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let raw_closed_flag = Arc::clone(&raw_closed);
+    rt.spawn(async move {
+        let mut endpoint =
+            quinn::Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
+                .expect("raw quinn client");
+        endpoint.set_default_client_config(client_cfg);
+        let conn = endpoint
+            .connect(server_addr, "localhost")
+            .expect("initiate raw connect")
+            .await
+            .expect("raw connect");
+
+        let mut uni = conn.open_uni().await.expect("open uni stream");
+        // Crafted header: channel = 0, payload_len = u32::MAX (> MAX_RELIABLE_FRAME_BYTES).
+        let mut crafted = [0u8; 6];
+        crafted[0..2].copy_from_slice(&ChannelId::CONTROL.0.to_be_bytes());
+        crafted[2..6].copy_from_slice(&u32::MAX.to_be_bytes());
+        let _ = uni.write_all(&crafted).await;
+        let _ = uni.finish();
+
+        // Server must close the connection cleanly rather than attempting a 4 GiB allocation.
+        let _ = conn.closed().await;
+        raw_closed_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        endpoint.close(quinn::VarInt::from_u32(0), b"done");
+    });
+
+    let mut saw_connected = None;
+    let mut saw_disconnected = false;
+    let mut scratch = Vec::new();
+    drive_until(&rt, 400, || {
+        scratch.clear();
+        server.poll(&mut scratch).expect("poll server");
+        for ev in scratch.drain(..) {
+            match ev {
+                NetEvent::PeerConnected { peer } => saw_connected = Some(peer),
+                NetEvent::PeerDisconnected { peer, reason } => {
+                    assert_eq!(Some(peer), saw_connected);
+                    assert!(!reason.is_empty());
+                    saw_disconnected = true;
+                }
+                NetEvent::Reliable { .. } => {
+                    panic!("server must never emit a Reliable event for a u32::MAX header");
+                }
+                NetEvent::Datagram { .. } => {}
+            }
+        }
+        saw_disconnected && raw_closed.load(std::sync::atomic::Ordering::SeqCst)
+    });
+}
+
+#[test]
+fn wrong_pinned_certificate_emits_peer_disconnected_with_reason() {
+    let rt = build_test_runtime();
+    let server_cert =
+        generate_self_signed_cert(&["localhost", "127.0.0.1"]).expect("generate server cert");
+    let wrong_cert =
+        generate_self_signed_cert(&["localhost", "127.0.0.1"]).expect("generate wrong cert");
+    assert_ne!(server_cert.cert_der, wrong_cert.cert_der);
+
+    let server_cfg = QuicServerConfig::new(server_cert);
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let _server = QuicTransport::bind_server(bind_addr, server_cfg, rt.handle().clone())
+        .expect("bind server");
+    let server_addr = _server.local_addr();
+
+    let client_cfg = QuicClientConfig::with_pinned_cert("localhost", wrong_cert.cert_der);
+    let expected_server_peer = client_cfg.server_peer_id;
+    let mut client = QuicTransport::connect_client(server_addr, client_cfg, rt.handle().clone())
+        .expect("initiate client connect");
+
+    let mut disconnect_reason: Option<String> = None;
+    let mut scratch = Vec::new();
+    drive_until(&rt, 400, || {
+        scratch.clear();
+        client.poll(&mut scratch).expect("poll client");
+        for ev in scratch.drain(..) {
+            match ev {
+                NetEvent::PeerConnected { .. } => {
+                    panic!("client with wrong pinned cert must never emit PeerConnected");
+                }
+                NetEvent::PeerDisconnected { peer, reason } => {
+                    assert_eq!(peer, expected_server_peer);
+                    disconnect_reason = Some(reason);
+                }
+                NetEvent::Datagram { .. } | NetEvent::Reliable { .. } => {}
+            }
+        }
+        disconnect_reason.is_some()
+    });
+
+    let reason = disconnect_reason.expect("client must emit PeerDisconnected");
+    assert!(
+        !reason.is_empty(),
+        "TLS pin failure must carry a non-empty diagnostic reason"
+    );
+}
+
+#[test]
+fn graceful_send_reliable_then_disconnect_flushes_frame_before_close() {
+    let rt = build_test_runtime();
+
+    // Direction 1: Server sends reliable frame then immediately disconnects client.
+    {
+        let (mut server, mut client, server_peer, client_peer) =
+            setup_loopback_pair(&rt, BridgeConfig::default(), BridgeConfig::default());
+
+        let final_payload = Bytes::from_static(b"final-server-reliable-frame");
+        server
+            .send_reliable(client_peer, ChannelId::CONTROL, final_payload.clone())
+            .expect("server send_reliable");
+        server
+            .disconnect_peer(client_peer, "graceful-server-bye")
+            .expect("server disconnect_peer");
+
+        let mut got_frame = false;
+        let mut got_disconnect = false;
+        let mut dc_reason = String::new();
+        let mut scratch = Vec::new();
+
+        drive_until(&rt, 400, || {
+            scratch.clear();
+            server.poll(&mut scratch).expect("poll server");
+
+            scratch.clear();
+            client.poll(&mut scratch).expect("poll client");
+            for ev in scratch.drain(..) {
+                match ev {
+                    NetEvent::Reliable {
+                        from,
+                        channel,
+                        payload,
+                    } => {
+                        assert_eq!(from, server_peer);
+                        assert_eq!(channel, ChannelId::CONTROL);
+                        assert_eq!(payload, final_payload);
+                        got_frame = true;
+                    }
+                    NetEvent::PeerDisconnected { peer, reason } => {
+                        assert_eq!(peer, server_peer);
+                        dc_reason = reason;
+                        got_disconnect = true;
+                    }
+                    _ => {}
+                }
+            }
+            got_frame && got_disconnect
+        });
+
+        assert!(
+            dc_reason.contains("graceful-server-bye"),
+            "unexpected server disconnect reason: {dc_reason:?}"
+        );
+    }
+
+    // Direction 2: Client sends reliable frame then immediately disconnects server.
+    {
+        let (mut server, mut client, server_peer, client_peer) =
+            setup_loopback_pair(&rt, BridgeConfig::default(), BridgeConfig::default());
+
+        let final_payload = Bytes::from_static(b"final-client-reliable-frame");
+        client
+            .send_reliable(server_peer, ChannelId::GAMEPLAY, final_payload.clone())
+            .expect("client send_reliable");
+        client
+            .disconnect_peer(server_peer, "graceful-client-bye")
+            .expect("client disconnect_peer");
+
+        let mut got_frame = false;
+        let mut got_disconnect = false;
+        let mut dc_reason = String::new();
+        let mut scratch = Vec::new();
+
+        drive_until(&rt, 400, || {
+            scratch.clear();
+            client.poll(&mut scratch).expect("poll client");
+
+            scratch.clear();
+            server.poll(&mut scratch).expect("poll server");
+            for ev in scratch.drain(..) {
+                match ev {
+                    NetEvent::Reliable {
+                        from,
+                        channel,
+                        payload,
+                    } => {
+                        assert_eq!(from, client_peer);
+                        assert_eq!(channel, ChannelId::GAMEPLAY);
+                        assert_eq!(payload, final_payload);
+                        got_frame = true;
+                    }
+                    NetEvent::PeerDisconnected { peer, reason } => {
+                        assert_eq!(peer, client_peer);
+                        dc_reason = reason;
+                        got_disconnect = true;
+                    }
+                    _ => {}
+                }
+            }
+            got_frame && got_disconnect
+        });
+
+        assert!(
+            dc_reason.contains("graceful-client-bye"),
+            "unexpected client disconnect reason: {dc_reason:?}"
+        );
+    }
+}
+
+#[test]
+fn quic_cert_pair_debug_redacts_private_key() {
+    let cert =
+        generate_self_signed_cert(&["localhost", "127.0.0.1"]).expect("generate self-signed cert");
+    let rendered = format!("{cert:?}");
+    assert!(
+        rendered.contains("[REDACTED]"),
+        "QuicCertPair Debug output must contain [REDACTED], got: {rendered}"
+    );
+    let key_preview = format!("{:?}", cert.key_der);
+    assert!(
+        !rendered.contains(&key_preview),
+        "QuicCertPair Debug output must never leak key_der bytes"
+    );
+}
+
+#[test]
+fn quic_relay_client_diagnostics_and_clean_shutdown() {
+    let rt = build_test_runtime();
+    let cert =
+        generate_self_signed_cert(&["localhost", "127.0.0.1"]).expect("generate self-signed cert");
+    let wrong_cert =
+        generate_self_signed_cert(&["localhost", "127.0.0.1"]).expect("generate wrong cert");
+
+    // Helper to spin up a raw mock relay QUIC server.
+    let bind_mock_relay = |cert: &QuicCertPair| -> quinn::Endpoint {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("tls 1.3")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(
+                    cert.cert_der.clone(),
+                )],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_der.clone()),
+                ),
+            )
+            .expect("server cert");
+        tls_cfg.alpn_protocols = vec![TETHYS_QUIC_ALPN.to_vec()];
+        let quic_crypto =
+            quinn::crypto::rustls::QuicServerConfig::try_from(tls_cfg).expect("crypto");
+        let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
+        let _guard = rt.enter();
+        quinn::Endpoint::server(
+            server_cfg,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        )
+        .expect("bind mock relay")
+    };
+
+    // Case 1: Wrong pinned cert -> terminal PeerDisconnected with PeerId::NONE and reason.
+    {
+        let relay_ep = bind_mock_relay(&cert);
+        let relay_addr = relay_ep.local_addr().expect("relay addr");
+        let accept_ep = relay_ep.clone();
+        rt.spawn(async move {
+            if let Some(inc) = accept_ep.accept().await {
+                let _ = inc.await;
+            }
+        });
+        let client_cfg = QuicClientConfig::with_pinned_cert("localhost", wrong_cert.cert_der);
+        let mut relay_client = QuicRelayClient::connect(
+            relay_addr,
+            "room-1",
+            4,
+            None,
+            client_cfg,
+            rt.handle().clone(),
+        )
+        .expect("initiate relay connect");
+
+        let mut dc_event = None;
+        let mut scratch = Vec::new();
+        drive_until(&rt, 400, || {
+            scratch.clear();
+            relay_client.poll(&mut scratch).expect("poll relay client");
+            for ev in scratch.drain(..) {
+                if let NetEvent::PeerDisconnected { peer, reason } = ev {
+                    dc_event = Some((peer, reason));
+                }
+            }
+            dc_event.is_some()
+        });
+        let (peer, reason) = dc_event.expect("terminal disconnect");
+        assert_eq!(peer, PeerId::NONE);
+        assert!(!reason.is_empty());
+        relay_ep.close(quinn::VarInt::from_u32(0), b"done");
+    }
+
+    // Case 2: Rejected JoinRoom -> terminal PeerDisconnected with PeerId::NONE and error text.
+    {
+        let relay_ep = bind_mock_relay(&cert);
+        let relay_addr = relay_ep.local_addr().expect("relay addr");
+        rt.spawn(async move {
+            let Some(inc) = relay_ep.accept().await else {
+                return;
+            };
+            let conn = inc.await.expect("accept");
+            let (mut send, mut recv) = conn.accept_bi().await.expect("accept_bi");
+            let mut hdr = [0u8; 11];
+            recv.read_exact(&mut hdr).await.expect("hdr");
+            let body_len = u32::from_be_bytes([hdr[7], hdr[8], hdr[9], hdr[10]]) as usize;
+            let mut body = vec![0u8; body_len];
+            recv.read_exact(&mut body).await.expect("body");
+
+            let err_frame = encode_relay_frame(&RelayToClient::Error {
+                code: 403,
+                message: "invalid room token".to_owned(),
+            })
+            .expect("encode error");
+            send.write_all(&err_frame).await.expect("write error");
+            let _ = conn.closed().await;
+            drop(relay_ep);
+        });
+
+        let client_cfg = QuicClientConfig::with_pinned_cert("localhost", cert.cert_der.clone());
+        let mut relay_client = QuicRelayClient::connect(
+            relay_addr,
+            "room-2",
+            4,
+            None,
+            client_cfg,
+            rt.handle().clone(),
+        )
+        .expect("connect relay");
+
+        let mut dc_event = None;
+        let mut scratch = Vec::new();
+        drive_until(&rt, 400, || {
+            scratch.clear();
+            relay_client.poll(&mut scratch).expect("poll relay client");
+            for ev in scratch.drain(..) {
+                if let NetEvent::PeerDisconnected { peer, reason } = ev {
+                    dc_event = Some((peer, reason));
+                }
+            }
+            dc_event.is_some()
+        });
+        let (peer, reason) = dc_event.expect("rejected join disconnect");
+        assert_eq!(peer, PeerId::NONE);
+        assert!(
+            reason.contains("invalid room token"),
+            "unexpected rejection reason: {reason:?}"
+        );
+    }
+
+    // Case 3: Relay sends Reliable frame exceeding client's `max_reliable_bytes` -> closed immediately.
+    {
+        let relay_ep = bind_mock_relay(&cert);
+        let relay_addr = relay_ep.local_addr().expect("relay addr");
+        rt.spawn(async move {
+            let Some(inc) = relay_ep.accept().await else {
+                return;
+            };
+            let conn = inc.await.expect("accept");
+            let (mut send, mut recv) = conn.accept_bi().await.expect("accept_bi");
+            let mut hdr = [0u8; 11];
+            recv.read_exact(&mut hdr).await.expect("hdr");
+            let body_len = u32::from_be_bytes([hdr[7], hdr[8], hdr[9], hdr[10]]) as usize;
+            let mut body = vec![0u8; body_len];
+            recv.read_exact(&mut body).await.expect("body");
+
+            let joined = encode_relay_frame(&RelayToClient::RoomJoined {
+                assigned_peer: PeerId(9),
+                room_id: "room-3".to_owned(),
+                existing_peers: vec![],
+            })
+            .expect("encode joined");
+            send.write_all(&joined).await.expect("write joined");
+
+            // Client configured max_reliable_bytes = 64; send 128-byte reliable frame.
+            let oversized = encode_relay_frame(&RelayToClient::Reliable {
+                from: PeerId(4),
+                channel: ChannelId::GAMEPLAY,
+                payload: Bytes::from(vec![0xEEu8; 128]),
+            })
+            .expect("encode oversized");
+            let _ = send.write_all(&oversized).await;
+            let _ = conn.closed().await;
+            drop(relay_ep);
+        });
+
+        let mut client_cfg = QuicClientConfig::with_pinned_cert("localhost", cert.cert_der.clone());
+        client_cfg.max_reliable_bytes = 64;
+        let mut relay_client = QuicRelayClient::connect(
+            relay_addr,
+            "room-3",
+            4,
+            None,
+            client_cfg,
+            rt.handle().clone(),
+        )
+        .expect("connect relay");
+
+        let mut dc_event = None;
+        let mut scratch = Vec::new();
+        drive_until(&rt, 400, || {
+            scratch.clear();
+            relay_client.poll(&mut scratch).expect("poll relay client");
+            for ev in scratch.drain(..) {
+                match ev {
+                    NetEvent::Reliable { .. } => {
+                        panic!("oversized relay frame must never be delivered");
+                    }
+                    NetEvent::PeerDisconnected { peer, reason } => {
+                        dc_event = Some((peer, reason));
+                    }
+                    _ => {}
+                }
+            }
+            dc_event.is_some()
+        });
+        let (peer, reason) = dc_event.expect("oversized frame disconnect");
+        assert_eq!(peer, PeerId(9));
+        assert!(!reason.is_empty());
+    }
+
+    // Case 4: `QuicRelayClient::shutdown()` flushes `LeaveRoom` cleanly before closing endpoint.
+    {
+        let relay_ep = bind_mock_relay(&cert);
+        let relay_addr = relay_ep.local_addr().expect("relay addr");
+        let saw_leave = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_leave_flag = Arc::clone(&saw_leave);
+        rt.spawn(async move {
+            let Some(inc) = relay_ep.accept().await else {
+                return;
+            };
+            let conn = inc.await.expect("accept");
+            let (mut send, mut recv) = conn.accept_bi().await.expect("accept_bi");
+            let mut hdr = [0u8; 11];
+            recv.read_exact(&mut hdr).await.expect("hdr");
+            let body_len = u32::from_be_bytes([hdr[7], hdr[8], hdr[9], hdr[10]]) as usize;
+            let mut body = vec![0u8; body_len];
+            recv.read_exact(&mut body).await.expect("body");
+
+            let joined = encode_relay_frame(&RelayToClient::RoomJoined {
+                assigned_peer: PeerId(11),
+                room_id: "room-4".to_owned(),
+                existing_peers: vec![],
+            })
+            .expect("encode joined");
+            send.write_all(&joined).await.expect("write joined");
+
+            // Read next frame; must be LeaveRoom flushed by `shutdown()`.
+            let mut hdr2 = [0u8; 11];
+            if recv.read_exact(&mut hdr2).await.is_ok() {
+                let body_len2 = u32::from_be_bytes([hdr2[7], hdr2[8], hdr2[9], hdr2[10]]) as usize;
+                let mut frame2 = vec![0u8; 11 + body_len2];
+                frame2[..11].copy_from_slice(&hdr2);
+                if body_len2 == 0 || recv.read_exact(&mut frame2[11..]).await.is_ok() {
+                    if let Ok(ClientToRelay::LeaveRoom) = decode_client_frame(&frame2) {
+                        saw_leave_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            }
+            let _ = conn.closed().await;
+            drop(relay_ep);
+        });
+
+        let client_cfg = QuicClientConfig::with_pinned_cert("localhost", cert.cert_der);
+        let mut relay_client = QuicRelayClient::connect(
+            relay_addr,
+            "room-4",
+            4,
+            None,
+            client_cfg,
+            rt.handle().clone(),
+        )
+        .expect("connect relay");
+
+        let mut scratch = Vec::new();
+        drive_until(&rt, 400, || {
+            scratch.clear();
+            relay_client.poll(&mut scratch).expect("poll relay client");
+            relay_client.is_joined()
+        });
+
+        relay_client.shutdown();
+        drive_until(&rt, 400, || {
+            saw_leave.load(std::sync::atomic::Ordering::SeqCst)
+        });
+    }
+}

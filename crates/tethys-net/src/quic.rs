@@ -11,6 +11,7 @@
 //!   outbound sends use non-blocking `try_send` and surface [`NetError::Backpressure`] when full.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,6 +27,7 @@ use quinn::{
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 
 use crate::error::{NetError, NetResult};
 use crate::relay_protocol::{
@@ -47,8 +49,19 @@ const RELIABLE_HEADER_LEN: usize = 6;
 /// `magic(4) + version(1) + direction(1) + msg_type(1) + body_len(4)`.
 const RELAY_FRAME_HEADER_LEN: usize = 11;
 
-/// Upper bound on `relay_protocol` frame body bytes (matching `relay_protocol.rs`).
-const MAX_RELAY_FRAME_BODY_BYTES: usize = MAX_RELIABLE_FRAME_BYTES + 64;
+/// `RelayToClient::Reliable` wire message type discriminant (`relay_protocol.rs`).
+const R2C_RELIABLE_MSG_TYPE: u8 = 0x05;
+
+/// Fixed body overhead inside `RelayToClient::Reliable`:
+/// `from(8) + channel(2) + payload_len(4)`.
+const R2C_RELIABLE_BODY_OVERHEAD: usize = 14;
+
+/// Maximum wire body length for any non-`Reliable` `RelayToClient` message
+/// (`Datagram` max `12 + MAX_DATAGRAM_BYTES`, `Error` max `1028`, `RoomJoined` max `588`).
+const MAX_RELAY_NON_RELIABLE_BODY_BYTES: usize = 12 + MAX_DATAGRAM_BYTES;
+
+/// Short timeout for flushing finished QUIC unidirectional streams on graceful disconnect/shutdown.
+const GRACEFUL_STREAM_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Default peer identifier assigned to a QUIC server endpoint.
 const DEFAULT_SERVER_PEER_ID: PeerId = PeerId(1);
@@ -60,13 +73,27 @@ const DEFAULT_CLIENT_PEER_ID: PeerId = PeerId(2);
 /// datagrams fit on the very first packet without waiting for PMTUD.
 const QUIC_INITIAL_MTU: u16 = 1_350;
 
+/// Computes the bounded per-channel writer queue capacity from `BridgeConfig::max_outbound_commands`.
+fn channel_writer_queue_cap(max_outbound_commands: usize) -> usize {
+    max_outbound_commands.clamp(4, 64)
+}
+
 /// DER-encoded X.509 certificate and PKCS#8 private key pair for QUIC TLS endpoints.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct QuicCertPair {
     /// DER-encoded end-entity X.509 certificate.
     pub cert_der: Vec<u8>,
     /// DER-encoded PKCS#8 private key.
     pub key_der: Vec<u8>,
+}
+
+impl fmt::Debug for QuicCertPair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QuicCertPair")
+            .field("cert_der", &self.cert_der)
+            .field("key_der", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Generates a self-signed TLS certificate and PKCS#8 private key pair for loopback or dev use.
@@ -382,6 +409,7 @@ impl QuicTransport {
         let (inbound_tx, inbound_rx) = mpsc::channel(config.bridge.max_inbound_events);
         let (outbound_tx, outbound_rx) = mpsc::channel(config.bridge.max_outbound_commands);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let channel_queue_cap = channel_writer_queue_cap(config.bridge.max_outbound_commands);
 
         let task_endpoint = endpoint.clone();
         let task_rt = rt.clone();
@@ -392,6 +420,7 @@ impl QuicTransport {
             config.max_peers,
             config.max_datagram_bytes,
             config.max_reliable_bytes,
+            channel_queue_cap,
             inbound_tx,
             outbound_rx,
             shutdown_rx,
@@ -441,6 +470,7 @@ impl QuicTransport {
         let (inbound_tx, inbound_rx) = mpsc::channel(config.bridge.max_inbound_events);
         let (outbound_tx, outbound_rx) = mpsc::channel(config.bridge.max_outbound_commands);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let channel_queue_cap = channel_writer_queue_cap(config.bridge.max_outbound_commands);
 
         let task_rt = rt.clone();
         rt.spawn(run_client_loop(
@@ -449,6 +479,7 @@ impl QuicTransport {
             config.server_peer_id,
             config.max_datagram_bytes,
             config.max_reliable_bytes,
+            channel_queue_cap,
             inbound_tx,
             outbound_rx,
             shutdown_rx,
@@ -607,9 +638,160 @@ impl NetTransport for QuicTransport {
     }
 }
 
+struct ChannelWriterHandle {
+    tx: mpsc::Sender<Bytes>,
+    handle: JoinHandle<()>,
+}
+
 struct ServerPeerState {
     conn: Connection,
-    uni_streams: BTreeMap<ChannelId, SendStream>,
+    channel_writers: BTreeMap<ChannelId, ChannelWriterHandle>,
+}
+
+impl ServerPeerState {
+    fn new(conn: Connection) -> Self {
+        Self {
+            conn,
+            channel_writers: BTreeMap::new(),
+        }
+    }
+
+    fn abort_close(self, code: u32, reason: &[u8]) {
+        for (_, writer) in self.channel_writers {
+            drop(writer.tx);
+            writer.handle.abort();
+        }
+        self.conn.close(VarInt::from_u32(code), reason);
+    }
+
+    fn into_graceful_parts(self) -> (Connection, Vec<JoinHandle<()>>) {
+        let handles = self
+            .channel_writers
+            .into_values()
+            .map(|writer| {
+                drop(writer.tx);
+                writer.handle
+            })
+            .collect();
+        (self.conn, handles)
+    }
+}
+
+async fn wait_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *shutdown_rx.borrow_and_update() {
+            return;
+        }
+        if shutdown_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn spawn_channel_writer(
+    conn: Connection,
+    rt: &Handle,
+    peer_id: PeerId,
+    channel: ChannelId,
+    queue_cap: usize,
+    peer_closed_tx: mpsc::Sender<(PeerId, String)>,
+) -> ChannelWriterHandle {
+    let (tx, rx) = mpsc::channel(queue_cap);
+    let handle = rt.spawn(run_channel_writer(
+        conn,
+        peer_id,
+        channel,
+        rx,
+        peer_closed_tx,
+    ));
+    ChannelWriterHandle { tx, handle }
+}
+
+async fn run_channel_writer(
+    conn: Connection,
+    peer_id: PeerId,
+    channel: ChannelId,
+    mut rx: mpsc::Receiver<Bytes>,
+    peer_closed_tx: mpsc::Sender<(PeerId, String)>,
+) {
+    let mut send: Option<SendStream> = None;
+
+    while let Some(payload) = rx.recv().await {
+        let payload_len = match u32::try_from(payload.len()) {
+            Ok(len) => len,
+            Err(_) => {
+                let reason = format!(
+                    "reliable payload length {} overflows u32 on {channel}",
+                    payload.len()
+                );
+                conn.close(VarInt::from_u32(2), reason.as_bytes());
+                let _ = peer_closed_tx.send((peer_id, reason)).await;
+                return;
+            }
+        };
+
+        let stream = match send.as_mut() {
+            Some(stream) => stream,
+            None => match conn.open_uni().await {
+                Ok(stream) => send.insert(stream),
+                Err(err) => {
+                    let reason = format!("failed to open QUIC uni stream for {channel}: {err}");
+                    conn.close(VarInt::from_u32(2), reason.as_bytes());
+                    let _ = peer_closed_tx.send((peer_id, reason)).await;
+                    return;
+                }
+            },
+        };
+
+        let mut header = [0u8; RELIABLE_HEADER_LEN];
+        header[0..2].copy_from_slice(&channel.0.to_be_bytes());
+        header[2..6].copy_from_slice(&payload_len.to_be_bytes());
+        let mut chunks = [Bytes::copy_from_slice(&header), payload];
+        if let Err(err) = stream.write_all_chunks(&mut chunks).await {
+            let reason = format!("failed to write reliable QUIC frame on {channel}: {err}");
+            conn.close(VarInt::from_u32(2), reason.as_bytes());
+            let _ = peer_closed_tx.send((peer_id, reason)).await;
+            return;
+        }
+    }
+
+    // Sender dropped during graceful disconnect: finish the uni stream and await peer ACK
+    // with a short timeout so preceding reliable frames flush before connection close.
+    if let Some(mut stream) = send {
+        if stream.finish().is_ok() {
+            let _ = tokio::time::timeout(GRACEFUL_STREAM_FLUSH_TIMEOUT, stream.stopped()).await;
+        }
+    }
+}
+
+fn abort_channel_writers(writers: BTreeMap<ChannelId, ChannelWriterHandle>) {
+    for (_, writer) in writers {
+        drop(writer.tx);
+        writer.handle.abort();
+    }
+}
+
+async fn flush_handles_bounded(mut handles: Vec<JoinHandle<()>>) {
+    let deadline =
+        tokio::time::Instant::now() + GRACEFUL_STREAM_FLUSH_TIMEOUT + Duration::from_millis(100);
+    for handle in &mut handles {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() || tokio::time::timeout(remaining, &mut *handle).await.is_err() {
+            handle.abort();
+        }
+    }
+}
+
+async fn flush_channel_writers(writers: BTreeMap<ChannelId, ChannelWriterHandle>) {
+    // Drop all senders first so every channel writer flushes concurrently.
+    let handles: Vec<JoinHandle<()>> = writers
+        .into_values()
+        .map(|writer| {
+            drop(writer.tx);
+            writer.handle
+        })
+        .collect();
+    flush_handles_bounded(handles).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -620,6 +802,7 @@ async fn run_server_loop(
     max_peers: usize,
     max_datagram_bytes: usize,
     max_reliable_bytes: usize,
+    channel_queue_cap: usize,
     inbound_tx: mpsc::Sender<NetEvent>,
     mut outbound_rx: mpsc::Receiver<OutboundCommand>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -628,14 +811,12 @@ async fn run_server_loop(
     let mut next_peer_raw: u64 = 1;
     let (new_conn_tx, mut new_conn_rx) = mpsc::channel::<Connection>(max_peers.max(1));
     let (peer_closed_tx, mut peer_closed_rx) =
-        mpsc::channel::<(PeerId, String)>(max_peers.saturating_mul(2).max(4));
+        mpsc::channel::<(PeerId, String)>(max_peers.saturating_mul(4).max(16));
 
     loop {
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    break;
-                }
+            _ = wait_shutdown(&mut shutdown_rx) => {
+                break;
             }
             incoming = endpoint.accept() => {
                 let Some(inc) = incoming else {
@@ -661,8 +842,15 @@ async fn run_server_loop(
                 let peer_id = PeerId(next_peer_raw);
                 next_peer_raw = next_peer_raw.wrapping_add(1);
 
+                // Strictly emit `PeerConnected` before spawning reader tasks so data events
+                // can never overtake connection lifecycle ordering.
+                if inbound_tx.send(NetEvent::PeerConnected { peer: peer_id }).await.is_err() {
+                    conn.close(VarInt::from_u32(0), b"server dropped");
+                    break;
+                }
+                peers.insert(peer_id, ServerPeerState::new(conn.clone()));
                 spawn_peer_readers(
-                    conn.clone(),
+                    conn,
                     rt.clone(),
                     peer_id,
                     max_datagram_bytes,
@@ -670,25 +858,17 @@ async fn run_server_loop(
                     inbound_tx.clone(),
                     peer_closed_tx.clone(),
                 );
-                peers.insert(
-                    peer_id,
-                    ServerPeerState {
-                        conn,
-                        uni_streams: BTreeMap::new(),
-                    },
-                );
-                if inbound_tx.send(NetEvent::PeerConnected { peer: peer_id }).await.is_err() {
-                    break;
-                }
             }
             Some((peer_id, reason)) = peer_closed_rx.recv() => {
-                if peers.remove(&peer_id).is_some()
-                    && inbound_tx
+                if let Some(entry) = peers.remove(&peer_id) {
+                    entry.abort_close(0, reason.as_bytes());
+                    if inbound_tx
                         .send(NetEvent::PeerDisconnected { peer: peer_id, reason })
                         .await
                         .is_err()
-                {
-                    break;
+                    {
+                        break;
+                    }
                 }
             }
             cmd = outbound_rx.recv() => {
@@ -702,19 +882,53 @@ async fn run_server_loop(
                         }
                     }
                     OutboundCommand::SendReliable { to, channel, payload } => {
+                        let mut evict_reason: Option<String> = None;
                         if let Some(entry) = peers.get_mut(&to) {
-                            let _ = write_reliable_frame(
-                                &entry.conn,
-                                &mut entry.uni_streams,
-                                channel,
-                                payload,
-                            )
-                            .await;
+                            let writer = entry.channel_writers.entry(channel).or_insert_with(|| {
+                                spawn_channel_writer(
+                                    entry.conn.clone(),
+                                    &rt,
+                                    to,
+                                    channel,
+                                    channel_queue_cap,
+                                    peer_closed_tx.clone(),
+                                )
+                            });
+                            match writer.tx.try_send(payload) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    evict_reason = Some(format!(
+                                        "slow peer evicted: outbound queue full on {channel}"
+                                    ));
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    evict_reason = Some(format!(
+                                        "reliable channel writer closed on {channel}"
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(reason) = evict_reason {
+                            if let Some(entry) = peers.remove(&to) {
+                                entry.abort_close(3, reason.as_bytes());
+                                if inbound_tx
+                                    .send(NetEvent::PeerDisconnected { peer: to, reason })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
                         }
                     }
                     OutboundCommand::Disconnect { peer, reason } => {
                         if let Some(entry) = peers.remove(&peer) {
-                            entry.conn.close(VarInt::from_u32(0), reason.as_bytes());
+                            let (conn, handles) = entry.into_graceful_parts();
+                            let close_reason = reason.clone();
+                            rt.spawn(async move {
+                                flush_handles_bounded(handles).await;
+                                conn.close(VarInt::from_u32(0), close_reason.as_bytes());
+                            });
                             if inbound_tx
                                 .send(NetEvent::PeerDisconnected { peer, reason })
                                 .await
@@ -730,7 +944,7 @@ async fn run_server_loop(
     }
 
     for (_, entry) in peers {
-        entry.conn.close(VarInt::from_u32(0), b"server shutdown");
+        entry.abort_close(0, b"server shutdown");
     }
 }
 
@@ -741,29 +955,30 @@ async fn run_client_loop(
     server_peer_id: PeerId,
     max_datagram_bytes: usize,
     max_reliable_bytes: usize,
+    channel_queue_cap: usize,
     inbound_tx: mpsc::Sender<NetEvent>,
     mut outbound_rx: mpsc::Receiver<OutboundCommand>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let conn = tokio::select! {
-        _ = shutdown_rx.changed() => return,
+        _ = wait_shutdown(&mut shutdown_rx) => return,
         res = connecting => match res {
             Ok(conn) => conn,
-            Err(_) => return,
+            Err(err) => {
+                let reason = format!("QUIC connect failed: {}", format_connection_error(&err));
+                let _ = inbound_tx
+                    .send(NetEvent::PeerDisconnected {
+                        peer: server_peer_id,
+                        reason,
+                    })
+                    .await;
+                return;
+            }
         },
     };
 
-    let (peer_closed_tx, mut peer_closed_rx) = mpsc::channel::<(PeerId, String)>(2);
-    spawn_peer_readers(
-        conn.clone(),
-        rt,
-        server_peer_id,
-        max_datagram_bytes,
-        max_reliable_bytes,
-        inbound_tx.clone(),
-        peer_closed_tx,
-    );
-
+    // Strictly emit `PeerConnected` before spawning reader tasks so data events
+    // can never overtake connection lifecycle ordering.
     if inbound_tx
         .send(NetEvent::PeerConnected {
             peer: server_peer_id,
@@ -775,22 +990,35 @@ async fn run_client_loop(
         return;
     }
 
-    let mut uni_streams: BTreeMap<ChannelId, SendStream> = BTreeMap::new();
+    let (peer_closed_tx, mut peer_closed_rx) = mpsc::channel::<(PeerId, String)>(16);
+    spawn_peer_readers(
+        conn.clone(),
+        rt.clone(),
+        server_peer_id,
+        max_datagram_bytes,
+        max_reliable_bytes,
+        inbound_tx.clone(),
+        peer_closed_tx.clone(),
+    );
+
+    let mut channel_writers: BTreeMap<ChannelId, ChannelWriterHandle> = BTreeMap::new();
 
     loop {
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    conn.close(VarInt::from_u32(0), b"client shutdown");
-                    break;
-                }
+            _ = wait_shutdown(&mut shutdown_rx) => {
+                abort_channel_writers(channel_writers);
+                conn.close(VarInt::from_u32(0), b"client shutdown");
+                break;
             }
             Some((peer, reason)) = peer_closed_rx.recv() => {
+                abort_channel_writers(channel_writers);
+                conn.close(VarInt::from_u32(0), reason.as_bytes());
                 let _ = inbound_tx.send(NetEvent::PeerDisconnected { peer, reason }).await;
                 break;
             }
             cmd = outbound_rx.recv() => {
                 let Some(cmd) = cmd else {
+                    abort_channel_writers(channel_writers);
                     conn.close(VarInt::from_u32(0), b"client dropped");
                     break;
                 };
@@ -802,11 +1030,41 @@ async fn run_client_loop(
                     }
                     OutboundCommand::SendReliable { to, channel, payload } => {
                         if to == server_peer_id {
-                            let _ = write_reliable_frame(&conn, &mut uni_streams, channel, payload).await;
+                            let writer = channel_writers.entry(channel).or_insert_with(|| {
+                                spawn_channel_writer(
+                                    conn.clone(),
+                                    &rt,
+                                    server_peer_id,
+                                    channel,
+                                    channel_queue_cap,
+                                    peer_closed_tx.clone(),
+                                )
+                            });
+                            let evict_reason = match writer.tx.try_send(payload) {
+                                Ok(()) => None,
+                                Err(mpsc::error::TrySendError::Full(_)) => Some(format!(
+                                    "reliable channel writer queue full on {channel}"
+                                )),
+                                Err(mpsc::error::TrySendError::Closed(_)) => Some(format!(
+                                    "reliable channel writer closed on {channel}"
+                                )),
+                            };
+                            if let Some(reason) = evict_reason {
+                                abort_channel_writers(channel_writers);
+                                conn.close(VarInt::from_u32(3), reason.as_bytes());
+                                let _ = inbound_tx
+                                    .send(NetEvent::PeerDisconnected {
+                                        peer: server_peer_id,
+                                        reason,
+                                    })
+                                    .await;
+                                break;
+                            }
                         }
                     }
                     OutboundCommand::Disconnect { peer, reason } => {
                         if peer == server_peer_id {
+                            flush_channel_writers(channel_writers).await;
                             conn.close(VarInt::from_u32(0), reason.as_bytes());
                             let _ = inbound_tx.send(NetEvent::PeerDisconnected { peer, reason }).await;
                             break;
@@ -858,6 +1116,8 @@ fn spawn_peer_readers(
                         NetError::PayloadTooLarge { .. } | NetError::Protocol(_)
                     ) {
                         stream_conn.close(VarInt::from_u32(2), b"reliable frame protocol error");
+                    } else if stream_conn.close_reason().is_none() {
+                        stream_conn.close(VarInt::from_u32(2), b"reliable stream read error");
                     }
                 }
             });
@@ -870,39 +1130,6 @@ fn spawn_peer_readers(
         let reason = format_connection_error(&err);
         let _ = peer_closed_tx.send((peer_id, reason)).await;
     });
-}
-
-async fn write_reliable_frame(
-    conn: &Connection,
-    streams: &mut BTreeMap<ChannelId, SendStream>,
-    channel: ChannelId,
-    payload: Bytes,
-) -> NetResult<()> {
-    let payload_len = u32::try_from(payload.len()).map_err(|_| NetError::PayloadTooLarge {
-        size: payload.len(),
-        max: MAX_RELIABLE_FRAME_BYTES,
-    })?;
-    let mut header = [0u8; RELIABLE_HEADER_LEN];
-    header[0..2].copy_from_slice(&channel.0.to_be_bytes());
-    header[2..6].copy_from_slice(&payload_len.to_be_bytes());
-
-    let send = match streams.entry(channel) {
-        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-        std::collections::btree_map::Entry::Vacant(entry) => {
-            let send = conn.open_uni().await.map_err(|err| {
-                NetError::Transport(format!("failed to open QUIC uni stream: {err}"))
-            })?;
-            entry.insert(send)
-        }
-    };
-    let mut chunks = [Bytes::copy_from_slice(&header), payload];
-    if let Err(err) = send.write_all_chunks(&mut chunks).await {
-        streams.remove(&channel);
-        return Err(NetError::Transport(format!(
-            "failed to write reliable QUIC frame: {err}"
-        )));
-    }
-    Ok(())
 }
 
 async fn read_reliable_uni_stream(
@@ -1012,7 +1239,6 @@ pub struct QuicRelayClient {
     connected_peers: BTreeSet<PeerId>,
     inbound_rx: mpsc::Receiver<RelayInbound>,
     outbound_tx: mpsc::Sender<RelayOutbound>,
-    endpoint: Endpoint,
     shutdown_tx: watch::Sender<bool>,
     closed: bool,
 }
@@ -1079,10 +1305,12 @@ impl QuicRelayClient {
         let (inbound_tx, inbound_rx) = mpsc::channel(config.bridge.max_inbound_events);
         let (outbound_tx, outbound_rx) = mpsc::channel(config.bridge.max_outbound_commands);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let channel_queue_cap = channel_writer_queue_cap(config.bridge.max_outbound_commands);
 
         let task_room_id = room_id.clone();
         let task_rt = rt.clone();
         rt.spawn(run_relay_client_loop(
+            endpoint,
             connecting,
             task_rt,
             task_room_id,
@@ -1090,6 +1318,7 @@ impl QuicRelayClient {
             token,
             config.max_datagram_bytes,
             config.max_reliable_bytes,
+            channel_queue_cap,
             inbound_tx,
             outbound_rx,
             shutdown_rx,
@@ -1104,7 +1333,6 @@ impl QuicRelayClient {
             connected_peers: BTreeSet::new(),
             inbound_rx,
             outbound_tx,
-            endpoint,
             shutdown_tx,
             closed: false,
         })
@@ -1125,12 +1353,11 @@ impl QuicRelayClient {
         !self.local_peer_id.is_none()
     }
 
-    /// Cleanly closes the relay QUIC endpoint and stops all background tasks.
+    /// Signals the background relay task to flush `LeaveRoom` and cleanly close the QUIC endpoint.
     pub fn shutdown(&mut self) {
         if !self.closed {
             self.closed = true;
             let _ = self.shutdown_tx.send(true);
-            self.endpoint.close(VarInt::from_u32(0), b"relay shutdown");
             self.connected_peers.clear();
         }
     }
@@ -1247,11 +1474,18 @@ impl NetTransport for QuicRelayClient {
                     self.closed = true;
                     let remaining: Vec<PeerId> = self.connected_peers.iter().copied().collect();
                     self.connected_peers.clear();
-                    for peer in remaining {
+                    if remaining.is_empty() {
                         out_events.push(NetEvent::PeerDisconnected {
-                            peer,
-                            reason: reason.clone(),
+                            peer: self.local_peer_id,
+                            reason,
                         });
+                    } else {
+                        for peer in remaining {
+                            out_events.push(NetEvent::PeerDisconnected {
+                                peer,
+                                reason: reason.clone(),
+                            });
+                        }
                     }
                 }
                 Err(mpsc::error::TryRecvError::Empty) => break,
@@ -1294,8 +1528,47 @@ impl NetTransport for QuicRelayClient {
     }
 }
 
+async fn run_relay_writer(
+    conn: Connection,
+    mut send_stream: SendStream,
+    mut rx: mpsc::Receiver<Bytes>,
+    closed_tx: mpsc::Sender<String>,
+) {
+    while let Some(frame) = rx.recv().await {
+        if let Err(err) = send_stream.write_all(&frame).await {
+            let reason = format!("failed to write reliable relay frame: {err}");
+            conn.close(VarInt::from_u32(2), reason.as_bytes());
+            let _ = closed_tx.send(reason).await;
+            return;
+        }
+    }
+
+    // Sender dropped during graceful leave/shutdown: send `LeaveRoom`, finish the stream,
+    // and await peer ACK with a short timeout before the endpoint closes.
+    if let Ok(leave_bytes) = encode_client_frame(&ClientToRelay::LeaveRoom) {
+        let _ = send_stream.write_all(&leave_bytes).await;
+    }
+    if send_stream.finish().is_ok() {
+        let _ = tokio::time::timeout(GRACEFUL_STREAM_FLUSH_TIMEOUT, send_stream.stopped()).await;
+    }
+}
+
+async fn finish_relay_writer(writer_tx: mpsc::Sender<Bytes>, mut writer_handle: JoinHandle<()>) {
+    drop(writer_tx);
+    if tokio::time::timeout(
+        GRACEFUL_STREAM_FLUSH_TIMEOUT + Duration::from_millis(50),
+        &mut writer_handle,
+    )
+    .await
+    .is_err()
+    {
+        writer_handle.abort();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_relay_client_loop(
+    endpoint: Endpoint,
     connecting: quinn::Connecting,
     rt: Handle,
     room_id: String,
@@ -1303,16 +1576,22 @@ async fn run_relay_client_loop(
     token: Option<String>,
     max_datagram_bytes: usize,
     max_reliable_bytes: usize,
+    channel_queue_cap: usize,
     inbound_tx: mpsc::Sender<RelayInbound>,
     mut outbound_rx: mpsc::Receiver<RelayOutbound>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let conn = tokio::select! {
-        _ = shutdown_rx.changed() => return,
+        _ = wait_shutdown(&mut shutdown_rx) => {
+            endpoint.close(VarInt::from_u32(0), b"relay shutdown");
+            return;
+        }
         res = connecting => match res {
             Ok(conn) => conn,
             Err(err) => {
-                let _ = inbound_tx.send(RelayInbound::Disconnected(format!("relay connect failed: {err}"))).await;
+                let reason = format!("relay connect failed: {}", format_connection_error(&err));
+                let _ = inbound_tx.send(RelayInbound::Disconnected(reason)).await;
+                endpoint.close(VarInt::from_u32(0), b"relay connect failed");
                 return;
             }
         },
@@ -1321,11 +1600,13 @@ async fn run_relay_client_loop(
     let (mut send_stream, mut recv_stream) = match conn.open_bi().await {
         Ok(pair) => pair,
         Err(err) => {
+            conn.close(VarInt::from_u32(2), b"relay control stream open failed");
             let _ = inbound_tx
                 .send(RelayInbound::Disconnected(format!(
                     "failed to open relay control stream: {err}"
                 )))
                 .await;
+            endpoint.close(VarInt::from_u32(2), b"relay control stream open failed");
             return;
         }
     };
@@ -1337,30 +1618,35 @@ async fn run_relay_client_loop(
     }) {
         Ok(bytes) => bytes,
         Err(err) => {
+            conn.close(VarInt::from_u32(2), b"relay join encode failed");
             let _ = inbound_tx
                 .send(RelayInbound::Disconnected(format!(
                     "failed to encode JoinRoom: {err}"
                 )))
                 .await;
+            endpoint.close(VarInt::from_u32(2), b"relay join encode failed");
             return;
         }
     };
 
     if let Err(err) = send_stream.write_all(&join_bytes).await {
+        conn.close(VarInt::from_u32(2), b"relay join write failed");
         let _ = inbound_tx
             .send(RelayInbound::Disconnected(format!(
                 "failed to send JoinRoom: {err}"
             )))
             .await;
+        endpoint.close(VarInt::from_u32(2), b"relay join write failed");
         return;
     }
 
     let first_msg = tokio::select! {
-        _ = shutdown_rx.changed() => {
+        _ = wait_shutdown(&mut shutdown_rx) => {
             conn.close(VarInt::from_u32(0), b"relay client shutdown");
+            endpoint.close(VarInt::from_u32(0), b"relay client shutdown");
             return;
         }
-        res = read_relay_frame(&mut recv_stream) => res,
+        res = read_relay_frame(&mut recv_stream, max_reliable_bytes) => res,
     };
 
     match first_msg {
@@ -1378,6 +1664,7 @@ async fn run_relay_client_loop(
                 .is_err()
             {
                 conn.close(VarInt::from_u32(0), b"relay client dropped");
+                endpoint.close(VarInt::from_u32(0), b"relay client dropped");
                 return;
             }
         }
@@ -1388,6 +1675,7 @@ async fn run_relay_client_loop(
                     "relay rejected join ({code}): {message}"
                 )))
                 .await;
+            endpoint.close(VarInt::from_u32(1), b"relay join rejected");
             return;
         }
         Ok(other) => {
@@ -1397,6 +1685,7 @@ async fn run_relay_client_loop(
                     "unexpected relay handshake message: {other:?}"
                 )))
                 .await;
+            endpoint.close(VarInt::from_u32(2), b"unexpected relay handshake response");
             return;
         }
         Err(err) => {
@@ -1406,9 +1695,22 @@ async fn run_relay_client_loop(
                     "relay handshake read error: {err}"
                 )))
                 .await;
+            endpoint.close(VarInt::from_u32(2), b"relay handshake error");
             return;
         }
     }
+
+    let (closed_tx, mut closed_rx) = mpsc::channel::<String>(16);
+
+    // Dedicated bounded writer for the relay reliable control stream so datagrams
+    // are never HoL-blocked by reliable stream writes.
+    let (writer_tx, writer_rx) = mpsc::channel::<Bytes>(channel_queue_cap);
+    let writer_handle = rt.spawn(run_relay_writer(
+        conn.clone(),
+        send_stream,
+        writer_rx,
+        closed_tx.clone(),
+    ));
 
     // Spawn compact relay datagram reader.
     let dgram_conn = conn.clone();
@@ -1424,16 +1726,19 @@ async fn run_relay_client_loop(
         }
     });
 
-    // Spawn bidi control/reliable reader.
+    // Spawn bidi control/reliable reader (EOF or read error terminates session).
     let bidi_tx = inbound_tx.clone();
     let bidi_conn = conn.clone();
+    let bidi_closed_tx = closed_tx.clone();
     rt.spawn(async move {
         pump_relay_stream(
             recv_stream,
             bidi_conn,
+            true,
             max_datagram_bytes,
             max_reliable_bytes,
             bidi_tx,
+            bidi_closed_tx,
         )
         .await;
     });
@@ -1442,41 +1747,55 @@ async fn run_relay_client_loop(
     let uni_conn = conn.clone();
     let uni_rt = rt.clone();
     let uni_tx = inbound_tx.clone();
+    let uni_closed_tx = closed_tx.clone();
     rt.spawn(async move {
         while let Ok(recv) = uni_conn.accept_uni().await {
             let tx = uni_tx.clone();
             let c = uni_conn.clone();
+            let c_tx = uni_closed_tx.clone();
             uni_rt.spawn(async move {
-                pump_relay_stream(recv, c, max_datagram_bytes, max_reliable_bytes, tx).await;
+                pump_relay_stream(
+                    recv,
+                    c,
+                    false,
+                    max_datagram_bytes,
+                    max_reliable_bytes,
+                    tx,
+                    c_tx,
+                )
+                .await;
             });
         }
     });
 
-    let (closed_tx, mut closed_rx) = mpsc::channel::<String>(1);
     let close_conn = conn.clone();
+    let conn_closed_tx = closed_tx.clone();
     rt.spawn(async move {
         let err = close_conn.closed().await;
-        let _ = closed_tx.send(format_connection_error(&err)).await;
+        let _ = conn_closed_tx.send(format_connection_error(&err)).await;
     });
 
     loop {
         tokio::select! {
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    if let Ok(leave_bytes) = encode_client_frame(&ClientToRelay::LeaveRoom) {
-                        let _ = send_stream.write_all(&leave_bytes).await;
-                    }
-                    conn.close(VarInt::from_u32(0), b"relay shutdown");
-                    break;
-                }
+            _ = wait_shutdown(&mut shutdown_rx) => {
+                finish_relay_writer(writer_tx, writer_handle).await;
+                conn.close(VarInt::from_u32(0), b"relay shutdown");
+                endpoint.close(VarInt::from_u32(0), b"relay shutdown");
+                break;
             }
             Some(reason) = closed_rx.recv() => {
+                drop(writer_tx);
+                writer_handle.abort();
+                conn.close(VarInt::from_u32(2), reason.as_bytes());
                 let _ = inbound_tx.send(RelayInbound::Disconnected(reason)).await;
+                endpoint.close(VarInt::from_u32(2), b"relay closed");
                 break;
             }
             cmd = outbound_rx.recv() => {
                 let Some(cmd) = cmd else {
+                    finish_relay_writer(writer_tx, writer_handle).await;
                     conn.close(VarInt::from_u32(0), b"relay client dropped");
+                    endpoint.close(VarInt::from_u32(0), b"relay client dropped");
                     break;
                 };
                 match cmd {
@@ -1486,20 +1805,45 @@ async fn run_relay_client_loop(
                         }
                     }
                     RelayOutbound::SendReliable { target, channel, payload } => {
-                        if let Ok(encoded) = encode_client_frame(&ClientToRelay::SendReliable {
+                        let encoded = match encode_client_frame(&ClientToRelay::SendReliable {
                             target,
                             channel,
                             payload,
                         }) {
-                            let _ = send_stream.write_all(&encoded).await;
+                            Ok(bytes) => bytes,
+                            Err(err) => {
+                                let reason = format!("failed to encode reliable relay frame: {err}");
+                                drop(writer_tx);
+                                writer_handle.abort();
+                                conn.close(VarInt::from_u32(2), reason.as_bytes());
+                                let _ = inbound_tx.send(RelayInbound::Disconnected(reason)).await;
+                                endpoint.close(VarInt::from_u32(2), b"relay encode error");
+                                break;
+                            }
+                        };
+                        let send_err = match writer_tx.try_send(encoded) {
+                            Ok(()) => None,
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                Some("relay reliable writer queue full".to_owned())
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                Some("relay reliable writer closed".to_owned())
+                            }
+                        };
+                        if let Some(reason) = send_err {
+                            drop(writer_tx);
+                            writer_handle.abort();
+                            conn.close(VarInt::from_u32(3), reason.as_bytes());
+                            let _ = inbound_tx.send(RelayInbound::Disconnected(reason)).await;
+                            endpoint.close(VarInt::from_u32(3), b"relay writer overflow");
+                            break;
                         }
                     }
                     RelayOutbound::Leave { reason } => {
-                        if let Ok(leave_bytes) = encode_client_frame(&ClientToRelay::LeaveRoom) {
-                            let _ = send_stream.write_all(&leave_bytes).await;
-                        }
+                        finish_relay_writer(writer_tx, writer_handle).await;
                         conn.close(VarInt::from_u32(0), reason.as_bytes());
                         let _ = inbound_tx.send(RelayInbound::Disconnected(reason)).await;
+                        endpoint.close(VarInt::from_u32(0), b"relay leave");
                         break;
                     }
                 }
@@ -1511,12 +1855,14 @@ async fn run_relay_client_loop(
 async fn pump_relay_stream(
     mut recv: RecvStream,
     conn: Connection,
+    is_control_stream: bool,
     max_datagram_bytes: usize,
     max_reliable_bytes: usize,
     inbound_tx: mpsc::Sender<RelayInbound>,
+    closed_tx: mpsc::Sender<String>,
 ) {
     loop {
-        match read_relay_frame(&mut recv).await {
+        match read_relay_frame(&mut recv, max_reliable_bytes).await {
             Ok(Some(msg)) => match msg {
                 RelayToClient::PeerJoined { peer } => {
                     if inbound_tx
@@ -1550,45 +1896,58 @@ async fn pump_relay_stream(
                     channel,
                     payload,
                 } => {
-                    if payload.len() <= max_reliable_bytes
-                        && inbound_tx
-                            .send(RelayInbound::Event(NetEvent::Reliable {
-                                from,
-                                channel,
-                                payload,
-                            }))
-                            .await
-                            .is_err()
+                    if payload.len() > max_reliable_bytes {
+                        let reason = format!(
+                            "relay reliable frame payload {} exceeds max_reliable_bytes {}",
+                            payload.len(),
+                            max_reliable_bytes
+                        );
+                        conn.close(VarInt::from_u32(2), b"relay frame too large");
+                        let _ = closed_tx.send(reason).await;
+                        return;
+                    }
+                    if inbound_tx
+                        .send(RelayInbound::Event(NetEvent::Reliable {
+                            from,
+                            channel,
+                            payload,
+                        }))
+                        .await
+                        .is_err()
                     {
                         return;
                     }
                 }
                 RelayToClient::Error { code, message } => {
+                    let reason = format!("relay error ({code}): {message}");
                     conn.close(VarInt::from_u32(1), b"relay error");
-                    let _ = inbound_tx
-                        .send(RelayInbound::Disconnected(format!(
-                            "relay error ({code}): {message}"
-                        )))
-                        .await;
+                    let _ = closed_tx.send(reason).await;
                     return;
                 }
                 RelayToClient::RoomJoined { .. } | RelayToClient::Pong { .. } => {}
             },
-            Ok(None) => return,
-            Err(err) => {
-                if matches!(
-                    err,
-                    NetError::PayloadTooLarge { .. } | NetError::Protocol(_)
-                ) {
-                    conn.close(VarInt::from_u32(2), b"relay frame protocol error");
+            Ok(None) => {
+                if is_control_stream {
+                    let reason = "relay control stream closed unexpectedly".to_owned();
+                    conn.close(VarInt::from_u32(2), b"relay control stream EOF");
+                    let _ = closed_tx.send(reason).await;
                 }
+                return;
+            }
+            Err(err) => {
+                let reason = format!("relay stream error: {err}");
+                conn.close(VarInt::from_u32(2), b"relay frame protocol error");
+                let _ = closed_tx.send(reason).await;
                 return;
             }
         }
     }
 }
 
-async fn read_relay_frame(recv: &mut RecvStream) -> NetResult<Option<RelayToClient>> {
+async fn read_relay_frame(
+    recv: &mut RecvStream,
+    max_reliable_bytes: usize,
+) -> NetResult<Option<RelayToClient>> {
     let mut header = [0u8; RELAY_FRAME_HEADER_LEN];
     match recv.read_exact(&mut header).await {
         Ok(()) => {}
@@ -1621,12 +1980,22 @@ async fn read_relay_frame(recv: &mut RecvStream) -> NetResult<Option<RelayToClie
         )));
     }
 
+    let msg_type = header[6];
     let body_len = u32::from_be_bytes([header[7], header[8], header[9], header[10]]) as usize;
-    // Enforce hard pre-allocation cap before allocating the frame buffer.
-    if body_len > MAX_RELAY_FRAME_BODY_BYTES {
+    let reliable_cap = max_reliable_bytes.min(MAX_RELIABLE_FRAME_BYTES);
+    // Enforce configured and hard pre-allocation caps strictly BEFORE allocating the frame buffer.
+    if msg_type == R2C_RELIABLE_MSG_TYPE {
+        let max_reliable_body = R2C_RELIABLE_BODY_OVERHEAD + reliable_cap;
+        if body_len > max_reliable_body {
+            return Err(NetError::PayloadTooLarge {
+                size: body_len.saturating_sub(R2C_RELIABLE_BODY_OVERHEAD),
+                max: reliable_cap,
+            });
+        }
+    } else if body_len > MAX_RELAY_NON_RELIABLE_BODY_BYTES {
         return Err(NetError::PayloadTooLarge {
             size: body_len,
-            max: MAX_RELAY_FRAME_BODY_BYTES,
+            max: MAX_RELAY_NON_RELIABLE_BODY_BYTES,
         });
     }
 

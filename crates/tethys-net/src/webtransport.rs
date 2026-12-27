@@ -312,65 +312,152 @@ impl WritableStreamDefaultWriter {
         })?;
         Ok(())
     }
+
+    async fn close(&self) -> NetResult<()> {
+        let promise = js_to_promise(
+            js_call0(&self.raw, "close")?,
+            "WritableStreamDefaultWriter.close",
+        )?;
+        JsFuture::from(promise).await.map_err(|err| {
+            NetError::Transport(format!("stream close failed: {}", js_error_string(err)))
+        })?;
+        Ok(())
+    }
 }
 
-enum OutboundCommand {
-    SendDatagram { payload: Bytes },
-    SendReliable { channel: ChannelId, payload: Bytes },
-    Disconnect { reason: String },
+struct ChannelQueueState {
+    items: VecDeque<Bytes>,
+    max_len: usize,
+    waker: Option<Waker>,
+    draining: bool,
+    aborted: bool,
+    done: bool,
+    done_waker: Option<Waker>,
+}
+
+impl ChannelQueueState {
+    fn new(max_len: usize) -> Self {
+        Self {
+            items: VecDeque::with_capacity(max_len.min(64)),
+            max_len,
+            waker: None,
+            draining: false,
+            aborted: false,
+            done: false,
+            done_waker: None,
+        }
+    }
+
+    fn wake(&mut self) {
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+    }
+
+    fn mark_draining(&mut self) {
+        self.draining = true;
+        self.wake();
+    }
+
+    fn mark_aborted(&mut self) {
+        self.aborted = true;
+        self.items.clear();
+        self.wake();
+    }
+
+    fn mark_done(&mut self) {
+        self.done = true;
+        if let Some(waker) = self.done_waker.take() {
+            waker.wake();
+        }
+    }
+}
+
+struct NextQueueItem {
+    queue: Rc<RefCell<ChannelQueueState>>,
+}
+
+impl Future for NextQueueItem {
+    type Output = Option<Bytes>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut q = self.queue.borrow_mut();
+        if q.aborted {
+            return Poll::Ready(None);
+        }
+        if let Some(item) = q.items.pop_front() {
+            Poll::Ready(Some(item))
+        } else if q.draining {
+            Poll::Ready(None)
+        } else {
+            q.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
+struct WaitQueueDone {
+    queue: Rc<RefCell<ChannelQueueState>>,
+}
+
+impl Future for WaitQueueDone {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut q = self.queue.borrow_mut();
+        if q.done {
+            Poll::Ready(())
+        } else {
+            q.done_waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
 }
 
 struct BoundedBridgeState {
     inbound: VecDeque<NetEvent>,
+    inbound_data_len: usize,
     max_inbound: usize,
-    outbound: VecDeque<OutboundCommand>,
-    max_outbound: usize,
-    outbound_waker: Option<Waker>,
+    channel_queue_cap: usize,
+    datagram_queue: Rc<RefCell<ChannelQueueState>>,
+    channel_queues: BTreeMap<ChannelId, Rc<RefCell<ChannelQueueState>>>,
     inbound_wakers: VecDeque<Waker>,
+    disconnecting: bool,
     closed: bool,
     disconnect_emitted: bool,
 }
 
 impl BoundedBridgeState {
     fn new(bridge: BridgeConfig) -> Self {
+        let channel_queue_cap = bridge.max_outbound_commands.clamp(1, 64);
         Self {
-            inbound: VecDeque::with_capacity(bridge.max_inbound_events.min(256)),
+            inbound: VecDeque::with_capacity(bridge.max_inbound_events.min(256) + 2),
+            inbound_data_len: 0,
             max_inbound: bridge.max_inbound_events,
-            outbound: VecDeque::with_capacity(bridge.max_outbound_commands.min(256)),
-            max_outbound: bridge.max_outbound_commands,
-            outbound_waker: None,
+            channel_queue_cap,
+            datagram_queue: Rc::new(RefCell::new(ChannelQueueState::new(
+                bridge.max_outbound_commands,
+            ))),
+            channel_queues: BTreeMap::new(),
             inbound_wakers: VecDeque::new(),
+            disconnecting: false,
             closed: false,
             disconnect_emitted: false,
         }
     }
 
     fn try_push_datagram(&mut self, event: NetEvent) {
-        if self.inbound.len() < self.max_inbound {
+        if self.inbound_data_len < self.max_inbound {
             self.inbound.push_back(event);
+            self.inbound_data_len += 1;
         }
     }
 
-    fn push_lifecycle_bounded(&mut self, event: NetEvent) {
-        if self.inbound.len() >= self.max_inbound {
-            // Preserve bounded capacity by evicting the oldest unreliable datagram if present.
-            if let Some(idx) = self
-                .inbound
-                .iter()
-                .position(|ev| matches!(ev, NetEvent::Datagram { .. }))
-            {
-                let _ = self.inbound.remove(idx);
-            } else {
-                return;
-            }
-        }
+    fn push_lifecycle(&mut self, event: NetEvent) {
+        // Lifecycle events (`PeerConnected`, `PeerDisconnected`) occur at most twice per
+        // session; allowing them to bypass the inbound data queue cap guarantees terminal
+        // `PeerDisconnected` is never lost when the queue is saturated with `Reliable` frames.
         self.inbound.push_back(event);
-    }
-
-    fn wake_outbound(&mut self) {
-        if let Some(waker) = self.outbound_waker.take() {
-            waker.wake();
-        }
     }
 
     fn wake_inbound_waiters(&mut self) {
@@ -381,35 +468,19 @@ impl BoundedBridgeState {
 
     fn mark_closed(&mut self, reason: String) {
         self.closed = true;
+        self.disconnecting = true;
+        self.datagram_queue.borrow_mut().mark_aborted();
+        for queue in self.channel_queues.values() {
+            queue.borrow_mut().mark_aborted();
+        }
         if !self.disconnect_emitted {
             self.disconnect_emitted = true;
-            self.push_lifecycle_bounded(NetEvent::PeerDisconnected {
+            self.push_lifecycle(NetEvent::PeerDisconnected {
                 peer: SERVER_PEER_ID,
                 reason,
             });
         }
-        self.wake_outbound();
         self.wake_inbound_waiters();
-    }
-}
-
-struct NextOutboundCommand {
-    state: Rc<RefCell<BoundedBridgeState>>,
-}
-
-impl Future for NextOutboundCommand {
-    type Output = Option<OutboundCommand>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut st = self.state.borrow_mut();
-        if let Some(cmd) = st.outbound.pop_front() {
-            Poll::Ready(Some(cmd))
-        } else if st.closed {
-            Poll::Ready(None)
-        } else {
-            st.outbound_waker = Some(cx.waker().clone());
-            Poll::Pending
-        }
     }
 }
 
@@ -427,9 +498,10 @@ impl Future for PushInboundReliable {
         if st.closed {
             return Poll::Ready(false);
         }
-        if st.inbound.len() < st.max_inbound {
+        if st.inbound_data_len < st.max_inbound {
             if let Some(ev) = this.event.take() {
                 st.inbound.push_back(ev);
+                st.inbound_data_len += 1;
             }
             Poll::Ready(true)
         } else {
@@ -486,7 +558,7 @@ impl WebTransportClient {
                 if st.closed {
                     return;
                 }
-                st.push_lifecycle_bounded(NetEvent::PeerConnected {
+                st.push_lifecycle(NetEvent::PeerConnected {
                     peer: SERVER_PEER_ID,
                 });
             }
@@ -505,7 +577,7 @@ impl WebTransportClient {
                 });
             }
 
-            // Spawn inbound datagram reader.
+            // Spawn inbound datagram reader and dedicated outbound datagram writer task.
             if let Ok(datagrams) = ready_transport.datagrams() {
                 if let Ok(reader) = datagrams.readable_reader() {
                     let dgram_state = Rc::clone(&ready_state);
@@ -530,12 +602,11 @@ impl WebTransportClient {
                     });
                 }
 
-                // Spawn bounded outbound writer task.
+                // Dedicated outbound datagram writer task (never blocked by reliable streams).
                 if let Ok(dgram_writer) = datagrams.writable_writer() {
-                    let out_transport = ready_transport.clone();
-                    let out_state = Rc::clone(&ready_state);
+                    let dgram_queue = Rc::clone(&ready_state.borrow().datagram_queue);
                     spawn_local(async move {
-                        run_outbound_writer(out_transport, dgram_writer, out_state).await;
+                        run_datagram_writer(dgram_writer, dgram_queue).await;
                     });
                 }
             }
@@ -618,23 +689,26 @@ impl NetTransport for WebTransportClient {
                 max: self.max_datagram_bytes,
             });
         }
-        let mut st = self.state.borrow_mut();
-        if st.closed {
-            return Err(NetError::Disconnected(
-                "WebTransport session is closed".to_owned(),
-            ));
-        }
-        if !self.connected_peers.contains(&to) {
-            return Err(NetError::UnknownPeer(to));
-        }
-        if st.outbound.len() >= st.max_outbound {
+        let dgram_queue = {
+            let st = self.state.borrow();
+            if st.closed || st.disconnecting {
+                return Err(NetError::Disconnected(
+                    "WebTransport session is closed".to_owned(),
+                ));
+            }
+            if !self.connected_peers.contains(&to) {
+                return Err(NetError::UnknownPeer(to));
+            }
+            Rc::clone(&st.datagram_queue)
+        };
+        let mut q = dgram_queue.borrow_mut();
+        if q.items.len() >= q.max_len {
             return Err(NetError::Backpressure(
-                "WebTransport outbound command queue is full".to_owned(),
+                "WebTransport outbound datagram queue is full".to_owned(),
             ));
         }
-        st.outbound
-            .push_back(OutboundCommand::SendDatagram { payload });
-        st.wake_outbound();
+        q.items.push_back(payload);
+        q.wake();
         Ok(())
     }
 
@@ -645,31 +719,50 @@ impl NetTransport for WebTransportClient {
                 max: self.max_reliable_bytes,
             });
         }
-        let mut st = self.state.borrow_mut();
-        if st.closed {
-            return Err(NetError::Disconnected(
-                "WebTransport session is closed".to_owned(),
-            ));
+        let (channel_queue, should_spawn) = {
+            let mut st = self.state.borrow_mut();
+            if st.closed || st.disconnecting {
+                return Err(NetError::Disconnected(
+                    "WebTransport session is closed".to_owned(),
+                ));
+            }
+            if !self.connected_peers.contains(&to) {
+                return Err(NetError::UnknownPeer(to));
+            }
+            if let Some(existing) = st.channel_queues.get(&channel) {
+                (Rc::clone(existing), false)
+            } else {
+                let queue = Rc::new(RefCell::new(ChannelQueueState::new(st.channel_queue_cap)));
+                st.channel_queues.insert(channel, Rc::clone(&queue));
+                (queue, true)
+            }
+        };
+
+        {
+            let mut q = channel_queue.borrow_mut();
+            if q.items.len() >= q.max_len {
+                return Err(NetError::Backpressure(format!(
+                    "WebTransport outbound reliable queue for {channel} is full"
+                )));
+            }
+            q.items.push_back(payload);
+            q.wake();
         }
-        if !self.connected_peers.contains(&to) {
-            return Err(NetError::UnknownPeer(to));
+
+        if should_spawn {
+            let transport = self.transport.clone();
+            let state = Rc::clone(&self.state);
+            spawn_local(async move {
+                run_reliable_channel_writer(transport, channel, channel_queue, state).await;
+            });
         }
-        if st.outbound.len() >= st.max_outbound {
-            return Err(NetError::Backpressure(
-                "WebTransport outbound command queue is full".to_owned(),
-            ));
-        }
-        st.outbound
-            .push_back(OutboundCommand::SendReliable { channel, payload });
-        st.wake_outbound();
         Ok(())
     }
 
     fn poll(&mut self, out_events: &mut Vec<NetEvent>) -> NetResult<()> {
         let mut st = self.state.borrow_mut();
-        let mut drained = false;
+        let mut drained_data = false;
         while let Some(event) = st.inbound.pop_front() {
-            drained = true;
             match &event {
                 NetEvent::PeerConnected { peer } => {
                     self.connected_peers.insert(*peer);
@@ -677,83 +770,132 @@ impl NetTransport for WebTransportClient {
                 NetEvent::PeerDisconnected { peer, .. } => {
                     self.connected_peers.remove(peer);
                 }
-                NetEvent::Datagram { .. } | NetEvent::Reliable { .. } => {}
+                NetEvent::Datagram { .. } | NetEvent::Reliable { .. } => {
+                    st.inbound_data_len = st.inbound_data_len.saturating_sub(1);
+                    drained_data = true;
+                }
             }
             out_events.push(event);
         }
-        if drained {
+        if drained_data {
             st.wake_inbound_waiters();
         }
         Ok(())
     }
 
     fn disconnect_peer(&mut self, peer: PeerId, reason: &str) -> NetResult<()> {
-        let mut st = self.state.borrow_mut();
-        if st.closed {
-            return Err(NetError::Disconnected(
-                "WebTransport session is closed".to_owned(),
-            ));
-        }
-        if !self.connected_peers.contains(&peer) {
-            return Err(NetError::UnknownPeer(peer));
-        }
-        if st.outbound.len() >= st.max_outbound {
-            return Err(NetError::Backpressure(
-                "WebTransport outbound command queue is full".to_owned(),
-            ));
-        }
-        st.outbound.push_back(OutboundCommand::Disconnect {
-            reason: reason.to_owned(),
+        let channel_queues: Vec<Rc<RefCell<ChannelQueueState>>> = {
+            let mut st = self.state.borrow_mut();
+            if st.closed || st.disconnecting {
+                return Err(NetError::Disconnected(
+                    "WebTransport session is closed".to_owned(),
+                ));
+            }
+            if !self.connected_peers.contains(&peer) {
+                return Err(NetError::UnknownPeer(peer));
+            }
+            st.disconnecting = true;
+            st.datagram_queue.borrow_mut().mark_aborted();
+            let queues: Vec<Rc<RefCell<ChannelQueueState>>> =
+                st.channel_queues.values().cloned().collect();
+            for q in &queues {
+                q.borrow_mut().mark_draining();
+            }
+            queues
+        };
+
+        let transport = self.transport.clone();
+        let state = Rc::clone(&self.state);
+        let reason_owned = reason.to_owned();
+        spawn_local(async move {
+            for queue in channel_queues {
+                WaitQueueDone { queue }.await;
+            }
+            transport.close(&reason_owned);
+            state.borrow_mut().mark_closed(reason_owned);
         });
-        st.wake_outbound();
         Ok(())
     }
 }
 
-async fn run_outbound_writer(
-    transport: WebTransport,
+async fn run_datagram_writer(
     dgram_writer: WritableStreamDefaultWriter,
-    state: Rc<RefCell<BoundedBridgeState>>,
+    queue: Rc<RefCell<ChannelQueueState>>,
 ) {
-    let mut channel_writers: BTreeMap<ChannelId, WritableStreamDefaultWriter> = BTreeMap::new();
-
-    while let Some(cmd) = (NextOutboundCommand {
-        state: Rc::clone(&state),
+    while let Some(payload) = (NextQueueItem {
+        queue: Rc::clone(&queue),
     })
     .await
     {
-        match cmd {
-            OutboundCommand::SendDatagram { payload } => {
-                let _ = dgram_writer.write_bytes(&payload).await;
-            }
-            OutboundCommand::SendReliable { channel, payload } => {
-                let writer = match channel_writers.entry(channel) {
-                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        match transport.create_unidirectional_stream_writer().await {
-                            Ok(writer) => entry.insert(writer),
-                            Err(_) => continue,
-                        }
-                    }
-                };
-                let Ok(len_u32) = u32::try_from(payload.len()) else {
-                    continue;
-                };
-                let mut frame = Vec::with_capacity(RELIABLE_HEADER_LEN + payload.len());
-                frame.extend_from_slice(&channel.0.to_be_bytes());
-                frame.extend_from_slice(&len_u32.to_be_bytes());
-                frame.extend_from_slice(&payload);
-                if writer.write_bytes(&frame).await.is_err() {
-                    channel_writers.remove(&channel);
+        let _ = dgram_writer.write_bytes(&payload).await;
+    }
+    queue.borrow_mut().mark_done();
+}
+
+async fn run_reliable_channel_writer(
+    transport: WebTransport,
+    channel: ChannelId,
+    queue: Rc<RefCell<ChannelQueueState>>,
+    state: Rc<RefCell<BoundedBridgeState>>,
+) {
+    let mut writer: Option<WritableStreamDefaultWriter> = None;
+
+    while let Some(payload) = (NextQueueItem {
+        queue: Rc::clone(&queue),
+    })
+    .await
+    {
+        let Ok(len_u32) = u32::try_from(payload.len()) else {
+            let reason = format!(
+                "WebTransport reliable payload length {} overflows u32 on {channel}",
+                payload.len()
+            );
+            transport.close(&reason);
+            state.borrow_mut().mark_closed(reason);
+            queue.borrow_mut().mark_done();
+            return;
+        };
+
+        let stream_writer = match writer.as_ref() {
+            Some(w) => w,
+            None => match transport.create_unidirectional_stream_writer().await {
+                Ok(w) => writer.insert(w),
+                Err(err) => {
+                    let reason =
+                        format!("WebTransport failed to open uni stream for {channel}: {err}");
+                    transport.close(&reason);
+                    state.borrow_mut().mark_closed(reason);
+                    queue.borrow_mut().mark_done();
+                    return;
                 }
-            }
-            OutboundCommand::Disconnect { reason } => {
-                transport.close(&reason);
-                state.borrow_mut().mark_closed(reason);
-                break;
-            }
+            },
+        };
+
+        let mut frame = Vec::with_capacity(RELIABLE_HEADER_LEN + payload.len());
+        frame.extend_from_slice(&channel.0.to_be_bytes());
+        frame.extend_from_slice(&len_u32.to_be_bytes());
+        frame.extend_from_slice(&payload);
+        if let Err(err) = stream_writer.write_bytes(&frame).await {
+            let reason = format!("WebTransport failed to write reliable frame on {channel}: {err}");
+            transport.close(&reason);
+            state.borrow_mut().mark_closed(reason);
+            queue.borrow_mut().mark_done();
+            return;
         }
     }
+
+    // Flush the stream FIN on graceful disconnect so preceding reliable frames complete
+    // before the session closes.
+    let should_flush = {
+        let q = queue.borrow();
+        q.draining && !q.aborted
+    };
+    if should_flush {
+        if let Some(stream_writer) = writer {
+            let _ = stream_writer.close().await;
+        }
+    }
+    queue.borrow_mut().mark_done();
 }
 
 async fn read_exact_from_stream(
