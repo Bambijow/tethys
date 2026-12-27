@@ -27,6 +27,7 @@ pub mod character;
 pub mod components;
 pub mod error;
 pub mod hierarchy;
+pub mod nav;
 pub mod physics;
 pub mod schedule;
 pub mod sim_world;
@@ -53,8 +54,8 @@ pub use components::{
     CharacterController2DFlags, CharacterController3D, CharacterController3DFlags, Collider,
     ColliderFlags, ColliderShapeKind, CollisionEvent, CollisionEventFlags, CollisionEventKind,
     DEFAULT_MAX_SLOPE_CLIMB_COS, DEFAULT_MIN_SLOPE_SLIDE_COS, FlipbookState, GlobalTransform3D,
-    MAX_ATTACH_DEPTH, MAX_LOOPS_PER_TICK, POINT_LIGHT_FLAG_ACTIVE, Parent, PhysicsPlane,
-    PointLight, RigidBody, RigidBodyFlags, RigidBodyType, SKELETAL_ANIM_FLAG_LOOP,
+    MAX_ATTACH_DEPTH, MAX_LOOPS_PER_TICK, NavAgent, NavAgentFlags, POINT_LIGHT_FLAG_ACTIVE, Parent,
+    PhysicsPlane, PointLight, RigidBody, RigidBodyFlags, RigidBodyType, SKELETAL_ANIM_FLAG_LOOP,
     SOCKET_ATTACH_FLAG_ACTIVE, SimClock, SkeletalAnimState, SocketAttach, Transform3D,
     UI_TRACE_NODE_NONE, UI_TRACE_OUTCOME_CONSUMED, UI_TRACE_OUTCOME_PASS_THROUGH,
     UiInputTraceEvent, WorldProfile, WorldProfileConfig, anim_clip_id, anim_event_id,
@@ -62,6 +63,12 @@ pub use components::{
 };
 pub use error::{SimError, SimResult};
 pub use hierarchy::{HierarchyCache, HierarchyNode};
+pub use nav::{
+    AStarKey, AStarSearchOutcome, AgentNavState, DEFAULT_MAX_EXPANDED_NODES, NavGrid2D,
+    NavGrid2DConfig, NavMesh3D, NavMesh3DConfig, NavPathResult, NavPoly3D, NavPortal3D,
+    NavPortalEdge, NavQueryConfig, NavRuntimeState, NavWorld, TARGET_DIRTY_EPSILON,
+    float_to_ordered_u32, run_astar, step_navigation_tick, string_pull_3d,
+};
 pub use physics::{
     PhysicsBackend2D, PhysicsBackend3D, PhysicsSnapshotPool, PhysicsSnapshotPool2D,
     PhysicsSnapshotPool3D, PhysicsSnapshotSlot2D, PhysicsSnapshotSlot3D, PhysicsWorld, Rotation2D,

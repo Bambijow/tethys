@@ -15,6 +15,7 @@ use crate::components::{
 };
 use crate::error::{SimError, SimResult};
 use crate::hierarchy::HierarchyCache;
+use crate::nav::{NavQueryConfig, NavRuntimeState, NavWorld, step_navigation_tick};
 use crate::physics::{
     PhysicsBackend2D, PhysicsBackend3D, PhysicsSnapshotPool, PhysicsWorld, StaticColliders,
 };
@@ -47,6 +48,13 @@ struct UiCheckpointSlot {
     staged_input: Option<TickInputFrame>,
 }
 
+#[derive(Clone, Debug)]
+struct NavCheckpointSlot {
+    tick: u64,
+    runtime: NavRuntimeState,
+    query_config: NavQueryConfig,
+}
+
 fn clone_option_tick_input_frame(dst: &mut Option<TickInputFrame>, src: &Option<TickInputFrame>) {
     match (dst, src) {
         (Some(d), Some(s)) => {
@@ -76,6 +84,8 @@ pub struct SimWorldBuilder {
     ui_text_metrics: Option<Arc<dyn TextMetricsProvider>>,
     input_action_map: InputActionMap,
     anim_library: Option<Arc<AnimLibrary>>,
+    nav_world: NavWorld,
+    nav_query_config: NavQueryConfig,
 }
 
 impl Default for SimWorldBuilder {
@@ -101,6 +111,8 @@ impl SimWorldBuilder {
             ui_text_metrics: None,
             input_action_map: InputActionMap::default(),
             anim_library: None,
+            nav_world: NavWorld::None,
+            nav_query_config: NavQueryConfig::default(),
         }
     }
 
@@ -187,6 +199,20 @@ impl SimWorldBuilder {
         self
     }
 
+    /// Attaches an immutable shared [`NavWorld`] (`NavGrid2D` or `NavMesh3D`) used for Phase 4
+    /// (`NavigationStep`) deterministic pathfinding and steering.
+    pub fn nav_world(mut self, nav_world: impl Into<NavWorld>) -> Self {
+        self.nav_world = nav_world.into();
+        self
+    }
+
+    /// Configures the default [`NavQueryConfig`] (node expansion cap, partial path behavior, and
+    /// path smoothing) used during Phase 4 (`NavigationStep`).
+    pub fn nav_query_config(mut self, config: NavQueryConfig) -> Self {
+        self.nav_query_config = config;
+        self
+    }
+
     /// Builds an unsealed [`SimWorld`] so gameplay components, resources, or events can be
     /// registered on [`SimWorld::world_mut`] prior to calling [`SimWorld::seal`] or [`SimWorld::step`].
     ///
@@ -217,6 +243,8 @@ impl SimWorldBuilder {
         if let Some(anim_library) = self.anim_library {
             sim.anim_library = anim_library;
         }
+        sim.nav_world = self.nav_world;
+        sim.nav_query_config = self.nav_query_config;
 
         if let Some(source) = self.ui_source {
             let doc = match source {
@@ -271,6 +299,10 @@ pub struct SimWorld {
     staged_input: Option<TickInputFrame>,
     ui_snapshots: Vec<Option<UiCheckpointSlot>>,
     anim_library: Arc<AnimLibrary>,
+    nav_world: NavWorld,
+    nav_query_config: NavQueryConfig,
+    nav_runtime: NavRuntimeState,
+    nav_snapshots: Vec<Option<NavCheckpointSlot>>,
 }
 
 impl core::fmt::Debug for SimWorld {
@@ -285,6 +317,8 @@ impl core::fmt::Debug for SimWorld {
             .field("checkpoint_capacity", &self.ecs_keyframes.len())
             .field("anim_clip_count", &self.anim_library.clips().len())
             .field("anim_skeleton_count", &self.anim_library.skeletons().len())
+            .field("has_nav_world", &!self.nav_world.is_none())
+            .field("nav_agent_count", &self.nav_runtime.len())
             .finish()
     }
 }
@@ -429,6 +463,8 @@ impl SimWorld {
         ecs_keyframes.resize_with(checkpoint_slots, || None);
         let mut ui_snapshots = Vec::with_capacity(checkpoint_slots);
         ui_snapshots.resize_with(checkpoint_slots, || None);
+        let mut nav_snapshots = Vec::with_capacity(checkpoint_slots);
+        nav_snapshots.resize_with(checkpoint_slots, || None);
 
         Ok(Self {
             world,
@@ -443,6 +479,10 @@ impl SimWorld {
             staged_input: None,
             ui_snapshots,
             anim_library: Arc::new(AnimLibrary::empty()),
+            nav_world: NavWorld::None,
+            nav_query_config: NavQueryConfig::default(),
+            nav_runtime: NavRuntimeState::new(),
+            nav_snapshots,
         })
     }
 
@@ -592,6 +632,42 @@ impl SimWorld {
     #[inline]
     pub fn anim_library(&self) -> &Arc<AnimLibrary> {
         &self.anim_library
+    }
+
+    /// Replaces the immutable shared [`NavWorld`] used during Phase 4 (`SimPhase::NavigationStep`).
+    #[inline]
+    pub fn set_nav_world(&mut self, nav_world: impl Into<NavWorld>) {
+        self.nav_world = nav_world.into();
+    }
+
+    /// Returns a shared reference to the active [`NavWorld`].
+    #[inline]
+    pub fn nav_world(&self) -> &NavWorld {
+        &self.nav_world
+    }
+
+    /// Replaces the [`NavQueryConfig`] used during Phase 4 (`SimPhase::NavigationStep`).
+    #[inline]
+    pub fn set_nav_query_config(&mut self, config: NavQueryConfig) {
+        self.nav_query_config = config;
+    }
+
+    /// Returns the active [`NavQueryConfig`] used during Phase 4 (`SimPhase::NavigationStep`).
+    #[inline]
+    pub const fn nav_query_config(&self) -> NavQueryConfig {
+        self.nav_query_config
+    }
+
+    /// Returns a shared reference to the rollback-safe [`NavRuntimeState`].
+    #[inline]
+    pub fn nav_runtime(&self) -> &NavRuntimeState {
+        &self.nav_runtime
+    }
+
+    /// Returns the currently planned navigation waypoint slice for `entity`, if any.
+    #[inline]
+    pub fn agent_path(&self, entity: EntityId) -> Option<&[[f32; 3]]> {
+        self.nav_runtime.agent_path(entity)
     }
 
     /// Queries the deterministic world-space [`Transform3D`] of `socket_id` on `entity` at its
@@ -849,7 +925,14 @@ impl SimWorld {
             &mut self.ui_router,
         )?;
 
-        // Phase 4: NavigationStep.
+        // Phase 4: NavigationStep (built-in deterministic pathfinding, steering, and
+        // exact-generation GC before user NavigationStep systems).
+        step_navigation_tick(
+            &mut self.world,
+            &self.nav_world,
+            self.nav_query_config,
+            &mut self.nav_runtime,
+        )?;
         self.schedule
             .run_phase(SimPhase::NavigationStep, &mut self.world)?;
         on_phase(
@@ -980,6 +1063,18 @@ impl SimWorld {
             });
         }
 
+        if let Some(nav_slot) = &mut self.nav_snapshots[slot] {
+            nav_slot.tick = tick;
+            nav_slot.runtime.clone_from_state(&self.nav_runtime);
+            nav_slot.query_config = self.nav_query_config;
+        } else {
+            self.nav_snapshots[slot] = Some(NavCheckpointSlot {
+                tick,
+                runtime: self.nav_runtime.clone(),
+                query_config: self.nav_query_config,
+            });
+        }
+
         Ok(tick)
     }
 
@@ -1002,9 +1097,15 @@ impl SimWorld {
         let Some(ui_slot) = &self.ui_snapshots[slot] else {
             return Err(SimError::SnapshotSlotEmpty { slot });
         };
-        if kf.tick() != physics_tick || ui_slot.tick != physics_tick {
+        let Some(nav_slot) = &self.nav_snapshots[slot] else {
+            return Err(SimError::SnapshotSlotEmpty { slot });
+        };
+        if kf.tick() != physics_tick
+            || ui_slot.tick != physics_tick
+            || nav_slot.tick != physics_tick
+        {
             return Err(SimError::Serialization {
-                reason: "checkpoint ECS keyframe, physics snapshot, and UI snapshot ticks diverged",
+                reason: "checkpoint ECS keyframe, physics snapshot, UI snapshot, and navigation snapshot ticks diverged",
             });
         }
 
@@ -1014,6 +1115,8 @@ impl SimWorld {
         self.ui_router.restore_snapshot(&ui_slot.router);
         self.input_action_map.clone_from(&ui_slot.action_map);
         clone_option_tick_input_frame(&mut self.staged_input, &ui_slot.staged_input);
+        self.nav_runtime.clone_from_state(&nav_slot.runtime);
+        self.nav_query_config = nav_slot.query_config;
         self.hierarchy.invalidate();
         Ok(restored_tick)
     }
@@ -1046,6 +1149,14 @@ impl SimWorld {
             hasher.update_bytes(b"tethys.sim.anim_library.v1");
             hasher.update_bytes(self.anim_library.library_hash());
         }
+        match self.nav_world.topology_hash() {
+            None => hasher.update_bool(false),
+            Some(hash) => {
+                hasher.update_bool(true);
+                hasher.update_hash(&hash);
+            }
+        }
+        self.nav_runtime.hash_state(&mut hasher);
         hasher.finish()
     }
 }

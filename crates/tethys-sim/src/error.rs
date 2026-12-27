@@ -180,6 +180,13 @@ pub enum SimError {
         /// Description of why the animation asset or configuration was rejected.
         reason: String,
     },
+
+    /// A navigation grid, navmesh, or query configuration parameter was invalid.
+    #[error("invalid navigation configuration: {reason}")]
+    InvalidNavigationConfig {
+        /// Static description of why the navigation configuration was rejected.
+        reason: &'static str,
+    },
 }
 
 impl SimError {
@@ -208,6 +215,7 @@ impl SimError {
             Self::InvalidInputConfig { .. } => "SIM_INVALID_INPUT_CONFIG",
             Self::InvalidAssetId { .. } => "SIM_INVALID_ASSET_ID",
             Self::InvalidAnimation { .. } => "SIM_INVALID_ANIMATION",
+            Self::InvalidNavigationConfig { .. } => "SIM_INVALID_NAVIGATION_CONFIG",
         }
     }
 }
@@ -337,6 +345,10 @@ mod tests {
                     reason: "cycle".to_owned(),
                 },
                 "SIM_INVALID_ANIMATION",
+            ),
+            (
+                SimError::InvalidNavigationConfig { reason: "bad" },
+                "SIM_INVALID_NAVIGATION_CONFIG",
             ),
         ];
 

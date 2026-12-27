@@ -1518,6 +1518,202 @@ impl SocketAttach {
     }
 }
 
+/// Bitflag constants for [`NavAgent::flags`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct NavAgentFlags;
+
+impl NavAgentFlags {
+    /// No flags set.
+    pub const NONE: u32 = 0;
+    /// Agent participates in deterministic Phase 4 (`NavigationStep`) updates.
+    pub const ACTIVE: u32 = 1 << 0;
+    /// Agent has an active navigation destination in [`NavAgent::target`].
+    pub const HAS_TARGET: u32 = 1 << 1;
+    /// Agent currently holds a planned path in `NavRuntimeState`.
+    pub const HAS_PATH: u32 = 1 << 2;
+    /// Agent has arrived within [`NavAgent::arrival_radius`] of its destination.
+    pub const ARRIVED: u32 = 1 << 3;
+    /// Last pathfinding query could not reach [`NavAgent::target`] (or hit the node expansion cap).
+    pub const UNREACHABLE: u32 = 1 << 4;
+    /// Forces an immediate repath on the next `NavigationStep` tick.
+    pub const DIRTY_PATH: u32 = 1 << 5;
+}
+
+/// Deterministic 40-byte zero-padding POD navigation agent component (`ComponentId(13)`).
+///
+/// Consumed during Phase 4 (`SimPhase::NavigationStep`) to plan deterministic A* paths over
+/// `NavWorld` (`NavGrid2D` or `NavMesh3D`) and write canonical steering velocity into
+/// [`Self::desired_velocity`].
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct NavAgent {
+    /// Desired world-space destination `[x, y, z]` in meters.
+    pub target: [f32; 3],
+    /// Computed canonical steering velocity `[vx, vy, vz]` in meters/second.
+    pub desired_velocity: [f32; 3],
+    /// Maximum steering speed in meters/second (`>= 0.0`).
+    pub max_speed: f32,
+    /// Arrival tolerance radius in meters (`>= 0.0`).
+    pub arrival_radius: f32,
+    /// Fixed ticks between periodic repaths (`0` disables periodic repathing; repaths still occur
+    /// on target mutation or [`NavAgentFlags::DIRTY_PATH`]).
+    pub repath_interval_ticks: u16,
+    /// Countdown ticks remaining until the next periodic repath.
+    pub ticks_until_repath: u16,
+    /// Bitmask of [`NavAgentFlags`].
+    pub flags: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<NavAgent>() == 40);
+    assert!(core::mem::align_of::<NavAgent>() == 4);
+};
+
+impl SimComponent for NavAgent {
+    const COMPONENT_ID: ComponentId = ComponentId(13);
+    const NAME: &'static str = "NavAgent";
+}
+
+impl Default for NavAgent {
+    fn default() -> Self {
+        Self {
+            target: [0.0, 0.0, 0.0],
+            desired_velocity: [0.0, 0.0, 0.0],
+            max_speed: 4.0,
+            arrival_radius: 0.35,
+            repath_interval_ticks: 15,
+            ticks_until_repath: 0,
+            flags: NavAgentFlags::ACTIVE,
+        }
+    }
+}
+
+impl NavAgent {
+    /// Creates an active [`NavAgent`] targeting `target` with [`NavAgentFlags::HAS_TARGET`] and
+    /// [`NavAgentFlags::DIRTY_PATH`] set.
+    pub fn with_target(mut self, target: [f32; 3]) -> Self {
+        self.set_target(target);
+        self
+    }
+
+    /// Sets [`Self::target`] (canonicalizing `-0.0 -> +0.0`), sets [`NavAgentFlags::HAS_TARGET`]
+    /// and [`NavAgentFlags::DIRTY_PATH`], and clears [`NavAgentFlags::ARRIVED`] and
+    /// [`NavAgentFlags::UNREACHABLE`].
+    pub fn set_target(&mut self, target: [f32; 3]) {
+        self.target = canonical_f32_array(target);
+        self.flags |= NavAgentFlags::HAS_TARGET | NavAgentFlags::DIRTY_PATH;
+        self.flags &= !(NavAgentFlags::ARRIVED | NavAgentFlags::UNREACHABLE);
+    }
+
+    /// Clears [`NavAgentFlags::HAS_TARGET`], [`NavAgentFlags::HAS_PATH`],
+    /// [`NavAgentFlags::ARRIVED`], [`NavAgentFlags::UNREACHABLE`], and
+    /// [`NavAgentFlags::DIRTY_PATH`], and zeroes [`Self::desired_velocity`].
+    pub fn clear_target(&mut self) {
+        self.flags &= !(NavAgentFlags::HAS_TARGET
+            | NavAgentFlags::HAS_PATH
+            | NavAgentFlags::ARRIVED
+            | NavAgentFlags::UNREACHABLE
+            | NavAgentFlags::DIRTY_PATH);
+        self.desired_velocity = [0.0, 0.0, 0.0];
+    }
+
+    /// Returns a copy with [`Self::max_speed`] updated (canonicalizing `-0.0`).
+    pub fn with_max_speed(mut self, max_speed: f32) -> Self {
+        self.max_speed = canonicalize_zero_f32(max_speed);
+        self
+    }
+
+    /// Returns a copy with [`Self::arrival_radius`] updated (canonicalizing `-0.0`).
+    pub fn with_arrival_radius(mut self, arrival_radius: f32) -> Self {
+        self.arrival_radius = canonicalize_zero_f32(arrival_radius);
+        self
+    }
+
+    /// Returns a copy with [`Self::repath_interval_ticks`] updated.
+    pub const fn with_repath_interval_ticks(mut self, ticks: u16) -> Self {
+        self.repath_interval_ticks = ticks;
+        self
+    }
+
+    /// Returns a copy with [`Self::flags`] replaced.
+    pub const fn with_flags(mut self, flags: u32) -> Self {
+        self.flags = flags;
+        self
+    }
+
+    /// Returns `true` if all bits in `flag` are set.
+    #[inline]
+    pub const fn has_flag(&self, flag: u32) -> bool {
+        (self.flags & flag) == flag
+    }
+
+    /// Returns `true` if [`NavAgentFlags::ACTIVE`] is set.
+    #[inline]
+    pub const fn is_active(&self) -> bool {
+        (self.flags & NavAgentFlags::ACTIVE) != 0
+    }
+
+    /// Returns `true` if [`NavAgentFlags::HAS_TARGET`] is set.
+    #[inline]
+    pub const fn has_target(&self) -> bool {
+        (self.flags & NavAgentFlags::HAS_TARGET) != 0
+    }
+
+    /// Returns `true` if [`NavAgentFlags::HAS_PATH`] is set.
+    #[inline]
+    pub const fn has_path(&self) -> bool {
+        (self.flags & NavAgentFlags::HAS_PATH) != 0
+    }
+
+    /// Returns `true` if [`NavAgentFlags::ARRIVED`] is set.
+    #[inline]
+    pub const fn is_arrived(&self) -> bool {
+        (self.flags & NavAgentFlags::ARRIVED) != 0
+    }
+
+    /// Returns `true` if [`NavAgentFlags::UNREACHABLE`] is set.
+    #[inline]
+    pub const fn is_unreachable(&self) -> bool {
+        (self.flags & NavAgentFlags::UNREACHABLE) != 0
+    }
+
+    /// Returns `true` if [`NavAgentFlags::DIRTY_PATH`] is set.
+    #[inline]
+    pub const fn is_dirty_path(&self) -> bool {
+        (self.flags & NavAgentFlags::DIRTY_PATH) != 0
+    }
+
+    /// Normalizes all `-0.0` float fields to `+0.0` in place.
+    pub fn canonicalize(&mut self) {
+        self.target = canonical_f32_array(self.target);
+        self.desired_velocity = canonical_f32_array(self.desired_velocity);
+        self.max_speed = canonicalize_zero_f32(self.max_speed);
+        self.arrival_radius = canonicalize_zero_f32(self.arrival_radius);
+    }
+
+    /// Validates that all floating-point parameters are finite and non-negative where required.
+    pub fn validate(&self) -> SimResult<()> {
+        let _ = ensure_finite_vec3(Vec3::from_array(self.target), "NavAgent::target")?;
+        let _ = ensure_finite_vec3(
+            Vec3::from_array(self.desired_velocity),
+            "NavAgent::desired_velocity",
+        )?;
+        let speed = ensure_finite_f32(self.max_speed, "NavAgent::max_speed")?;
+        let radius = ensure_finite_f32(self.arrival_radius, "NavAgent::arrival_radius")?;
+        if speed < 0.0 {
+            return Err(SimError::InvalidNavigationConfig {
+                reason: "NavAgent::max_speed must be non-negative",
+            });
+        }
+        if radius < 0.0 {
+            return Err(SimError::InvalidNavigationConfig {
+                reason: "NavAgent::arrival_radius must be non-negative",
+            });
+        }
+        Ok(())
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Native SimResources (0..=1023)
 // -----------------------------------------------------------------------------
@@ -2161,7 +2357,7 @@ impl AnimEvent {
     }
 }
 
-/// Registers all 13 native `tethys-sim` components, 2 native resources, and 5 native events on an
+/// Registers all 14 native `tethys-sim` components, 2 native resources, and 5 native events on an
 /// unsealed [`World`] in deterministic order.
 pub fn register_sim_defaults(
     world: &mut World,
@@ -2185,6 +2381,7 @@ pub fn register_sim_defaults(
     world.register_component::<PointLight>()?;
     world.register_component::<AnimPlayer>()?;
     world.register_component::<SocketAttach>()?;
+    world.register_component::<NavAgent>()?;
 
     world.register_resource(clock)?;
     world.register_resource(profile)?;
@@ -2252,6 +2449,7 @@ mod tests {
             (size_of::<SocketAttach>(), align_of::<SocketAttach>()),
             (16, 4)
         );
+        assert_eq!((size_of::<NavAgent>(), align_of::<NavAgent>()), (40, 4));
         assert_eq!((size_of::<SimClock>(), align_of::<SimClock>()), (16, 8));
         assert_eq!(
             (
@@ -2497,7 +2695,7 @@ mod tests {
         register_sim_defaults(&mut world, SimClock::HZ_60, WorldProfileConfig::side_25d()).unwrap();
         world.seal().unwrap();
 
-        assert_eq!(world.component_registry().len(), 13);
+        assert_eq!(world.component_registry().len(), 14);
         assert_eq!(world.resources().len(), 2);
         assert_eq!(world.event_store().len(), 5);
 
