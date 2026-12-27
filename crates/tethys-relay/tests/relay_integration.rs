@@ -6,16 +6,17 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use quinn::crypto::rustls::QuicClientConfig as QuinnRustlsClient;
-use quinn::{Endpoint, TransportConfig};
+use quinn::{Endpoint, ReadExactError, RecvStream, TransportConfig};
 use rustls::pki_types::CertificateDer;
 use tethys_net::quic::{
     QuicCertPair, QuicClientConfig, QuicRelayClient, TETHYS_QUIC_ALPN, generate_self_signed_cert,
 };
 use tethys_net::relay_protocol::{
-    ClientToRelay, RelayTarget, encode_client_datagram, encode_client_frame,
+    ClientToRelay, RelayTarget, RelayToClient, decode_relay_datagram, decode_relay_frame,
+    encode_client_datagram, encode_client_frame,
 };
 use tethys_net::transport::{BridgeConfig, ChannelId, NetEvent, NetTransport, PeerId};
-use tethys_relay::{RelayConfig, RelayServer};
+use tethys_relay::{RELAY_ERR_ROOM_FULL, RelayConfig, RelayServer};
 use tokio::runtime::{Builder, Runtime};
 
 fn make_runtime() -> Runtime {
@@ -72,6 +73,24 @@ fn build_raw_quinn_client(cert: &QuicCertPair) -> quinn::ClientConfig {
     transport.datagram_send_buffer_size(65_536);
     cfg.transport_config(Arc::new(transport));
     cfg
+}
+
+async fn read_raw_relay_frame(recv: &mut RecvStream) -> Option<RelayToClient> {
+    let mut header = [0u8; 11];
+    match recv.read_exact(&mut header).await {
+        Ok(()) => {}
+        Err(ReadExactError::FinishedEarly(0)) => return None,
+        Err(err) => panic!("raw relay frame header read failed: {err}"),
+    }
+    let body_len = u32::from_be_bytes([header[7], header[8], header[9], header[10]]) as usize;
+    let mut buf = vec![0u8; 11 + body_len];
+    buf[..11].copy_from_slice(&header);
+    if body_len > 0 {
+        recv.read_exact(&mut buf[11..])
+            .await
+            .expect("raw relay frame body read");
+    }
+    Some(decode_relay_frame(&buf).expect("decode raw RelayToClient frame"))
 }
 
 #[test]
@@ -239,58 +258,244 @@ fn end_to_end_three_clients_room_isolation_and_fifo_reliable() {
     let expected: Vec<u32> = (0u32..50).collect();
     assert_eq!(received_seqs, expected, "reliable frames must arrive FIFO");
 
-    // Cross-room targeting attempt from a raw client in `room-beta` targeting `peer_a` in `room-alpha`.
-    let raw_cfg = build_raw_quinn_client(&cert);
+    // Cross-room isolation check using a raw `quinn` victim in `room-alpha` (reading stream
+    // frames and datagrams directly, with zero `QuicRelayClient::poll` peer filtering) and a
+    // raw `quinn` attacker in `room-beta`.
+    let victim_cfg = build_raw_quinn_client(&cert);
+    let attacker_cfg = build_raw_quinn_client(&cert);
     rt.block_on(async {
-        let mut ep = Endpoint::client(loopback_addr()).expect("raw client ep");
-        ep.set_default_client_config(raw_cfg);
-        let conn = ep
+        let mut victim_ep = Endpoint::client(loopback_addr()).expect("victim ep");
+        victim_ep.set_default_client_config(victim_cfg);
+        let victim_conn = victim_ep
             .connect(addr, "localhost")
-            .expect("connect raw")
+            .expect("connect victim")
             .await
-            .expect("handshake raw");
-        let (mut send, _recv) = conn.open_bi().await.expect("open bi");
-        let join = encode_client_frame(&ClientToRelay::JoinRoom {
+            .expect("handshake victim");
+        let (mut victim_send, mut victim_recv) = victim_conn.open_bi().await.expect("victim bi");
+        let victim_join = encode_client_frame(&ClientToRelay::JoinRoom {
+            room_id: "room-alpha".to_owned(),
+            max_peers: 8,
+            token: None,
+        })
+        .expect("encode victim join");
+        victim_send
+            .write_all(&victim_join)
+            .await
+            .expect("write victim join");
+
+        let victim_joined = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_raw_relay_frame(&mut victim_recv),
+        )
+        .await
+        .expect("victim join timeout")
+        .expect("victim join frame");
+        let victim_id = match victim_joined {
+            RelayToClient::RoomJoined {
+                assigned_peer,
+                room_id,
+                ..
+            } => {
+                assert_eq!(room_id, "room-alpha");
+                assigned_peer
+            }
+            other => panic!("expected RoomJoined for victim, got {other:?}"),
+        };
+
+        let mut attacker_ep = Endpoint::client(loopback_addr()).expect("attacker ep");
+        attacker_ep.set_default_client_config(attacker_cfg);
+        let attacker_conn = attacker_ep
+            .connect(addr, "localhost")
+            .expect("connect attacker")
+            .await
+            .expect("handshake attacker");
+        let (mut attacker_send, mut attacker_recv) =
+            attacker_conn.open_bi().await.expect("attacker bi");
+        let attacker_join = encode_client_frame(&ClientToRelay::JoinRoom {
             room_id: "room-beta".to_owned(),
             max_peers: 8,
             token: None,
         })
-        .expect("encode join");
-        send.write_all(&join).await.expect("write join");
+        .expect("encode attacker join");
+        attacker_send
+            .write_all(&attacker_join)
+            .await
+            .expect("write attacker join");
 
-        // Attempt cross-room unicast reliable + datagram targeting `peer_a` (in `room-alpha`).
-        let cross_rel = encode_client_frame(&ClientToRelay::SendReliable {
-            target: RelayTarget::Peer(peer_a),
-            channel: ChannelId::GAMEPLAY,
-            payload: Bytes::from_static(b"cross-room-attack"),
-        })
-        .expect("encode cross reliable");
-        send.write_all(&cross_rel).await.expect("write cross rel");
-        let cross_dgram = encode_client_datagram(RelayTarget::Peer(peer_a), b"cross-room-dgram")
-            .expect("encode cross dgram");
-        let _ = conn.send_datagram(cross_dgram);
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        conn.close(0u32.into(), b"done");
-        ep.wait_idle().await;
+        let attacker_joined = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_raw_relay_frame(&mut attacker_recv),
+        )
+        .await
+        .expect("attacker join timeout")
+        .expect("attacker join frame");
+        let attacker_id = match attacker_joined {
+            RelayToClient::RoomJoined {
+                assigned_peer,
+                room_id,
+                ..
+            } => {
+                assert_eq!(room_id, "room-beta");
+                assert_ne!(assigned_peer, victim_id);
+                assigned_peer
+            }
+            other => panic!("expected RoomJoined for attacker, got {other:?}"),
+        };
+
+        // Attacker in `room-beta` sends Broadcast and unicast `Peer(victim_id)` traffic over
+        // both reliable stream frames and datagrams.
+        for (target, label) in [
+            (RelayTarget::Peer(victim_id), b"cross-unicast-rel".as_slice()),
+            (RelayTarget::Broadcast, b"cross-broadcast-rel".as_slice()),
+        ] {
+            let frame = encode_client_frame(&ClientToRelay::SendReliable {
+                target,
+                channel: ChannelId::GAMEPLAY,
+                payload: Bytes::copy_from_slice(label),
+            })
+            .expect("encode cross reliable");
+            attacker_send
+                .write_all(&frame)
+                .await
+                .expect("write cross reliable");
+        }
+        for (target, label) in [
+            (RelayTarget::Peer(victim_id), b"cross-unicast-dgram".as_slice()),
+            (RelayTarget::Broadcast, b"cross-broadcast-dgram".as_slice()),
+        ] {
+            let dgram = encode_client_datagram(target, label).expect("encode cross dgram");
+            attacker_conn
+                .send_datagram(dgram)
+                .expect("send cross dgram");
+        }
+
+        // Barrier: Ping/Pong proves the relay has processed all attacker stream frames above.
+        let ping = encode_client_frame(&ClientToRelay::Ping { nonce: 0xC0FFEE })
+            .expect("encode ping");
+        attacker_send.write_all(&ping).await.expect("write ping");
+        let pong_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let remaining = pong_deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!remaining.is_zero(), "timed out waiting for attacker Pong");
+            let frame = tokio::time::timeout(remaining, read_raw_relay_frame(&mut attacker_recv))
+                .await
+                .expect("attacker recv timeout")
+                .expect("attacker recv frame");
+            if matches!(frame, RelayToClient::Pong { nonce: 0xC0FFEE }) {
+                break;
+            }
+        }
+
+        // Same-room positive controls from `client_a` (in `room-alpha`) to prove the raw victim
+        // actively receives both datagrams and reliable frames on its raw QUIC handles.
+        client_a
+            .send_datagram(PeerId::NONE, Bytes::from_static(b"same-room-pos-dgram"))
+            .expect("send positive control datagram");
+        client_a
+            .send_reliable(
+                PeerId::NONE,
+                ChannelId::GAMEPLAY,
+                Bytes::from_static(b"same-room-pos-rel"),
+            )
+            .expect("send positive control reliable");
+
+        let mut got_pos_dgram = false;
+        let mut got_pos_rel = false;
+        let pos_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !(got_pos_dgram && got_pos_rel) {
+            let remaining = pos_deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "raw victim missed same-room positive controls (dgram={got_pos_dgram}, rel={got_pos_rel})"
+            );
+            tokio::select! {
+                frame_res = tokio::time::timeout(remaining, read_raw_relay_frame(&mut victim_recv)) => {
+                    let frame = frame_res
+                        .expect("victim frame timeout")
+                        .expect("victim stream closed unexpectedly");
+                    match frame {
+                        RelayToClient::Reliable { from, channel, payload } => {
+                            assert_ne!(from, attacker_id, "cross-room attacker reliable leaked to raw victim");
+                            assert_eq!(from, peer_a);
+                            assert_eq!(channel, ChannelId::GAMEPLAY);
+                            assert_eq!(payload.as_ref(), b"same-room-pos-rel");
+                            got_pos_rel = true;
+                        }
+                        RelayToClient::Datagram { from, payload } => {
+                            panic!("unexpected framed datagram on raw victim from {from:?}: {payload:?}");
+                        }
+                        RelayToClient::PeerJoined { peer } | RelayToClient::PeerLeft { peer } => {
+                            assert_ne!(peer, attacker_id, "cross-room peer lifecycle leaked to raw victim");
+                        }
+                        other => panic!("unexpected frame on raw victim: {other:?}"),
+                    }
+                }
+                dgram_res = tokio::time::timeout(remaining, victim_conn.read_datagram()) => {
+                    let raw = dgram_res
+                        .expect("victim dgram timeout")
+                        .expect("victim datagram read error");
+                    let (from, payload) = decode_relay_datagram(&raw).expect("decode victim dgram");
+                    assert_ne!(from, attacker_id, "cross-room attacker datagram leaked to raw victim");
+                    assert_eq!(from, peer_a);
+                    assert_eq!(payload.as_ref(), b"same-room-pos-dgram");
+                    got_pos_dgram = true;
+                }
+            }
+        }
+
+        // Quiet drain window confirming zero trailing cross-room packets arrive at the raw victim.
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+            frame = read_raw_relay_frame(&mut victim_recv) => {
+                panic!("raw victim received unexpected trailing frame: {frame:?}");
+            }
+            dgram = victim_conn.read_datagram() => {
+                let raw = dgram.expect("victim dgram error during drain");
+                let decoded = decode_relay_datagram(&raw);
+                panic!("raw victim received unexpected trailing datagram: {decoded:?}");
+            }
+        }
+
+        attacker_conn.close(0u32.into(), b"done");
+        victim_conn.close(0u32.into(), b"done");
+        attacker_ep.wait_idle().await;
+        victim_ep.wait_idle().await;
     });
 
-    // Verify ZERO leakage into `room-alpha` or `room-beta`.
+    // Verify `client_c` in `room-beta` never received any `room-alpha` traffic.
     client_a.poll(&mut events_a).expect("poll a");
     client_b.poll(&mut events_b).expect("poll b");
     client_c.poll(&mut events_c).expect("poll c");
-    assert!(
-        events_a.is_empty(),
-        "room-alpha peer A leaked cross-room traffic: {events_a:?}"
-    );
-    assert!(
-        events_b.is_empty(),
-        "room-alpha peer B leaked cross-room traffic: {events_b:?}"
-    );
-    for ev in &events_c {
+    for ev in &events_a {
         assert!(
             !matches!(ev, NetEvent::Datagram { .. } | NetEvent::Reliable { .. }),
-            "room-beta peer C received leaked room-alpha traffic: {ev:?}"
+            "room-alpha peer A leaked cross-room traffic: {ev:?}"
         );
+    }
+    for ev in &events_b {
+        if let NetEvent::Datagram { from, .. } | NetEvent::Reliable { from, .. } = ev {
+            assert_eq!(
+                *from, peer_a,
+                "room-alpha peer B received non-alpha traffic: {ev:?}"
+            );
+        }
+    }
+    for ev in &events_c {
+        if let NetEvent::Datagram { from, payload } | NetEvent::Reliable { from, payload, .. } = ev
+        {
+            assert_ne!(
+                *from, peer_a,
+                "room-beta peer C received room-alpha peer A traffic"
+            );
+            assert_ne!(
+                *from, peer_b,
+                "room-beta peer C received room-alpha peer B traffic"
+            );
+            assert!(
+                !payload.starts_with(b"same-room-pos-"),
+                "room-beta peer C received room-alpha positive control: {payload:?}"
+            );
+        }
     }
 
     client_a.shutdown();
@@ -420,8 +625,9 @@ fn slow_consumer_evicted_without_stalling_healthy_peers() {
     let cert = make_cert();
 
     let mut cfg = RelayConfig::new(cert.clone());
+    cfg.max_reliable_bytes = 64 * 1024;
     cfg.max_outbound_msgs_per_peer = 8;
-    cfg.max_outbound_bytes_per_peer = 512 * 1024;
+    cfg.max_outbound_bytes_per_peer = 256 * 1024;
     cfg.write_timeout = Duration::from_millis(500);
 
     let server =
@@ -790,5 +996,105 @@ fn clean_disconnect_reclaims_empty_rooms_up_to_max_rooms() {
 
     c3.shutdown();
     c4.shutdown();
+    rt.block_on(server.shutdown());
+}
+
+#[test]
+fn room_full_rejection_and_abrupt_disconnect_cleanup() {
+    let rt = make_runtime();
+    let cert = make_cert();
+
+    let mut cfg = RelayConfig::new(cert.clone());
+    cfg.max_peers_per_room = 2;
+
+    let server =
+        RelayServer::bind(loopback_addr(), cfg, rt.handle().clone()).expect("bind relay server");
+    let addr = server.local_addr();
+
+    // First two peers fill the room (even though they request `max_peers = 4`, server clamps to 2).
+    let mut c1 = QuicRelayClient::connect(
+        addr,
+        "cap-room",
+        4,
+        None,
+        client_config(&cert),
+        rt.handle().clone(),
+    )
+    .expect("connect c1");
+    let mut c2 = QuicRelayClient::connect(
+        addr,
+        "cap-room",
+        4,
+        None,
+        client_config(&cert),
+        rt.handle().clone(),
+    )
+    .expect("connect c2");
+
+    let mut ev1 = Vec::new();
+    let mut ev2 = Vec::new();
+    drive_until(&rt, 300, || {
+        c1.poll(&mut ev1).expect("poll c1");
+        c2.poll(&mut ev2).expect("poll c2");
+        c1.is_joined() && c2.is_joined() && server.peer_count() == 2
+    });
+    let id1 = c1.local_peer_id();
+    assert_eq!(server.room_count(), 1);
+    assert_eq!(server.peer_count(), 2);
+
+    // Third peer must be rejected with `RELAY_ERR_ROOM_FULL`.
+    let raw_cfg = build_raw_quinn_client(&cert);
+    rt.block_on(async {
+        let mut ep = Endpoint::client(loopback_addr()).expect("third ep");
+        ep.set_default_client_config(raw_cfg);
+        let conn = ep
+            .connect(addr, "localhost")
+            .expect("connect third")
+            .await
+            .expect("handshake third");
+        let (mut send, mut recv) = conn.open_bi().await.expect("third bi");
+        let join = encode_client_frame(&ClientToRelay::JoinRoom {
+            room_id: "cap-room".to_owned(),
+            max_peers: 4,
+            token: None,
+        })
+        .expect("encode third join");
+        send.write_all(&join).await.expect("write third join");
+
+        let reply = tokio::time::timeout(Duration::from_secs(3), read_raw_relay_frame(&mut recv))
+            .await
+            .expect("third reply timeout")
+            .expect("third reply frame");
+        match reply {
+            RelayToClient::Error { code, .. } => assert_eq!(code, RELAY_ERR_ROOM_FULL),
+            other => panic!("expected RELAY_ERR_ROOM_FULL error, got {other:?}"),
+        }
+        conn.close(0u32.into(), b"rejected");
+        ep.wait_idle().await;
+    });
+    assert_eq!(server.peer_count(), 2);
+
+    // Abruptly drop `c1` without sending `LeaveRoom` -> `c2` sees `PeerDisconnected` and slot frees.
+    ev2.clear();
+    drop(c1);
+    let mut c2_saw_c1_left = false;
+    drive_until(&rt, 300, || {
+        c2.poll(&mut ev2).expect("poll c2");
+        for ev in ev2.drain(..) {
+            if let NetEvent::PeerDisconnected { peer, .. } = ev {
+                if peer == id1 {
+                    c2_saw_c1_left = true;
+                }
+            }
+        }
+        c2_saw_c1_left && server.peer_count() == 1
+    });
+
+    // Abruptly drop `c2` without sending `LeaveRoom` -> empty room is cleaned up automatically.
+    drop(c2);
+    drive_until(&rt, 300, || {
+        server.peer_count() == 0 && server.room_count() == 0
+    });
+
     rt.block_on(server.shutdown());
 }

@@ -92,6 +92,17 @@ const C2R_DATAGRAM_BODY_OVERHEAD: usize = 12;
 /// Fixed body overhead inside `ClientToRelay::SendReliable`: `target(8) + channel(2) + payload_len(4)`.
 const C2R_RELIABLE_BODY_OVERHEAD: usize = 14;
 
+/// Fixed body overhead inside `RelayToClient::Reliable`: `from(8) + channel(2) + payload_len(4)`.
+const R2C_RELIABLE_BODY_OVERHEAD: usize = 14;
+
+/// Total wire overhead (header + body metadata) of an encoded `RelayToClient::Reliable` frame:
+/// `RELAY_FRAME_HEADER_LEN (11) + R2C_RELIABLE_BODY_OVERHEAD (14) = 25` bytes.
+const RELAY_RELIABLE_FRAME_OVERHEAD: usize = RELAY_FRAME_HEADER_LEN + R2C_RELIABLE_BODY_OVERHEAD;
+
+/// Extra connection headroom above `max_rooms * max_peers_per_room` for short-lived handshakes
+/// and cleanly closing connections before refusing new QUIC connections.
+const MAX_CONNECTIONS_HEADROOM: usize = 64;
+
 /// Initial QUIC UDP payload size so full 1200-byte payloads + 16-byte relay datagram header fit
 /// in the first packet without waiting for PMTUD.
 const QUIC_INITIAL_MTU: u16 = 1_350;
@@ -119,7 +130,8 @@ pub struct RelayConfig {
     pub max_datagram_bytes: usize,
     /// Maximum allowed reliable frame payload size in bytes (`1..=MAX_RELIABLE_FRAME_BYTES`).
     pub max_reliable_bytes: usize,
-    /// Maximum queued outbound bytes per peer before immediate slow-consumer eviction (`>= 1`).
+    /// Maximum queued outbound bytes per peer before immediate slow-consumer eviction
+    /// (`>= max_reliable_bytes + 25`).
     pub max_outbound_bytes_per_peer: usize,
     /// Maximum queued outbound frames per peer before immediate slow-consumer eviction (`>= 1`).
     pub max_outbound_msgs_per_peer: usize,
@@ -181,10 +193,14 @@ impl RelayConfig {
                 self.max_reliable_bytes
             )));
         }
-        if self.max_outbound_bytes_per_peer == 0 {
-            return Err(NetError::InvalidConfig(
-                "RelayConfig::max_outbound_bytes_per_peer must be >= 1".to_owned(),
-            ));
+        let min_outbound_bytes = self
+            .max_reliable_bytes
+            .saturating_add(RELAY_RELIABLE_FRAME_OVERHEAD);
+        if self.max_outbound_bytes_per_peer < min_outbound_bytes {
+            return Err(NetError::InvalidConfig(format!(
+                "RelayConfig::max_outbound_bytes_per_peer ({}) must be >= max_reliable_bytes + {RELAY_RELIABLE_FRAME_OVERHEAD} ({min_outbound_bytes})",
+                self.max_outbound_bytes_per_peer
+            )));
         }
         if self.max_outbound_msgs_per_peer == 0 {
             return Err(NetError::InvalidConfig(
@@ -451,6 +467,33 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// Compares two optional room authentication tokens without leaking token contents via timing.
+///
+/// Non-`None` tokens are hashed with SHA-256 and compared via a constant-time 32-byte XOR fold.
+fn room_tokens_equal(expected: Option<&str>, supplied: Option<&str>) -> bool {
+    match (expected, supplied) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            let da = sha256(a.as_bytes());
+            let db = sha256(b.as_bytes());
+            let mut diff = 0u8;
+            for i in 0..32 {
+                diff |= da[i] ^ db[i];
+            }
+            std::hint::black_box(diff) == 0
+        }
+        (Some(_), None) | (None, Some(_)) => false,
+    }
+}
+
+/// Computes the hard ceiling on concurrent open QUIC connections before refusing new handshakes.
+fn max_connections_for_config(config: &RelayConfig) -> usize {
+    config
+        .max_rooms
+        .saturating_mul(usize::from(config.max_peers_per_room))
+        .saturating_add(MAX_CONNECTIONS_HEADROOM)
+}
+
 #[allow(deprecated)]
 fn ring_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
@@ -484,8 +527,11 @@ fn build_quinn_server_config(config: &RelayConfig) -> NetResult<quinn::ServerCon
     transport.datagram_receive_buffer_size(Some(65_536));
     transport.datagram_send_buffer_size(65_536);
     transport.initial_mtu(QUIC_INITIAL_MTU);
-    transport.max_concurrent_uni_streams(8u32.into());
-    transport.max_concurrent_bidi_streams(4u32.into());
+    transport.max_concurrent_uni_streams(VarInt::from_u32(0));
+    transport.max_concurrent_bidi_streams(VarInt::from_u32(1));
+    let stream_recv_window = (config.max_reliable_bytes as u32).saturating_add(65_536);
+    transport.stream_receive_window(VarInt::from_u32(stream_recv_window));
+    transport.receive_window(VarInt::from_u32(stream_recv_window.saturating_mul(2)));
     transport.send_window(
         config
             .max_outbound_bytes_per_peer
@@ -597,7 +643,7 @@ impl RelayState {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
 
             if let Some(existing) = guard.rooms.get(room_id) {
-                if existing.token != token {
+                if !room_tokens_equal(existing.token.as_deref(), token.as_deref()) {
                     return Err((RELAY_ERR_INVALID_TOKEN, "invalid or missing room token"));
                 }
                 if existing.peers.len() >= usize::from(existing.max_peers) {
@@ -1032,6 +1078,7 @@ async fn run_accept_loop(
     rt: Handle,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
+    let max_connections = max_connections_for_config(&state.config);
     loop {
         tokio::select! {
             _ = wait_shutdown(&mut shutdown_rx) => break,
@@ -1039,6 +1086,10 @@ async fn run_accept_loop(
                 let Some(inc) = incoming else {
                     break;
                 };
+                if endpoint.open_connections() >= max_connections {
+                    inc.refuse();
+                    continue;
+                }
                 let conn_state = Arc::clone(&state);
                 let conn_rt = rt.clone();
                 let conn_shutdown = shutdown_rx.clone();
@@ -1078,6 +1129,20 @@ async fn send_error_and_close(
     conn.close(VarInt::from_u32(close_code), close_reason);
 }
 
+enum HandshakeOutcome {
+    Joined {
+        send_stream: SendStream,
+        recv_stream: RecvStream,
+        room_id: String,
+        max_peers: u16,
+        token: Option<String>,
+    },
+    UnexpectedFirstFrame(SendStream),
+    EofBeforeJoin,
+    InvalidFrame(SendStream),
+    AcceptFailed,
+}
+
 async fn handle_connection(
     state: Arc<RelayState>,
     rt: Handle,
@@ -1085,41 +1150,48 @@ async fn handle_connection(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let handshake_timeout = state.config.handshake_timeout;
-    let max_dgram = state.config.max_datagram_bytes;
-    let max_reliable = state.config.max_reliable_bytes;
 
-    let (send_stream, mut recv_stream) = tokio::select! {
+    // Enforce a single combined deadline across both `accept_bi()` and the initial `JoinRoom`
+    // frame read, and pass `0, 0` payload limits so unauthenticated peers can never trigger
+    // large pre-allocation for `SendReliable` / `SendDatagram` headers.
+    let handshake_res = tokio::select! {
         _ = wait_shutdown(&mut shutdown_rx) => {
             conn.close(VarInt::from_u32(APP_CLOSE_NORMAL), b"relay shutdown");
             return;
         }
-        res = tokio::time::timeout(handshake_timeout, conn.accept_bi()) => match res {
-            Ok(Ok(pair)) => pair,
-            _ => {
-                conn.close(VarInt::from_u32(APP_CLOSE_PROTOCOL), b"handshake stream timeout");
-                return;
+        res = tokio::time::timeout(handshake_timeout, async {
+            let (send_stream, mut recv_stream) = match conn.accept_bi().await {
+                Ok(pair) => pair,
+                Err(_) => return HandshakeOutcome::AcceptFailed,
+            };
+            match read_client_frame(&mut recv_stream, 0, 0).await {
+                Ok(Some(ClientToRelay::JoinRoom {
+                    room_id,
+                    max_peers,
+                    token,
+                })) => HandshakeOutcome::Joined {
+                    send_stream,
+                    recv_stream,
+                    room_id,
+                    max_peers,
+                    token,
+                },
+                Ok(Some(_)) => HandshakeOutcome::UnexpectedFirstFrame(send_stream),
+                Ok(None) => HandshakeOutcome::EofBeforeJoin,
+                Err(_) => HandshakeOutcome::InvalidFrame(send_stream),
             }
-        }
+        }) => res,
     };
 
-    let first_frame = tokio::select! {
-        _ = wait_shutdown(&mut shutdown_rx) => {
-            conn.close(VarInt::from_u32(APP_CLOSE_NORMAL), b"relay shutdown");
-            return;
-        }
-        res = tokio::time::timeout(
-            handshake_timeout,
-            read_client_frame(&mut recv_stream, max_dgram, max_reliable),
-        ) => res,
-    };
-
-    let (room_id, max_peers, token) = match first_frame {
-        Ok(Ok(Some(ClientToRelay::JoinRoom {
+    let (send_stream, recv_stream, room_id, max_peers, token) = match handshake_res {
+        Ok(HandshakeOutcome::Joined {
+            send_stream,
+            recv_stream,
             room_id,
             max_peers,
             token,
-        }))) => (room_id, max_peers, token),
-        Ok(Ok(Some(_))) => {
+        }) => (send_stream, recv_stream, room_id, max_peers, token),
+        Ok(HandshakeOutcome::UnexpectedFirstFrame(send_stream)) => {
             send_error_and_close(
                 &conn,
                 send_stream,
@@ -1131,20 +1203,27 @@ async fn handle_connection(
             .await;
             return;
         }
-        Ok(Ok(None)) => {
+        Ok(HandshakeOutcome::EofBeforeJoin) => {
             conn.close(VarInt::from_u32(APP_CLOSE_PROTOCOL), b"EOF before JoinRoom");
             return;
         }
-        Ok(Err(_)) | Err(_) => {
+        Ok(HandshakeOutcome::InvalidFrame(send_stream)) => {
             send_error_and_close(
                 &conn,
                 send_stream,
                 RELAY_ERR_PROTOCOL,
-                "invalid or timed-out JoinRoom handshake",
+                "invalid JoinRoom handshake",
                 APP_CLOSE_PROTOCOL,
                 b"invalid JoinRoom",
             )
             .await;
+            return;
+        }
+        Ok(HandshakeOutcome::AcceptFailed) | Err(_) => {
+            conn.close(
+                VarInt::from_u32(APP_CLOSE_PROTOCOL),
+                b"handshake timeout or stream error",
+            );
             return;
         }
     };
@@ -1557,5 +1636,46 @@ mod tests {
         let mut bad = valid.clone();
         bad.max_inbound_msgs_per_sec = 0;
         assert!(bad.validate().is_err());
+
+        let mut bad = valid.clone();
+        bad.max_reliable_bytes = 64 * 1024;
+        bad.max_outbound_bytes_per_peer = bad.max_reliable_bytes + 24;
+        assert!(
+            bad.validate().is_err(),
+            "max_outbound_bytes_per_peer < max_reliable_bytes + 25 must fail validation"
+        );
+
+        let mut exact = valid.clone();
+        exact.max_reliable_bytes = 64 * 1024;
+        exact.max_outbound_bytes_per_peer = exact.max_reliable_bytes + 25;
+        assert!(
+            exact.validate().is_ok(),
+            "max_outbound_bytes_per_peer == max_reliable_bytes + 25 must pass validation"
+        );
+    }
+
+    #[test]
+    fn room_tokens_equal_compares_all_combinations() {
+        assert!(room_tokens_equal(None, None));
+        assert!(!room_tokens_equal(Some("secret"), None));
+        assert!(!room_tokens_equal(None, Some("secret")));
+        assert!(room_tokens_equal(Some("secret"), Some("secret")));
+        assert!(!room_tokens_equal(Some("secret"), Some("Secret")));
+        assert!(!room_tokens_equal(Some("secret"), Some("secret2")));
+        assert!(room_tokens_equal(Some(""), Some("")));
+        assert!(!room_tokens_equal(Some(""), None));
+    }
+
+    #[test]
+    fn max_connections_ceiling_uses_saturating_math() {
+        let cert = tethys_net::quic::generate_self_signed_cert(&["localhost"]).expect("cert");
+        let mut cfg = RelayConfig::new(cert);
+        cfg.max_rooms = 10;
+        cfg.max_peers_per_room = 8;
+        assert_eq!(max_connections_for_config(&cfg), 144);
+
+        cfg.max_rooms = usize::MAX;
+        cfg.max_peers_per_room = MAX_PEERS_PER_ROOM;
+        assert_eq!(max_connections_for_config(&cfg), usize::MAX);
     }
 }
