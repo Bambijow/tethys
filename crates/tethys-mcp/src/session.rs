@@ -1,9 +1,12 @@
-//! Thread-safe 16-session Copy-on-Write RAM [`SimSession`] pool, immutable [`SharedProjectBase`],
-//! per-scene `Arc<StaticColliders>` invalidation, transport-scoped lease reclamation, and
-//! poisoned mutex slot recovery.
+//! Thread-safe 32-session Copy-on-Write RAM [`SimSession`] pool, mutable `head`
+//! [`SharedProjectBase`] revision management, 3-way semantic ChangeSet staging & atomic disk
+//! commits, per-scene `Arc<StaticColliders>` invalidation, transport-scoped lease reclamation,
+//! and poisoned mutex slot recovery.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -12,8 +15,9 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tethys_argus::{
-    CheckDiagnostic, CheckSeverity, RecordedRun, ShaderMaterialBindingUsage,
+    CheckDiagnostic, CheckOptions, CheckSeverity, RecordedRun, ShaderMaterialBindingUsage,
     ShaderPreFlightValidator, build_static_colliders, build_static_colliders_with_assets,
+    critic_check_with_assets_and_shaders,
 };
 use tethys_assets::pipeline::{CatalogPublishHook, IngestBatchOutcome};
 use tethys_assets::{
@@ -29,8 +33,10 @@ use tethys_render::{
     validate_reflection_against_pipeline,
 };
 use tethys_scene::{
-    ComponentMap, EntityAssetBindings, PatchReceipt, ProjectWorkspace, ScenePatch, resolve_entity,
-    validate_relative_path,
+    CHANGESET_SCHEMA_VERSION, ChangeSetStatus, ComponentMap, CriticCheckSummary, CriticPlaySummary,
+    DEFAULT_CHANGESETS_DIR, EntityAssetBindings, FieldConflict, PatchReceipt, PendingChangeSet,
+    ProjectWorkspace, ScenePatch, blake3_scripts_digest, blake3_shaders_digest, normalize_text_lf,
+    resolve_entity, three_way_merge_text_files, three_way_merge_workspaces, validate_relative_path,
 };
 use tethys_script::{
     ComponentCatalog, ScriptPhase, ScriptRuntime, ValidatorConfig, register_script_events,
@@ -43,14 +49,25 @@ use tethys_sim::{
 use crate::error::{McpError, McpResult};
 use crate::screenshot::OffscreenScreenshotEngine;
 
-/// Default maximum concurrent `SimSession` slots in [`SessionPool`] (`16`).
-pub const DEFAULT_MAX_SESSIONS: usize = 16;
+/// Default maximum concurrent `SimSession` slots in [`SessionPool`] (`32`).
+pub const DEFAULT_MAX_SESSIONS: usize = 32;
 
 /// Default maximum retained [`RecordedRun`] artifacts per [`SimSession`] (`16`).
 pub const DEFAULT_MAX_RUNS_PER_SESSION: usize = 16;
 
+/// Maximum count of finalized (`Approved`, `Reverted`, or `Conflict`) ChangeSet metadata entries
+/// retained in memory per [`SessionPool`] (`64`). Heavy ancestor snapshots are dropped immediately
+/// upon finalization regardless of this cap.
+pub const MAX_RETAINED_COMMITTED_CHANGESETS: usize = 64;
+
+/// Process-local monotonic counter for collision-free atomic temp file creation.
+static ATOMIC_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
 /// Domain-separation prefix for deterministic script bundle hashing.
 const SCRIPTS_HASH_DOMAIN: &[u8] = b"tethys.mcp.scripts_bundle.v1";
+
+/// Domain-separation prefix for deterministic ChangeSet identifier hashing.
+const CHANGESET_ID_HASH_DOMAIN: &[u8] = b"tethys.mcp.changeset_id.v1";
 
 /// Simulation session identifier (e.g. `"sim_0001"`), strictly distinct from
 /// [`TransportSessionId`].
@@ -592,8 +609,12 @@ pub struct SharedProjectBase {
     shader_compiler: Arc<Mutex<SlangShaderCompiler<DynamicSlangBackend>>>,
     /// Precomputed baseline workspace revision hash (`"rev_..."`).
     pub base_rev: String,
-    /// Precomputed BLAKE3 digest of canonical `(script_path, source)` pairs.
+    /// Precomputed BLAKE3 digest of canonical `(script_path, source)` pairs (`"srev_..."`).
     pub scripts_rev: String,
+    /// Wire-compatible BLAKE3 scripts digest (`"scripts_..."`) shared with `PendingChangeSet`.
+    pub scripts_digest: String,
+    /// Wire-compatible BLAKE3 shaders digest (`"shaders_..."`) shared with `PendingChangeSet`.
+    pub shaders_digest: String,
     /// Pre-built per-scene `Arc<StaticColliders>` keyed by canonical scene directory
     /// (e.g. `"scenes/arena"`), shared in `O(1)` across all forked sessions until a static
     /// collider in that scene is patched or `catalog_rev` advances.
@@ -756,6 +777,8 @@ impl SharedProjectBase {
 
         let base_rev = workspace.revision_hash()?;
         let scripts_rev = compute_scripts_hash(&scripts);
+        let scripts_digest = blake3_scripts_digest(&scripts);
+        let shaders_digest = blake3_shaders_digest(&shaders);
 
         let initial_catalog = asset_store.catalog_snapshot();
         let static_colliders_catalog_rev = initial_catalog.catalog_rev();
@@ -788,9 +811,29 @@ impl SharedProjectBase {
             shader_compiler,
             base_rev,
             scripts_rev,
+            scripts_digest,
+            shaders_digest,
             static_colliders,
             static_colliders_catalog_rev,
         }))
+    }
+
+    pub(crate) fn rebuild_from_parts(
+        workspace: ProjectWorkspace,
+        scripts: BTreeMap<String, String>,
+        shaders: BTreeMap<String, String>,
+        project_root: Option<PathBuf>,
+        asset_store: Arc<AssetStore>,
+        shader_compiler: Arc<Mutex<SlangShaderCompiler<DynamicSlangBackend>>>,
+    ) -> McpResult<Arc<Self>> {
+        Self::build_with_assets_and_shaders(
+            workspace,
+            scripts,
+            shaders,
+            project_root,
+            asset_store,
+            shader_compiler,
+        )
     }
 
     /// Returns a shared reference to the backing [`SlangShaderCompiler`] mutex.
@@ -950,6 +993,20 @@ fn collect_luau_scripts_recursive(
     collect_workspace_text_files_recursive(dir, rel_dir, canonical_root, &SPEC, out)
 }
 
+fn collect_project_luau_scripts(project_root: &Path) -> McpResult<BTreeMap<String, String>> {
+    let root_label = project_root.display().to_string();
+    let canonical_root = std::fs::canonicalize(project_root).map_err(|err| McpError::Io {
+        reason: format!("failed to canonicalize workspace root '{root_label}': {err}"),
+    })?;
+
+    let mut scripts = BTreeMap::new();
+    let scripts_dir = project_root.join("scripts");
+    if std::fs::symlink_metadata(&scripts_dir).is_ok() {
+        collect_luau_scripts_recursive(&scripts_dir, "scripts", &canonical_root, &mut scripts)?;
+    }
+    Ok(scripts)
+}
+
 /// Safely discovers all `shaders/**/*.slang` files under `project_root/shaders`, rejecting
 /// symlinks, non-UTF-8 filenames, invalid shader paths, and canonical-root escapes.
 ///
@@ -983,6 +1040,49 @@ pub fn collect_slang_shaders_recursive(
         validate_path: validate_shader_path_unit,
     };
     collect_workspace_text_files_recursive(dir, rel_dir, canonical_root, &SPEC, out)
+}
+
+/// Output summary returned by `changeset.propose` when pre-flight validation and dry-run 3-way
+/// merge succeed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChangeSetProposeOutcome {
+    /// Deterministic staged ChangeSet identifier (`"cs_XXXX_<short_hash>"`).
+    pub changeset_id: String,
+    /// Lifecycle status (`ChangeSetStatus::PendingReview`).
+    pub status: ChangeSetStatus,
+    /// Common ancestor revision hash (`base_rev`) from which the proposing session forked.
+    pub base_rev: String,
+    /// Current `head` revision hash observed during dry-run 3-way merge.
+    pub head_rev: String,
+    /// `true` when `head` had advanced beyond `base_rev` and dry-run 3-way merge resolved cleanly.
+    pub merged_automatically: bool,
+    /// Static `critic.check` verification summary attached to the staged ChangeSet.
+    pub critic_check: CriticCheckSummary,
+    /// Optional deterministic `critic.play` verification summary when `critic_report_id` was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critic_play: Option<CriticPlaySummary>,
+}
+
+/// Output summary returned by `workspace.commit_changeset` upon atomic approval & head advance.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChangeSetCommitOutcome {
+    /// Committed staged ChangeSet identifier.
+    pub changeset_id: String,
+    /// Lifecycle status (`ChangeSetStatus::Approved`).
+    pub status: ChangeSetStatus,
+    /// Common ancestor revision hash (`base_rev`) recorded in the ChangeSet.
+    pub base_rev: String,
+    /// Workspace `head` revision hash immediately prior to this commit (post disk-authority sync).
+    pub prev_head_rev: String,
+    /// Newly published workspace `head` revision hash.
+    pub head_rev: String,
+    /// `true` when `prev_head_rev` (or scripts/shaders) had diverged from the ChangeSet's fork
+    /// baseline and 3-way semantic merge resolved cleanly.
+    pub merged_automatically: bool,
+    /// `true` when merged files and ChangeSet metadata were atomically persisted to disk.
+    pub persisted_to_disk: bool,
+    /// Post-merge `critic.check` verification summary.
+    pub critic_check: CriticCheckSummary,
 }
 
 /// Output summary of a [`SimSession::put_script`] RAM update and hot-reload.
@@ -1150,11 +1250,22 @@ fn compute_scene_static_signatures(
 /// Isolated Copy-on-Write in-memory simulation and authoring session forked from
 /// [`SharedProjectBase`].
 ///
-/// All mutations (`scene.patch`, `script.put`) and playtest runs (`critic.check`, `critic.play`,
-/// `argus.*`) operate 100% in RAM without touching the filesystem.
+/// All mutations (`scene.patch`, `script.put`, `shader.put`) and playtest runs (`critic.check`,
+/// `critic.play`, `argus.*`) operate 100% in RAM without touching the filesystem.
 #[derive(Debug)]
 pub struct SimSession {
     id: SimSessionId,
+    /// Immutable `Arc<SharedProjectBase>` ancestor snapshot cloned in `O(1)` at `session.fork`
+    /// time (dropped immediately when this session is closed, evicted, or reclaimed).
+    fork_base: Arc<SharedProjectBase>,
+    /// Revision hash of [`Self::fork_base`] at fork time.
+    base_rev: String,
+    /// Ordered [`ScenePatch`] transactions successfully applied to this session overlay.
+    scene_patches: Vec<ScenePatch>,
+    /// LF-normalized Luau scripts written via `script.put` in this session.
+    script_puts: BTreeMap<String, String>,
+    /// LF-normalized Slang shaders written via `shader.put` in this session.
+    shader_puts: BTreeMap<String, String>,
     /// Private CoW project workspace overlay.
     pub workspace: ProjectWorkspace,
     /// Private CoW Luau script source overlay.
@@ -1186,7 +1297,7 @@ pub struct SimSession {
 impl SimSession {
     fn new(
         id: SimSessionId,
-        base: &SharedProjectBase,
+        base: Arc<SharedProjectBase>,
         active_scene: String,
         max_runs_per_session: usize,
         cancel: Arc<AtomicBool>,
@@ -1200,15 +1311,26 @@ impl SimSession {
             );
         }
 
+        let base_rev = base.base_rev.clone();
+        let workspace = base.workspace.clone();
+        let scripts = base.scripts.clone();
+        let shaders = base.shaders.clone();
+        let asset_store = Arc::clone(&base.asset_store);
+
         Self {
             id,
-            workspace: base.workspace.clone(),
-            scripts: base.scripts.clone(),
-            shaders: base.shaders.clone(),
+            fork_base: base,
+            base_rev,
+            scene_patches: Vec::new(),
+            script_puts: BTreeMap::new(),
+            shader_puts: BTreeMap::new(),
+            workspace,
+            scripts,
+            shaders,
             compiled_shaders: BTreeMap::new(),
             shader_rev: 0,
             scene: active_scene,
-            asset_store: Arc::clone(&base.asset_store),
+            asset_store,
             static_colliders_cache,
             cached_runtime: None,
             runs: BTreeMap::new(),
@@ -1223,6 +1345,53 @@ impl SimSession {
     #[inline]
     pub fn id(&self) -> &SimSessionId {
         &self.id
+    }
+
+    /// Returns the immutable [`SharedProjectBase`] ancestor snapshot cloned at `session.fork`.
+    #[inline]
+    pub fn fork_base(&self) -> &Arc<SharedProjectBase> {
+        &self.fork_base
+    }
+
+    /// Returns the baseline revision hash (`base_rev`) from which this session forked.
+    #[inline]
+    pub fn base_rev(&self) -> &str {
+        &self.base_rev
+    }
+
+    /// Returns the ordered [`ScenePatch`] transactions recorded in this session.
+    #[inline]
+    pub fn scene_patches(&self) -> &[ScenePatch] {
+        &self.scene_patches
+    }
+
+    /// Returns the LF-normalized Luau script overlays recorded via `script.put`.
+    #[inline]
+    pub fn script_puts(&self) -> &BTreeMap<String, String> {
+        &self.script_puts
+    }
+
+    /// Returns the LF-normalized Slang shader overlays recorded via `shader.put`.
+    #[inline]
+    pub fn shader_puts(&self) -> &BTreeMap<String, String> {
+        &self.shader_puts
+    }
+
+    /// Atomically commits a compiled Slang shader into the session's RAM overlay and records an
+    /// LF-normalized copy into [`Self::shader_puts`], returning the incremented `shader_rev`.
+    pub fn record_shader_put(
+        &mut self,
+        canonical_path: String,
+        source: String,
+        artifact: Arc<CompiledShaderArtifact>,
+    ) -> u64 {
+        let normalized = normalize_text_lf(&source);
+        self.shaders
+            .insert(canonical_path.clone(), normalized.clone());
+        self.shader_puts.insert(canonical_path.clone(), normalized);
+        self.compiled_shaders.insert(canonical_path, artifact);
+        self.shader_rev = self.shader_rev.saturating_add(1);
+        self.shader_rev
     }
 
     /// Returns the cooperative cancellation flag bound to this session.
@@ -1301,9 +1470,10 @@ impl SimSession {
         let before_sigs = compute_scene_static_signatures(&self.workspace).ok();
         let prev_resolved_prefabs = self.workspace.resolved_prefabs.clone();
 
-        // Transactional RAM apply: on error, `self.workspace`, `self.static_colliders_cache`, and
-        // `self.cached_runtime` remain completely untouched!
+        // Transactional RAM apply: on error, `self.workspace`, `self.static_colliders_cache`,
+        // `self.scene_patches`, and `self.cached_runtime` remain completely untouched!
         let receipt = self.workspace.apply_patch(patch)?;
+        self.scene_patches.push(patch.clone());
 
         let invalidated_scenes = match (
             before_sigs,
@@ -1481,7 +1651,12 @@ impl SimSession {
         }
 
         // Commit RAM script source and phase registration atomically after VM validation succeeds.
-        self.scripts.insert(path.to_owned(), source.to_owned());
+        // Normalize line endings with `normalize_text_lf` so cross-platform agents produce
+        // identical `PendingChangeSet` JSON payloads.
+        let normalized_source = normalize_text_lf(source);
+        self.scripts
+            .insert(path.to_owned(), normalized_source.clone());
+        self.script_puts.insert(path.to_owned(), normalized_source);
         if phase_switched {
             self.workspace
                 .config
@@ -1740,26 +1915,74 @@ impl PoolState {
     }
 }
 
-/// Thread-safe bounded Copy-on-Write RAM [`SimSession`] pool (`16` sessions by default).
+struct StagedIncomingPayload {
+    fork_base: Arc<SharedProjectBase>,
+    workspace: ProjectWorkspace,
+    scripts: BTreeMap<String, String>,
+    shaders: BTreeMap<String, String>,
+    shader_profiles: BTreeMap<String, ShaderPipelineProfile>,
+}
+
+struct StagedChangeSetEntry {
+    changeset: PendingChangeSet,
+    /// Heavy ancestor & incoming snapshots retained ONLY while `changeset.status` is
+    /// [`ChangeSetStatus::PendingReview`]; dropped immediately upon transitioning to `Approved`,
+    /// `Reverted`, or `Conflict` to enforce strictly bounded session memory.
+    pending_payload: Option<StagedIncomingPayload>,
+}
+
+#[derive(Default)]
+struct ChangeSetStore {
+    entries: BTreeMap<String, StagedChangeSetEntry>,
+    finalized_order: VecDeque<String>,
+}
+
+impl ChangeSetStore {
+    fn mark_finalized(&mut self, changeset_id: &str) {
+        if let Some(entry) = self.entries.get_mut(changeset_id) {
+            entry.pending_payload = None;
+        }
+        self.finalized_order.push_back(changeset_id.to_owned());
+        while self.finalized_order.len() > MAX_RETAINED_COMMITTED_CHANGESETS {
+            if let Some(oldest_id) = self.finalized_order.pop_front()
+                && self
+                    .entries
+                    .get(&oldest_id)
+                    .is_some_and(|e| e.changeset.status != ChangeSetStatus::PendingReview)
+            {
+                self.entries.remove(&oldest_id);
+            }
+        }
+    }
+}
+
+/// Thread-safe bounded Copy-on-Write RAM [`SimSession`] pool (`32` sessions by default).
 ///
 /// Holds the pool mutex only for brief `O(log N)` table lookups so concurrent sessions run
 /// `critic.play`, `critic.check`, `scene.patch`, and `script.put` completely in parallel without
-/// cross-session lock contention.
+/// cross-session lock contention. Commits serialize on a dedicated `commit_lock` without blocking
+/// read-only queries or playtests.
 pub struct SessionPool {
-    base: Arc<SharedProjectBase>,
+    head: RwLock<Arc<SharedProjectBase>>,
+    asset_store: Arc<AssetStore>,
+    shader_compiler: Arc<Mutex<SlangShaderCompiler<DynamicSlangBackend>>>,
+    commit_lock: Mutex<()>,
     max_sessions: usize,
     max_runs_per_session: usize,
     next_session_seq: AtomicU64,
     next_transport_seq: AtomicU64,
+    next_changeset_seq: AtomicU64,
     state: Mutex<PoolState>,
+    changesets: Mutex<ChangeSetStore>,
     renderer: Mutex<Option<OffscreenScreenshotEngine>>,
     renderer_initialized: AtomicBool,
 }
 
 impl fmt::Debug for SessionPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let head = self.head();
         f.debug_struct("SessionPool")
-            .field("base_rev", &self.base.base_rev)
+            .field("head_rev", &head.base_rev)
             .field("max_sessions", &self.max_sessions)
             .field("max_runs_per_session", &self.max_runs_per_session)
             .field("active_sessions", &self.active_sessions())
@@ -1769,7 +1992,7 @@ impl fmt::Debug for SessionPool {
 }
 
 impl SessionPool {
-    /// Creates a [`SessionPool`] with [`DEFAULT_MAX_SESSIONS`] (`16`) and
+    /// Creates a [`SessionPool`] with [`DEFAULT_MAX_SESSIONS`] (`32`) and
     /// [`DEFAULT_MAX_RUNS_PER_SESSION`] (`16`).
     pub fn new(base: Arc<SharedProjectBase>) -> Arc<Self> {
         Self::with_limits(base, DEFAULT_MAX_SESSIONS, DEFAULT_MAX_RUNS_PER_SESSION)
@@ -1781,13 +2004,20 @@ impl SessionPool {
         max_sessions: usize,
         max_runs_per_session: usize,
     ) -> Arc<Self> {
+        let asset_store = Arc::clone(&base.asset_store);
+        let shader_compiler = Arc::clone(&base.shader_compiler);
         Arc::new(Self {
-            base,
+            head: RwLock::new(base),
+            asset_store,
+            shader_compiler,
+            commit_lock: Mutex::new(()),
             max_sessions,
             max_runs_per_session: max_runs_per_session.max(1),
             next_session_seq: AtomicU64::new(1),
             next_transport_seq: AtomicU64::new(1),
+            next_changeset_seq: AtomicU64::new(1),
             state: Mutex::new(PoolState::default()),
+            changesets: Mutex::new(ChangeSetStore::default()),
             renderer: Mutex::new(None),
             renderer_initialized: AtomicBool::new(false),
         })
@@ -1845,22 +2075,38 @@ impl SessionPool {
         f(engine)
     }
 
-    /// Returns a shared reference to the immutable [`SharedProjectBase`].
+    /// Atomically snapshots the current latest committed `head` [`SharedProjectBase`].
     #[inline]
-    pub fn base(&self) -> &Arc<SharedProjectBase> {
-        &self.base
+    pub fn head(&self) -> Arc<SharedProjectBase> {
+        self.head
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Alias for [`Self::head`]: returns an `Arc` snapshot of the latest committed
+    /// [`SharedProjectBase`].
+    #[inline]
+    pub fn base(&self) -> Arc<SharedProjectBase> {
+        self.head()
     }
 
     /// Returns a shared reference to the backing [`AssetStore`].
     #[inline]
     pub fn asset_store(&self) -> &Arc<AssetStore> {
-        &self.base.asset_store
+        &self.asset_store
     }
 
     /// Atomically snapshots the current published `Arc<AssetCatalog>`.
     #[inline]
     pub fn asset_catalog_snapshot(&self) -> Arc<AssetCatalog> {
-        self.base.asset_catalog_snapshot()
+        self.asset_store.catalog_snapshot()
+    }
+
+    /// Returns a clone of the metadata for a staged ChangeSet if retained in memory.
+    pub fn get_staged_changeset(&self, changeset_id: &str) -> Option<PendingChangeSet> {
+        let store = self.lock_changesets();
+        store.entries.get(changeset_id).map(|e| e.changeset.clone())
     }
 
     /// Returns the configured maximum concurrent [`SimSession`] capacity.
@@ -1935,25 +2181,27 @@ impl SessionPool {
         state.live_transports.len()
     }
 
-    /// Forks a new Copy-on-Write [`SimSession`] from [`SharedProjectBase`], validating optional
-    /// `base_rev` and `scene`, enforcing `max_sessions`, and optionally binding ownership to
-    /// `owner_transport` for automatic disconnect reclamation.
+    /// Forks a new Copy-on-Write [`SimSession`] from the latest committed `head`
+    /// [`SharedProjectBase`], validating optional `base_rev` and `scene`, enforcing
+    /// `max_sessions`, and optionally binding ownership to `owner_transport` for automatic
+    /// disconnect reclamation.
     pub fn fork_session(
         &self,
         expected_base_rev: Option<&str>,
         requested_scene: Option<&str>,
         owner_transport: Option<TransportSessionId>,
     ) -> McpResult<(SimSessionId, String, String)> {
+        let head = self.head();
         if let Some(expected) = expected_base_rev
-            && expected != self.base.base_rev
+            && expected != head.base_rev
         {
             return Err(McpError::BaseRevMismatch {
                 expected: expected.to_owned(),
-                actual: self.base.base_rev.clone(),
+                actual: head.base_rev.clone(),
             });
         }
 
-        let active_scene = self.resolve_fork_scene(requested_scene)?;
+        let active_scene = Self::resolve_fork_scene_for_base(&head, requested_scene)?;
 
         // Fast pre-check under a brief pool lock before cloning workspace/scripts so full pools
         // or non-live transports fail immediately without unnecessary CoW allocation.
@@ -1983,9 +2231,10 @@ impl SessionPool {
         let seq = self.next_session_seq.fetch_add(1, Ordering::SeqCst);
         let session_id = SimSessionId(format!("sim_{seq:04}"));
         let cancel = Arc::new(AtomicBool::new(false));
+        let fork_rev = head.base_rev.clone();
         let session = SimSession::new(
             session_id.clone(),
-            &self.base,
+            head,
             active_scene.clone(),
             self.max_runs_per_session,
             Arc::clone(&cancel),
@@ -2031,7 +2280,7 @@ impl SessionPool {
             },
         );
 
-        Ok((session_id, self.base.base_rev.clone(), active_scene))
+        Ok((session_id, fork_rev, active_scene))
     }
 
     /// Closes an active [`SimSession`] owned by `caller_transport`, setting its cooperative
@@ -2203,9 +2452,18 @@ impl SessionPool {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn resolve_fork_scene(&self, requested_scene: Option<&str>) -> McpResult<String> {
+    fn lock_changesets(&self) -> std::sync::MutexGuard<'_, ChangeSetStore> {
+        self.changesets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn resolve_fork_scene_for_base(
+        base: &SharedProjectBase,
+        requested_scene: Option<&str>,
+    ) -> McpResult<String> {
         if let Some(target) = requested_scene {
-            let (scene_dir, _) = self.base.workspace.lookup_scene(target).ok_or_else(|| {
+            let (scene_dir, _) = base.workspace.lookup_scene(target).ok_or_else(|| {
                 McpError::Scene(Box::new(tethys_scene::SceneError::new(
                     tethys_scene::SceneErrorCode::ErrSceneNotFound,
                     "/scene",
@@ -2215,18 +2473,811 @@ impl SessionPool {
             return Ok(scene_dir.to_owned());
         }
 
-        if let Some(ref entry_scene) = self.base.workspace.config.entry_scene
-            && let Some((scene_dir, _)) = self.base.workspace.lookup_scene(entry_scene)
+        if let Some(ref entry_scene) = base.workspace.config.entry_scene
+            && let Some((scene_dir, _)) = base.workspace.lookup_scene(entry_scene)
         {
             return Ok(scene_dir.to_owned());
         }
 
-        if let Some(first_scene) = self.base.workspace.scenes.keys().next() {
+        if let Some(first_scene) = base.workspace.scenes.keys().next() {
             return Ok(first_scene.clone());
         }
 
         Ok(String::new())
     }
+
+    /// Validates a [`SimSession`] overlay with `critic.check`, verifies optional
+    /// `critic_report_id`, runs a dry-run 3-way semantic + text merge against `head` followed by
+    /// post-merge `critic.check`, atomically spools `<changeset_id>.changeset.json` under
+    /// `.tethys/changesets/` (when disk-backed) with zero workspace file writes, and stages the
+    /// pending ChangeSet in the pool.
+    pub fn propose_changeset(
+        &self,
+        session_id: &SimSessionId,
+        caller_transport: Option<&TransportSessionId>,
+        summary: String,
+        critic_report_id: Option<&str>,
+        agent_id: Option<String>,
+    ) -> McpResult<ChangeSetProposeOutcome> {
+        // 1. Snapshot the session's overlay and optional passing playtest summary under a brief
+        //    session lock, then release the session lock before heavy validation/merge work.
+        let (
+            fork_base,
+            base_rev,
+            incoming_workspace,
+            incoming_scripts,
+            incoming_shaders,
+            scene_patches,
+            script_puts,
+            shader_puts,
+            shader_profiles,
+            critic_play,
+        ) = self.with_session(session_id, caller_transport, |session, _cancel| {
+            let play_summary = if let Some(run_id) = critic_report_id {
+                let run = session.get_run(run_id)?;
+                if !run.report.passed {
+                    return Err(McpError::InvalidParams {
+                        reason: format!(
+                            "critic.play run '{run_id}' did not pass ({} failed assertion(s)); \
+                             cannot propose a failing playtest report",
+                            run.report.failed_assertions.len()
+                        ),
+                    });
+                }
+                Some(build_critic_play_summary(run_id, &run.report))
+            } else {
+                None
+            };
+
+            let shader_profiles: BTreeMap<String, ShaderPipelineProfile> = session
+                .compiled_shaders
+                .iter()
+                .map(|(path, artifact)| (path.clone(), artifact.profile))
+                .collect();
+
+            Ok((
+                Arc::clone(&session.fork_base),
+                session.base_rev.clone(),
+                session.workspace.clone(),
+                session.scripts.clone(),
+                session.shaders.clone(),
+                session.scene_patches.clone(),
+                session.script_puts.clone(),
+                session.shader_puts.clone(),
+                shader_profiles,
+                play_summary,
+            ))
+        })?;
+
+        let catalog = self.asset_catalog_snapshot();
+        let validator = SlangPreFlightValidator::new(Arc::clone(&self.shader_compiler))
+            .with_profiles(shader_profiles.clone());
+
+        // 2. Run `critic.check` on the session's own overlay. Any error rejects with ZERO staging
+        //    and ZERO disk writes.
+        let _overlay_check = run_critic_check_gate(
+            &incoming_workspace,
+            &incoming_scripts,
+            &incoming_shaders,
+            catalog.as_ref(),
+            &validator,
+        )?;
+
+        // 3. Dry-run 3-way semantic + text merge against the latest `head` snapshot.
+        let current_head = self.head();
+        let ThreeWayMergeBundle {
+            workspace: merged_workspace,
+            scripts: merged_scripts,
+            shaders: merged_shaders,
+            merged_automatically,
+        } = run_three_way_merge(
+            &fork_base,
+            &current_head,
+            &incoming_workspace,
+            &incoming_scripts,
+            &incoming_shaders,
+        )?;
+
+        // 4. Post-merge `critic.check` on the dry-run merged state.
+        let post_merge_check = run_critic_check_gate(
+            &merged_workspace,
+            &merged_scripts,
+            &merged_shaders,
+            catalog.as_ref(),
+            &validator,
+        )?;
+
+        // 5. Build & validate `PendingChangeSet` before touching disk or pool state.
+        let incoming_rev = incoming_workspace.revision_hash()?;
+        let incoming_scripts_digest = blake3_scripts_digest(&incoming_scripts);
+        let incoming_shaders_digest = blake3_shaders_digest(&incoming_shaders);
+        let seq = self.next_changeset_seq.fetch_add(1, Ordering::SeqCst);
+        let changeset_id = allocate_changeset_id(
+            seq,
+            &base_rev,
+            &incoming_rev,
+            &incoming_scripts_digest,
+            &incoming_shaders_digest,
+            &summary,
+            agent_id.as_deref(),
+        );
+
+        let changeset = PendingChangeSet {
+            schema_version: CHANGESET_SCHEMA_VERSION,
+            changeset_id: changeset_id.clone(),
+            base_rev: base_rev.clone(),
+            base_scripts_digest: Some(fork_base.scripts_digest.clone()),
+            summary,
+            status: ChangeSetStatus::PendingReview,
+            critic_check: Some(post_merge_check.clone()),
+            critic_play: critic_play.clone(),
+            scene_patches,
+            script_puts,
+            removed_scripts: BTreeSet::new(),
+            approved_rev: None,
+            approved_scripts_digest: None,
+            agent_id,
+            base_shaders_digest: Some(fork_base.shaders_digest.clone()),
+            shader_puts,
+            removed_shaders: BTreeSet::new(),
+            approved_shaders_digest: None,
+            conflicts: Vec::new(),
+        };
+        changeset.validate_invariants()?;
+
+        // 6. Atomically spool `<changeset_id>.changeset.json` under `.tethys/changesets/` when
+        //    disk-backed. NEVER write or touch any workspace game file during propose!
+        if let Some(ref project_root) = current_head.project_root {
+            let _ = spool_changeset_atomic(project_root, &changeset)?;
+        }
+
+        // 7. Stage pending entry in memory.
+        {
+            let mut store = self.lock_changesets();
+            store.entries.insert(
+                changeset_id.clone(),
+                StagedChangeSetEntry {
+                    changeset,
+                    pending_payload: Some(StagedIncomingPayload {
+                        fork_base,
+                        workspace: incoming_workspace,
+                        scripts: incoming_scripts,
+                        shaders: incoming_shaders,
+                        shader_profiles,
+                    }),
+                },
+            );
+        }
+
+        Ok(ChangeSetProposeOutcome {
+            changeset_id,
+            status: ChangeSetStatus::PendingReview,
+            base_rev,
+            head_rev: current_head.base_rev.clone(),
+            merged_automatically,
+            critic_check: post_merge_check,
+            critic_play,
+        })
+    }
+
+    /// Serializes on `commit_lock`, reconciles on-disk authority (reloading a fresh `head` if an
+    /// external process mutated workspace/scripts/shaders on disk), re-runs 3-way semantic + text
+    /// merge and post-merge `critic.check`, atomically persists merged workspace/scripts/shaders
+    /// and ChangeSet metadata with full rollback on I/O failure, publishes the new `head`, and
+    /// immediately drops heavy ancestor snapshots to maintain bounded session memory.
+    pub fn commit_changeset(
+        &self,
+        changeset_id: &str,
+        persist_to_disk: Option<bool>,
+    ) -> McpResult<ChangeSetCommitOutcome> {
+        let _commit_guard = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        // 1. Look up staged pending ChangeSet and clone payload without holding `changesets` lock
+        //    across disk I/O, merge, or `critic.check`.
+        let (
+            staged_changeset,
+            fork_base,
+            incoming_workspace,
+            incoming_scripts,
+            incoming_shaders,
+            shader_profiles,
+        ) = {
+            let store = self.lock_changesets();
+            let entry =
+                store
+                    .entries
+                    .get(changeset_id)
+                    .ok_or_else(|| McpError::ChangeSetNotFound {
+                        changeset_id: changeset_id.to_owned(),
+                    })?;
+            if entry.changeset.status != ChangeSetStatus::PendingReview {
+                return Err(McpError::InvalidParams {
+                    reason: format!(
+                        "changeset '{changeset_id}' cannot be committed from status '{:?}' \
+                         (expected 'PendingReview')",
+                        entry.changeset.status
+                    ),
+                });
+            }
+            let payload = entry
+                .pending_payload
+                .as_ref()
+                .ok_or_else(|| McpError::Internal {
+                    reason: format!("pending changeset '{changeset_id}' is missing staged payload"),
+                })?;
+            (
+                entry.changeset.clone(),
+                Arc::clone(&payload.fork_base),
+                payload.workspace.clone(),
+                payload.scripts.clone(),
+                payload.shaders.clone(),
+                payload.shader_profiles.clone(),
+            )
+        };
+
+        let should_persist = persist_to_disk.unwrap_or(true);
+        let mut current_head = self.head();
+
+        // 2. Cross-Process Disk Authority Check: when disk-backed and persisting, inspect on-disk
+        //    workspace/scripts/shaders fingerprint. If an external process (e.g. `tethys-player`)
+        //    modified disk since our last `head`, reload a fresh `SharedProjectBase` from disk
+        //    and publish it as `head` BEFORE running 3-way merge!
+        if should_persist && let Some(ref project_root) = current_head.project_root {
+            let disk_workspace = ProjectWorkspace::load_from_dir(project_root)?;
+            let disk_scripts = collect_project_luau_scripts(project_root)?;
+            let disk_shaders = collect_project_slang_shaders(project_root)?;
+
+            let disk_rev = disk_workspace.revision_hash()?;
+            let disk_scripts_digest = blake3_scripts_digest(&disk_scripts);
+            let disk_shaders_digest = blake3_shaders_digest(&disk_shaders);
+
+            if disk_rev != current_head.base_rev
+                || disk_scripts_digest != current_head.scripts_digest
+                || disk_shaders_digest != current_head.shaders_digest
+            {
+                let fresh_head = SharedProjectBase::rebuild_from_parts(
+                    disk_workspace,
+                    disk_scripts,
+                    disk_shaders,
+                    Some(project_root.clone()),
+                    Arc::clone(&self.asset_store),
+                    Arc::clone(&self.shader_compiler),
+                )?;
+                {
+                    let mut head_guard = self.head.write().unwrap_or_else(PoisonError::into_inner);
+                    *head_guard = Arc::clone(&fresh_head);
+                }
+                current_head = fresh_head;
+            }
+        }
+
+        // 3. Re-run 3-way semantic + text merge against `current_head`.
+        let ThreeWayMergeBundle {
+            workspace: merged_workspace,
+            scripts: merged_scripts,
+            shaders: merged_shaders,
+            merged_automatically,
+        } = match run_three_way_merge(
+            &fork_base,
+            &current_head,
+            &incoming_workspace,
+            &incoming_scripts,
+            &incoming_shaders,
+        ) {
+            Ok(merged) => merged,
+            Err(McpError::MergeConflict {
+                base_rev,
+                head_rev,
+                conflicts,
+            }) => {
+                // Mark staged ChangeSet `Conflict`, record structured conflicts, and drop
+                // heavy ancestor snapshots immediately with ZERO disk writes!
+                let mut store = self.lock_changesets();
+                if let Some(entry) = store.entries.get_mut(changeset_id) {
+                    entry.changeset.status = ChangeSetStatus::Conflict;
+                    entry.changeset.conflicts = conflicts.clone();
+                }
+                store.mark_finalized(changeset_id);
+                return Err(McpError::MergeConflict {
+                    base_rev,
+                    head_rev,
+                    conflicts,
+                });
+            }
+            Err(other) => return Err(other),
+        };
+
+        // 4. Re-run `critic.check` on the post-merge workspace + scripts + shaders.
+        let catalog = self.asset_catalog_snapshot();
+        let validator = SlangPreFlightValidator::new(Arc::clone(&self.shader_compiler))
+            .with_profiles(shader_profiles);
+        let post_merge_check = run_critic_check_gate(
+            &merged_workspace,
+            &merged_scripts,
+            &merged_shaders,
+            catalog.as_ref(),
+            &validator,
+        )?;
+
+        // 5. Build the new `SharedProjectBase` and approved metadata BEFORE touching disk so any
+        //    validation or collider-build failure performs zero disk writes.
+        let new_head = SharedProjectBase::rebuild_from_parts(
+            merged_workspace,
+            merged_scripts,
+            merged_shaders,
+            current_head.project_root.clone(),
+            Arc::clone(&self.asset_store),
+            Arc::clone(&self.shader_compiler),
+        )?;
+
+        let prev_head_rev = current_head.base_rev.clone();
+        let new_head_rev = new_head.base_rev.clone();
+        let base_rev = staged_changeset.base_rev.clone();
+
+        let mut approved_changeset = staged_changeset;
+        approved_changeset.status = ChangeSetStatus::Approved;
+        approved_changeset.approved_rev = Some(new_head_rev.clone());
+        approved_changeset.approved_scripts_digest = Some(new_head.scripts_digest.clone());
+        approved_changeset.approved_shaders_digest = Some(new_head.shaders_digest.clone());
+        approved_changeset.critic_check = Some(post_merge_check.clone());
+        approved_changeset.conflicts.clear();
+        approved_changeset.validate_invariants()?;
+
+        // 6. Atomically persist merged workspace + scripts + shaders + approved ChangeSet metadata
+        //    to disk (with full rollback to `current_head` on any mid-commit I/O error).
+        let persisted_to_disk =
+            if should_persist && let Some(ref project_root) = current_head.project_root {
+                persist_commit_to_disk_with_rollback(
+                    project_root,
+                    &current_head,
+                    &new_head,
+                    &approved_changeset,
+                )?;
+                true
+            } else {
+                false
+            };
+
+        // 7. Publish the new `Arc<SharedProjectBase>` as `pool.head`, mark ChangeSet `Approved`,
+        //    and immediately release heavy ancestor snapshots.
+        {
+            let mut head_guard = self.head.write().unwrap_or_else(PoisonError::into_inner);
+            *head_guard = new_head;
+        }
+        {
+            let mut store = self.lock_changesets();
+            if let Some(entry) = store.entries.get_mut(changeset_id) {
+                entry.changeset = approved_changeset;
+            }
+            store.mark_finalized(changeset_id);
+        }
+
+        Ok(ChangeSetCommitOutcome {
+            changeset_id: changeset_id.to_owned(),
+            status: ChangeSetStatus::Approved,
+            base_rev,
+            prev_head_rev,
+            head_rev: new_head_rev,
+            merged_automatically,
+            persisted_to_disk,
+            critic_check: post_merge_check,
+        })
+    }
+}
+
+fn build_critic_play_summary(run_id: &str, report: &tethys_argus::PlayReport) -> CriticPlaySummary {
+    let mut assertions_passed = 0usize;
+    let mut assertions_failed = 0usize;
+    for seed_res in &report.seed_results {
+        for assertion in &seed_res.assertions {
+            if assertion.passed {
+                assertions_passed += 1;
+            } else {
+                assertions_failed += 1;
+            }
+        }
+    }
+    CriticPlaySummary {
+        passed: report.passed,
+        run_id: Some(run_id.to_owned()),
+        seeds_run: report.seeds_run,
+        ticks_executed: report.total_ticks,
+        assertions_passed,
+        assertions_failed,
+        summary: format!(
+            "critic.play passed ({} seed(s), {} tick(s), {} assertion(s) passed)",
+            report.seeds_run, report.total_ticks, assertions_passed
+        ),
+        replay_path: None,
+    }
+}
+
+fn run_critic_check_gate(
+    workspace: &ProjectWorkspace,
+    scripts: &BTreeMap<String, String>,
+    shaders: &BTreeMap<String, String>,
+    catalog: &AssetCatalog,
+    validator: &SlangPreFlightValidator,
+) -> McpResult<CriticCheckSummary> {
+    let report = critic_check_with_assets_and_shaders(
+        workspace,
+        scripts,
+        shaders,
+        &CheckOptions::default(),
+        Some(catalog),
+        Some(validator),
+    );
+    let error_count = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == CheckSeverity::Error)
+        .count();
+    let warning_count = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == CheckSeverity::Warning)
+        .count();
+
+    if !report.ok || error_count > 0 {
+        let diagnostics_val =
+            serde_json::to_value(&report.diagnostics).unwrap_or_else(|_| Value::Array(Vec::new()));
+        return Err(McpError::CriticCheckFailed {
+            error_count: error_count.max(1),
+            diagnostics: diagnostics_val,
+        });
+    }
+
+    Ok(CriticCheckSummary {
+        passed: true,
+        error_count: 0,
+        warning_count,
+        summary: format!(
+            "critic.check passed ({} scene(s), {} entity(ies), {} script(s), {} shader(s), {} warning(s))",
+            report.checked_scenes.len(),
+            report.checked_entities,
+            report.checked_scripts,
+            report.checked_shaders,
+            warning_count
+        ),
+    })
+}
+
+struct ThreeWayMergeBundle {
+    workspace: ProjectWorkspace,
+    scripts: BTreeMap<String, String>,
+    shaders: BTreeMap<String, String>,
+    merged_automatically: bool,
+}
+
+fn run_three_way_merge(
+    fork_base: &SharedProjectBase,
+    current_head: &SharedProjectBase,
+    incoming_workspace: &ProjectWorkspace,
+    incoming_scripts: &BTreeMap<String, String>,
+    incoming_shaders: &BTreeMap<String, String>,
+) -> McpResult<ThreeWayMergeBundle> {
+    let ws_res = three_way_merge_workspaces(
+        &fork_base.workspace,
+        &current_head.workspace,
+        incoming_workspace,
+    )?;
+    let scripts_res =
+        three_way_merge_text_files(&fork_base.scripts, &current_head.scripts, incoming_scripts);
+    let shaders_res =
+        three_way_merge_text_files(&fork_base.shaders, &current_head.shaders, incoming_shaders);
+
+    let mut all_conflicts: Vec<FieldConflict> = Vec::new();
+    let merged_workspace = match ws_res {
+        Ok(outcome) => Some(outcome.workspace),
+        Err(ws_conflicts) => {
+            all_conflicts.extend(ws_conflicts);
+            None
+        }
+    };
+    let merged_scripts = match scripts_res {
+        Ok(outcome) => Some(outcome.files),
+        Err(script_conflicts) => {
+            all_conflicts.extend(script_conflicts);
+            None
+        }
+    };
+    let merged_shaders = match shaders_res {
+        Ok(outcome) => Some(outcome.files),
+        Err(shader_conflicts) => {
+            all_conflicts.extend(shader_conflicts);
+            None
+        }
+    };
+
+    if !all_conflicts.is_empty() {
+        all_conflicts.sort_by(|a, b| {
+            (a.file.as_str(), a.path.as_str()).cmp(&(b.file.as_str(), b.path.as_str()))
+        });
+        return Err(McpError::MergeConflict {
+            base_rev: fork_base.base_rev.clone(),
+            head_rev: current_head.base_rev.clone(),
+            conflicts: all_conflicts,
+        });
+    }
+
+    let mut merged_ws = merged_workspace.ok_or_else(|| McpError::Internal {
+        reason: "merged workspace missing after conflict-free 3-way merge".to_owned(),
+    })?;
+    merged_ws.validate_and_canonicalize()?;
+
+    let merged_scripts_map = merged_scripts.ok_or_else(|| McpError::Internal {
+        reason: "merged scripts map missing after conflict-free 3-way merge".to_owned(),
+    })?;
+    let merged_shaders_map = merged_shaders.ok_or_else(|| McpError::Internal {
+        reason: "merged shaders map missing after conflict-free 3-way merge".to_owned(),
+    })?;
+
+    let head_diverged = current_head.base_rev != fork_base.base_rev
+        || current_head.scripts_digest != fork_base.scripts_digest
+        || current_head.shaders_digest != fork_base.shaders_digest;
+
+    Ok(ThreeWayMergeBundle {
+        workspace: merged_ws,
+        scripts: merged_scripts_map,
+        shaders: merged_shaders_map,
+        merged_automatically: head_diverged,
+    })
+}
+
+fn allocate_changeset_id(
+    seq: u64,
+    base_rev: &str,
+    incoming_rev: &str,
+    scripts_digest: &str,
+    shaders_digest: &str,
+    summary: &str,
+    agent_id: Option<&str>,
+) -> String {
+    let mut hasher = StateHasher::new();
+    hasher.update_bytes(CHANGESET_ID_HASH_DOMAIN);
+    hasher.update_u64(seq);
+    hasher.update_str(base_rev);
+    hasher.update_str(incoming_rev);
+    hasher.update_str(scripts_digest);
+    hasher.update_str(shaders_digest);
+    hasher.update_str(summary);
+    if let Some(aid) = agent_id {
+        hasher.update_str(aid);
+    }
+    let hex = hasher.finish().to_hex();
+    format!("cs_{seq:04}_{}", &hex[..8])
+}
+
+fn ensure_safe_dir_within_root(canonical_root: &Path, rel_dir: &str) -> McpResult<PathBuf> {
+    let mut cursor = canonical_root.to_path_buf();
+    for segment in rel_dir.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." || segment.contains('\0') {
+            return Err(McpError::InvalidPath {
+                path: rel_dir.to_owned(),
+                reason: format!("invalid directory path segment '{segment}'"),
+            });
+        }
+        cursor.push(segment);
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(McpError::InvalidPath {
+                        path: rel_dir.to_owned(),
+                        reason: format!("symlink directory forbidden at '{segment}'"),
+                    });
+                }
+                if !meta.is_dir() {
+                    return Err(McpError::InvalidPath {
+                        path: rel_dir.to_owned(),
+                        reason: format!("expected directory at '{segment}'"),
+                    });
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cursor).map_err(|io_err| McpError::Io {
+                    reason: format!("failed to create directory '{rel_dir}': {io_err}"),
+                })?;
+            }
+            Err(err) => {
+                return Err(McpError::Io {
+                    reason: format!("failed to inspect directory '{rel_dir}': {err}"),
+                });
+            }
+        }
+    }
+
+    let canonical_dir = std::fs::canonicalize(&cursor).map_err(|err| McpError::Io {
+        reason: format!("failed to canonicalize directory '{rel_dir}': {err}"),
+    })?;
+    if !canonical_dir.starts_with(canonical_root) {
+        return Err(McpError::InvalidPath {
+            path: rel_dir.to_owned(),
+            reason: "directory escapes workspace root".to_owned(),
+        });
+    }
+    Ok(canonical_dir)
+}
+
+fn write_atomic_file_in_dir(
+    dir: &Path,
+    final_name: &str,
+    tmp_prefix: &str,
+    tmp_suffix: &str,
+    bytes: &[u8],
+) -> McpResult<PathBuf> {
+    let final_path = dir.join(final_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&final_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(McpError::InvalidPath {
+            path: final_name.to_owned(),
+            reason: "refusing to overwrite symlink target".to_owned(),
+        });
+    }
+
+    let pid = std::process::id();
+    let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp_name = format!("{tmp_prefix}-{pid}-{seq}{tmp_suffix}");
+    let tmp_path = dir.join(tmp_name);
+
+    let write_res: std::io::Result<()> = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, &final_path)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(McpError::Io {
+            reason: format!("atomic write failed for '{}': {err}", final_path.display()),
+        });
+    }
+
+    Ok(final_path)
+}
+
+fn spool_changeset_atomic(project_root: &Path, changeset: &PendingChangeSet) -> McpResult<PathBuf> {
+    let canonical_root = std::fs::canonicalize(project_root).map_err(|err| McpError::Io {
+        reason: format!(
+            "failed to canonicalize workspace root '{}': {err}",
+            project_root.display()
+        ),
+    })?;
+    let changesets_dir = ensure_safe_dir_within_root(&canonical_root, DEFAULT_CHANGESETS_DIR)?;
+    let canonical_json = changeset.to_canonical_json()?;
+    let final_name = format!("{}.changeset.json", changeset.changeset_id);
+    write_atomic_file_in_dir(
+        &changesets_dir,
+        &final_name,
+        ".tmp",
+        ".changeset.json",
+        canonical_json.as_bytes(),
+    )
+}
+
+fn write_workspace_text_file_atomic(
+    canonical_root: &Path,
+    rel_path: &str,
+    content: &str,
+) -> McpResult<()> {
+    let _ = validate_relative_path(rel_path, "/path").map_err(|err| McpError::InvalidPath {
+        path: rel_path.to_owned(),
+        reason: err.message,
+    })?;
+    let (parent_rel, file_name) = match rel_path.rsplit_once('/') {
+        Some((p, f)) if !p.is_empty() && !f.is_empty() => (p, f),
+        _ => {
+            return Err(McpError::InvalidPath {
+                path: rel_path.to_owned(),
+                reason: "workspace text file must reside inside a subdirectory".to_owned(),
+            });
+        }
+    };
+    let parent_dir = ensure_safe_dir_within_root(canonical_root, parent_rel)?;
+    let _ = write_atomic_file_in_dir(
+        &parent_dir,
+        file_name,
+        ".tmp",
+        ".tethys",
+        content.as_bytes(),
+    )?;
+    Ok(())
+}
+
+fn remove_workspace_text_file_checked(canonical_root: &Path, rel_path: &str) -> McpResult<()> {
+    let _ = validate_relative_path(rel_path, "/path").map_err(|err| McpError::InvalidPath {
+        path: rel_path.to_owned(),
+        reason: err.message,
+    })?;
+    let target = canonical_root.join(rel_path);
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(McpError::InvalidPath {
+                    path: rel_path.to_owned(),
+                    reason: "refusing to remove non-regular or symlink file".to_owned(),
+                });
+            }
+            let canonical_file = std::fs::canonicalize(&target).map_err(|err| McpError::Io {
+                reason: format!("failed to canonicalize '{rel_path}': {err}"),
+            })?;
+            if !canonical_file.starts_with(canonical_root) {
+                return Err(McpError::InvalidPath {
+                    path: rel_path.to_owned(),
+                    reason: "file escapes workspace root".to_owned(),
+                });
+            }
+            std::fs::remove_file(&canonical_file).map_err(|err| McpError::Io {
+                reason: format!("failed to remove '{rel_path}': {err}"),
+            })?;
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(McpError::Io {
+            reason: format!("failed to inspect '{rel_path}': {err}"),
+        }),
+    }
+}
+
+fn sync_text_map_to_disk(
+    canonical_root: &Path,
+    prev_files: &BTreeMap<String, String>,
+    next_files: &BTreeMap<String, String>,
+) -> McpResult<()> {
+    for (rel_path, content) in next_files {
+        if prev_files.get(rel_path) != Some(content) {
+            write_workspace_text_file_atomic(canonical_root, rel_path, content)?;
+        }
+    }
+    for rel_path in prev_files.keys() {
+        if !next_files.contains_key(rel_path) {
+            remove_workspace_text_file_checked(canonical_root, rel_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn persist_commit_to_disk_with_rollback(
+    project_root: &Path,
+    prev_head: &SharedProjectBase,
+    new_head: &SharedProjectBase,
+    approved_changeset: &PendingChangeSet,
+) -> McpResult<()> {
+    let canonical_root = std::fs::canonicalize(project_root).map_err(|err| McpError::Io {
+        reason: format!(
+            "failed to canonicalize workspace root '{}': {err}",
+            project_root.display()
+        ),
+    })?;
+
+    let apply_res: McpResult<()> = (|| {
+        new_head.workspace.save_to_dir(&canonical_root)?;
+        sync_text_map_to_disk(&canonical_root, &prev_head.scripts, &new_head.scripts)?;
+        sync_text_map_to_disk(&canonical_root, &prev_head.shaders, &new_head.shaders)?;
+        let _ = spool_changeset_atomic(&canonical_root, approved_changeset)?;
+        Ok(())
+    })();
+
+    if let Err(cause) = apply_res {
+        // Best-effort full rollback of workspace + scripts + shaders back to `prev_head` so zero
+        // partial disk writes survive a mid-commit I/O error.
+        let _ = prev_head.workspace.save_to_dir(&canonical_root);
+        let _ = sync_text_map_to_disk(&canonical_root, &new_head.scripts, &prev_head.scripts);
+        let _ = sync_text_map_to_disk(&canonical_root, &new_head.shaders, &prev_head.shaders);
+        return Err(cause);
+    }
+
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -2590,9 +3641,10 @@ return M
     }
 
     #[test]
-    fn sixteen_concurrent_forks_succeed_seventeenth_fails_and_closing_frees_slot() {
+    fn thirty_two_concurrent_forks_succeed_thirty_third_fails_and_closing_frees_slot() {
         let pool = build_test_pool();
         assert_eq!(pool.max_sessions(), DEFAULT_MAX_SESSIONS);
+        assert_eq!(DEFAULT_MAX_SESSIONS, 32);
         assert_eq!(pool.active_sessions(), 0);
 
         // Wrong base_rev fails cleanly before consuming a slot.
@@ -2602,9 +3654,9 @@ return M
         assert_eq!(bad_rev.code(), "ERR_BASE_REV_MISMATCH");
         assert_eq!(pool.active_sessions(), 0);
 
-        // Fork 16 concurrent sessions in parallel across 16 OS threads.
+        // Fork 32 concurrent sessions in parallel across 32 OS threads.
         let mut handles = Vec::new();
-        for _ in 0..16 {
+        for _ in 0..32 {
             let p = Arc::clone(&pool);
             handles.push(thread::spawn(move || p.fork_session(None, None, None)));
         }
@@ -2616,17 +3668,17 @@ return M
             assert_eq!(scene, "scenes/arena");
             forked_ids.push(sim_id);
         }
-        assert_eq!(forked_ids.len(), 16);
-        assert_eq!(pool.active_sessions(), 16);
+        assert_eq!(forked_ids.len(), 32);
+        assert_eq!(pool.active_sessions(), 32);
 
-        // 17th concurrent session MUST fail with ERR_SESSION_POOL_FULL.
-        let err_17 = pool.fork_session(None, None, None).unwrap_err();
-        assert_eq!(err_17.code(), "ERR_SESSION_POOL_FULL");
-        assert_eq!(err_17.json_rpc_code(), -32001);
+        // 33rd concurrent session MUST fail with ERR_SESSION_POOL_FULL.
+        let err_33 = pool.fork_session(None, None, None).unwrap_err();
+        assert_eq!(err_33.code(), "ERR_SESSION_POOL_FULL");
+        assert_eq!(err_33.json_rpc_code(), -32001);
 
         // Close 1 session -> frees slot -> next fork succeeds immediately.
         pool.close_session(&forked_ids[0], None).unwrap();
-        assert_eq!(pool.active_sessions(), 15);
+        assert_eq!(pool.active_sessions(), 31);
 
         // Closing the same session twice returns ERR_SESSION_NOT_FOUND.
         let close_again = pool.close_session(&forked_ids[0], None).unwrap_err();
@@ -2636,7 +3688,7 @@ return M
             .fork_session(Some(&pool.base().base_rev), Some("vault"), None)
             .unwrap();
         assert_eq!(vault_scene, "scenes/vault");
-        assert_eq!(pool.active_sessions(), 16);
+        assert_eq!(pool.active_sessions(), 32);
 
         // Clean up remaining slots.
         pool.close_session(&replacement_id, None).unwrap();
@@ -2876,7 +3928,7 @@ return M
         assert_eq!(pool.live_transport_count(), 2);
 
         let mut a_cancels = Vec::new();
-        for _ in 0..10 {
+        for _ in 0..20 {
             let (id, _, _) = pool
                 .fork_session(None, None, Some(transport_a.clone()))
                 .unwrap();
@@ -2888,23 +3940,23 @@ return M
             a_cancels.push((id, cancel));
         }
         let mut b_ids = Vec::new();
-        for _ in 0..6 {
+        for _ in 0..12 {
             let (id, _, _) = pool
                 .fork_session(None, None, Some(transport_b.clone()))
                 .unwrap();
             b_ids.push(id);
         }
-        assert_eq!(pool.active_sessions(), 16);
+        assert_eq!(pool.active_sessions(), 32);
         assert_eq!(
             pool.fork_session(None, None, None).unwrap_err().code(),
             "ERR_SESSION_POOL_FULL"
         );
 
-        // Reclaiming transport A cancels all 10 of A's sessions and frees 10 slots immediately.
+        // Reclaiming transport A cancels all 20 of A's sessions and frees 20 slots immediately.
         let reclaimed = pool.reclaim_transport(&transport_a);
-        assert_eq!(reclaimed, 10);
+        assert_eq!(reclaimed, 20);
         assert_eq!(pool.live_transport_count(), 1);
-        assert_eq!(pool.active_sessions(), 6);
+        assert_eq!(pool.active_sessions(), 12);
         for (id, cancel) in &a_cancels {
             assert!(cancel.load(Ordering::SeqCst));
             assert_eq!(
@@ -2923,13 +3975,13 @@ return M
             "ERR_SESSION_NOT_FOUND"
         );
 
-        // Fill pool back up to 16/16 so we can test poison recovery under full capacity!
+        // Fill pool back up to 32/32 so we can test poison recovery under full capacity!
         let mut extra_ids = Vec::new();
-        for _ in 0..10 {
+        for _ in 0..20 {
             let (id, _, _) = pool.fork_session(None, None, None).unwrap();
             extra_ids.push(id);
         }
-        assert_eq!(pool.active_sessions(), 16);
+        assert_eq!(pool.active_sessions(), 32);
 
         // Case A: External thread panics while holding `b_ids[0]`'s Mutex<SimSession>.
         let poisoned_id_1 = b_ids[0].clone();
@@ -2946,13 +3998,13 @@ return M
             .with_session(&poisoned_id_1, Some(&transport_b), |_, _| Ok(()))
             .unwrap_err();
         assert_eq!(poison_err.code(), "ERR_INTERNAL");
-        assert_eq!(pool.active_sessions(), 15);
+        assert_eq!(pool.active_sessions(), 31);
 
-        // Slot was freed: fork a new session back to 16/16!
+        // Slot was freed: fork a new session back to 32/32!
         let (refill_1, _, _) = pool.fork_session(None, None, None).unwrap();
-        assert_eq!(pool.active_sessions(), 16);
+        assert_eq!(pool.active_sessions(), 32);
 
-        // Case B: External thread panics while holding `b_ids[1]`'s Mutex when pool is 16/16,
+        // Case B: External thread panics while holding `b_ids[1]`'s Mutex when pool is 32/32,
         // and the NEXT call is `fork_session` directly -> `sweep_poisoned` evicts the poisoned
         // slot automatically so capacity never wedges!
         let poisoned_id_2 = b_ids[1].clone();
@@ -2965,8 +4017,8 @@ return M
 
         let (refill_2, _, _) = pool
             .fork_session(None, None, None)
-            .expect("fork_session must sweep poisoned session and not wedge at 16/16");
-        assert_eq!(pool.active_sessions(), 16);
+            .expect("fork_session must sweep poisoned session and not wedge at 32/32");
+        assert_eq!(pool.active_sessions(), 32);
 
         // Case C: Panic inside `with_session` closure itself is caught, returns ERR_INTERNAL,
         // and evicts the session cleanly!
@@ -2976,7 +4028,7 @@ return M
             })
             .unwrap_err();
         assert_eq!(panic_in_closure_err.code(), "ERR_INTERNAL");
-        assert_eq!(pool.active_sessions(), 15);
+        assert_eq!(pool.active_sessions(), 31);
 
         let _ = pool.close_session(&refill_1, None);
         let _ = pool.reclaim_transport(&transport_b);

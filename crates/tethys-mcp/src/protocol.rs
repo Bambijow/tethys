@@ -522,7 +522,7 @@ mod tests {
             panic!("expected tools/list response");
         };
         let tools_arr = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools_arr.len(), 18);
+        assert_eq!(tools_arr.len(), 20);
 
         let expected_names = [
             "project.info",
@@ -543,6 +543,8 @@ mod tests {
             "asset.manifest",
             "asset.search",
             "shader.put",
+            "changeset.propose",
+            "workspace.commit_changeset",
         ];
         for (idx, expected) in expected_names.iter().enumerate() {
             let tool = &tools_arr[idx];
@@ -636,7 +638,7 @@ mod tests {
         assert_eq!(info["name"], "mcp_multi_scene_fixture");
         assert_eq!(info["profile"], "Pure2D");
         assert_eq!(info["physics_plane"], "XY");
-        assert_eq!(info["max_sessions"], 16);
+        assert_eq!(info["max_sessions"], 32);
         assert_eq!(info["active_sessions"], 0);
         assert_eq!(info["scenes"], json!(["scenes/arena", "scenes/vault"]));
 
