@@ -105,7 +105,7 @@ Options:
   --transport <stdio|http>         MCP transport mode (default: stdio)
   --bind <host:port>               HTTP bind address (default: 127.0.0.1:8787)
   --auth-token <token>             Bearer auth token for HTTP mode (or TETHYS_MCP_AUTH_TOKEN)
-  --max-sessions <n>               Maximum concurrent simulation sessions (default: 16, >= 1)
+  --max-sessions <n>               Maximum concurrent simulation sessions (default: 32, >= 1)
   --max-connections <n>            Maximum concurrent HTTP/SSE connections (default: 64, >= 1)
   --read-timeout-ms <ms>           HTTP socket read timeout in milliseconds (default: 30000)
   --write-timeout-ms <ms>          HTTP socket write timeout in milliseconds (default: 30000)
@@ -1311,6 +1311,10 @@ mod tests {
                 write_timeout_ms: DEFAULT_HTTP_WRITE_TIMEOUT_MS,
                 session_idle_timeout_ms: DEFAULT_HTTP_SESSION_IDLE_TIMEOUT_MS,
             })
+        );
+        assert!(
+            MCP_USAGE.contains(&format!("(default: {DEFAULT_MAX_SESSIONS}, >= 1)")),
+            "MCP_USAGE must document DEFAULT_MAX_SESSIONS ({DEFAULT_MAX_SESSIONS})"
         );
     }
 
