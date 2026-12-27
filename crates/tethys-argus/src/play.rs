@@ -1927,6 +1927,23 @@ struct CompiledNavBot {
     initial_target_pos: Option<[f32; 3]>,
 }
 
+#[inline]
+fn canonical_pos3(p: [f32; 3]) -> [f32; 3] {
+    [
+        canonicalize_zero_f32(p[0]),
+        canonicalize_zero_f32(p[1]),
+        canonicalize_zero_f32(p[2]),
+    ]
+}
+
+#[inline]
+fn max_axis_diff(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0])
+        .abs()
+        .max((a[1] - b[1]).abs())
+        .max((a[2] - b[2]).abs())
+}
+
 fn validate_positive_finite_opt(val: Option<f32>, default: f32, field: &str) -> ArgusResult<f32> {
     let raw = val.unwrap_or(default);
     if !raw.is_finite() || raw <= 0.0 {
@@ -2023,11 +2040,7 @@ fn resolve_entity_initial_pos(
         .chain(geometry.static_colliders.iter())
         .find(|c| c.entity_name == entity_name)
     {
-        return Some([
-            canonicalize_zero_f32(col.world_position[0]),
-            canonicalize_zero_f32(col.world_position[1]),
-            canonicalize_zero_f32(col.world_position[2]),
-        ]);
+        return Some(canonical_pos3(col.world_position));
     }
     let ent = resolved_entities.iter().find(|e| e.id == entity_name)?;
     if let Some(tf_fields) = ent.components.get(Transform3D::NAME)
@@ -2038,11 +2051,7 @@ fn resolve_entity_initial_pos(
         let y = pos_arr[1].as_f64()? as f32;
         let z = pos_arr[2].as_f64()? as f32;
         if x.is_finite() && y.is_finite() && z.is_finite() {
-            return Some([
-                canonicalize_zero_f32(x),
-                canonicalize_zero_f32(y),
-                canonicalize_zero_f32(z),
-            ]);
+            return Some(canonical_pos3([x, y, z]));
         }
     }
     Some([0.0, 0.0, 0.0])
@@ -2084,11 +2093,7 @@ fn compile_nav_bot(
                     });
                 }
             }
-            Some([
-                canonicalize_zero_f32(pos[0]),
-                canonicalize_zero_f32(pos[1]),
-                canonicalize_zero_f32(pos[2]),
-            ])
+            Some(canonical_pos3(pos))
         }
         None => None,
     };
@@ -2260,11 +2265,7 @@ fn sample_named_entity_pos(world: &World, entity_name: &str) -> ArgusResult<Opti
         return Ok(None);
     }
     let (pos, _) = resolve_live_world_pose_3d(world, entity)?;
-    Ok(Some([
-        canonicalize_zero_f32(pos[0]),
-        canonicalize_zero_f32(pos[1]),
-        canonicalize_zero_f32(pos[2]),
-    ]))
+    Ok(Some(canonical_pos3(pos)))
 }
 
 fn resolve_bot_target_world_pos(
@@ -2273,15 +2274,9 @@ fn resolve_bot_target_world_pos(
     target_pos: Option<[f32; 3]>,
 ) -> Option<[f32; 3]> {
     if let Some(name) = target_entity
-        && let Some(entity) = world.entity_by_name(name)
-        && world.is_alive(entity)
-        && let Ok((pos, _)) = resolve_live_world_pose_3d(world, entity)
+        && let Ok(Some(pos)) = sample_named_entity_pos(world, name)
     {
-        return Some([
-            canonicalize_zero_f32(pos[0]),
-            canonicalize_zero_f32(pos[1]),
-            canonicalize_zero_f32(pos[2]),
-        ]);
+        return Some(pos);
     }
     target_pos
 }
@@ -2334,10 +2329,7 @@ fn build_direct_nav_bot_schedule(bot: &CompiledNavBot) -> ArgusResult<FixedMainS
                 resolve_bot_target_world_pos(world, target_entity_sync.as_deref(), target_pos_sync)
                 && let Some(agent) = world.get_mut::<NavAgent>(bot_id)?
             {
-                let diff = (agent.target[0] - target[0])
-                    .abs()
-                    .max((agent.target[1] - target[1]).abs())
-                    .max((agent.target[2] - target[2]).abs());
+                let diff = max_axis_diff(agent.target, target);
                 agent.max_speed = move_speed_sync;
                 agent.arrival_radius = arrival_radius_sync;
                 agent.repath_interval_ticks = repath_interval_sync;
@@ -2381,11 +2373,7 @@ fn apply_direct_nav_bot_locomotion(
 
     let dt = world.resource::<SimClock>()?.dt_secs_f32()?;
     let profile = *world.resource::<WorldProfileConfig>()?;
-    let vel = [
-        canonicalize_zero_f32(agent.desired_velocity[0]),
-        canonicalize_zero_f32(agent.desired_velocity[1]),
-        canonicalize_zero_f32(agent.desired_velocity[2]),
-    ];
+    let vel = canonical_pos3(agent.desired_velocity);
 
     if let Some(ctrl_copy) = world.get::<CharacterController2D>(bot_id)?.copied() {
         let plane = profile.plane()?;
@@ -2518,13 +2506,7 @@ impl NavBotInputDriver {
         {
             let target_dirty = match self.last_planned_target {
                 None => true,
-                Some(prev) => {
-                    (target[0] - prev[0])
-                        .abs()
-                        .max((target[1] - prev[1]).abs())
-                        .max((target[2] - prev[2]).abs())
-                        > TARGET_DIRTY_EPSILON
-                }
+                Some(prev) => max_axis_diff(target, prev) > TARGET_DIRTY_EPSILON,
             };
             if self.last_planned_target.is_some() && bot.repath_interval_ticks > 0 {
                 self.ticks_until_repath = self.ticks_until_repath.saturating_sub(1);
@@ -2584,20 +2566,20 @@ impl NavBotInputDriver {
         // `BTreeMap` action-name order.
         let mut events: Vec<InputEvent> = Vec::new();
         for (action, &prev_val) in &self.prev_actions {
-            if !next_actions.contains_key(action) {
-                events.push(InputEvent::Action {
+            match next_actions.get(action) {
+                None => events.push(InputEvent::Action {
                     name: action.clone(),
                     value: 0.0,
                     state: InputButtonState::Released,
-                });
-            } else if let Some(&next_val) = next_actions.get(action)
-                && prev_val.to_bits() != next_val.to_bits()
-            {
-                events.push(InputEvent::Action {
-                    name: action.clone(),
-                    value: next_val,
-                    state: InputButtonState::Repeated,
-                });
+                }),
+                Some(&next_val) if prev_val.to_bits() != next_val.to_bits() => {
+                    events.push(InputEvent::Action {
+                        name: action.clone(),
+                        value: next_val,
+                        state: InputButtonState::Repeated,
+                    });
+                }
+                Some(_) => {}
             }
         }
         for (action, &next_val) in &next_actions {

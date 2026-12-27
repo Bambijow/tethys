@@ -290,11 +290,8 @@ pub struct NavmeshOverlaySegment {
 }
 
 impl NavmeshOverlaySegment {
-    /// Creates a navigation mesh wireframe edge segment using [`OVERLAY_COLOR_NAVMESH_EDGE`],
-    /// canonicalizing `-0.0` coordinates to `+0.0`.
     #[inline]
-    #[must_use]
-    pub fn edge(start: [f32; 3], end: [f32; 3]) -> Self {
+    fn with_color(start: [f32; 3], end: [f32; 3], color: [f32; 4]) -> Self {
         Self {
             start: [
                 canonicalize_zero_f32(start[0]),
@@ -306,8 +303,16 @@ impl NavmeshOverlaySegment {
                 canonicalize_zero_f32(end[1]),
                 canonicalize_zero_f32(end[2]),
             ],
-            color: OVERLAY_COLOR_NAVMESH_EDGE,
+            color,
         }
+    }
+
+    /// Creates a navigation mesh wireframe edge segment using [`OVERLAY_COLOR_NAVMESH_EDGE`],
+    /// canonicalizing `-0.0` coordinates to `+0.0`.
+    #[inline]
+    #[must_use]
+    pub fn edge(start: [f32; 3], end: [f32; 3]) -> Self {
+        Self::with_color(start, end, OVERLAY_COLOR_NAVMESH_EDGE)
     }
 
     /// Creates an active navigation path segment using [`OVERLAY_COLOR_NAVMESH_PATH`],
@@ -315,19 +320,7 @@ impl NavmeshOverlaySegment {
     #[inline]
     #[must_use]
     pub fn path(start: [f32; 3], end: [f32; 3]) -> Self {
-        Self {
-            start: [
-                canonicalize_zero_f32(start[0]),
-                canonicalize_zero_f32(start[1]),
-                canonicalize_zero_f32(start[2]),
-            ],
-            end: [
-                canonicalize_zero_f32(end[0]),
-                canonicalize_zero_f32(end[1]),
-                canonicalize_zero_f32(end[2]),
-            ],
-            color: OVERLAY_COLOR_NAVMESH_PATH,
-        }
+        Self::with_color(start, end, OVERLAY_COLOR_NAVMESH_PATH)
     }
 }
 

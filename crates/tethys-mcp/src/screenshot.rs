@@ -1242,6 +1242,27 @@ impl OffscreenScreenshotEngine {
         })
     }
 
+    fn get_or_rebuild_navmesh_edges(
+        &mut self,
+        topology_hash: StateHash,
+        rebuild: impl FnOnce() -> Vec<NavmeshOverlaySegment>,
+    ) -> &[NavmeshOverlaySegment] {
+        let cache_hit = self
+            .navmesh_edge_cache
+            .as_ref()
+            .is_some_and(|c| c.topology_hash == topology_hash);
+        if !cache_hit {
+            self.navmesh_edge_cache = Some(CachedNavmeshEdges {
+                topology_hash,
+                static_edges: rebuild(),
+            });
+            self.navmesh_cache_rebuilds = self.navmesh_cache_rebuilds.saturating_add(1);
+        }
+        self.navmesh_edge_cache
+            .as_ref()
+            .map_or(&[], |c| c.static_edges.as_slice())
+    }
+
     fn collect_navmesh_overlay_segments(
         &mut self,
         nav_world: Option<&NavWorld>,
@@ -1260,26 +1281,13 @@ impl OffscreenScreenshotEngine {
         let static_edges: &[NavmeshOverlaySegment] =
             if let Some(nw) = nav_world.filter(|nw| !nw.is_none()) {
                 if let Some(topology_hash) = nw.topology_hash() {
-                    let cache_hit = self
-                        .navmesh_edge_cache
-                        .as_ref()
-                        .is_some_and(|c| c.topology_hash == topology_hash);
-                    if !cache_hit {
-                        let rebuilt: Vec<NavmeshOverlaySegment> = nw
-                            .debug_edges()
+                    self.get_or_rebuild_navmesh_edges(topology_hash, || {
+                        nw.debug_edges()
                             .into_iter()
                             .take(MAX_NAVMESH_OVERLAY_SEGMENTS)
                             .map(|(a, b)| NavmeshOverlaySegment::edge(a, b))
-                            .collect();
-                        self.navmesh_edge_cache = Some(CachedNavmeshEdges {
-                            topology_hash,
-                            static_edges: rebuilt,
-                        });
-                        self.navmesh_cache_rebuilds = self.navmesh_cache_rebuilds.saturating_add(1);
-                    }
-                    self.navmesh_edge_cache
-                        .as_ref()
-                        .map_or(&[], |c| c.static_edges.as_slice())
+                            .collect()
+                    })
                 } else {
                     &[]
                 }
@@ -1290,26 +1298,14 @@ impl OffscreenScreenshotEngine {
                     static_colliders,
                     static_colliders_3d,
                 );
-                let cache_hit = self
-                    .navmesh_edge_cache
-                    .as_ref()
-                    .is_some_and(|c| c.topology_hash == fallback_hash);
-                if !cache_hit {
-                    let rebuilt = build_fallback_navmesh_edges(
+                self.get_or_rebuild_navmesh_edges(fallback_hash, || {
+                    build_fallback_navmesh_edges(
                         world_profile,
                         physics_plane,
                         static_colliders,
                         static_colliders_3d,
-                    );
-                    self.navmesh_edge_cache = Some(CachedNavmeshEdges {
-                        topology_hash: fallback_hash,
-                        static_edges: rebuilt,
-                    });
-                    self.navmesh_cache_rebuilds = self.navmesh_cache_rebuilds.saturating_add(1);
-                }
-                self.navmesh_edge_cache
-                    .as_ref()
-                    .map_or(&[], |c| c.static_edges.as_slice())
+                    )
+                })
             };
 
         let static_take = static_edges.len().min(static_budget);

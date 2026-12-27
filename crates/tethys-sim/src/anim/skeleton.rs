@@ -39,7 +39,11 @@ fn canonical_f32_4(v: [f32; 4]) -> [f32; 4] {
 /// Decomposes an affine 4x4 column-major transform matrix into `(translation, unit_rotation, scale)`,
 /// handling negative-determinant mirrored transforms via X-column negation identically to
 /// `tethys-render`'s `decompose_signed_trs`.
-pub(crate) fn decompose_signed_trs(mat: Mat4) -> Option<(Vec3, Quat, Vec3)> {
+///
+/// When `allow_shear` is `false`, returns `None` if the normalized basis axes are not orthogonal
+/// within `TRS_ORTHO_EPSILON`. When `allow_shear` is `true`, falls back to deterministic
+/// Gram-Schmidt orthonormalization for sheared affine matrices.
+fn decompose_signed_trs_inner(mat: Mat4, allow_shear: bool) -> Option<(Vec3, Quat, Vec3)> {
     if !mat.is_finite() {
         return None;
     }
@@ -82,19 +86,42 @@ pub(crate) fn decompose_signed_trs(mat: Mat4) -> Option<(Vec3, Quat, Vec3)> {
     let r0 = c0 / sx;
     let r1 = c1 / sy;
     let r2 = c2 / sz;
-    if r0.dot(r1).abs() > TRS_ORTHO_EPSILON
-        || r0.dot(r2).abs() > TRS_ORTHO_EPSILON
-        || r1.dot(r2).abs() > TRS_ORTHO_EPSILON
+    let rot_basis = if r0.dot(r1).abs() <= TRS_ORTHO_EPSILON
+        && r0.dot(r2).abs() <= TRS_ORTHO_EPSILON
+        && r1.dot(r2).abs() <= TRS_ORTHO_EPSILON
     {
+        Mat3::from_cols(r0, r1, r2)
+    } else if allow_shear {
+        // Deterministic Gram-Schmidt orthonormalization for sheared affine matrices.
+        let v1 = c1 - r0 * c1.dot(r0);
+        let v1_len = v1.length();
+        if v1_len <= TRS_SCALE_EPSILON {
+            return None;
+        }
+        let u1 = v1 / v1_len;
+        let u2 = r0.cross(u1);
+        let u2_len = u2.length();
+        if u2_len <= TRS_SCALE_EPSILON {
+            return None;
+        }
+        Mat3::from_cols(r0, u1, u2 / u2_len)
+    } else {
         return None;
-    }
+    };
 
-    let rot = Quat::from_mat3(&Mat3::from_cols(r0, r1, r2)).normalize();
+    let rot = Quat::from_mat3(&rot_basis).normalize();
     if !rot.is_finite() {
         return None;
     }
     let signed_sx = if mirrored { -sx } else { sx };
     Some((pos, rot, Vec3::new(signed_sx, sy, sz)))
+}
+
+/// Decomposes an affine 4x4 column-major transform matrix into `(translation, unit_rotation, scale)`,
+/// handling negative-determinant mirrored transforms via X-column negation identically to
+/// `tethys-render`'s `decompose_signed_trs`.
+pub(crate) fn decompose_signed_trs(mat: Mat4) -> Option<(Vec3, Quat, Vec3)> {
+    decompose_signed_trs_inner(mat, false)
 }
 
 /// Converts a finite affine world 4x4 matrix into a canonical [`Transform3D`] (`-0.0 -> +0.0`,
@@ -104,64 +131,8 @@ pub(crate) fn decompose_signed_trs(mat: Mat4) -> Option<(Vec3, Quat, Vec3)> {
 /// deterministic Gram-Schmidt orthonormalization when parent non-uniform scale introduces mild
 /// shear, returning `None` for non-finite or singular matrices.
 pub(crate) fn mat4_to_transform3d(mat: Mat4) -> Option<Transform3D> {
-    if !mat.is_finite() {
-        return None;
-    }
-    if let Some((pos, rot, scale)) = decompose_signed_trs(mat) {
-        return Some(Transform3D::from_pos_rot_scale(pos, rot, scale));
-    }
-
-    if mat.x_axis.w.abs() > TRS_AFFINE_ROW_EPSILON
-        || mat.y_axis.w.abs() > TRS_AFFINE_ROW_EPSILON
-        || mat.z_axis.w.abs() > TRS_AFFINE_ROW_EPSILON
-        || (mat.w_axis.w - 1.0).abs() > TRS_AFFINE_ROW_EPSILON
-    {
-        return None;
-    }
-
-    let mut c0 = mat.x_axis.truncate();
-    let c1 = mat.y_axis.truncate();
-    let c2 = mat.z_axis.truncate();
-    let pos = mat.w_axis.truncate();
-    let det = Mat3::from_cols(c0, c1, c2).determinant();
-    if !det.is_finite() || det.abs() <= TRS_DET_EPSILON {
-        return None;
-    }
-    let mirrored = det < -TRS_DET_EPSILON;
-    if mirrored {
-        c0 = -c0;
-    }
-    let sx = c0.length();
-    let sy = c1.length();
-    let sz = c2.length();
-    if sx <= TRS_SCALE_EPSILON || sy <= TRS_SCALE_EPSILON || sz <= TRS_SCALE_EPSILON {
-        return None;
-    }
-
-    // Deterministic Gram-Schmidt orthonormalization for sheared affine matrices.
-    let u0 = c0 / sx;
-    let v1 = c1 - u0 * c1.dot(u0);
-    let v1_len = v1.length();
-    if v1_len <= TRS_SCALE_EPSILON {
-        return None;
-    }
-    let u1 = v1 / v1_len;
-    let u2 = u0.cross(u1);
-    let u2_len = u2.length();
-    if u2_len <= TRS_SCALE_EPSILON {
-        return None;
-    }
-    let u2 = u2 / u2_len;
-    let rot = Quat::from_mat3(&Mat3::from_cols(u0, u1, u2)).normalize();
-    if !rot.is_finite() {
-        return None;
-    }
-    let signed_sx = if mirrored { -sx } else { sx };
-    Some(Transform3D::from_pos_rot_scale(
-        pos,
-        rot,
-        Vec3::new(signed_sx, sy, sz),
-    ))
+    let (pos, rot, scale) = decompose_signed_trs_inner(mat, true)?;
+    Some(Transform3D::from_pos_rot_scale(pos, rot, scale))
 }
 
 /// Single joint descriptor inside a simulation-plane [`SimSkeleton`].
