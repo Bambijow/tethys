@@ -477,10 +477,16 @@ impl LightingAuditReport {
                 bg_weighted = bg_weighted.saturating_add((k as u64).saturating_mul(count));
             }
 
-            let l_focus_f64 = (silhouette_pixels > 0)
-                .then(|| fg_weighted as f64 / (silhouette_pixels as f64 * 255.0));
-            let l_halo_f64 = (background_pixels > 0)
-                .then(|| bg_weighted as f64 / (background_pixels as f64 * 255.0));
+            let l_focus_f64 = if silhouette_pixels > 0 {
+                Some(fg_weighted as f64 / (silhouette_pixels as f64 * 255.0))
+            } else {
+                None
+            };
+            let l_halo_f64 = if background_pixels > 0 {
+                Some(bg_weighted as f64 / (background_pixels as f64 * 255.0))
+            } else {
+                None
+            };
 
             let (contrast_ratio, occluded_or_absent) = match (l_focus_f64, l_halo_f64) {
                 (Some(lf), Some(lb)) => {
