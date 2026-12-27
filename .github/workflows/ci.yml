@@ -79,6 +79,11 @@ jobs:
           cargo check -p tethys-audio --target wasm32-unknown-unknown --all-features --locked
           cargo check -p tethys-audio --target wasm32-unknown-unknown --no-default-features --locked
 
+      - name: Check tethys-net WebTransport (wasm32) compilation
+        run: |
+          cargo check -p tethys-net --target wasm32-unknown-unknown --all-features --locked
+          cargo check -p tethys-net --target wasm32-unknown-unknown --no-default-features --locked
+
       - name: Check tethys-player standalone egui-stripped build
         env:
           TETHYS_REQUIRE_LAVAPIPE: "1"

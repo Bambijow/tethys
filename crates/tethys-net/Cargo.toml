@@ -7,11 +7,27 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = ["quic", "webtransport"]
+quic = ["dep:quinn", "dep:rustls", "dep:tokio", "dep:rcgen"]
+webtransport = ["dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys"]
+
 [dependencies]
 tethys-core = { path = "../tethys-core" }
 bytes = "1"
 serde = { version = "1", features = ["derive"] }
 thiserror.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "macros", "sync"], optional = true }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"], optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { version = "0.2", optional = true }
+wasm-bindgen-futures = { version = "0.4", optional = true }
+js-sys = { version = "0.3", optional = true }
 
 [lints]
 workspace = true

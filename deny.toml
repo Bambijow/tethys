@@ -57,6 +57,20 @@ crate = "libloading"
 allow = ["CC0-1.0"]
 crate = "hexf-parse"
 
+# Native QUIC/TLS crypto & X.509 verification crates pulled by `tethys-net` (`quinn`/`rustls`/`rcgen`).
+# All three are OSI-approved permissive ISC (or Apache-2.0 AND ISC) licenses.
+[[licenses.exceptions]]
+allow = ["ISC"]
+crate = "ring"
+
+[[licenses.exceptions]]
+allow = ["ISC"]
+crate = "rustls-webpki"
+
+[[licenses.exceptions]]
+allow = ["ISC"]
+crate = "untrusted"
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

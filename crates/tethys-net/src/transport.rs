@@ -5,7 +5,7 @@ use core::fmt;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-use crate::error::NetResult;
+use crate::error::{NetError, NetResult};
 
 /// Stable identifier for a connected peer within a network session.
 ///
@@ -87,11 +87,79 @@ pub enum NetEvent {
     },
 }
 
+/// Platform-adaptive thread-safety marker trait for [`NetTransport`] implementations.
+///
+/// On native targets (`not(target_arch = "wasm32")`), transports must satisfy [`Send`] so they
+/// can be moved across simulation threads. On single-threaded `wasm32` targets, browser JS
+/// handles (`JsValue`, `Rc`) are `!Send` and `unsafe impl Send` is forbidden by workspace lints,
+/// so `PlatformSend` imposes no `Send` bound on `wasm32`.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait PlatformSend: Send {}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Send + ?Sized> PlatformSend for T {}
+
+/// Platform-adaptive thread-safety marker trait for [`NetTransport`] implementations.
+///
+/// On single-threaded `wasm32` targets, browser JS handles are `!Send`, so this marker trait
+/// imposes no `Send` bound.
+#[cfg(target_arch = "wasm32")]
+pub trait PlatformSend {}
+
+#[cfg(target_arch = "wasm32")]
+impl<T: ?Sized> PlatformSend for T {}
+
+/// Bounded queue capacities for async-to-sync transport bridges.
+///
+/// Both the native QUIC backend and the browser WebTransport backend bridge asynchronous I/O
+/// into the synchronous [`NetTransport`] interface exclusively through strictly bounded queues.
+/// Outbound sends immediately surface [`NetError::Backpressure`] when `max_outbound_commands` is
+/// reached, and inbound readers bound buffered events to `max_inbound_events` so stalled ticks
+/// never cause unbounded heap growth.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BridgeConfig {
+    /// Maximum number of buffered inbound [`NetEvent`] items waiting for [`NetTransport::poll`].
+    pub max_inbound_events: usize,
+    /// Maximum number of buffered outbound send or disconnect commands awaiting async dispatch.
+    pub max_outbound_commands: usize,
+}
+
+impl BridgeConfig {
+    /// Default inbound event queue capacity.
+    pub const DEFAULT_MAX_INBOUND_EVENTS: usize = 1_024;
+    /// Default outbound command queue capacity.
+    pub const DEFAULT_MAX_OUTBOUND_COMMANDS: usize = 512;
+
+    /// Validates that both bounded queue capacities are strictly positive (`>= 1`).
+    pub fn validate(&self) -> NetResult<()> {
+        if self.max_inbound_events == 0 {
+            return Err(NetError::InvalidConfig(
+                "BridgeConfig::max_inbound_events must be >= 1".to_owned(),
+            ));
+        }
+        if self.max_outbound_commands == 0 {
+            return Err(NetError::InvalidConfig(
+                "BridgeConfig::max_outbound_commands must be >= 1".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for BridgeConfig {
+    fn default() -> Self {
+        Self {
+            max_inbound_events: Self::DEFAULT_MAX_INBOUND_EVENTS,
+            max_outbound_commands: Self::DEFAULT_MAX_OUTBOUND_COMMANDS,
+        }
+    }
+}
+
 /// Strictly synchronous, sans-IO network transport interface.
 ///
 /// Implementations never expose `async fn` and write polled state into caller-owned
 /// scratch buffers so simulation ticks avoid per-tick container allocations.
-pub trait NetTransport: Send {
+pub trait NetTransport: PlatformSend {
     /// Returns the local peer identifier assigned to this endpoint.
     fn local_peer_id(&self) -> PeerId;
 
