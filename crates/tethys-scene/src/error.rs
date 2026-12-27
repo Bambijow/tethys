@@ -72,6 +72,8 @@ pub enum SceneErrorCode {
     ErrInvalidPatchOp,
     /// Failed to hydrate resolved scene state into ECS [`tethys_ecs::World`] (`"ERR_ECS_HYDRATION"`).
     ErrEcsHydration,
+    /// Deterministic 3-way merge conflict encountered (`"ERR_MERGE_CONFLICT"`).
+    ErrMergeConflict,
 }
 
 impl SceneErrorCode {
@@ -110,6 +112,7 @@ impl SceneErrorCode {
             Self::ErrInputBindingConflict => "ERR_INPUT_BINDING_CONFLICT",
             Self::ErrInvalidPatchOp => "ERR_INVALID_PATCH_OP",
             Self::ErrEcsHydration => "ERR_ECS_HYDRATION",
+            Self::ErrMergeConflict => "ERR_MERGE_CONFLICT",
         }
     }
 }
@@ -294,7 +297,7 @@ pub(crate) fn derived_parent_component_error(json_path: impl Into<String>) -> Sc
 mod tests {
     use super::*;
 
-    const ALL_CODES: [SceneErrorCode; 32] = [
+    const ALL_CODES: [SceneErrorCode; 33] = [
         SceneErrorCode::ErrIo,
         SceneErrorCode::ErrTomlParse,
         SceneErrorCode::ErrJsonParse,
@@ -327,6 +330,7 @@ mod tests {
         SceneErrorCode::ErrInputBindingConflict,
         SceneErrorCode::ErrInvalidPatchOp,
         SceneErrorCode::ErrEcsHydration,
+        SceneErrorCode::ErrMergeConflict,
     ];
 
     #[test]

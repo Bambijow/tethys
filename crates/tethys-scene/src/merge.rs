@@ -1,0 +1,4900 @@
+//! Deterministic 3-way semantic merge engine for [`ProjectWorkspace`] documents and LF-normalized
+//! text files (`scripts/**/*.luau`, `shaders/**/*.slang`).
+//!
+//! Enforces strict semantic merge guarantees:
+//! - Granular `(file, entity_id, component_name, field_path)` merging across `project.toml`,
+//!   `schemas/components.json`, `prefabs/**/*.prefab.json`, `scenes/**/scene.json`,
+//!   `scenes/**/layers/*.layer.json` (keyed scene-wide by semantic `entity.id`), and
+//!   `ui/**/*.ui.json` (keyed by document-unique node `id`).
+//! - Strict hierarchical delete/modify conflicts: deleting an entity, component, asset binding,
+//!   or UI node on one side while mutating it on the other ALWAYS emits a deterministic
+//!   [`FieldConflict`] and never resurrects partial state or silently drops mutations.
+//! - Atomic value leaves: fixed math vectors/quaternions/colors/matrices and all non-keyed JSON
+//!   arrays are NEVER merged element-by-element.
+//! - Safe text merge: normalizes `CRLF`/`CR` -> `LF` deterministically and auto-merges ONLY
+//!   strictly non-overlapping, strictly non-adjacent line hunks (separated by at least 1 untouched
+//!   base line) or identical convergent hunks, with zero fuzzy line shifting.
+//! - Post-merge validation: rebuilds resolved prefabs, re-minimizes prefab instances, and runs
+//!   [`ProjectWorkspace::validate_and_canonicalize`] before returning `Ok(Ok(outcome))`.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use tethys_script::{ComponentSchemaDef, ComponentSchemaFile};
+use tethys_sim::{
+    FocusNeighborsSpec, UiDocument, UiEdges, UiNodeSpec, UiSize, UiStyleSpec, UiTextSpec,
+};
+
+use crate::canonical::{canonicalize_json_value, to_canonical_value};
+use crate::changeset::normalize_text_lf;
+use crate::error::{SceneError, SceneErrorCode, SceneResult};
+use crate::model::{
+    CameraSpec, ComponentMap, EntityAssetBindings, EntitySpec, EnvironmentSpec,
+    LAYER_SCHEMA_VERSION, LayerDocument, PrefabDocument, SceneDocument,
+};
+use crate::prefab::{ResolvedPrefab, lookup_resolved_prefab, resolve_all_prefabs};
+use crate::project::{ActionBindingSpec, ProjectConfig, ProjectInputConfig, ProjectScriptsConfig};
+use crate::registry::ComponentTypeRegistry;
+use crate::schema::SchemaRegistry;
+use crate::workspace::{LoadedScene, ProjectWorkspace};
+
+/// Maximum `base_mid.len() * side_mid.len()` DP cells for line-level LCS before conservatively
+/// treating the differing middle region as one whole hunk.
+const MAX_TEXT_LCS_CELLS: usize = 1_000_000;
+
+/// Structured diagnostic describing an unresolvable 3-way merge conflict on a specific semantic
+/// coordinate or text file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FieldConflict {
+    /// Canonical coordinate string (e.g.
+    /// `"scenes/level_01/layers/gameplay.layer.json::door_14.Transform3D.pos"` or
+    /// `"scripts/player.luau"`).
+    pub path: String,
+    /// Workspace-relative file path where the conflict occurred.
+    pub file: String,
+    /// Optional scene entity semantic ID or UI node ID involved in the conflict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
+    /// Optional component name (or logical section such as `"$entity"`, `"$assets"`, `"camera"`)
+    /// involved in the conflict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component_name: Option<String>,
+    /// Optional field path within the component, entity, or document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field_path: Option<String>,
+    /// Canonical JSON representation in the common `base` snapshot (`Value::Null` when absent).
+    pub base: Value,
+    /// Canonical JSON representation in the `head` snapshot (`Value::Null` when absent).
+    pub head: Value,
+    /// Canonical JSON representation in the `incoming` snapshot (`Value::Null` when absent).
+    pub incoming: Value,
+}
+
+/// Summary report emitted when a 3-way workspace merge succeeds without conflicts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeReport {
+    /// `true` when at least one incoming change was merged into `head`.
+    pub auto_merged: bool,
+    /// Deterministically sorted list of canonical coordinates or file paths merged from `incoming`.
+    pub merged_paths: Vec<String>,
+}
+
+/// Successful result of [`three_way_merge_workspaces`].
+#[derive(Clone, Debug)]
+pub struct WorkspaceMergeOutcome {
+    /// Validated, canonicalized merged workspace.
+    pub workspace: ProjectWorkspace,
+    /// Deterministic merge report listing merged coordinates/paths.
+    pub report: MergeReport,
+}
+
+/// Successful result of [`three_way_merge_text_files`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextMergeOutcome {
+    /// Merged LF-normalized UTF-8 text files keyed by workspace-relative path.
+    pub files: BTreeMap<String, String>,
+    /// `true` when at least one incoming text change was merged into `head`.
+    pub auto_merged: bool,
+    /// Deterministically sorted list of file paths merged from `incoming`.
+    pub merged_paths: Vec<String>,
+}
+
+/// Performs a deterministic 3-way semantic merge of `head` and `incoming` relative to their common
+/// `base` [`ProjectWorkspace`].
+///
+/// Returns:
+/// - `Ok(Ok(outcome))` when the merge succeeded with zero conflicts and the merged workspace
+///   passed full [`ProjectWorkspace::validate_and_canonicalize`] verification.
+/// - `Ok(Err(conflicts))` when one or more deterministic [`FieldConflict`]s occurred (sorted
+///   deterministically).
+/// - `Err(SceneError)` when an input contains non-finite numbers or the conflict-free merged
+///   workspace violates a cross-entity or structural invariant (e.g. hierarchy cycle, dangling
+///   parent, prefab blast-radius, or schema violation).
+pub fn three_way_merge_workspaces(
+    base: &ProjectWorkspace,
+    head: &ProjectWorkspace,
+    incoming: &ProjectWorkspace,
+) -> SceneResult<Result<WorkspaceMergeOutcome, Vec<FieldConflict>>> {
+    let mut ctx = MergeCtx::default();
+
+    // Ensure we have up-to-date resolved prefabs for `base` when checking inherited components.
+    let base_resolved_owned;
+    let base_resolved = if base.resolved_prefabs.len() == base.prefabs.len() {
+        &base.resolved_prefabs
+    } else {
+        base_resolved_owned = resolve_all_prefabs(&base.prefabs, &base.registry)?;
+        &base_resolved_owned
+    };
+
+    // 1. Merge `project.toml` (`ProjectConfig`).
+    let merged_config =
+        merge_project_config(&base.config, &head.config, &incoming.config, &mut ctx)?;
+
+    // 2. Merge `schemas/components.json` (`Option<ComponentSchemaFile>`).
+    let merged_component_schema = merge_component_schema(
+        base.component_schema.as_ref(),
+        head.component_schema.as_ref(),
+        incoming.component_schema.as_ref(),
+        &mut ctx,
+    )?;
+
+    // 3. Merge `prefabs/**/*.prefab.json`.
+    let merged_prefabs = merge_prefabs(
+        &base.prefabs,
+        &head.prefabs,
+        &incoming.prefabs,
+        base_resolved,
+        &base.registry,
+        &head.registry,
+        &incoming.registry,
+        &mut ctx,
+    )?;
+
+    // 4. Merge `ui/**/*.ui.json`.
+    let merged_ui_docs = merge_ui_docs(&base.ui_docs, &head.ui_docs, &incoming.ui_docs, &mut ctx)?;
+
+    // 5. Merge `scenes/**/scene.json` and `scenes/**/layers/*.layer.json` (keyed scene-wide by entity ID).
+    let merged_scenes = merge_scenes(
+        &base.scenes,
+        &head.scenes,
+        &incoming.scenes,
+        base_resolved,
+        &base.registry,
+        &head.registry,
+        &incoming.registry,
+        &mut ctx,
+    )?;
+
+    if !ctx.conflicts.is_empty() {
+        ctx.sort_conflicts();
+        return Ok(Err(ctx.conflicts));
+    }
+
+    // Build registry/schemas from merged component schema and run full workspace validation &
+    // canonicalization (prefab resolution, re-minimization, hierarchy cycles, dangling parents,
+    // prefab blast-radius, input bindings, and entity sorting).
+    let registry = ComponentTypeRegistry::new(merged_component_schema.as_ref())
+        .map_err(|e| e.with_file_if_absent("schemas/components.json"))?;
+    let schemas = SchemaRegistry::new(registry.clone());
+
+    let mut merged = ProjectWorkspace {
+        config: merged_config,
+        component_schema: merged_component_schema,
+        registry,
+        schemas,
+        prefabs: merged_prefabs,
+        resolved_prefabs: BTreeMap::new(),
+        scenes: merged_scenes,
+        ui_docs: merged_ui_docs,
+    };
+
+    merged.validate_and_canonicalize()?;
+
+    let merged_paths: Vec<String> = ctx.merged_paths.into_iter().collect();
+    let auto_merged = !merged_paths.is_empty();
+    Ok(Ok(WorkspaceMergeOutcome {
+        workspace: merged,
+        report: MergeReport {
+            auto_merged,
+            merged_paths,
+        },
+    }))
+}
+
+/// Performs a deterministic 3-way merge over UTF-8 text file maps (`scripts/**/*.luau`,
+/// `shaders/**/*.slang`, etc.).
+///
+/// - Deterministically normalizes all `CRLF` (`\r\n`) and `CR` (`\r`) line endings to `LF` (`\n`)
+///   prior to diffing/merging and in all merged outputs.
+/// - Disjoint files auto-merge cleanly.
+/// - Within the same file, ONLY strictly non-overlapping AND strictly non-adjacent hunks
+///   (separated by at least 1 untouched base line) or identical convergent hunks auto-merge;
+///   overlapping or immediately adjacent edits (including divergent insertions at the same anchor)
+///   and delete-vs-modify edits emit explicit [`FieldConflict`] entries with zero fuzzy shifting.
+pub fn three_way_merge_text_files(
+    base: &BTreeMap<String, String>,
+    head: &BTreeMap<String, String>,
+    incoming: &BTreeMap<String, String>,
+) -> Result<TextMergeOutcome, Vec<FieldConflict>> {
+    let mut all_paths: BTreeSet<&str> = BTreeSet::new();
+    all_paths.extend(base.keys().map(String::as_str));
+    all_paths.extend(head.keys().map(String::as_str));
+    all_paths.extend(incoming.keys().map(String::as_str));
+
+    let mut files = BTreeMap::new();
+    let mut merged_paths = BTreeSet::new();
+    let mut conflicts = Vec::new();
+
+    for path in all_paths {
+        let b_opt = base.get(path).map(|s| normalize_text_lf(s));
+        let h_opt = head.get(path).map(|s| normalize_text_lf(s));
+        let i_opt = incoming.get(path).map(|s| normalize_text_lf(s));
+
+        match (b_opt, h_opt, i_opt) {
+            (None, None, None) => {}
+            (None, Some(h), None) => {
+                files.insert(path.to_owned(), h);
+            }
+            (None, None, Some(i)) => {
+                files.insert(path.to_owned(), i);
+                merged_paths.insert(path.to_owned());
+            }
+            (None, Some(h), Some(i)) => {
+                if h == i {
+                    files.insert(path.to_owned(), h);
+                    merged_paths.insert(path.to_owned());
+                } else {
+                    conflicts.push(FieldConflict {
+                        path: path.to_owned(),
+                        file: path.to_owned(),
+                        entity_id: None,
+                        component_name: None,
+                        field_path: None,
+                        base: Value::Null,
+                        head: Value::String(h),
+                        incoming: Value::String(i),
+                    });
+                }
+            }
+            (Some(_), None, None) => {
+                merged_paths.insert(path.to_owned());
+            }
+            (Some(b), None, Some(i)) => {
+                if b != i {
+                    conflicts.push(FieldConflict {
+                        path: path.to_owned(),
+                        file: path.to_owned(),
+                        entity_id: None,
+                        component_name: None,
+                        field_path: None,
+                        base: Value::String(b),
+                        head: Value::Null,
+                        incoming: Value::String(i),
+                    });
+                }
+            }
+            (Some(b), Some(h), None) => {
+                if b == h {
+                    merged_paths.insert(path.to_owned());
+                } else {
+                    conflicts.push(FieldConflict {
+                        path: path.to_owned(),
+                        file: path.to_owned(),
+                        entity_id: None,
+                        component_name: None,
+                        field_path: None,
+                        base: Value::String(b),
+                        head: Value::String(h),
+                        incoming: Value::Null,
+                    });
+                }
+            }
+            (Some(b), Some(h), Some(i)) => {
+                if h == i {
+                    if i != b {
+                        merged_paths.insert(path.to_owned());
+                    }
+                    files.insert(path.to_owned(), h);
+                } else if i == b {
+                    files.insert(path.to_owned(), h);
+                } else if h == b {
+                    files.insert(path.to_owned(), i);
+                    merged_paths.insert(path.to_owned());
+                } else {
+                    match three_way_merge_text(&b, &h, &i) {
+                        Ok(merged_text) => {
+                            files.insert(path.to_owned(), merged_text);
+                            merged_paths.insert(path.to_owned());
+                        }
+                        Err(()) => {
+                            conflicts.push(FieldConflict {
+                                path: path.to_owned(),
+                                file: path.to_owned(),
+                                entity_id: None,
+                                component_name: None,
+                                field_path: None,
+                                base: Value::String(b),
+                                head: Value::String(h),
+                                incoming: Value::String(i),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !conflicts.is_empty() {
+        sort_conflicts(&mut conflicts);
+        return Err(conflicts);
+    }
+
+    let merged_paths: Vec<String> = merged_paths.into_iter().collect();
+    let auto_merged = !merged_paths.is_empty();
+    Ok(TextMergeOutcome {
+        files,
+        auto_merged,
+        merged_paths,
+    })
+}
+
+// -----------------------------------------------------------------------------
+// Merge Context & Coordinate Helpers
+// -----------------------------------------------------------------------------
+
+#[derive(Default)]
+struct MergeCtx {
+    merged_paths: BTreeSet<String>,
+    conflicts: Vec<FieldConflict>,
+}
+
+impl MergeCtx {
+    fn record_merged(
+        &mut self,
+        file: &str,
+        entity_id: Option<&str>,
+        component_name: Option<&str>,
+        field_path: Option<&str>,
+    ) {
+        self.merged_paths.insert(format_coordinate(
+            file,
+            entity_id,
+            component_name,
+            field_path,
+        ));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_conflict(
+        &mut self,
+        file: &str,
+        entity_id: Option<&str>,
+        component_name: Option<&str>,
+        field_path: Option<&str>,
+        base: Value,
+        head: Value,
+        incoming: Value,
+    ) {
+        let path = format_coordinate(file, entity_id, component_name, field_path);
+        self.conflicts.push(FieldConflict {
+            path,
+            file: file.to_owned(),
+            entity_id: entity_id.map(str::to_owned),
+            component_name: component_name.map(str::to_owned),
+            field_path: field_path.filter(|s| !s.is_empty()).map(str::to_owned),
+            base,
+            head,
+            incoming,
+        });
+    }
+
+    fn sort_conflicts(&mut self) {
+        sort_conflicts(&mut self.conflicts);
+    }
+}
+
+fn sort_conflicts(conflicts: &mut [FieldConflict]) {
+    conflicts.sort_by(|a, b| {
+        (
+            &a.path,
+            &a.file,
+            &a.entity_id,
+            &a.component_name,
+            &a.field_path,
+        )
+            .cmp(&(
+                &b.path,
+                &b.file,
+                &b.entity_id,
+                &b.component_name,
+                &b.field_path,
+            ))
+    });
+}
+
+fn format_coordinate(
+    file: &str,
+    entity_id: Option<&str>,
+    component_name: Option<&str>,
+    field_path: Option<&str>,
+) -> String {
+    let mut parts: Vec<&str> = Vec::with_capacity(3);
+    if let Some(e) = entity_id {
+        parts.push(e);
+    }
+    if let Some(c) = component_name {
+        parts.push(c);
+    }
+    if let Some(f) = field_path
+        && !f.is_empty()
+    {
+        parts.push(f);
+    }
+    if parts.is_empty() {
+        file.to_owned()
+    } else {
+        format!("{file}::{}", parts.join("."))
+    }
+}
+
+fn join_field_path(prefix: &str, key: &str) -> String {
+    if prefix.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{prefix}.{key}")
+    }
+}
+
+/// 3-way atomic leaf merge using canonical JSON serialization for float-hygienic equality and
+/// diagnostic snapshots.
+#[allow(clippy::too_many_arguments)]
+fn merge_atomic_leaf<T: Serialize + Clone>(
+    base: &T,
+    head: &T,
+    incoming: &T,
+    file: &str,
+    entity_id: Option<&str>,
+    component_name: Option<&str>,
+    field_path: Option<&str>,
+    ctx: &mut MergeCtx,
+) -> SceneResult<T> {
+    let bv = to_canonical_value(base).map_err(|e| e.with_file_if_absent(file))?;
+    let hv = to_canonical_value(head).map_err(|e| e.with_file_if_absent(file))?;
+    let iv = to_canonical_value(incoming).map_err(|e| e.with_file_if_absent(file))?;
+
+    if hv == iv {
+        if iv != bv {
+            ctx.record_merged(file, entity_id, component_name, field_path);
+        }
+        Ok(head.clone())
+    } else if iv == bv {
+        Ok(head.clone())
+    } else if hv == bv {
+        ctx.record_merged(file, entity_id, component_name, field_path);
+        Ok(incoming.clone())
+    } else {
+        ctx.push_conflict(file, entity_id, component_name, field_path, bv, hv, iv);
+        Ok(head.clone())
+    }
+}
+
+/// 3-way JSON value merge with strict atomic arrays: JSON objects recurse key-by-key when all
+/// three sides are objects; arrays (including Vec2/Vec3/Vec4/Quat/Color/matrices) and all
+/// primitives are merged strictly as atomic leaves.
+#[allow(clippy::too_many_arguments)]
+fn merge_json_value(
+    base: &Value,
+    head: &Value,
+    incoming: &Value,
+    file: &str,
+    entity_id: Option<&str>,
+    component_name: Option<&str>,
+    field_path: &str,
+    ctx: &mut MergeCtx,
+) -> Value {
+    if head == incoming {
+        if incoming != base {
+            ctx.record_merged(file, entity_id, component_name, Some(field_path));
+        }
+        return head.clone();
+    }
+    if incoming == base {
+        return head.clone();
+    }
+    if head == base {
+        ctx.record_merged(file, entity_id, component_name, Some(field_path));
+        return incoming.clone();
+    }
+
+    if let (Value::Object(bo), Value::Object(ho), Value::Object(io)) = (base, head, incoming) {
+        let mut keys: BTreeSet<&str> = BTreeSet::new();
+        keys.extend(bo.keys().map(String::as_str));
+        keys.extend(ho.keys().map(String::as_str));
+        keys.extend(io.keys().map(String::as_str));
+
+        let mut merged = Map::new();
+        for key in keys {
+            let sub_path = join_field_path(field_path, key);
+            match (bo.get(key), ho.get(key), io.get(key)) {
+                (None, None, None) => {}
+                (None, Some(h), None) => {
+                    merged.insert(key.to_owned(), h.clone());
+                }
+                (None, None, Some(i)) => {
+                    merged.insert(key.to_owned(), i.clone());
+                    ctx.record_merged(file, entity_id, component_name, Some(&sub_path));
+                }
+                (None, Some(h), Some(i)) => {
+                    if h == i {
+                        merged.insert(key.to_owned(), h.clone());
+                        ctx.record_merged(file, entity_id, component_name, Some(&sub_path));
+                    } else {
+                        ctx.push_conflict(
+                            file,
+                            entity_id,
+                            component_name,
+                            Some(&sub_path),
+                            Value::Null,
+                            h.clone(),
+                            i.clone(),
+                        );
+                        merged.insert(key.to_owned(), h.clone());
+                    }
+                }
+                (Some(_), None, None) => {
+                    ctx.record_merged(file, entity_id, component_name, Some(&sub_path));
+                }
+                (Some(b), None, Some(i)) => {
+                    if b != i {
+                        ctx.push_conflict(
+                            file,
+                            entity_id,
+                            component_name,
+                            Some(&sub_path),
+                            b.clone(),
+                            Value::Null,
+                            i.clone(),
+                        );
+                    }
+                }
+                (Some(b), Some(h), None) => {
+                    if b == h {
+                        ctx.record_merged(file, entity_id, component_name, Some(&sub_path));
+                    } else {
+                        ctx.push_conflict(
+                            file,
+                            entity_id,
+                            component_name,
+                            Some(&sub_path),
+                            b.clone(),
+                            h.clone(),
+                            Value::Null,
+                        );
+                        merged.insert(key.to_owned(), h.clone());
+                    }
+                }
+                (Some(b), Some(h), Some(i)) => {
+                    let val =
+                        merge_json_value(b, h, i, file, entity_id, component_name, &sub_path, ctx);
+                    merged.insert(key.to_owned(), val);
+                }
+            }
+        }
+        return Value::Object(merged);
+    }
+
+    // Arrays, primitives, or mismatched value kinds are strictly atomic.
+    ctx.push_conflict(
+        file,
+        entity_id,
+        component_name,
+        Some(field_path),
+        base.clone(),
+        head.clone(),
+        incoming.clone(),
+    );
+    head.clone()
+}
+
+// -----------------------------------------------------------------------------
+// 1. `project.toml` (`ProjectConfig`) 3-Way Merge
+// -----------------------------------------------------------------------------
+
+fn merge_project_config(
+    base: &ProjectConfig,
+    head: &ProjectConfig,
+    incoming: &ProjectConfig,
+    ctx: &mut MergeCtx,
+) -> SceneResult<ProjectConfig> {
+    const FILE: &str = "project.toml";
+
+    let schema_version = merge_atomic_leaf(
+        &base.schema_version,
+        &head.schema_version,
+        &incoming.schema_version,
+        FILE,
+        None,
+        None,
+        Some("schema_version"),
+        ctx,
+    )?;
+    let name = merge_atomic_leaf(
+        &base.name,
+        &head.name,
+        &incoming.name,
+        FILE,
+        None,
+        None,
+        Some("name"),
+        ctx,
+    )?;
+    let profile = merge_atomic_leaf(
+        &base.profile,
+        &head.profile,
+        &incoming.profile,
+        FILE,
+        None,
+        None,
+        Some("profile"),
+        ctx,
+    )?;
+    let physics_plane = merge_atomic_leaf(
+        &base.physics_plane,
+        &head.physics_plane,
+        &incoming.physics_plane,
+        FILE,
+        None,
+        None,
+        Some("physics_plane"),
+        ctx,
+    )?;
+    let gravity = merge_atomic_leaf(
+        &base.gravity,
+        &head.gravity,
+        &incoming.gravity,
+        FILE,
+        None,
+        None,
+        Some("gravity"),
+        ctx,
+    )?;
+    let fixed_dt = merge_atomic_leaf(
+        &base.fixed_dt,
+        &head.fixed_dt,
+        &incoming.fixed_dt,
+        FILE,
+        None,
+        None,
+        Some("fixed_dt"),
+        ctx,
+    )?;
+    let entry_scene = merge_atomic_leaf(
+        &base.entry_scene,
+        &head.entry_scene,
+        &incoming.entry_scene,
+        FILE,
+        None,
+        None,
+        Some("entry_scene"),
+        ctx,
+    )?;
+
+    // Merge `input` section (action-keyed).
+    let include_default_ui_bindings = merge_atomic_leaf(
+        &base.input.include_default_ui_bindings,
+        &head.input.include_default_ui_bindings,
+        &incoming.input.include_default_ui_bindings,
+        FILE,
+        None,
+        Some("input"),
+        Some("include_default_ui_bindings"),
+        ctx,
+    )?;
+
+    let mut action_names: BTreeSet<&str> = BTreeSet::new();
+    action_names.extend(base.input.actions.keys().map(String::as_str));
+    action_names.extend(head.input.actions.keys().map(String::as_str));
+    action_names.extend(incoming.input.actions.keys().map(String::as_str));
+
+    let mut merged_actions = BTreeMap::new();
+    for action_name in action_names {
+        let field_base = format!("actions.{action_name}");
+        match (
+            base.input.actions.get(action_name),
+            head.input.actions.get(action_name),
+            incoming.input.actions.get(action_name),
+        ) {
+            (None, None, None) => {}
+            (None, Some(h), None) => {
+                merged_actions.insert(action_name.to_owned(), h.clone());
+            }
+            (None, None, Some(i)) => {
+                merged_actions.insert(action_name.to_owned(), i.clone());
+                ctx.record_merged(FILE, None, Some("input"), Some(&field_base));
+            }
+            (None, Some(h), Some(i)) => {
+                if canonical_action_spec(h) == canonical_action_spec(i) {
+                    merged_actions.insert(action_name.to_owned(), h.clone());
+                    ctx.record_merged(FILE, None, Some("input"), Some(&field_base));
+                } else {
+                    ctx.push_conflict(
+                        FILE,
+                        None,
+                        Some("input"),
+                        Some(&field_base),
+                        Value::Null,
+                        to_canonical_value(h).map_err(|e| e.with_file_if_absent(FILE))?,
+                        to_canonical_value(i).map_err(|e| e.with_file_if_absent(FILE))?,
+                    );
+                }
+            }
+            (Some(_), None, None) => {
+                ctx.record_merged(FILE, None, Some("input"), Some(&field_base));
+            }
+            (Some(b), None, Some(i)) => {
+                if canonical_action_spec(b) != canonical_action_spec(i) {
+                    ctx.push_conflict(
+                        FILE,
+                        None,
+                        Some("input"),
+                        Some(&field_base),
+                        to_canonical_value(b).map_err(|e| e.with_file_if_absent(FILE))?,
+                        Value::Null,
+                        to_canonical_value(i).map_err(|e| e.with_file_if_absent(FILE))?,
+                    );
+                }
+            }
+            (Some(b), Some(h), None) => {
+                if canonical_action_spec(b) == canonical_action_spec(h) {
+                    ctx.record_merged(FILE, None, Some("input"), Some(&field_base));
+                } else {
+                    ctx.push_conflict(
+                        FILE,
+                        None,
+                        Some("input"),
+                        Some(&field_base),
+                        to_canonical_value(b).map_err(|e| e.with_file_if_absent(FILE))?,
+                        to_canonical_value(h).map_err(|e| e.with_file_if_absent(FILE))?,
+                        Value::Null,
+                    );
+                }
+            }
+            (Some(b), Some(h), Some(i)) => {
+                let cb = canonical_action_spec(b);
+                let ch = canonical_action_spec(h);
+                let ci = canonical_action_spec(i);
+                let keys = merge_atomic_leaf(
+                    &cb.keys,
+                    &ch.keys,
+                    &ci.keys,
+                    FILE,
+                    None,
+                    Some("input"),
+                    Some(&format!("{field_base}.keys")),
+                    ctx,
+                )?;
+                let gamepad = merge_atomic_leaf(
+                    &cb.gamepad,
+                    &ch.gamepad,
+                    &ci.gamepad,
+                    FILE,
+                    None,
+                    Some("input"),
+                    Some(&format!("{field_base}.gamepad")),
+                    ctx,
+                )?;
+                let pointer = merge_atomic_leaf(
+                    &cb.pointer,
+                    &ch.pointer,
+                    &ci.pointer,
+                    FILE,
+                    None,
+                    Some("input"),
+                    Some(&format!("{field_base}.pointer")),
+                    ctx,
+                )?;
+                merged_actions.insert(
+                    action_name.to_owned(),
+                    ActionBindingSpec {
+                        keys,
+                        gamepad,
+                        pointer,
+                    },
+                );
+            }
+        }
+    }
+
+    // Merge `scripts` section (`pre_physics` and `post_physics` are ordered atomic arrays).
+    let pre_physics = merge_atomic_leaf(
+        &base.scripts.pre_physics,
+        &head.scripts.pre_physics,
+        &incoming.scripts.pre_physics,
+        FILE,
+        None,
+        Some("scripts"),
+        Some("pre_physics"),
+        ctx,
+    )?;
+    let post_physics = merge_atomic_leaf(
+        &base.scripts.post_physics,
+        &head.scripts.post_physics,
+        &incoming.scripts.post_physics,
+        FILE,
+        None,
+        Some("scripts"),
+        Some("post_physics"),
+        ctx,
+    )?;
+
+    Ok(ProjectConfig {
+        schema_version,
+        name,
+        profile,
+        physics_plane,
+        gravity,
+        fixed_dt,
+        entry_scene,
+        input: ProjectInputConfig {
+            include_default_ui_bindings,
+            actions: merged_actions,
+        },
+        scripts: ProjectScriptsConfig {
+            pre_physics,
+            post_physics,
+        },
+    })
+}
+
+fn canonical_action_spec(spec: &ActionBindingSpec) -> ActionBindingSpec {
+    let mut out = spec.clone();
+    out.keys.sort();
+    out.keys.dedup();
+    out.gamepad.sort();
+    out.gamepad.dedup();
+    out.pointer.sort();
+    out.pointer.dedup();
+    out
+}
+
+// -----------------------------------------------------------------------------
+// 2. `schemas/components.json` (`ComponentSchemaFile`) 3-Way Merge
+// -----------------------------------------------------------------------------
+
+fn merge_component_schema(
+    base: Option<&ComponentSchemaFile>,
+    head: Option<&ComponentSchemaFile>,
+    incoming: Option<&ComponentSchemaFile>,
+    ctx: &mut MergeCtx,
+) -> SceneResult<Option<ComponentSchemaFile>> {
+    const FILE: &str = "schemas/components.json";
+
+    match (base, head, incoming) {
+        (None, None, None) => Ok(None),
+        (None, Some(h), None) => Ok(Some(h.clone())),
+        (None, None, Some(i)) => {
+            ctx.record_merged(FILE, None, None, None);
+            Ok(Some(i.clone()))
+        }
+        (None, Some(h), Some(i)) => {
+            if h.schema_version != i.schema_version {
+                ctx.push_conflict(
+                    FILE,
+                    None,
+                    None,
+                    Some("schema_version"),
+                    Value::Null,
+                    Value::from(h.schema_version),
+                    Value::from(i.schema_version),
+                );
+                return Ok(Some(h.clone()));
+            }
+            let empty_base = BTreeMap::new();
+            let merged_comps =
+                merge_schema_component_defs(&empty_base, &h.components, &i.components, FILE, ctx)?;
+            Ok(Some(ComponentSchemaFile {
+                schema_version: h.schema_version,
+                components: merged_comps,
+            }))
+        }
+        (Some(_), None, None) => {
+            ctx.record_merged(FILE, None, None, None);
+            Ok(None)
+        }
+        (Some(b), None, Some(i)) => {
+            let bv = to_canonical_value(b).map_err(|e| e.with_file_if_absent(FILE))?;
+            let iv = to_canonical_value(i).map_err(|e| e.with_file_if_absent(FILE))?;
+            if bv != iv {
+                ctx.push_conflict(FILE, None, None, None, bv, Value::Null, iv);
+            }
+            Ok(None)
+        }
+        (Some(b), Some(h), None) => {
+            let bv = to_canonical_value(b).map_err(|e| e.with_file_if_absent(FILE))?;
+            let hv = to_canonical_value(h).map_err(|e| e.with_file_if_absent(FILE))?;
+            if bv == hv {
+                ctx.record_merged(FILE, None, None, None);
+                Ok(None)
+            } else {
+                ctx.push_conflict(FILE, None, None, None, bv, hv, Value::Null);
+                Ok(Some(h.clone()))
+            }
+        }
+        (Some(b), Some(h), Some(i)) => {
+            let schema_version = merge_atomic_leaf(
+                &b.schema_version,
+                &h.schema_version,
+                &i.schema_version,
+                FILE,
+                None,
+                None,
+                Some("schema_version"),
+                ctx,
+            )?;
+            let components = merge_schema_component_defs(
+                &b.components,
+                &h.components,
+                &i.components,
+                FILE,
+                ctx,
+            )?;
+            Ok(Some(ComponentSchemaFile {
+                schema_version,
+                components,
+            }))
+        }
+    }
+}
+
+fn merge_schema_component_defs(
+    base: &BTreeMap<String, ComponentSchemaDef>,
+    head: &BTreeMap<String, ComponentSchemaDef>,
+    incoming: &BTreeMap<String, ComponentSchemaDef>,
+    file: &str,
+    ctx: &mut MergeCtx,
+) -> SceneResult<BTreeMap<String, ComponentSchemaDef>> {
+    let mut all_names: BTreeSet<&str> = BTreeSet::new();
+    all_names.extend(base.keys().map(String::as_str));
+    all_names.extend(head.keys().map(String::as_str));
+    all_names.extend(incoming.keys().map(String::as_str));
+
+    let mut out = BTreeMap::new();
+    for name in all_names {
+        match (base.get(name), head.get(name), incoming.get(name)) {
+            (None, None, None) => {}
+            (None, Some(h), None) => {
+                out.insert(name.to_owned(), h.clone());
+            }
+            (None, None, Some(i)) => {
+                out.insert(name.to_owned(), i.clone());
+                ctx.record_merged(file, None, Some(name), None);
+            }
+            (None, Some(h), Some(i)) => {
+                let hv = to_canonical_value(h).map_err(|e| e.with_file_if_absent(file))?;
+                let iv = to_canonical_value(i).map_err(|e| e.with_file_if_absent(file))?;
+                if hv == iv {
+                    out.insert(name.to_owned(), h.clone());
+                    ctx.record_merged(file, None, Some(name), None);
+                } else {
+                    ctx.push_conflict(file, None, Some(name), None, Value::Null, hv, iv);
+                }
+            }
+            (Some(_), None, None) => {
+                ctx.record_merged(file, None, Some(name), None);
+            }
+            (Some(b), None, Some(i)) => {
+                let bv = to_canonical_value(b).map_err(|e| e.with_file_if_absent(file))?;
+                let iv = to_canonical_value(i).map_err(|e| e.with_file_if_absent(file))?;
+                if bv != iv {
+                    ctx.push_conflict(file, None, Some(name), None, bv, Value::Null, iv);
+                }
+            }
+            (Some(b), Some(h), None) => {
+                let bv = to_canonical_value(b).map_err(|e| e.with_file_if_absent(file))?;
+                let hv = to_canonical_value(h).map_err(|e| e.with_file_if_absent(file))?;
+                if bv == hv {
+                    ctx.record_merged(file, None, Some(name), None);
+                } else {
+                    ctx.push_conflict(file, None, Some(name), None, bv, hv, Value::Null);
+                }
+            }
+            (Some(b), Some(h), Some(i)) => {
+                let merged = merge_atomic_leaf(b, h, i, file, None, Some(name), None, ctx)?;
+                out.insert(name.to_owned(), merged);
+            }
+        }
+    }
+    Ok(out)
+}
+
+// -----------------------------------------------------------------------------
+// 3. Shared `EntityAssetBindings` & `ComponentMap` + `removed_components` Merge
+// -----------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AssetFieldTriState<T> {
+    InheritedOrUnset,
+    Cleared,
+    Set(T),
+}
+
+impl<T: Serialize> AssetFieldTriState<T> {
+    fn to_conflict_value(&self, file: &str) -> SceneResult<Value> {
+        match self {
+            Self::InheritedOrUnset => Ok(Value::Null),
+            Self::Cleared => Ok(serde_json::json!({ "$cleared": true })),
+            Self::Set(v) => to_canonical_value(v).map_err(|e| e.with_file_if_absent(file)),
+        }
+    }
+}
+
+fn normalize_asset_bindings_lossless(assets: &EntityAssetBindings) -> EntityAssetBindings {
+    if assets.is_empty() {
+        return EntityAssetBindings::default();
+    }
+    assets
+        .validate_and_canonicalize("/assets")
+        .unwrap_or_else(|_| assets.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_asset_scalar<T: Clone + PartialEq + Eq + Serialize>(
+    field_name: &str,
+    b_val: &Option<T>,
+    b_cleared: &BTreeSet<String>,
+    h_val: &Option<T>,
+    h_cleared: &BTreeSet<String>,
+    i_val: &Option<T>,
+    i_cleared: &BTreeSet<String>,
+    file: &str,
+    entity_id: Option<&str>,
+    out_cleared: &mut BTreeSet<String>,
+    ctx: &mut MergeCtx,
+) -> SceneResult<Option<T>> {
+    let to_state = |val: &Option<T>, cleared: &BTreeSet<String>| -> AssetFieldTriState<T> {
+        if cleared.contains(field_name) {
+            AssetFieldTriState::Cleared
+        } else if let Some(v) = val {
+            AssetFieldTriState::Set(v.clone())
+        } else {
+            AssetFieldTriState::InheritedOrUnset
+        }
+    };
+
+    let bs = to_state(b_val, b_cleared);
+    let hs = to_state(h_val, h_cleared);
+    let is = to_state(i_val, i_cleared);
+
+    let chosen = if hs == is {
+        if is != bs {
+            ctx.record_merged(file, entity_id, Some("$assets"), Some(field_name));
+        }
+        hs
+    } else if is == bs {
+        hs
+    } else if hs == bs {
+        ctx.record_merged(file, entity_id, Some("$assets"), Some(field_name));
+        is
+    } else {
+        ctx.push_conflict(
+            file,
+            entity_id,
+            Some("$assets"),
+            Some(field_name),
+            bs.to_conflict_value(file)?,
+            hs.to_conflict_value(file)?,
+            is.to_conflict_value(file)?,
+        );
+        hs
+    };
+
+    match chosen {
+        AssetFieldTriState::InheritedOrUnset => Ok(None),
+        AssetFieldTriState::Cleared => {
+            out_cleared.insert(field_name.to_owned());
+            Ok(None)
+        }
+        AssetFieldTriState::Set(v) => Ok(Some(v)),
+    }
+}
+
+fn merge_asset_bindings(
+    base_raw: &EntityAssetBindings,
+    head_raw: &EntityAssetBindings,
+    incoming_raw: &EntityAssetBindings,
+    file: &str,
+    entity_id: Option<&str>,
+    ctx: &mut MergeCtx,
+) -> SceneResult<EntityAssetBindings> {
+    let b = normalize_asset_bindings_lossless(base_raw);
+    let h = normalize_asset_bindings_lossless(head_raw);
+    let i = normalize_asset_bindings_lossless(incoming_raw);
+
+    let mut out_cleared = BTreeSet::new();
+
+    let mesh = merge_asset_scalar(
+        "mesh",
+        &b.mesh,
+        &b.cleared,
+        &h.mesh,
+        &h.cleared,
+        &i.mesh,
+        &i.cleared,
+        file,
+        entity_id,
+        &mut out_cleared,
+        ctx,
+    )?;
+    let shading = merge_asset_scalar(
+        "shading",
+        &b.shading,
+        &b.cleared,
+        &h.shading,
+        &h.cleared,
+        &i.shading,
+        &i.cleared,
+        file,
+        entity_id,
+        &mut out_cleared,
+        ctx,
+    )?;
+    let shader = merge_asset_scalar(
+        "shader",
+        &b.shader,
+        &b.cleared,
+        &h.shader,
+        &h.cleared,
+        &i.shader,
+        &i.cleared,
+        file,
+        entity_id,
+        &mut out_cleared,
+        ctx,
+    )?;
+    let anim_clip = merge_asset_scalar(
+        "anim_clip",
+        &b.anim_clip,
+        &b.cleared,
+        &h.anim_clip,
+        &h.cleared,
+        &i.anim_clip,
+        &i.cleared,
+        file,
+        entity_id,
+        &mut out_cleared,
+        ctx,
+    )?;
+    let bone_socket = merge_asset_scalar(
+        "bone_socket",
+        &b.bone_socket,
+        &b.cleared,
+        &h.bone_socket,
+        &h.cleared,
+        &i.bone_socket,
+        &i.cleared,
+        file,
+        entity_id,
+        &mut out_cleared,
+        ctx,
+    )?;
+    let sound = merge_asset_scalar(
+        "sound",
+        &b.sound,
+        &b.cleared,
+        &h.sound,
+        &h.cleared,
+        &i.sound,
+        &i.cleared,
+        file,
+        entity_id,
+        &mut out_cleared,
+        ctx,
+    )?;
+    let sprite = merge_asset_scalar(
+        "sprite",
+        &b.sprite,
+        &b.cleared,
+        &h.sprite,
+        &h.cleared,
+        &i.sprite,
+        &i.cleared,
+        file,
+        entity_id,
+        &mut out_cleared,
+        ctx,
+    )?;
+    let flipbook = merge_asset_scalar(
+        "flipbook",
+        &b.flipbook,
+        &b.cleared,
+        &h.flipbook,
+        &h.cleared,
+        &i.flipbook,
+        &i.cleared,
+        file,
+        entity_id,
+        &mut out_cleared,
+        ctx,
+    )?;
+    let collider_mesh = merge_asset_scalar(
+        "collider_mesh",
+        &b.collider_mesh,
+        &b.cleared,
+        &h.collider_mesh,
+        &h.cleared,
+        &i.collider_mesh,
+        &i.cleared,
+        file,
+        entity_id,
+        &mut out_cleared,
+        ctx,
+    )?;
+    let use_mesh_collider = merge_asset_scalar(
+        "use_mesh_collider",
+        &b.use_mesh_collider,
+        &b.cleared,
+        &h.use_mesh_collider,
+        &h.cleared,
+        &i.use_mesh_collider,
+        &i.cleared,
+        file,
+        entity_id,
+        &mut out_cleared,
+        ctx,
+    )?;
+    let collider_flags = merge_asset_scalar(
+        "collider_flags",
+        &b.collider_flags,
+        &b.cleared,
+        &h.collider_flags,
+        &h.cleared,
+        &i.collider_flags,
+        &i.cleared,
+        file,
+        entity_id,
+        &mut out_cleared,
+        ctx,
+    )?;
+    let collision_groups = merge_asset_scalar(
+        "collision_groups",
+        &b.collision_groups,
+        &b.cleared,
+        &h.collision_groups,
+        &h.cleared,
+        &i.collision_groups,
+        &i.cleared,
+        file,
+        entity_id,
+        &mut out_cleared,
+        ctx,
+    )?;
+    let collision_mask = merge_asset_scalar(
+        "collision_mask",
+        &b.collision_mask,
+        &b.cleared,
+        &h.collision_mask,
+        &h.cleared,
+        &i.collision_mask,
+        &i.cleared,
+        file,
+        entity_id,
+        &mut out_cleared,
+        ctx,
+    )?;
+
+    // Merge `materials` slots + `"materials:<slot>"` cleared tombstones uniformly via tri-state.
+    let mut all_slots: BTreeSet<&str> = BTreeSet::new();
+    for map in [&b.materials, &h.materials, &i.materials] {
+        all_slots.extend(map.keys().map(String::as_str));
+    }
+    for cleared in [&b.cleared, &h.cleared, &i.cleared] {
+        for entry in cleared {
+            if let Some(slot) = entry.strip_prefix("materials:") {
+                all_slots.insert(slot);
+            }
+        }
+    }
+
+    let mut out_materials = BTreeMap::new();
+    for slot in all_slots {
+        let tombstone = format!("materials:{slot}");
+        let field_path = format!("materials.{slot}");
+        let slot_state =
+            |m: &BTreeMap<String, String>, c: &BTreeSet<String>| -> AssetFieldTriState<String> {
+                if c.contains(&tombstone) {
+                    AssetFieldTriState::Cleared
+                } else if let Some(val) = m.get(slot) {
+                    AssetFieldTriState::Set(val.clone())
+                } else {
+                    AssetFieldTriState::InheritedOrUnset
+                }
+            };
+
+        let bs = slot_state(&b.materials, &b.cleared);
+        let hs = slot_state(&h.materials, &h.cleared);
+        let is = slot_state(&i.materials, &i.cleared);
+
+        let chosen = if hs == is {
+            if is != bs {
+                ctx.record_merged(file, entity_id, Some("$assets"), Some(&field_path));
+            }
+            hs
+        } else if is == bs {
+            hs
+        } else if hs == bs {
+            ctx.record_merged(file, entity_id, Some("$assets"), Some(&field_path));
+            is
+        } else {
+            ctx.push_conflict(
+                file,
+                entity_id,
+                Some("$assets"),
+                Some(&field_path),
+                bs.to_conflict_value(file)?,
+                hs.to_conflict_value(file)?,
+                is.to_conflict_value(file)?,
+            );
+            hs
+        };
+
+        match chosen {
+            AssetFieldTriState::InheritedOrUnset => {}
+            AssetFieldTriState::Cleared => {
+                out_cleared.insert(tombstone);
+            }
+            AssetFieldTriState::Set(v) => {
+                out_materials.insert(slot.to_owned(), v);
+            }
+        }
+    }
+
+    Ok(EntityAssetBindings {
+        mesh,
+        materials: out_materials,
+        shading,
+        shader,
+        anim_clip,
+        bone_socket,
+        sound,
+        sprite,
+        flipbook,
+        collider_mesh,
+        use_mesh_collider,
+        collider_flags,
+        collision_groups,
+        collision_mask,
+        cleared: out_cleared,
+    })
+}
+
+fn canonicalize_field_map(
+    raw: &BTreeMap<String, Value>,
+    file: &str,
+) -> SceneResult<BTreeMap<String, Value>> {
+    let mut out = BTreeMap::new();
+    for (k, v) in raw {
+        let cv = canonicalize_json_value(v, "").map_err(|e| e.with_file_if_absent(file))?;
+        out.insert(k.clone(), cv);
+    }
+    Ok(out)
+}
+
+fn lookup_default_component_fields(
+    comp_name: &str,
+    base_reg: &ComponentTypeRegistry,
+    head_reg: &ComponentTypeRegistry,
+    incoming_reg: &ComponentTypeRegistry,
+) -> BTreeMap<String, Value> {
+    base_reg
+        .default_component_json(comp_name)
+        .or_else(|_| head_reg.default_component_json(comp_name))
+        .or_else(|_| incoming_reg.default_component_json(comp_name))
+        .unwrap_or_default()
+}
+
+fn overlay_fields(
+    baseline: &BTreeMap<String, Value>,
+    raw: &BTreeMap<String, Value>,
+) -> BTreeMap<String, Value> {
+    let mut eff = baseline.clone();
+    for (k, v) in raw {
+        eff.insert(k.clone(), v.clone());
+    }
+    eff
+}
+
+fn field_map_to_json(fields: &BTreeMap<String, Value>) -> Value {
+    let mut map = Map::with_capacity(fields.len());
+    for (k, v) in fields {
+        map.insert(k.clone(), v.clone());
+    }
+    Value::Object(map)
+}
+
+enum CompPresence {
+    NotPresent,
+    Present {
+        raw: BTreeMap<String, Value>,
+        eff: BTreeMap<String, Value>,
+    },
+}
+
+/// 3-way merge of `(components_or_overrides, removed_components)` with strict component
+/// remove-vs-mutate conflict detection and inheritance-aware field merging.
+#[allow(clippy::too_many_arguments)]
+fn merge_component_maps(
+    base_map: &ComponentMap,
+    base_removed: &BTreeSet<String>,
+    head_map: &ComponentMap,
+    head_removed: &BTreeSet<String>,
+    incoming_map: &ComponentMap,
+    incoming_removed: &BTreeSet<String>,
+    inherited_parent_components: Option<&ComponentMap>,
+    base_reg: &ComponentTypeRegistry,
+    head_reg: &ComponentTypeRegistry,
+    incoming_reg: &ComponentTypeRegistry,
+    file: &str,
+    entity_id: Option<&str>,
+    ctx: &mut MergeCtx,
+) -> SceneResult<(ComponentMap, BTreeSet<String>)> {
+    let mut all_comps: BTreeSet<&str> = BTreeSet::new();
+    for map in [base_map, head_map, incoming_map] {
+        all_comps.extend(map.keys().map(String::as_str));
+    }
+    for rem in [base_removed, head_removed, incoming_removed] {
+        all_comps.extend(rem.iter().map(String::as_str));
+    }
+
+    let mut out_map = ComponentMap::new();
+    let mut out_removed = BTreeSet::new();
+
+    for comp_name in all_comps {
+        let parent_fields = inherited_parent_components.and_then(|p| p.get(comp_name));
+        let is_inherited = parent_fields.is_some();
+        let baseline = match parent_fields {
+            Some(pf) => canonicalize_field_map(pf, file)?,
+            None => lookup_default_component_fields(comp_name, base_reg, head_reg, incoming_reg),
+        };
+
+        let make_presence =
+            |map: &ComponentMap, removed: &BTreeSet<String>| -> SceneResult<CompPresence> {
+                if removed.contains(comp_name) {
+                    Ok(CompPresence::NotPresent)
+                } else if let Some(raw_fields) = map.get(comp_name) {
+                    let raw = canonicalize_field_map(raw_fields, file)?;
+                    let eff = overlay_fields(&baseline, &raw);
+                    Ok(CompPresence::Present { raw, eff })
+                } else if is_inherited {
+                    Ok(CompPresence::Present {
+                        raw: BTreeMap::new(),
+                        eff: baseline.clone(),
+                    })
+                } else {
+                    Ok(CompPresence::NotPresent)
+                }
+            };
+
+        let bp = make_presence(base_map, base_removed)?;
+        let hp = make_presence(head_map, head_removed)?;
+        let ip = make_presence(incoming_map, incoming_removed)?;
+
+        match (bp, hp, ip) {
+            (CompPresence::NotPresent, CompPresence::NotPresent, CompPresence::NotPresent) => {
+                if is_inherited {
+                    out_removed.insert(comp_name.to_owned());
+                }
+            }
+            (
+                CompPresence::NotPresent,
+                CompPresence::Present { raw: hr, .. },
+                CompPresence::NotPresent,
+            ) => {
+                if !is_inherited || !hr.is_empty() {
+                    out_map.insert(comp_name.to_owned(), hr);
+                }
+            }
+            (
+                CompPresence::NotPresent,
+                CompPresence::NotPresent,
+                CompPresence::Present { raw: ir, .. },
+            ) => {
+                ctx.record_merged(file, entity_id, Some(comp_name), None);
+                if !is_inherited || !ir.is_empty() {
+                    out_map.insert(comp_name.to_owned(), ir);
+                }
+            }
+            (
+                CompPresence::NotPresent,
+                CompPresence::Present { raw: hr, eff: he },
+                CompPresence::Present { eff: ie, .. },
+            ) => {
+                if he == ie {
+                    ctx.record_merged(file, entity_id, Some(comp_name), None);
+                    if !is_inherited || !hr.is_empty() {
+                        out_map.insert(comp_name.to_owned(), hr);
+                    }
+                } else {
+                    ctx.push_conflict(
+                        file,
+                        entity_id,
+                        Some(comp_name),
+                        None,
+                        Value::Null,
+                        field_map_to_json(&he),
+                        field_map_to_json(&ie),
+                    );
+                }
+            }
+            (CompPresence::Present { .. }, CompPresence::NotPresent, CompPresence::NotPresent) => {
+                // Both sides removed this component -> converges cleanly to removed.
+                ctx.record_merged(file, entity_id, Some(comp_name), None);
+                if is_inherited {
+                    out_removed.insert(comp_name.to_owned());
+                }
+            }
+            (
+                CompPresence::Present { eff: be, .. },
+                CompPresence::NotPresent,
+                CompPresence::Present { eff: ie, .. },
+            ) => {
+                // `head` removed this component; conflict if `incoming` mutated any field.
+                if be == ie {
+                    if is_inherited {
+                        out_removed.insert(comp_name.to_owned());
+                    }
+                } else {
+                    ctx.push_conflict(
+                        file,
+                        entity_id,
+                        Some(comp_name),
+                        None,
+                        field_map_to_json(&be),
+                        Value::Null,
+                        field_map_to_json(&ie),
+                    );
+                }
+            }
+            (
+                CompPresence::Present { eff: be, .. },
+                CompPresence::Present { eff: he, .. },
+                CompPresence::NotPresent,
+            ) => {
+                // `incoming` removed this component; conflict if `head` mutated any field.
+                if be == he {
+                    ctx.record_merged(file, entity_id, Some(comp_name), None);
+                    if is_inherited {
+                        out_removed.insert(comp_name.to_owned());
+                    }
+                } else {
+                    ctx.push_conflict(
+                        file,
+                        entity_id,
+                        Some(comp_name),
+                        None,
+                        field_map_to_json(&be),
+                        field_map_to_json(&he),
+                        Value::Null,
+                    );
+                }
+            }
+            (
+                CompPresence::Present { raw: br, eff: be },
+                CompPresence::Present { raw: hr, eff: he },
+                CompPresence::Present { raw: ir, eff: ie },
+            ) => {
+                let mut field_names: BTreeSet<&str> = BTreeSet::new();
+                field_names.extend(br.keys().map(String::as_str));
+                field_names.extend(hr.keys().map(String::as_str));
+                field_names.extend(ir.keys().map(String::as_str));
+
+                let mut merged_raw = BTreeMap::new();
+                for field_name in field_names {
+                    let b_raw = br.get(field_name);
+                    let h_raw = hr.get(field_name);
+                    let i_raw = ir.get(field_name);
+
+                    if h_raw == b_raw && i_raw == b_raw {
+                        if let Some(v) = b_raw {
+                            merged_raw.insert(field_name.to_owned(), v.clone());
+                        }
+                        continue;
+                    }
+
+                    let b_eff = be.get(field_name).unwrap_or(&Value::Null);
+                    let h_eff = he.get(field_name).unwrap_or(&Value::Null);
+                    let i_eff = ie.get(field_name).unwrap_or(&Value::Null);
+
+                    if i_eff == b_eff {
+                        // Only `head` semantically modified this field.
+                        if let Some(v) = h_raw {
+                            merged_raw.insert(field_name.to_owned(), v.clone());
+                        }
+                    } else if h_eff == b_eff {
+                        // Only `incoming` semantically modified this field.
+                        ctx.record_merged(file, entity_id, Some(comp_name), Some(field_name));
+                        if let Some(v) = i_raw {
+                            merged_raw.insert(field_name.to_owned(), v.clone());
+                        }
+                    } else if h_eff == i_eff {
+                        // Identical convergent edit.
+                        ctx.record_merged(file, entity_id, Some(comp_name), Some(field_name));
+                        if let Some(v) = h_raw.or(i_raw) {
+                            merged_raw.insert(field_name.to_owned(), v.clone());
+                        }
+                    } else {
+                        // Both sides modified this field differently -> recurse for objects,
+                        // conflict atomically for arrays and primitives.
+                        let merged_val = merge_json_value(
+                            b_eff,
+                            h_eff,
+                            i_eff,
+                            file,
+                            entity_id,
+                            Some(comp_name),
+                            field_name,
+                            ctx,
+                        );
+                        merged_raw.insert(field_name.to_owned(), merged_val);
+                    }
+                }
+
+                // Preserve empty `{}` map for non-inherited components so component presence is
+                // retained; for inherited components, empty overrides cleanly inherit from parent.
+                if !is_inherited || !merged_raw.is_empty() {
+                    out_map.insert(comp_name.to_owned(), merged_raw);
+                }
+            }
+        }
+    }
+
+    Ok((out_map, out_removed))
+}
+
+// -----------------------------------------------------------------------------
+// 4. `prefabs/**/*.prefab.json` 3-Way Merge
+// -----------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn merge_prefabs(
+    base: &BTreeMap<String, PrefabDocument>,
+    head: &BTreeMap<String, PrefabDocument>,
+    incoming: &BTreeMap<String, PrefabDocument>,
+    base_resolved: &BTreeMap<String, ResolvedPrefab>,
+    base_reg: &ComponentTypeRegistry,
+    head_reg: &ComponentTypeRegistry,
+    incoming_reg: &ComponentTypeRegistry,
+    ctx: &mut MergeCtx,
+) -> SceneResult<BTreeMap<String, PrefabDocument>> {
+    let mut all_paths: BTreeSet<&str> = BTreeSet::new();
+    all_paths.extend(base.keys().map(String::as_str));
+    all_paths.extend(head.keys().map(String::as_str));
+    all_paths.extend(incoming.keys().map(String::as_str));
+
+    let mut out = BTreeMap::new();
+    for path in all_paths {
+        match (base.get(path), head.get(path), incoming.get(path)) {
+            (None, None, None) => {}
+            (None, Some(h), None) => {
+                out.insert(path.to_owned(), h.clone());
+            }
+            (None, None, Some(i)) => {
+                out.insert(path.to_owned(), i.clone());
+                ctx.record_merged(path, None, None, None);
+            }
+            (None, Some(h), Some(i)) => {
+                let hv = canonical_prefab_value(h, path)?;
+                let iv = canonical_prefab_value(i, path)?;
+                if hv == iv {
+                    out.insert(path.to_owned(), h.clone());
+                    ctx.record_merged(path, None, None, None);
+                } else {
+                    ctx.push_conflict(path, None, None, None, Value::Null, hv, iv);
+                }
+            }
+            (Some(_), None, None) => {
+                ctx.record_merged(path, None, None, None);
+            }
+            (Some(b), None, Some(i)) => {
+                let bv = canonical_prefab_value(b, path)?;
+                let iv = canonical_prefab_value(i, path)?;
+                if bv != iv {
+                    ctx.push_conflict(path, None, None, None, bv, Value::Null, iv);
+                }
+            }
+            (Some(b), Some(h), None) => {
+                let bv = canonical_prefab_value(b, path)?;
+                let hv = canonical_prefab_value(h, path)?;
+                if bv == hv {
+                    ctx.record_merged(path, None, None, None);
+                } else {
+                    ctx.push_conflict(path, None, None, None, bv, hv, Value::Null);
+                }
+            }
+            (Some(b), Some(h), Some(i)) => {
+                let merged = merge_single_prefab(
+                    b,
+                    h,
+                    i,
+                    path,
+                    base_resolved,
+                    base_reg,
+                    head_reg,
+                    incoming_reg,
+                    ctx,
+                )?;
+                out.insert(path.to_owned(), merged);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn canonical_prefab_value(doc: &PrefabDocument, file: &str) -> SceneResult<Value> {
+    let mut normalized = doc.clone();
+    normalized.assets = normalize_asset_bindings_lossless(&normalized.assets);
+    to_canonical_value(&normalized).map_err(|e| e.with_file_if_absent(file))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_single_prefab(
+    b: &PrefabDocument,
+    h: &PrefabDocument,
+    i: &PrefabDocument,
+    file: &str,
+    base_resolved: &BTreeMap<String, ResolvedPrefab>,
+    base_reg: &ComponentTypeRegistry,
+    head_reg: &ComponentTypeRegistry,
+    incoming_reg: &ComponentTypeRegistry,
+    ctx: &mut MergeCtx,
+) -> SceneResult<PrefabDocument> {
+    let schema_version = merge_atomic_leaf(
+        &b.schema_version,
+        &h.schema_version,
+        &i.schema_version,
+        file,
+        None,
+        None,
+        Some("schema_version"),
+        ctx,
+    )?;
+    let id = merge_atomic_leaf(&b.id, &h.id, &i.id, file, None, None, Some("id"), ctx)?;
+
+    // Check `extends` changes before component/asset merging so inheritance base changes never
+    // combine silently with mutations targeting the previous inheritance base.
+    if h.extends != b.extends || i.extends != b.extends {
+        let bv = canonical_prefab_value(b, file)?;
+        let hv = canonical_prefab_value(h, file)?;
+        let iv = canonical_prefab_value(i, file)?;
+        if hv == iv {
+            ctx.record_merged(file, None, None, Some("extends"));
+            return Ok(h.clone());
+        }
+        if iv == bv {
+            return Ok(h.clone());
+        }
+        if hv == bv {
+            ctx.record_merged(file, None, None, Some("extends"));
+            return Ok(i.clone());
+        }
+        ctx.push_conflict(file, None, None, Some("extends"), bv, hv, iv);
+        return Ok(h.clone());
+    }
+
+    let inherited_parent_comps = b
+        .extends
+        .as_deref()
+        .and_then(|parent_ref| lookup_resolved_prefab(parent_ref, base_resolved))
+        .map(|resolved| &resolved.components);
+
+    let (components, removed_components) = merge_component_maps(
+        &b.components,
+        &b.removed_components,
+        &h.components,
+        &h.removed_components,
+        &i.components,
+        &i.removed_components,
+        inherited_parent_comps,
+        base_reg,
+        head_reg,
+        incoming_reg,
+        file,
+        None,
+        ctx,
+    )?;
+
+    let assets = merge_asset_bindings(&b.assets, &h.assets, &i.assets, file, None, ctx)?;
+
+    Ok(PrefabDocument {
+        schema_version,
+        id,
+        extends: b.extends.clone(),
+        components,
+        removed_components,
+        assets,
+    })
+}
+
+// -----------------------------------------------------------------------------
+// 5. `scenes/**/scene.json` & `scenes/**/layers/*.layer.json` 3-Way Merge
+// -----------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn merge_scenes(
+    base: &BTreeMap<String, LoadedScene>,
+    head: &BTreeMap<String, LoadedScene>,
+    incoming: &BTreeMap<String, LoadedScene>,
+    base_resolved: &BTreeMap<String, ResolvedPrefab>,
+    base_reg: &ComponentTypeRegistry,
+    head_reg: &ComponentTypeRegistry,
+    incoming_reg: &ComponentTypeRegistry,
+    ctx: &mut MergeCtx,
+) -> SceneResult<BTreeMap<String, LoadedScene>> {
+    let mut all_dirs: BTreeSet<&str> = BTreeSet::new();
+    all_dirs.extend(base.keys().map(String::as_str));
+    all_dirs.extend(head.keys().map(String::as_str));
+    all_dirs.extend(incoming.keys().map(String::as_str));
+
+    let mut out = BTreeMap::new();
+    for scene_dir in all_dirs {
+        let scene_file = format!("{scene_dir}/scene.json");
+        match (
+            base.get(scene_dir),
+            head.get(scene_dir),
+            incoming.get(scene_dir),
+        ) {
+            (None, None, None) => {}
+            (None, Some(h), None) => {
+                out.insert(scene_dir.to_owned(), h.clone());
+            }
+            (None, None, Some(i)) => {
+                out.insert(scene_dir.to_owned(), i.clone());
+                ctx.record_merged(&scene_file, None, None, None);
+            }
+            (None, Some(h), Some(i)) => {
+                let hv = to_canonical_value(h).map_err(|e| e.with_file_if_absent(&scene_file))?;
+                let iv = to_canonical_value(i).map_err(|e| e.with_file_if_absent(&scene_file))?;
+                if hv == iv {
+                    out.insert(scene_dir.to_owned(), h.clone());
+                    ctx.record_merged(&scene_file, None, None, None);
+                } else {
+                    ctx.push_conflict(&scene_file, None, None, None, Value::Null, hv, iv);
+                }
+            }
+            (Some(_), None, None) => {
+                ctx.record_merged(&scene_file, None, None, None);
+            }
+            (Some(b), None, Some(i)) => {
+                let bv = to_canonical_value(b).map_err(|e| e.with_file_if_absent(&scene_file))?;
+                let iv = to_canonical_value(i).map_err(|e| e.with_file_if_absent(&scene_file))?;
+                if bv != iv {
+                    ctx.push_conflict(&scene_file, None, None, None, bv, Value::Null, iv);
+                }
+            }
+            (Some(b), Some(h), None) => {
+                let bv = to_canonical_value(b).map_err(|e| e.with_file_if_absent(&scene_file))?;
+                let hv = to_canonical_value(h).map_err(|e| e.with_file_if_absent(&scene_file))?;
+                if bv == hv {
+                    ctx.record_merged(&scene_file, None, None, None);
+                } else {
+                    ctx.push_conflict(&scene_file, None, None, None, bv, hv, Value::Null);
+                }
+            }
+            (Some(b), Some(h), Some(i)) => {
+                let merged = merge_single_scene(
+                    scene_dir,
+                    b,
+                    h,
+                    i,
+                    base_resolved,
+                    base_reg,
+                    head_reg,
+                    incoming_reg,
+                    ctx,
+                )?;
+                out.insert(scene_dir.to_owned(), merged);
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_single_scene(
+    scene_dir: &str,
+    b: &LoadedScene,
+    h: &LoadedScene,
+    i: &LoadedScene,
+    base_resolved: &BTreeMap<String, ResolvedPrefab>,
+    base_reg: &ComponentTypeRegistry,
+    head_reg: &ComponentTypeRegistry,
+    incoming_reg: &ComponentTypeRegistry,
+    ctx: &mut MergeCtx,
+) -> SceneResult<LoadedScene> {
+    let scene_file = format!("{scene_dir}/scene.json");
+
+    // 1. Merge `scene.json` metadata.
+    let merged_scene_doc = merge_scene_document(&b.scene, &h.scene, &i.scene, &scene_file, ctx)?;
+
+    // Initialize surviving layers map in declared order.
+    let mut merged_layers: BTreeMap<String, LayerDocument> = BTreeMap::new();
+    for layer_entry in &merged_scene_doc.layers {
+        let layer_name = extract_layer_name(layer_entry);
+        merged_layers.insert(
+            layer_name.to_owned(),
+            LayerDocument {
+                schema_version: LAYER_SCHEMA_VERSION,
+                name: layer_name.to_owned(),
+                entities: Vec::new(),
+            },
+        );
+    }
+
+    // 2. Build scene-wide entity maps keyed by semantic `entity.id` across ALL layers.
+    let base_entities = index_scene_entities(b);
+    let head_entities = index_scene_entities(h);
+    let incoming_entities = index_scene_entities(i);
+
+    let mut all_entity_ids: BTreeSet<&str> = BTreeSet::new();
+    all_entity_ids.extend(base_entities.keys().copied());
+    all_entity_ids.extend(head_entities.keys().copied());
+    all_entity_ids.extend(incoming_entities.keys().copied());
+
+    for entity_id in all_entity_ids {
+        match (
+            base_entities.get(entity_id).copied(),
+            head_entities.get(entity_id).copied(),
+            incoming_entities.get(entity_id).copied(),
+        ) {
+            (None, None, None) => {}
+            (None, Some((hl, he)), None) => {
+                insert_entity_into_layer(
+                    scene_dir,
+                    &mut merged_layers,
+                    hl,
+                    he.clone(),
+                    Value::Null,
+                    true,
+                    ctx,
+                )?;
+            }
+            (None, None, Some((il, ie))) => {
+                let layer_file = format!("{scene_dir}/layers/{il}.layer.json");
+                ctx.record_merged(&layer_file, Some(entity_id), None, None);
+                insert_entity_into_layer(
+                    scene_dir,
+                    &mut merged_layers,
+                    il,
+                    ie.clone(),
+                    Value::Null,
+                    false,
+                    ctx,
+                )?;
+            }
+            (None, Some((hl, he)), Some((il, ie))) => {
+                let h_snap = entity_snapshot_json(hl, he, scene_dir)?;
+                let i_snap = entity_snapshot_json(il, ie, scene_dir)?;
+                if h_snap == i_snap {
+                    let layer_file = format!("{scene_dir}/layers/{hl}.layer.json");
+                    ctx.record_merged(&layer_file, Some(entity_id), None, None);
+                    insert_entity_into_layer(
+                        scene_dir,
+                        &mut merged_layers,
+                        hl,
+                        he.clone(),
+                        Value::Null,
+                        true,
+                        ctx,
+                    )?;
+                } else {
+                    let layer_file = format!("{scene_dir}/layers/{hl}.layer.json");
+                    ctx.push_conflict(
+                        &layer_file,
+                        Some(entity_id),
+                        None,
+                        None,
+                        Value::Null,
+                        h_snap,
+                        i_snap,
+                    );
+                }
+            }
+            (Some((bl, _)), None, None) => {
+                // Both sides deleted this entity -> converges cleanly to deleted.
+                let layer_file = format!("{scene_dir}/layers/{bl}.layer.json");
+                ctx.record_merged(&layer_file, Some(entity_id), None, None);
+            }
+            (Some((bl, be)), None, Some((il, ie))) => {
+                // Deleted in `head`; conflict if `incoming` mutated ANY aspect of this entity.
+                let b_snap = entity_snapshot_json(bl, be, scene_dir)?;
+                let i_snap = entity_snapshot_json(il, ie, scene_dir)?;
+                if b_snap != i_snap {
+                    let layer_file = format!("{scene_dir}/layers/{bl}.layer.json");
+                    ctx.push_conflict(
+                        &layer_file,
+                        Some(entity_id),
+                        None,
+                        None,
+                        b_snap,
+                        Value::Null,
+                        i_snap,
+                    );
+                }
+            }
+            (Some((bl, be)), Some((hl, he)), None) => {
+                // Deleted in `incoming`; conflict if `head` mutated ANY aspect of this entity.
+                let b_snap = entity_snapshot_json(bl, be, scene_dir)?;
+                let h_snap = entity_snapshot_json(hl, he, scene_dir)?;
+                if b_snap == h_snap {
+                    let layer_file = format!("{scene_dir}/layers/{bl}.layer.json");
+                    ctx.record_merged(&layer_file, Some(entity_id), None, None);
+                } else {
+                    let layer_file = format!("{scene_dir}/layers/{hl}.layer.json");
+                    ctx.push_conflict(
+                        &layer_file,
+                        Some(entity_id),
+                        None,
+                        None,
+                        b_snap,
+                        h_snap,
+                        Value::Null,
+                    );
+                }
+            }
+            (Some((bl, be)), Some((hl, he)), Some((il, ie))) => {
+                let (merged_layer, merged_entity) = merge_single_entity(
+                    scene_dir,
+                    bl,
+                    be,
+                    hl,
+                    he,
+                    il,
+                    ie,
+                    base_resolved,
+                    base_reg,
+                    head_reg,
+                    incoming_reg,
+                    ctx,
+                )?;
+                let b_snap = entity_snapshot_json(bl, be, scene_dir)?;
+                insert_entity_into_layer(
+                    scene_dir,
+                    &mut merged_layers,
+                    &merged_layer,
+                    merged_entity,
+                    b_snap,
+                    merged_layer == hl,
+                    ctx,
+                )?;
+            }
+        }
+    }
+
+    for layer_doc in merged_layers.values_mut() {
+        layer_doc.entities.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+
+    Ok(LoadedScene {
+        scene: merged_scene_doc,
+        layers: merged_layers,
+    })
+}
+
+fn insert_entity_into_layer(
+    scene_dir: &str,
+    merged_layers: &mut BTreeMap<String, LayerDocument>,
+    target_layer: &str,
+    entity: EntitySpec,
+    base_snap: Value,
+    from_head: bool,
+    ctx: &mut MergeCtx,
+) -> SceneResult<()> {
+    if let Some(layer_doc) = merged_layers.get_mut(target_layer) {
+        layer_doc.entities.push(entity);
+    } else {
+        let layer_file = format!("{scene_dir}/layers/{target_layer}.layer.json");
+        let snap = entity_snapshot_json(target_layer, &entity, scene_dir)?;
+        let (head_val, incoming_val) = if from_head {
+            (snap, Value::Null)
+        } else {
+            (Value::Null, snap)
+        };
+        ctx.push_conflict(
+            &layer_file,
+            Some(&entity.id),
+            Some("$entity"),
+            Some("layer"),
+            base_snap,
+            head_val,
+            incoming_val,
+        );
+    }
+    Ok(())
+}
+
+fn merge_scene_document(
+    b: &SceneDocument,
+    h: &SceneDocument,
+    i: &SceneDocument,
+    scene_file: &str,
+    ctx: &mut MergeCtx,
+) -> SceneResult<SceneDocument> {
+    let schema_version = merge_atomic_leaf(
+        &b.schema_version,
+        &h.schema_version,
+        &i.schema_version,
+        scene_file,
+        None,
+        None,
+        Some("schema_version"),
+        ctx,
+    )?;
+    let id = merge_atomic_leaf(&b.id, &h.id, &i.id, scene_file, None, None, Some("id"), ctx)?;
+    let camera = merge_camera_spec(&b.camera, &h.camera, &i.camera, scene_file, ctx)?;
+    let environment = merge_environment_spec(
+        &b.environment,
+        &h.environment,
+        &i.environment,
+        scene_file,
+        ctx,
+    )?;
+    let layers = merge_atomic_leaf(
+        &b.layers,
+        &h.layers,
+        &i.layers,
+        scene_file,
+        None,
+        None,
+        Some("layers"),
+        ctx,
+    )?;
+    let ui = merge_atomic_leaf(&b.ui, &h.ui, &i.ui, scene_file, None, None, Some("ui"), ctx)?;
+
+    Ok(SceneDocument {
+        schema_version,
+        id,
+        camera,
+        environment,
+        layers,
+        ui,
+    })
+}
+
+fn merge_camera_spec(
+    b: &CameraSpec,
+    h: &CameraSpec,
+    i: &CameraSpec,
+    scene_file: &str,
+    ctx: &mut MergeCtx,
+) -> SceneResult<CameraSpec> {
+    Ok(CameraSpec {
+        projection: merge_atomic_leaf(
+            &b.projection,
+            &h.projection,
+            &i.projection,
+            scene_file,
+            None,
+            Some("camera"),
+            Some("projection"),
+            ctx,
+        )?,
+        pos: merge_atomic_leaf(
+            &b.pos,
+            &h.pos,
+            &i.pos,
+            scene_file,
+            None,
+            Some("camera"),
+            Some("pos"),
+            ctx,
+        )?,
+        target: merge_atomic_leaf(
+            &b.target,
+            &h.target,
+            &i.target,
+            scene_file,
+            None,
+            Some("camera"),
+            Some("target"),
+            ctx,
+        )?,
+        up: merge_atomic_leaf(
+            &b.up,
+            &h.up,
+            &i.up,
+            scene_file,
+            None,
+            Some("camera"),
+            Some("up"),
+            ctx,
+        )?,
+        fov_deg: merge_atomic_leaf(
+            &b.fov_deg,
+            &h.fov_deg,
+            &i.fov_deg,
+            scene_file,
+            None,
+            Some("camera"),
+            Some("fov_deg"),
+            ctx,
+        )?,
+        ortho_height: merge_atomic_leaf(
+            &b.ortho_height,
+            &h.ortho_height,
+            &i.ortho_height,
+            scene_file,
+            None,
+            Some("camera"),
+            Some("ortho_height"),
+            ctx,
+        )?,
+        near: merge_atomic_leaf(
+            &b.near,
+            &h.near,
+            &i.near,
+            scene_file,
+            None,
+            Some("camera"),
+            Some("near"),
+            ctx,
+        )?,
+        far: merge_atomic_leaf(
+            &b.far,
+            &h.far,
+            &i.far,
+            scene_file,
+            None,
+            Some("camera"),
+            Some("far"),
+            ctx,
+        )?,
+    })
+}
+
+fn merge_environment_spec(
+    b: &EnvironmentSpec,
+    h: &EnvironmentSpec,
+    i: &EnvironmentSpec,
+    scene_file: &str,
+    ctx: &mut MergeCtx,
+) -> SceneResult<EnvironmentSpec> {
+    Ok(EnvironmentSpec {
+        ambient_color: merge_atomic_leaf(
+            &b.ambient_color,
+            &h.ambient_color,
+            &i.ambient_color,
+            scene_file,
+            None,
+            Some("environment"),
+            Some("ambient_color"),
+            ctx,
+        )?,
+        ambient_intensity: merge_atomic_leaf(
+            &b.ambient_intensity,
+            &h.ambient_intensity,
+            &i.ambient_intensity,
+            scene_file,
+            None,
+            Some("environment"),
+            Some("ambient_intensity"),
+            ctx,
+        )?,
+        clear_color: merge_atomic_leaf(
+            &b.clear_color,
+            &h.clear_color,
+            &i.clear_color,
+            scene_file,
+            None,
+            Some("environment"),
+            Some("clear_color"),
+            ctx,
+        )?,
+        fog_enabled: merge_atomic_leaf(
+            &b.fog_enabled,
+            &h.fog_enabled,
+            &i.fog_enabled,
+            scene_file,
+            None,
+            Some("environment"),
+            Some("fog_enabled"),
+            ctx,
+        )?,
+    })
+}
+
+fn extract_layer_name(entry: &str) -> &str {
+    let file_name = entry.rsplit('/').next().unwrap_or(entry);
+    file_name.strip_suffix(".layer.json").unwrap_or(file_name)
+}
+
+fn index_scene_entities(scene: &LoadedScene) -> BTreeMap<&str, (&str, &EntitySpec)> {
+    let mut map = BTreeMap::new();
+    for (layer_name, layer_doc) in &scene.layers {
+        for entity in &layer_doc.entities {
+            map.insert(entity.id.as_str(), (layer_name.as_str(), entity));
+        }
+    }
+    map
+}
+
+fn entity_snapshot_json(
+    layer_name: &str,
+    entity: &EntitySpec,
+    scene_dir: &str,
+) -> SceneResult<Value> {
+    let layer_file = format!("{scene_dir}/layers/{layer_name}.layer.json");
+    let mut normalized = entity.clone();
+    normalized.assets = normalize_asset_bindings_lossless(&normalized.assets);
+    let mut val =
+        to_canonical_value(&normalized).map_err(|e| e.with_file_if_absent(&layer_file))?;
+    if let Value::Object(ref mut obj) = val {
+        obj.insert("layer".to_owned(), Value::String(layer_name.to_owned()));
+    }
+    Ok(val)
+}
+
+fn entity_body_snapshot_json(entity: &EntitySpec, layer_file: &str) -> SceneResult<Value> {
+    let mut normalized = entity.clone();
+    normalized.parent = None;
+    normalized.assets = normalize_asset_bindings_lossless(&normalized.assets);
+    to_canonical_value(&normalized).map_err(|e| e.with_file_if_absent(layer_file))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_single_entity(
+    scene_dir: &str,
+    bl: &str,
+    be: &EntitySpec,
+    hl: &str,
+    he: &EntitySpec,
+    il: &str,
+    ie: &EntitySpec,
+    base_resolved: &BTreeMap<String, ResolvedPrefab>,
+    base_reg: &ComponentTypeRegistry,
+    head_reg: &ComponentTypeRegistry,
+    incoming_reg: &ComponentTypeRegistry,
+    ctx: &mut MergeCtx,
+) -> SceneResult<(String, EntitySpec)> {
+    let entity_id = be.id.as_str();
+    let base_layer_file = format!("{scene_dir}/layers/{bl}.layer.json");
+
+    // 1. Merge `layer` placement.
+    let merged_layer = merge_atomic_leaf(
+        &bl.to_owned(),
+        &hl.to_owned(),
+        &il.to_owned(),
+        &base_layer_file,
+        Some(entity_id),
+        Some("$entity"),
+        Some("layer"),
+        ctx,
+    )?;
+
+    let layer_file = format!("{scene_dir}/layers/{merged_layer}.layer.json");
+
+    // 2. Merge `parent` link.
+    let merged_parent = merge_atomic_leaf(
+        &be.parent,
+        &he.parent,
+        &ie.parent,
+        &layer_file,
+        Some(entity_id),
+        Some("$entity"),
+        Some("parent"),
+        ctx,
+    )?;
+
+    // 3. Merge `prefab` change (guards against mixing `components` vs `overrides` or switching
+    //    prefab while the other side mutated components/overrides/removed_components/assets).
+    if he.prefab != be.prefab || ie.prefab != be.prefab {
+        let b_body = entity_body_snapshot_json(be, &layer_file)?;
+        let h_body = entity_body_snapshot_json(he, &layer_file)?;
+        let i_body = entity_body_snapshot_json(ie, &layer_file)?;
+
+        if h_body == i_body {
+            ctx.record_merged(
+                &layer_file,
+                Some(entity_id),
+                Some("$entity"),
+                Some("prefab"),
+            );
+            let mut merged = he.clone();
+            merged.parent = merged_parent;
+            return Ok((merged_layer, merged));
+        }
+        if i_body == b_body {
+            let mut merged = he.clone();
+            merged.parent = merged_parent;
+            return Ok((merged_layer, merged));
+        }
+        if h_body == b_body {
+            ctx.record_merged(
+                &layer_file,
+                Some(entity_id),
+                Some("$entity"),
+                Some("prefab"),
+            );
+            let mut merged = ie.clone();
+            merged.parent = merged_parent;
+            return Ok((merged_layer, merged));
+        }
+
+        ctx.push_conflict(
+            &layer_file,
+            Some(entity_id),
+            Some("$entity"),
+            Some("prefab"),
+            b_body,
+            h_body,
+            i_body,
+        );
+        let mut fallback = he.clone();
+        fallback.parent = merged_parent;
+        return Ok((merged_layer, fallback));
+    }
+
+    // 4. `prefab` is identical across `base`, `head`, and `incoming`: merge components/overrides,
+    //    `removed_components`, and `assets` at full granularity.
+    let (components, overrides, removed_components) = if let Some(prefab_ref) = &be.prefab {
+        let inherited_parent_comps =
+            lookup_resolved_prefab(prefab_ref, base_resolved).map(|resolved| &resolved.components);
+        let (merged_overrides, merged_removed) = merge_component_maps(
+            &be.overrides,
+            &be.removed_components,
+            &he.overrides,
+            &he.removed_components,
+            &ie.overrides,
+            &ie.removed_components,
+            inherited_parent_comps,
+            base_reg,
+            head_reg,
+            incoming_reg,
+            &layer_file,
+            Some(entity_id),
+            ctx,
+        )?;
+        (ComponentMap::new(), merged_overrides, merged_removed)
+    } else {
+        let empty_removed = BTreeSet::new();
+        let (merged_components, _) = merge_component_maps(
+            &be.components,
+            &empty_removed,
+            &he.components,
+            &empty_removed,
+            &ie.components,
+            &empty_removed,
+            None,
+            base_reg,
+            head_reg,
+            incoming_reg,
+            &layer_file,
+            Some(entity_id),
+            ctx,
+        )?;
+        (merged_components, ComponentMap::new(), BTreeSet::new())
+    };
+
+    let assets = merge_asset_bindings(
+        &be.assets,
+        &he.assets,
+        &ie.assets,
+        &layer_file,
+        Some(entity_id),
+        ctx,
+    )?;
+
+    Ok((
+        merged_layer,
+        EntitySpec {
+            id: be.id.clone(),
+            parent: merged_parent,
+            prefab: be.prefab.clone(),
+            components,
+            overrides,
+            removed_components,
+            assets,
+        },
+    ))
+}
+
+// -----------------------------------------------------------------------------
+// 6. `ui/**/*.ui.json` Node-Keyed 3-Way Merge
+// -----------------------------------------------------------------------------
+
+fn merge_ui_docs(
+    base: &BTreeMap<String, UiDocument>,
+    head: &BTreeMap<String, UiDocument>,
+    incoming: &BTreeMap<String, UiDocument>,
+    ctx: &mut MergeCtx,
+) -> SceneResult<BTreeMap<String, UiDocument>> {
+    let mut all_paths: BTreeSet<&str> = BTreeSet::new();
+    all_paths.extend(base.keys().map(String::as_str));
+    all_paths.extend(head.keys().map(String::as_str));
+    all_paths.extend(incoming.keys().map(String::as_str));
+
+    let mut out = BTreeMap::new();
+    for ui_path in all_paths {
+        match (base.get(ui_path), head.get(ui_path), incoming.get(ui_path)) {
+            (None, None, None) => {}
+            (None, Some(h), None) => {
+                out.insert(ui_path.to_owned(), h.clone());
+            }
+            (None, None, Some(i)) => {
+                out.insert(ui_path.to_owned(), i.clone());
+                ctx.record_merged(ui_path, None, None, None);
+            }
+            (None, Some(h), Some(i)) => {
+                let hv = to_canonical_value(h).map_err(|e| e.with_file_if_absent(ui_path))?;
+                let iv = to_canonical_value(i).map_err(|e| e.with_file_if_absent(ui_path))?;
+                if hv == iv {
+                    out.insert(ui_path.to_owned(), h.clone());
+                    ctx.record_merged(ui_path, None, None, None);
+                } else {
+                    ctx.push_conflict(ui_path, None, None, None, Value::Null, hv, iv);
+                }
+            }
+            (Some(_), None, None) => {
+                ctx.record_merged(ui_path, None, None, None);
+            }
+            (Some(b), None, Some(i)) => {
+                let bv = to_canonical_value(b).map_err(|e| e.with_file_if_absent(ui_path))?;
+                let iv = to_canonical_value(i).map_err(|e| e.with_file_if_absent(ui_path))?;
+                if bv != iv {
+                    ctx.push_conflict(ui_path, None, None, None, bv, Value::Null, iv);
+                }
+            }
+            (Some(b), Some(h), None) => {
+                let bv = to_canonical_value(b).map_err(|e| e.with_file_if_absent(ui_path))?;
+                let hv = to_canonical_value(h).map_err(|e| e.with_file_if_absent(ui_path))?;
+                if bv == hv {
+                    ctx.record_merged(ui_path, None, None, None);
+                } else {
+                    ctx.push_conflict(ui_path, None, None, None, bv, hv, Value::Null);
+                }
+            }
+            (Some(b), Some(h), Some(i)) => {
+                let merged = merge_single_ui_doc(b, h, i, ui_path, ctx)?;
+                out.insert(ui_path.to_owned(), merged);
+            }
+        }
+    }
+    Ok(out)
+}
+
+struct IndexedUiNode<'a> {
+    node: &'a UiNodeSpec,
+    parent_id: Option<&'a str>,
+    child_ids: Vec<&'a str>,
+}
+
+fn index_ui_tree<'a>(root: &'a UiNodeSpec) -> BTreeMap<&'a str, IndexedUiNode<'a>> {
+    let mut map = BTreeMap::new();
+    let mut stack: Vec<(&'a UiNodeSpec, Option<&'a str>)> = vec![(root, None)];
+    while let Some((node, parent_id)) = stack.pop() {
+        let child_ids: Vec<&'a str> = node.children.iter().map(|c| c.id.as_str()).collect();
+        map.insert(
+            node.id.as_str(),
+            IndexedUiNode {
+                node,
+                parent_id,
+                child_ids,
+            },
+        );
+        for child in node.children.iter().rev() {
+            stack.push((child, Some(node.id.as_str())));
+        }
+    }
+    map
+}
+
+fn ui_node_props_json(node: &UiNodeSpec, ui_path: &str) -> SceneResult<Map<String, Value>> {
+    let mut shallow = node.clone();
+    shallow.children.clear();
+    let val = to_canonical_value(&shallow).map_err(|e| e.with_file_if_absent(ui_path))?;
+    match val {
+        Value::Object(mut obj) => {
+            obj.remove("children");
+            Ok(obj)
+        }
+        _ => Err(SceneError::new(
+            SceneErrorCode::ErrUiValidation,
+            "",
+            "UI node failed to serialize as JSON object",
+        )
+        .with_file(ui_path)),
+    }
+}
+
+fn ui_node_snapshot_with_structure(
+    indexed: &IndexedUiNode<'_>,
+    ui_path: &str,
+) -> SceneResult<Value> {
+    let mut obj = ui_node_props_json(indexed.node, ui_path)?;
+    obj.insert(
+        "parent".to_owned(),
+        indexed
+            .parent_id
+            .map_or(Value::Null, |p| Value::String(p.to_owned())),
+    );
+    obj.insert(
+        "children".to_owned(),
+        Value::Array(
+            indexed
+                .child_ids
+                .iter()
+                .map(|c| Value::String((*c).to_owned()))
+                .collect(),
+        ),
+    );
+    Ok(Value::Object(obj))
+}
+
+fn merge_single_ui_doc(
+    b: &UiDocument,
+    h: &UiDocument,
+    i: &UiDocument,
+    ui_path: &str,
+    ctx: &mut MergeCtx,
+) -> SceneResult<UiDocument> {
+    let schema_version = merge_atomic_leaf(
+        &b.schema_version,
+        &h.schema_version,
+        &i.schema_version,
+        ui_path,
+        None,
+        None,
+        Some("schema_version"),
+        ctx,
+    )?;
+
+    let root_id = merge_atomic_leaf(
+        &b.root.id,
+        &h.root.id,
+        &i.root.id,
+        ui_path,
+        None,
+        None,
+        Some("root.id"),
+        ctx,
+    )?;
+
+    let b_nodes = index_ui_tree(&b.root);
+    let h_nodes = index_ui_tree(&h.root);
+    let i_nodes = index_ui_tree(&i.root);
+
+    let mut all_ids: BTreeSet<&str> = BTreeSet::new();
+    all_ids.extend(b_nodes.keys().copied());
+    all_ids.extend(h_nodes.keys().copied());
+    all_ids.extend(i_nodes.keys().copied());
+
+    let mut surviving_nodes: BTreeMap<String, (Option<String>, UiNodeSpec)> = BTreeMap::new();
+    let conflicts_before = ctx.conflicts.len();
+
+    for node_id in all_ids {
+        match (
+            b_nodes.get(node_id),
+            h_nodes.get(node_id),
+            i_nodes.get(node_id),
+        ) {
+            (None, None, None) => {}
+            (None, Some(hn), None) => {
+                let mut shallow = hn.node.clone();
+                shallow.children.clear();
+                surviving_nodes.insert(
+                    node_id.to_owned(),
+                    (hn.parent_id.map(str::to_owned), shallow),
+                );
+            }
+            (None, None, Some(in_)) => {
+                ctx.record_merged(ui_path, Some(node_id), None, None);
+                let mut shallow = in_.node.clone();
+                shallow.children.clear();
+                surviving_nodes.insert(
+                    node_id.to_owned(),
+                    (in_.parent_id.map(str::to_owned), shallow),
+                );
+            }
+            (None, Some(hn), Some(in_)) => {
+                let h_snap = ui_node_snapshot_with_structure(hn, ui_path)?;
+                let i_snap = ui_node_snapshot_with_structure(in_, ui_path)?;
+                if h_snap == i_snap {
+                    ctx.record_merged(ui_path, Some(node_id), None, None);
+                    let mut shallow = hn.node.clone();
+                    shallow.children.clear();
+                    surviving_nodes.insert(
+                        node_id.to_owned(),
+                        (hn.parent_id.map(str::to_owned), shallow),
+                    );
+                } else {
+                    ctx.push_conflict(
+                        ui_path,
+                        Some(node_id),
+                        None,
+                        None,
+                        Value::Null,
+                        h_snap,
+                        i_snap,
+                    );
+                }
+            }
+            (Some(_), None, None) => {
+                ctx.record_merged(ui_path, Some(node_id), None, None);
+            }
+            (Some(bn), None, Some(in_)) => {
+                let b_snap = ui_node_snapshot_with_structure(bn, ui_path)?;
+                let i_snap = ui_node_snapshot_with_structure(in_, ui_path)?;
+                if b_snap != i_snap {
+                    ctx.push_conflict(
+                        ui_path,
+                        Some(node_id),
+                        None,
+                        None,
+                        b_snap,
+                        Value::Null,
+                        i_snap,
+                    );
+                }
+            }
+            (Some(bn), Some(hn), None) => {
+                let b_snap = ui_node_snapshot_with_structure(bn, ui_path)?;
+                let h_snap = ui_node_snapshot_with_structure(hn, ui_path)?;
+                if b_snap == h_snap {
+                    ctx.record_merged(ui_path, Some(node_id), None, None);
+                } else {
+                    ctx.push_conflict(
+                        ui_path,
+                        Some(node_id),
+                        None,
+                        None,
+                        b_snap,
+                        h_snap,
+                        Value::Null,
+                    );
+                }
+            }
+            (Some(bn), Some(hn), Some(in_)) => {
+                let merged_parent = merge_atomic_leaf(
+                    &bn.parent_id.map(str::to_owned),
+                    &hn.parent_id.map(str::to_owned),
+                    &in_.parent_id.map(str::to_owned),
+                    ui_path,
+                    Some(node_id),
+                    Some("$node"),
+                    Some("parent"),
+                    ctx,
+                )?;
+
+                let merged_node = merge_ui_node_fields(bn.node, hn.node, in_.node, ui_path, ctx)?;
+                surviving_nodes.insert(node_id.to_owned(), (merged_parent, merged_node));
+            }
+        }
+    }
+
+    // Group surviving children by parent and determine deterministic sibling order.
+    let mut children_by_parent: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (node_id, (parent_opt, _)) in &surviving_nodes {
+        if let Some(parent_id) = parent_opt {
+            if !surviving_nodes.contains_key(parent_id) {
+                if ctx.conflicts.len() == conflicts_before {
+                    return Err(SceneError::new(
+                        SceneErrorCode::ErrUiNodeNotFound,
+                        "",
+                        format!(
+                            "UI node '{node_id}' references deleted or missing parent '{parent_id}'"
+                        ),
+                    )
+                    .with_file(ui_path));
+                }
+                continue;
+            }
+            children_by_parent
+                .entry(parent_id.clone())
+                .or_default()
+                .push(node_id.clone());
+        }
+    }
+
+    let mut ordered_children: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (parent_id, surv_set_vec) in children_by_parent {
+        let surv_set: BTreeSet<&str> = surv_set_vec.iter().map(String::as_str).collect();
+        let b_kids: Vec<&str> = b_nodes
+            .get(parent_id.as_str())
+            .map(|n| n.child_ids.clone())
+            .unwrap_or_default();
+        let h_kids: Vec<&str> = h_nodes
+            .get(parent_id.as_str())
+            .map(|n| n.child_ids.clone())
+            .unwrap_or_default();
+        let i_kids: Vec<&str> = i_nodes
+            .get(parent_id.as_str())
+            .map(|n| n.child_ids.clone())
+            .unwrap_or_default();
+
+        let order = merge_ui_child_order(
+            &parent_id, &surv_set, &b_kids, &h_kids, &i_kids, ui_path, ctx,
+        );
+        ordered_children.insert(parent_id, order);
+    }
+
+    if ctx.conflicts.len() > conflicts_before {
+        return Ok(h.clone());
+    }
+
+    // Reconstruct the nested tree starting from `root_id`, detecting any parent cycle or orphans.
+    let mut visited = BTreeSet::new();
+    let root = build_ui_subtree(
+        &root_id,
+        &surviving_nodes,
+        &ordered_children,
+        &mut visited,
+        ui_path,
+    )?;
+
+    if visited.len() != surviving_nodes.len() {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrUiValidation,
+            "",
+            "merged UI document contains cyclic or detached nodes unreachable from root",
+        )
+        .with_file(ui_path));
+    }
+
+    Ok(UiDocument {
+        schema_version,
+        root,
+    })
+}
+
+fn merge_ui_node_fields(
+    b: &UiNodeSpec,
+    h: &UiNodeSpec,
+    i: &UiNodeSpec,
+    ui_path: &str,
+    ctx: &mut MergeCtx,
+) -> SceneResult<UiNodeSpec> {
+    let nid = Some(b.id.as_str());
+
+    let z_index = merge_atomic_leaf(
+        &b.z_index,
+        &h.z_index,
+        &i.z_index,
+        ui_path,
+        nid,
+        None,
+        Some("z_index"),
+        ctx,
+    )?;
+    let visible = merge_atomic_leaf(
+        &b.visible,
+        &h.visible,
+        &i.visible,
+        ui_path,
+        nid,
+        None,
+        Some("visible"),
+        ctx,
+    )?;
+    let interactive = merge_atomic_leaf(
+        &b.interactive,
+        &h.interactive,
+        &i.interactive,
+        ui_path,
+        nid,
+        None,
+        Some("interactive"),
+        ctx,
+    )?;
+    let modal = merge_atomic_leaf(
+        &b.modal,
+        &h.modal,
+        &i.modal,
+        ui_path,
+        nid,
+        None,
+        Some("modal"),
+        ctx,
+    )?;
+    let focusable = merge_atomic_leaf(
+        &b.focusable,
+        &h.focusable,
+        &i.focusable,
+        ui_path,
+        nid,
+        None,
+        Some("focusable"),
+        ctx,
+    )?;
+    let tab_index = merge_atomic_leaf(
+        &b.tab_index,
+        &h.tab_index,
+        &i.tab_index,
+        ui_path,
+        nid,
+        None,
+        Some("tab_index"),
+        ctx,
+    )?;
+
+    let focus_neighbors = FocusNeighborsSpec {
+        up: merge_atomic_leaf(
+            &b.focus_neighbors.up,
+            &h.focus_neighbors.up,
+            &i.focus_neighbors.up,
+            ui_path,
+            nid,
+            Some("focus_neighbors"),
+            Some("up"),
+            ctx,
+        )?,
+        down: merge_atomic_leaf(
+            &b.focus_neighbors.down,
+            &h.focus_neighbors.down,
+            &i.focus_neighbors.down,
+            ui_path,
+            nid,
+            Some("focus_neighbors"),
+            Some("down"),
+            ctx,
+        )?,
+        left: merge_atomic_leaf(
+            &b.focus_neighbors.left,
+            &h.focus_neighbors.left,
+            &i.focus_neighbors.left,
+            ui_path,
+            nid,
+            Some("focus_neighbors"),
+            Some("left"),
+            ctx,
+        )?,
+        right: merge_atomic_leaf(
+            &b.focus_neighbors.right,
+            &h.focus_neighbors.right,
+            &i.focus_neighbors.right,
+            ui_path,
+            nid,
+            Some("focus_neighbors"),
+            Some("right"),
+            ctx,
+        )?,
+    };
+
+    let text = merge_ui_text_spec(
+        b.text.as_ref(),
+        h.text.as_ref(),
+        i.text.as_ref(),
+        ui_path,
+        &b.id,
+        ctx,
+    )?;
+    let style = merge_ui_style_spec(&b.style, &h.style, &i.style, ui_path, &b.id, ctx)?;
+
+    Ok(UiNodeSpec {
+        id: b.id.clone(),
+        z_index,
+        visible,
+        interactive,
+        modal,
+        focusable,
+        tab_index,
+        focus_neighbors,
+        text,
+        style,
+        children: Vec::new(),
+    })
+}
+
+fn merge_ui_text_spec(
+    b: Option<&UiTextSpec>,
+    h: Option<&UiTextSpec>,
+    i: Option<&UiTextSpec>,
+    ui_path: &str,
+    node_id: &str,
+    ctx: &mut MergeCtx,
+) -> SceneResult<Option<UiTextSpec>> {
+    let nid = Some(node_id);
+    match (b, h, i) {
+        (None, None, None) => Ok(None),
+        (None, Some(ht), None) => Ok(Some(ht.clone())),
+        (None, None, Some(it)) => {
+            ctx.record_merged(ui_path, nid, Some("text"), None);
+            Ok(Some(it.clone()))
+        }
+        (None, Some(ht), Some(it)) => {
+            let hv = to_canonical_value(ht).map_err(|e| e.with_file_if_absent(ui_path))?;
+            let iv = to_canonical_value(it).map_err(|e| e.with_file_if_absent(ui_path))?;
+            if hv == iv {
+                ctx.record_merged(ui_path, nid, Some("text"), None);
+                Ok(Some(ht.clone()))
+            } else {
+                ctx.push_conflict(ui_path, nid, Some("text"), None, Value::Null, hv, iv);
+                Ok(Some(ht.clone()))
+            }
+        }
+        (Some(_), None, None) => {
+            ctx.record_merged(ui_path, nid, Some("text"), None);
+            Ok(None)
+        }
+        (Some(bt), None, Some(it)) => {
+            let bv = to_canonical_value(bt).map_err(|e| e.with_file_if_absent(ui_path))?;
+            let iv = to_canonical_value(it).map_err(|e| e.with_file_if_absent(ui_path))?;
+            if bv != iv {
+                ctx.push_conflict(ui_path, nid, Some("text"), None, bv, Value::Null, iv);
+            }
+            Ok(None)
+        }
+        (Some(bt), Some(ht), None) => {
+            let bv = to_canonical_value(bt).map_err(|e| e.with_file_if_absent(ui_path))?;
+            let hv = to_canonical_value(ht).map_err(|e| e.with_file_if_absent(ui_path))?;
+            if bv == hv {
+                ctx.record_merged(ui_path, nid, Some("text"), None);
+                Ok(None)
+            } else {
+                ctx.push_conflict(ui_path, nid, Some("text"), None, bv, hv, Value::Null);
+                Ok(Some(ht.clone()))
+            }
+        }
+        (Some(bt), Some(ht), Some(it)) => Ok(Some(UiTextSpec {
+            content: merge_atomic_leaf(
+                &bt.content,
+                &ht.content,
+                &it.content,
+                ui_path,
+                nid,
+                Some("text"),
+                Some("content"),
+                ctx,
+            )?,
+            font_size: merge_atomic_leaf(
+                &bt.font_size,
+                &ht.font_size,
+                &it.font_size,
+                ui_path,
+                nid,
+                Some("text"),
+                Some("font_size"),
+                ctx,
+            )?,
+            line_height_ratio: merge_atomic_leaf(
+                &bt.line_height_ratio,
+                &ht.line_height_ratio,
+                &it.line_height_ratio,
+                ui_path,
+                nid,
+                Some("text"),
+                Some("line_height_ratio"),
+                ctx,
+            )?,
+            advance_ratio: merge_atomic_leaf(
+                &bt.advance_ratio,
+                &ht.advance_ratio,
+                &it.advance_ratio,
+                ui_path,
+                nid,
+                Some("text"),
+                Some("advance_ratio"),
+                ctx,
+            )?,
+            wrap: merge_atomic_leaf(
+                &bt.wrap,
+                &ht.wrap,
+                &it.wrap,
+                ui_path,
+                nid,
+                Some("text"),
+                Some("wrap"),
+                ctx,
+            )?,
+        })),
+    }
+}
+
+fn merge_ui_edges<T: Serialize + Clone>(
+    b: &UiEdges<T>,
+    h: &UiEdges<T>,
+    i: &UiEdges<T>,
+    ui_path: &str,
+    node_id: &str,
+    edge_group: &str,
+    ctx: &mut MergeCtx,
+) -> SceneResult<UiEdges<T>> {
+    let nid = Some(node_id);
+    Ok(UiEdges {
+        left: merge_atomic_leaf(
+            &b.left,
+            &h.left,
+            &i.left,
+            ui_path,
+            nid,
+            Some("style"),
+            Some(&format!("{edge_group}.left")),
+            ctx,
+        )?,
+        right: merge_atomic_leaf(
+            &b.right,
+            &h.right,
+            &i.right,
+            ui_path,
+            nid,
+            Some("style"),
+            Some(&format!("{edge_group}.right")),
+            ctx,
+        )?,
+        top: merge_atomic_leaf(
+            &b.top,
+            &h.top,
+            &i.top,
+            ui_path,
+            nid,
+            Some("style"),
+            Some(&format!("{edge_group}.top")),
+            ctx,
+        )?,
+        bottom: merge_atomic_leaf(
+            &b.bottom,
+            &h.bottom,
+            &i.bottom,
+            ui_path,
+            nid,
+            Some("style"),
+            Some(&format!("{edge_group}.bottom")),
+            ctx,
+        )?,
+    })
+}
+
+fn merge_ui_style_spec(
+    b: &UiStyleSpec,
+    h: &UiStyleSpec,
+    i: &UiStyleSpec,
+    ui_path: &str,
+    node_id: &str,
+    ctx: &mut MergeCtx,
+) -> SceneResult<UiStyleSpec> {
+    let nid = Some(node_id);
+    let st = Some("style");
+    Ok(UiStyleSpec {
+        display: merge_atomic_leaf(
+            &b.display,
+            &h.display,
+            &i.display,
+            ui_path,
+            nid,
+            st,
+            Some("display"),
+            ctx,
+        )?,
+        position: merge_atomic_leaf(
+            &b.position,
+            &h.position,
+            &i.position,
+            ui_path,
+            nid,
+            st,
+            Some("position"),
+            ctx,
+        )?,
+        flex_direction: merge_atomic_leaf(
+            &b.flex_direction,
+            &h.flex_direction,
+            &i.flex_direction,
+            ui_path,
+            nid,
+            st,
+            Some("flex_direction"),
+            ctx,
+        )?,
+        flex_wrap: merge_atomic_leaf(
+            &b.flex_wrap,
+            &h.flex_wrap,
+            &i.flex_wrap,
+            ui_path,
+            nid,
+            st,
+            Some("flex_wrap"),
+            ctx,
+        )?,
+        justify_content: merge_atomic_leaf(
+            &b.justify_content,
+            &h.justify_content,
+            &i.justify_content,
+            ui_path,
+            nid,
+            st,
+            Some("justify_content"),
+            ctx,
+        )?,
+        align_items: merge_atomic_leaf(
+            &b.align_items,
+            &h.align_items,
+            &i.align_items,
+            ui_path,
+            nid,
+            st,
+            Some("align_items"),
+            ctx,
+        )?,
+        align_self: merge_atomic_leaf(
+            &b.align_self,
+            &h.align_self,
+            &i.align_self,
+            ui_path,
+            nid,
+            st,
+            Some("align_self"),
+            ctx,
+        )?,
+        align_content: merge_atomic_leaf(
+            &b.align_content,
+            &h.align_content,
+            &i.align_content,
+            ui_path,
+            nid,
+            st,
+            Some("align_content"),
+            ctx,
+        )?,
+        width: merge_atomic_leaf(
+            &b.width,
+            &h.width,
+            &i.width,
+            ui_path,
+            nid,
+            st,
+            Some("width"),
+            ctx,
+        )?,
+        height: merge_atomic_leaf(
+            &b.height,
+            &h.height,
+            &i.height,
+            ui_path,
+            nid,
+            st,
+            Some("height"),
+            ctx,
+        )?,
+        min_width: merge_atomic_leaf(
+            &b.min_width,
+            &h.min_width,
+            &i.min_width,
+            ui_path,
+            nid,
+            st,
+            Some("min_width"),
+            ctx,
+        )?,
+        min_height: merge_atomic_leaf(
+            &b.min_height,
+            &h.min_height,
+            &i.min_height,
+            ui_path,
+            nid,
+            st,
+            Some("min_height"),
+            ctx,
+        )?,
+        max_width: merge_atomic_leaf(
+            &b.max_width,
+            &h.max_width,
+            &i.max_width,
+            ui_path,
+            nid,
+            st,
+            Some("max_width"),
+            ctx,
+        )?,
+        max_height: merge_atomic_leaf(
+            &b.max_height,
+            &h.max_height,
+            &i.max_height,
+            ui_path,
+            nid,
+            st,
+            Some("max_height"),
+            ctx,
+        )?,
+        margin: merge_ui_edges(
+            &b.margin, &h.margin, &i.margin, ui_path, node_id, "margin", ctx,
+        )?,
+        padding: merge_ui_edges(
+            &b.padding, &h.padding, &i.padding, ui_path, node_id, "padding", ctx,
+        )?,
+        border: merge_ui_edges(
+            &b.border, &h.border, &i.border, ui_path, node_id, "border", ctx,
+        )?,
+        inset: merge_ui_edges(&b.inset, &h.inset, &i.inset, ui_path, node_id, "inset", ctx)?,
+        gap: UiSize {
+            width: merge_atomic_leaf(
+                &b.gap.width,
+                &h.gap.width,
+                &i.gap.width,
+                ui_path,
+                nid,
+                st,
+                Some("gap.width"),
+                ctx,
+            )?,
+            height: merge_atomic_leaf(
+                &b.gap.height,
+                &h.gap.height,
+                &i.gap.height,
+                ui_path,
+                nid,
+                st,
+                Some("gap.height"),
+                ctx,
+            )?,
+        },
+        flex_grow: merge_atomic_leaf(
+            &b.flex_grow,
+            &h.flex_grow,
+            &i.flex_grow,
+            ui_path,
+            nid,
+            st,
+            Some("flex_grow"),
+            ctx,
+        )?,
+        flex_shrink: merge_atomic_leaf(
+            &b.flex_shrink,
+            &h.flex_shrink,
+            &i.flex_shrink,
+            ui_path,
+            nid,
+            st,
+            Some("flex_shrink"),
+            ctx,
+        )?,
+        flex_basis: merge_atomic_leaf(
+            &b.flex_basis,
+            &h.flex_basis,
+            &i.flex_basis,
+            ui_path,
+            nid,
+            st,
+            Some("flex_basis"),
+            ctx,
+        )?,
+        aspect_ratio: merge_atomic_leaf(
+            &b.aspect_ratio,
+            &h.aspect_ratio,
+            &i.aspect_ratio,
+            ui_path,
+            nid,
+            st,
+            Some("aspect_ratio"),
+            ctx,
+        )?,
+        overflow_x: merge_atomic_leaf(
+            &b.overflow_x,
+            &h.overflow_x,
+            &i.overflow_x,
+            ui_path,
+            nid,
+            st,
+            Some("overflow_x"),
+            ctx,
+        )?,
+        overflow_y: merge_atomic_leaf(
+            &b.overflow_y,
+            &h.overflow_y,
+            &i.overflow_y,
+            ui_path,
+            nid,
+            st,
+            Some("overflow_y"),
+            ctx,
+        )?,
+        grid_template_columns: merge_atomic_leaf(
+            &b.grid_template_columns,
+            &h.grid_template_columns,
+            &i.grid_template_columns,
+            ui_path,
+            nid,
+            st,
+            Some("grid_template_columns"),
+            ctx,
+        )?,
+        grid_template_rows: merge_atomic_leaf(
+            &b.grid_template_rows,
+            &h.grid_template_rows,
+            &i.grid_template_rows,
+            ui_path,
+            nid,
+            st,
+            Some("grid_template_rows"),
+            ctx,
+        )?,
+        grid_auto_columns: merge_atomic_leaf(
+            &b.grid_auto_columns,
+            &h.grid_auto_columns,
+            &i.grid_auto_columns,
+            ui_path,
+            nid,
+            st,
+            Some("grid_auto_columns"),
+            ctx,
+        )?,
+        grid_auto_rows: merge_atomic_leaf(
+            &b.grid_auto_rows,
+            &h.grid_auto_rows,
+            &i.grid_auto_rows,
+            ui_path,
+            nid,
+            st,
+            Some("grid_auto_rows"),
+            ctx,
+        )?,
+        grid_auto_flow: merge_atomic_leaf(
+            &b.grid_auto_flow,
+            &h.grid_auto_flow,
+            &i.grid_auto_flow,
+            ui_path,
+            nid,
+            st,
+            Some("grid_auto_flow"),
+            ctx,
+        )?,
+        grid_row: merge_atomic_leaf(
+            &b.grid_row,
+            &h.grid_row,
+            &i.grid_row,
+            ui_path,
+            nid,
+            st,
+            Some("grid_row"),
+            ctx,
+        )?,
+        grid_column: merge_atomic_leaf(
+            &b.grid_column,
+            &h.grid_column,
+            &i.grid_column,
+            ui_path,
+            nid,
+            st,
+            Some("grid_column"),
+            ctx,
+        )?,
+    })
+}
+
+fn merge_ui_child_order(
+    parent_id: &str,
+    surviving: &BTreeSet<&str>,
+    b_kids: &[&str],
+    h_kids: &[&str],
+    i_kids: &[&str],
+    ui_path: &str,
+    ctx: &mut MergeCtx,
+) -> Vec<String> {
+    let filter_surv = |list: &[&str]| -> Vec<String> {
+        list.iter()
+            .copied()
+            .filter(|id| surviving.contains(id))
+            .map(str::to_owned)
+            .collect()
+    };
+
+    let h_surv = filter_surv(h_kids);
+    let i_surv = filter_surv(i_kids);
+
+    if h_kids == b_kids {
+        return append_missing_surviving(i_surv, surviving);
+    }
+    if i_kids == b_kids {
+        return append_missing_surviving(h_surv, surviving);
+    }
+    if h_kids == i_kids {
+        return append_missing_surviving(h_surv, surviving);
+    }
+
+    // Check if both sides reordered surviving base children differently.
+    let b_surv: Vec<&str> = b_kids
+        .iter()
+        .copied()
+        .filter(|id| surviving.contains(id))
+        .collect();
+    let b_surv_set: BTreeSet<&str> = b_surv.iter().copied().collect();
+    let h_common: Vec<&str> = h_kids
+        .iter()
+        .copied()
+        .filter(|id| b_surv_set.contains(id))
+        .collect();
+    let i_common: Vec<&str> = i_kids
+        .iter()
+        .copied()
+        .filter(|id| b_surv_set.contains(id))
+        .collect();
+
+    if h_common != b_surv && i_common != b_surv && h_common != i_common {
+        ctx.push_conflict(
+            ui_path,
+            Some(parent_id),
+            None,
+            Some("children"),
+            Value::Array(
+                b_kids
+                    .iter()
+                    .map(|s| Value::String((*s).to_owned()))
+                    .collect(),
+            ),
+            Value::Array(
+                h_kids
+                    .iter()
+                    .map(|s| Value::String((*s).to_owned()))
+                    .collect(),
+            ),
+            Value::Array(
+                i_kids
+                    .iter()
+                    .map(|s| Value::String((*s).to_owned()))
+                    .collect(),
+            ),
+        );
+        return append_missing_surviving(h_surv, surviving);
+    }
+
+    // Combine non-conflicting sibling order: start from whichever side reordered common children
+    // (defaulting to `head`), then append any newly added surviving children from the other side.
+    let primary = if i_common != b_surv { i_surv } else { h_surv };
+    let secondary = if i_common != b_surv {
+        filter_surv(h_kids)
+    } else {
+        filter_surv(i_kids)
+    };
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::with_capacity(surviving.len());
+    for id in primary {
+        if seen.insert(id.clone()) {
+            out.push(id);
+        }
+    }
+    for id in secondary {
+        if seen.insert(id.clone()) {
+            out.push(id);
+        }
+    }
+    append_missing_surviving(out, surviving)
+}
+
+fn append_missing_surviving(mut list: Vec<String>, surviving: &BTreeSet<&str>) -> Vec<String> {
+    let mut seen: BTreeSet<String> = list.iter().cloned().collect();
+    for &id in surviving {
+        if seen.insert(id.to_owned()) {
+            list.push(id.to_owned());
+        }
+    }
+    list
+}
+
+fn build_ui_subtree(
+    node_id: &str,
+    surviving_nodes: &BTreeMap<String, (Option<String>, UiNodeSpec)>,
+    ordered_children: &BTreeMap<String, Vec<String>>,
+    visited: &mut BTreeSet<String>,
+    ui_path: &str,
+) -> SceneResult<UiNodeSpec> {
+    if !visited.insert(node_id.to_owned()) {
+        return Err(SceneError::new(
+            SceneErrorCode::ErrUiValidation,
+            "",
+            format!("UI node hierarchy cycle detected at '{node_id}'"),
+        )
+        .with_file(ui_path));
+    }
+
+    let (_, spec) = surviving_nodes.get(node_id).ok_or_else(|| {
+        SceneError::new(
+            SceneErrorCode::ErrUiNodeNotFound,
+            "",
+            format!("UI node '{node_id}' missing from merged document"),
+        )
+        .with_file(ui_path)
+    })?;
+
+    let mut node = spec.clone();
+    node.children.clear();
+    if let Some(child_ids) = ordered_children.get(node_id) {
+        for child_id in child_ids {
+            node.children.push(build_ui_subtree(
+                child_id,
+                surviving_nodes,
+                ordered_children,
+                visited,
+                ui_path,
+            )?);
+        }
+    }
+    Ok(node)
+}
+
+// -----------------------------------------------------------------------------
+// 7. Strict Deterministic Line-Hunk 3-Way Text Merge
+// -----------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LineHunk<'a> {
+    /// Half-open line index range in `base` replaced by `replacement`.
+    /// A pure insertion before `base[pos]` has `base_start == base_end == pos`.
+    base_start: usize,
+    base_end: usize,
+    replacement: Vec<&'a str>,
+}
+
+fn split_lines_preserving_newlines(text: &str) -> Vec<&str> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    text.split_inclusive('\n').collect()
+}
+
+fn diff_line_hunks<'a>(base: &[&'a str], side: &[&'a str]) -> Vec<LineHunk<'a>> {
+    let n = base.len();
+    let m = side.len();
+
+    let mut prefix = 0usize;
+    while prefix < n && prefix < m && base[prefix] == side[prefix] {
+        prefix += 1;
+    }
+
+    let mut suffix = 0usize;
+    while suffix < (n - prefix)
+        && suffix < (m - prefix)
+        && base[n - 1 - suffix] == side[m - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let b_mid = &base[prefix..n - suffix];
+    let s_mid = &side[prefix..m - suffix];
+
+    if b_mid.is_empty() && s_mid.is_empty() {
+        return Vec::new();
+    }
+
+    if b_mid.is_empty()
+        || s_mid.is_empty()
+        || b_mid.len().saturating_mul(s_mid.len()) > MAX_TEXT_LCS_CELLS
+    {
+        return vec![LineHunk {
+            base_start: prefix,
+            base_end: n - suffix,
+            replacement: s_mid.to_vec(),
+        }];
+    }
+
+    // Bottom-up LCS DP table: `dp[i][j]` = LCS length of `b_mid[i..]` and `s_mid[j..]`.
+    let b_len = b_mid.len();
+    let s_len = s_mid.len();
+    let stride = s_len + 1;
+    let mut dp = vec![0u32; (b_len + 1) * stride];
+
+    for i in (0..b_len).rev() {
+        for j in (0..s_len).rev() {
+            dp[i * stride + j] = if b_mid[i] == s_mid[j] {
+                dp[(i + 1) * stride + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+            };
+        }
+    }
+
+    let mut matches: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < b_len && j < s_len {
+        if b_mid[i] == s_mid[j] {
+            matches.push((prefix + i, prefix + j));
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+
+    // Build maximal contiguous edit hunks strictly anchored between matched base lines.
+    let mut hunks = Vec::new();
+    let mut cur_b = prefix;
+    let mut cur_s = prefix;
+    for (mb, ms) in matches {
+        if cur_b < mb || cur_s < ms {
+            hunks.push(LineHunk {
+                base_start: cur_b,
+                base_end: mb,
+                replacement: side[cur_s..ms].to_vec(),
+            });
+        }
+        cur_b = mb + 1;
+        cur_s = ms + 1;
+    }
+
+    let end_b = n - suffix;
+    let end_s = m - suffix;
+    if cur_b < end_b || cur_s < end_s {
+        hunks.push(LineHunk {
+            base_start: cur_b,
+            base_end: end_b,
+            replacement: side[cur_s..end_s].to_vec(),
+        });
+    }
+
+    hunks
+}
+
+/// Strictly non-overlapping, strictly non-adjacent (separated by >= 1 untouched base line)
+/// deterministic 3-way line-hunk merge.
+fn three_way_merge_text(base: &str, head: &str, incoming: &str) -> Result<String, ()> {
+    let base_lines = split_lines_preserving_newlines(base);
+    let head_lines = split_lines_preserving_newlines(head);
+    let incoming_lines = split_lines_preserving_newlines(incoming);
+
+    let head_hunks = diff_line_hunks(&base_lines, &head_lines);
+    let incoming_hunks = diff_line_hunks(&base_lines, &incoming_lines);
+
+    let mut out = String::with_capacity(head.len().max(incoming.len()));
+    let mut cursor = 0usize;
+    let mut hi = 0usize;
+    let mut ii = 0usize;
+
+    while hi < head_hunks.len() && ii < incoming_hunks.len() {
+        let h = &head_hunks[hi];
+        let inc = &incoming_hunks[ii];
+
+        if h == inc {
+            for line in &base_lines[cursor..h.base_start] {
+                out.push_str(line);
+            }
+            for line in &h.replacement {
+                out.push_str(line);
+            }
+            cursor = h.base_end;
+            hi += 1;
+            ii += 1;
+        } else if h.base_end < inc.base_start {
+            // Strictly separated by >= 1 untouched base line (`base_lines[h.base_end]`).
+            for line in &base_lines[cursor..h.base_start] {
+                out.push_str(line);
+            }
+            for line in &h.replacement {
+                out.push_str(line);
+            }
+            cursor = h.base_end;
+            hi += 1;
+        } else if inc.base_end < h.base_start {
+            // Strictly separated by >= 1 untouched base line (`base_lines[inc.base_end]`).
+            for line in &base_lines[cursor..inc.base_start] {
+                out.push_str(line);
+            }
+            for line in &inc.replacement {
+                out.push_str(line);
+            }
+            cursor = inc.base_end;
+            ii += 1;
+        } else {
+            // Overlapping, immediately adjacent (0 untouched base lines), or divergent insertions
+            // at the same anchor -> explicit conflict with zero fuzzy line shifting.
+            return Err(());
+        }
+    }
+
+    while hi < head_hunks.len() {
+        let h = &head_hunks[hi];
+        for line in &base_lines[cursor..h.base_start] {
+            out.push_str(line);
+        }
+        for line in &h.replacement {
+            out.push_str(line);
+        }
+        cursor = h.base_end;
+        hi += 1;
+    }
+
+    while ii < incoming_hunks.len() {
+        let inc = &incoming_hunks[ii];
+        for line in &base_lines[cursor..inc.base_start] {
+            out.push_str(line);
+        }
+        for line in &inc.replacement {
+            out.push_str(line);
+        }
+        cursor = inc.base_end;
+        ii += 1;
+    }
+
+    for line in &base_lines[cursor..] {
+        out.push_str(line);
+    }
+
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tethys_script::{ComponentSchemaDef, FieldSchemaDef, PodFieldType};
+    use tethys_sim::{KeyCode, UiDimension, UiLengthPercent, UiTextSpec};
+
+    fn build_base_workspace() -> ProjectWorkspace {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "project.toml".to_owned(),
+            r#"
+schema_version = 1
+name = "swarm_merge_fixture"
+profile = "Full3D"
+physics_plane = "XY"
+gravity = [0.0, -9.81, 0.0]
+entry_scene = "scenes/level_01/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+"#
+            .to_owned(),
+        );
+        files.insert(
+            "schemas/components.json".to_owned(),
+            r#"{
+  "schema_version": 1,
+  "components": {
+    "Health": {
+      "fields": [
+        { "name": "hp", "type": "i32", "default": 100 },
+        { "name": "max_hp", "type": "i32", "default": 100 }
+      ]
+    }
+  }
+}"#
+            .to_owned(),
+        );
+        files.insert(
+            "prefabs/enemy.prefab.json".to_owned(),
+            r#"{
+  "schema_version": 1,
+  "id": "enemy",
+  "components": {
+    "Transform3D": {
+      "pos": [0.0, 0.0, 0.0],
+      "scale": [1.0, 1.0, 1.0]
+    },
+    "Health": {
+      "hp": 100,
+      "max_hp": 100
+    }
+  },
+  "assets": {
+    "mesh": "meshes/enemy.glb",
+    "materials": {
+      "*": "mat_enemy_default",
+      "armor": "mat_iron"
+    },
+    "sound": "audio/growl.ogg"
+  }
+}"#
+            .to_owned(),
+        );
+        files.insert(
+            "ui/hud.ui.json".to_owned(),
+            r#"{
+  "schema_version": 1,
+  "root": {
+    "id": "hud_root",
+    "children": [
+      {
+        "id": "hp_label",
+        "visible": true,
+        "text": {
+          "content": "HP: 100",
+          "font_size": 16.0
+        },
+        "style": {
+          "width": { "px": 120.0 },
+          "height": { "px": 32.0 }
+        }
+      },
+      {
+        "id": "score_label",
+        "visible": true,
+        "text": {
+          "content": "Score: 0",
+          "font_size": 16.0
+        }
+      }
+    ]
+  }
+}"#
+            .to_owned(),
+        );
+        files.insert(
+            "scenes/level_01/scene.json".to_owned(),
+            r#"{
+  "schema_version": 1,
+  "id": "level_01",
+  "camera": {
+    "projection": "perspective",
+    "pos": [0.0, 5.0, 10.0],
+    "target": [0.0, 0.0, 0.0],
+    "fov_deg": 60.0
+  },
+  "layers": [
+    "layers/gameplay.layer.json",
+    "layers/props.layer.json"
+  ],
+  "ui": [
+    "ui/hud.ui.json"
+  ]
+}"#
+            .to_owned(),
+        );
+        files.insert(
+            "scenes/level_01/layers/gameplay.layer.json".to_owned(),
+            r#"{
+  "schema_version": 1,
+  "name": "gameplay",
+  "entities": [
+    {
+      "id": "door_14",
+      "components": {
+        "Transform3D": {
+          "pos": [0.0, 0.0, 0.0],
+          "scale": [1.0, 1.0, 1.0]
+        },
+        "Health": {
+          "hp": 50,
+          "max_hp": 50
+        }
+      },
+      "assets": {
+        "mesh": "meshes/door.glb",
+        "materials": {
+          "*": "mat_wood",
+          "handle": "mat_brass"
+        }
+      }
+    },
+    {
+      "id": "goblin_01",
+      "prefab": "prefabs/enemy.prefab.json"
+    },
+    {
+      "id": "parent_x",
+      "components": {
+        "Transform3D": {
+          "pos": [2.0, 0.0, 0.0]
+        }
+      }
+    },
+    {
+      "id": "node_a",
+      "components": {
+        "Transform3D": {}
+      }
+    },
+    {
+      "id": "node_b",
+      "components": {
+        "Transform3D": {}
+      }
+    }
+  ]
+}"#
+            .to_owned(),
+        );
+        files.insert(
+            "scenes/level_01/layers/props.layer.json".to_owned(),
+            r#"{
+  "schema_version": 1,
+  "name": "props",
+  "entities": [
+    {
+      "id": "crate_01",
+      "components": {
+        "Transform3D": {
+          "pos": [1.0, 0.0, 1.0]
+        }
+      }
+    }
+  ]
+}"#
+            .to_owned(),
+        );
+
+        ProjectWorkspace::load_from_files(&files).expect("base fixture must load cleanly")
+    }
+
+    fn find_entity_mut<'a>(
+        ws: &'a mut ProjectWorkspace,
+        layer: &str,
+        id: &str,
+    ) -> &'a mut EntitySpec {
+        ws.scenes
+            .get_mut("scenes/level_01")
+            .unwrap()
+            .layers
+            .get_mut(layer)
+            .unwrap()
+            .entities
+            .iter_mut()
+            .find(|e| e.id == id)
+            .unwrap()
+    }
+
+    fn find_entity<'a>(ws: &'a ProjectWorkspace, layer: &str, id: &str) -> &'a EntitySpec {
+        ws.scenes["scenes/level_01"].layers[layer]
+            .entities
+            .iter()
+            .find(|e| e.id == id)
+            .unwrap()
+    }
+
+    fn remove_entity(ws: &mut ProjectWorkspace, layer: &str, id: &str) -> EntitySpec {
+        let entities = &mut ws
+            .scenes
+            .get_mut("scenes/level_01")
+            .unwrap()
+            .layers
+            .get_mut(layer)
+            .unwrap()
+            .entities;
+        let idx = entities.iter().position(|e| e.id == id).unwrap();
+        entities.remove(idx)
+    }
+
+    #[test]
+    fn disjoint_entities_same_layer_auto_merge() {
+        let base = build_base_workspace();
+        let mut head = base.clone();
+        let mut incoming = base.clone();
+
+        find_entity_mut(&mut head, "gameplay", "door_14")
+            .components
+            .get_mut("Transform3D")
+            .unwrap()
+            .insert("pos".to_owned(), json!([5.0, 0.0, 0.0]));
+
+        find_entity_mut(&mut incoming, "gameplay", "parent_x")
+            .components
+            .get_mut("Transform3D")
+            .unwrap()
+            .insert("pos".to_owned(), json!([9.0, 1.0, 0.0]));
+
+        let outcome = three_way_merge_workspaces(&base, &head, &incoming)
+            .unwrap()
+            .expect("disjoint entities must auto-merge");
+        assert!(outcome.report.auto_merged);
+        assert!(outcome.report.merged_paths.contains(
+            &"scenes/level_01/layers/gameplay.layer.json::parent_x.Transform3D.pos".to_owned()
+        ));
+
+        let door = find_entity(&outcome.workspace, "gameplay", "door_14");
+        assert_eq!(
+            door.components["Transform3D"]["pos"],
+            json!([5.0, 0.0, 0.0])
+        );
+        let parent_x = find_entity(&outcome.workspace, "gameplay", "parent_x");
+        assert_eq!(
+            parent_x.components["Transform3D"]["pos"],
+            json!([9.0, 1.0, 0.0])
+        );
+    }
+
+    #[test]
+    fn disjoint_components_same_entity_auto_merge() {
+        let base = build_base_workspace();
+        let mut head = base.clone();
+        let mut incoming = base.clone();
+
+        find_entity_mut(&mut head, "gameplay", "door_14")
+            .components
+            .get_mut("Transform3D")
+            .unwrap()
+            .insert("pos".to_owned(), json!([3.0, 0.0, 0.0]));
+
+        find_entity_mut(&mut incoming, "gameplay", "door_14")
+            .components
+            .insert(
+                "Collider".to_owned(),
+                BTreeMap::from([("friction".to_owned(), json!(0.25))]),
+            );
+
+        let outcome = three_way_merge_workspaces(&base, &head, &incoming)
+            .unwrap()
+            .expect("disjoint components must auto-merge");
+        assert!(outcome.report.auto_merged);
+        let door = find_entity(&outcome.workspace, "gameplay", "door_14");
+        assert_eq!(
+            door.components["Transform3D"]["pos"],
+            json!([3.0, 0.0, 0.0])
+        );
+        assert_eq!(door.components["Collider"]["friction"], json!(0.25));
+    }
+
+    #[test]
+    fn disjoint_fields_same_component_auto_merge() {
+        let base = build_base_workspace();
+        let mut head = base.clone();
+        let mut incoming = base.clone();
+
+        find_entity_mut(&mut head, "gameplay", "door_14")
+            .components
+            .get_mut("Transform3D")
+            .unwrap()
+            .insert("pos".to_owned(), json!([1.0, 2.0, 3.0]));
+
+        find_entity_mut(&mut incoming, "gameplay", "door_14")
+            .components
+            .get_mut("Transform3D")
+            .unwrap()
+            .insert("scale".to_owned(), json!([2.0, 2.0, 2.0]));
+
+        let outcome = three_way_merge_workspaces(&base, &head, &incoming)
+            .unwrap()
+            .expect("disjoint fields on same component must auto-merge");
+        assert!(outcome.report.auto_merged);
+        let door = find_entity(&outcome.workspace, "gameplay", "door_14");
+        assert_eq!(
+            door.components["Transform3D"]["pos"],
+            json!([1.0, 2.0, 3.0])
+        );
+        assert_eq!(
+            door.components["Transform3D"]["scale"],
+            json!([2.0, 2.0, 2.0])
+        );
+    }
+
+    #[test]
+    fn convergent_identical_edits_auto_merge_cleanly() {
+        let base = build_base_workspace();
+        let mut head = base.clone();
+        let mut incoming = base.clone();
+
+        find_entity_mut(&mut head, "gameplay", "door_14")
+            .components
+            .get_mut("Transform3D")
+            .unwrap()
+            .insert("pos".to_owned(), json!([7.0, 0.0, 0.0]));
+
+        find_entity_mut(&mut incoming, "gameplay", "door_14")
+            .components
+            .get_mut("Transform3D")
+            .unwrap()
+            .insert("pos".to_owned(), json!([7.0, 0.0, 0.0]));
+
+        let outcome = three_way_merge_workspaces(&base, &head, &incoming)
+            .unwrap()
+            .expect("identical convergent edits must auto-merge without conflict");
+        assert!(outcome.report.auto_merged);
+        let door = find_entity(&outcome.workspace, "gameplay", "door_14");
+        assert_eq!(
+            door.components["Transform3D"]["pos"],
+            json!([7.0, 0.0, 0.0])
+        );
+    }
+
+    #[test]
+    fn atomic_math_array_leaf_conflicts_never_elementwise_merges() {
+        let base = build_base_workspace();
+        let mut head = base.clone();
+        let mut incoming = base.clone();
+
+        // base.pos = [0, 0, 0], head.pos = [1, 0, 0], incoming.pos = [0, 2, 0]
+        // MUST emit FieldConflict on Transform3D.pos, NEVER [1, 2, 0]!
+        find_entity_mut(&mut head, "gameplay", "door_14")
+            .components
+            .get_mut("Transform3D")
+            .unwrap()
+            .insert("pos".to_owned(), json!([1.0, 0.0, 0.0]));
+
+        find_entity_mut(&mut incoming, "gameplay", "door_14")
+            .components
+            .get_mut("Transform3D")
+            .unwrap()
+            .insert("pos".to_owned(), json!([0.0, 2.0, 0.0]));
+
+        let conflicts = three_way_merge_workspaces(&base, &head, &incoming)
+            .unwrap()
+            .expect_err("divergent Vec3 edits must conflict atomically");
+        assert_eq!(conflicts.len(), 1);
+        let c = &conflicts[0];
+        assert_eq!(
+            c.path,
+            "scenes/level_01/layers/gameplay.layer.json::door_14.Transform3D.pos"
+        );
+        assert_eq!(c.file, "scenes/level_01/layers/gameplay.layer.json");
+        assert_eq!(c.entity_id.as_deref(), Some("door_14"));
+        assert_eq!(c.component_name.as_deref(), Some("Transform3D"));
+        assert_eq!(c.field_path.as_deref(), Some("pos"));
+        assert_eq!(c.base, json!([0.0, 0.0, 0.0]));
+        assert_eq!(c.head, json!([1.0, 0.0, 0.0]));
+        assert_eq!(c.incoming, json!([0.0, 2.0, 0.0]));
+    }
+
+    #[test]
+    fn hierarchical_entity_delete_vs_modify_conflicts_both_directions_and_never_resurrects() {
+        let base = build_base_workspace();
+
+        // Case 1: head deletes door_14, incoming mutates component field -> conflict.
+        let mut head_del = base.clone();
+        remove_entity(&mut head_del, "gameplay", "door_14");
+        let mut inc_mut_comp = base.clone();
+        find_entity_mut(&mut inc_mut_comp, "gameplay", "door_14")
+            .components
+            .get_mut("Transform3D")
+            .unwrap()
+            .insert("pos".to_owned(), json!([4.0, 0.0, 0.0]));
+
+        let conflicts = three_way_merge_workspaces(&base, &head_del, &inc_mut_comp)
+            .unwrap()
+            .expect_err("entity delete vs component mutate must conflict");
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(
+            conflicts[0].path,
+            "scenes/level_01/layers/gameplay.layer.json::door_14"
+        );
+        assert_eq!(conflicts[0].head, Value::Null);
+        assert_ne!(conflicts[0].incoming, Value::Null);
+
+        // Case 2: head deletes door_14, incoming mutates EntityAssetBindings -> conflict.
+        let mut inc_mut_assets = base.clone();
+        find_entity_mut(&mut inc_mut_assets, "gameplay", "door_14")
+            .assets
+            .materials
+            .insert("handle".to_owned(), "mat_gold".to_owned());
+
+        let conflicts = three_way_merge_workspaces(&base, &head_del, &inc_mut_assets)
+            .unwrap()
+            .expect_err("entity delete vs asset binding mutate must conflict");
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].entity_id.as_deref(), Some("door_14"));
+
+        // Case 3: Symmetric — incoming deletes door_14, head mutates prefab override on goblin_01.
+        let mut head_mut_goblin = base.clone();
+        find_entity_mut(&mut head_mut_goblin, "gameplay", "goblin_01")
+            .overrides
+            .insert(
+                "Health".to_owned(),
+                BTreeMap::from([("hp".to_owned(), json!(75))]),
+            );
+        let mut inc_del_goblin = base.clone();
+        remove_entity(&mut inc_del_goblin, "gameplay", "goblin_01");
+
+        let conflicts = three_way_merge_workspaces(&base, &head_mut_goblin, &inc_del_goblin)
+            .unwrap()
+            .expect_err("entity modify vs delete on prefab instance must conflict");
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].entity_id.as_deref(), Some("goblin_01"));
+        assert_eq!(conflicts[0].incoming, Value::Null);
+
+        // Case 4: Both sides delete door_14 -> converges cleanly to deleted.
+        let mut inc_del = base.clone();
+        remove_entity(&mut inc_del, "gameplay", "door_14");
+        let outcome = three_way_merge_workspaces(&base, &head_del, &inc_del)
+            .unwrap()
+            .expect("convergent entity deletion must succeed");
+        assert!(
+            outcome.workspace.scenes["scenes/level_01"].layers["gameplay"]
+                .entities
+                .iter()
+                .all(|e| e.id != "door_14")
+        );
+    }
+
+    #[test]
+    fn hierarchical_component_remove_and_asset_clear_vs_mutate_conflicts() {
+        let base = build_base_workspace();
+
+        // Case 1: Standalone component removed in head vs field mutated in incoming.
+        let mut head_rem = base.clone();
+        find_entity_mut(&mut head_rem, "gameplay", "door_14")
+            .components
+            .remove("Health");
+        let mut inc_mut = base.clone();
+        find_entity_mut(&mut inc_mut, "gameplay", "door_14")
+            .components
+            .get_mut("Health")
+            .unwrap()
+            .insert("hp".to_owned(), json!(25));
+
+        let conflicts = three_way_merge_workspaces(&base, &head_rem, &inc_mut)
+            .unwrap()
+            .expect_err("component removal vs field mutation must conflict");
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(
+            conflicts[0].path,
+            "scenes/level_01/layers/gameplay.layer.json::door_14.Health"
+        );
+        assert_eq!(conflicts[0].head, Value::Null);
+
+        // Case 2: Prefab instance `removed_components` in head vs override field in incoming.
+        let mut head_prefab_rem = base.clone();
+        find_entity_mut(&mut head_prefab_rem, "gameplay", "goblin_01")
+            .removed_components
+            .insert("Health".to_owned());
+        let mut inc_prefab_ovr = base.clone();
+        find_entity_mut(&mut inc_prefab_ovr, "gameplay", "goblin_01")
+            .overrides
+            .insert(
+                "Health".to_owned(),
+                BTreeMap::from([("hp".to_owned(), json!(40))]),
+            );
+
+        let conflicts = three_way_merge_workspaces(&base, &head_prefab_rem, &inc_prefab_ovr)
+            .unwrap()
+            .expect_err("prefab removed_components vs override mutation must conflict");
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(
+            conflicts[0].path,
+            "scenes/level_01/layers/gameplay.layer.json::goblin_01.Health"
+        );
+
+        // Case 3: Both sides remove `Health` on prefab instance -> converges cleanly.
+        let mut inc_prefab_rem = base.clone();
+        find_entity_mut(&mut inc_prefab_rem, "gameplay", "goblin_01")
+            .removed_components
+            .insert("Health".to_owned());
+        let outcome = three_way_merge_workspaces(&base, &head_prefab_rem, &inc_prefab_rem)
+            .unwrap()
+            .expect("both sides removing same prefab component must converge");
+        assert!(
+            find_entity(&outcome.workspace, "gameplay", "goblin_01")
+                .removed_components
+                .contains("Health")
+        );
+
+        // Case 4: `EntityAssetBindings::cleared` tombstone in head vs material/mesh override in incoming.
+        let mut head_clear_asset = base.clone();
+        find_entity_mut(&mut head_clear_asset, "gameplay", "goblin_01")
+            .assets
+            .cleared
+            .insert("materials:armor".to_owned());
+        let mut inc_mut_asset = base.clone();
+        find_entity_mut(&mut inc_mut_asset, "gameplay", "goblin_01")
+            .assets
+            .materials
+            .insert("armor".to_owned(), "mat_mithril".to_owned());
+
+        let conflicts = three_way_merge_workspaces(&base, &head_clear_asset, &inc_mut_asset)
+            .unwrap()
+            .expect_err("cleared asset slot vs mutated slot must conflict");
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(
+            conflicts[0].path,
+            "scenes/level_01/layers/gameplay.layer.json::goblin_01.$assets.materials.armor"
+        );
+    }
+
+    #[test]
+    fn divergent_vs_identical_entity_spawns_and_layer_or_parent_conflicts() {
+        let base = build_base_workspace();
+
+        // Divergent spawns of same entity_id -> conflict.
+        let mut head_spawn = base.clone();
+        head_spawn
+            .scenes
+            .get_mut("scenes/level_01")
+            .unwrap()
+            .layers
+            .get_mut("gameplay")
+            .unwrap()
+            .entities
+            .push(EntitySpec {
+                id: "boss_01".to_owned(),
+                parent: None,
+                prefab: None,
+                components: BTreeMap::from([(
+                    "Transform3D".to_owned(),
+                    BTreeMap::from([("pos".to_owned(), json!([10.0, 0.0, 0.0]))]),
+                )]),
+                overrides: BTreeMap::new(),
+                removed_components: BTreeSet::new(),
+                assets: EntityAssetBindings::default(),
+            });
+
+        let mut inc_spawn_diff = base.clone();
+        inc_spawn_diff
+            .scenes
+            .get_mut("scenes/level_01")
+            .unwrap()
+            .layers
+            .get_mut("gameplay")
+            .unwrap()
+            .entities
+            .push(EntitySpec {
+                id: "boss_01".to_owned(),
+                parent: None,
+                prefab: None,
+                components: BTreeMap::from([(
+                    "Transform3D".to_owned(),
+                    BTreeMap::from([("pos".to_owned(), json!([20.0, 0.0, 0.0]))]),
+                )]),
+                overrides: BTreeMap::new(),
+                removed_components: BTreeSet::new(),
+                assets: EntityAssetBindings::default(),
+            });
+
+        let conflicts = three_way_merge_workspaces(&base, &head_spawn, &inc_spawn_diff)
+            .unwrap()
+            .expect_err("divergent spawns of same entity_id must conflict");
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].entity_id.as_deref(), Some("boss_01"));
+        assert_eq!(conflicts[0].base, Value::Null);
+
+        // Identical spawns -> converge cleanly.
+        let inc_spawn_same = head_spawn.clone();
+        let outcome = three_way_merge_workspaces(&base, &head_spawn, &inc_spawn_same)
+            .unwrap()
+            .expect("identical spawns must converge");
+        assert_eq!(
+            find_entity(&outcome.workspace, "gameplay", "boss_01").components["Transform3D"]["pos"],
+            json!([10.0, 0.0, 0.0])
+        );
+
+        // Divergent reparenting -> conflict.
+        let mut head_reparent = base.clone();
+        find_entity_mut(&mut head_reparent, "gameplay", "door_14").parent =
+            Some("node_a".to_owned());
+        let mut inc_reparent = base.clone();
+        find_entity_mut(&mut inc_reparent, "gameplay", "door_14").parent =
+            Some("node_b".to_owned());
+
+        let conflicts = three_way_merge_workspaces(&base, &head_reparent, &inc_reparent)
+            .unwrap()
+            .expect_err("divergent reparenting must conflict");
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(
+            conflicts[0].path,
+            "scenes/level_01/layers/gameplay.layer.json::door_14.$entity.parent"
+        );
+
+        // Divergent layer move -> conflict.
+        let mut base_three_layers = build_base_workspace();
+        base_three_layers
+            .scenes
+            .get_mut("scenes/level_01")
+            .unwrap()
+            .scene
+            .layers
+            .push("layers/fx.layer.json".to_owned());
+        base_three_layers
+            .scenes
+            .get_mut("scenes/level_01")
+            .unwrap()
+            .layers
+            .insert(
+                "fx".to_owned(),
+                LayerDocument {
+                    schema_version: LAYER_SCHEMA_VERSION,
+                    name: "fx".to_owned(),
+                    entities: Vec::new(),
+                },
+            );
+        base_three_layers.validate_and_canonicalize().unwrap();
+
+        let mut head_move = base_three_layers.clone();
+        let moved_h = remove_entity(&mut head_move, "gameplay", "door_14");
+        head_move
+            .scenes
+            .get_mut("scenes/level_01")
+            .unwrap()
+            .layers
+            .get_mut("props")
+            .unwrap()
+            .entities
+            .push(moved_h);
+
+        let mut inc_move = base_three_layers.clone();
+        let moved_i = remove_entity(&mut inc_move, "gameplay", "door_14");
+        inc_move
+            .scenes
+            .get_mut("scenes/level_01")
+            .unwrap()
+            .layers
+            .get_mut("fx")
+            .unwrap()
+            .entities
+            .push(moved_i);
+
+        let conflicts = three_way_merge_workspaces(&base_three_layers, &head_move, &inc_move)
+            .unwrap()
+            .expect_err("divergent layer moves must conflict");
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(
+            conflicts[0].path,
+            "scenes/level_01/layers/gameplay.layer.json::door_14.$entity.layer"
+        );
+    }
+
+    #[test]
+    fn prefab_inheritance_overrides_and_asset_bindings_merge_with_canonical_idempotence() {
+        let base = build_base_workspace();
+        let mut head = base.clone();
+        let mut incoming = base.clone();
+
+        // Agent A (`head`) edits prefab base `Health.max_hp` + goblin_01 `Transform3D.pos` +
+        // goblin_01 `assets.materials["armor"]`.
+        head.prefabs
+            .get_mut("prefabs/enemy.prefab.json")
+            .unwrap()
+            .components
+            .get_mut("Health")
+            .unwrap()
+            .insert("max_hp".to_owned(), json!(150));
+        find_entity_mut(&mut head, "gameplay", "goblin_01")
+            .overrides
+            .insert(
+                "Transform3D".to_owned(),
+                BTreeMap::from([("pos".to_owned(), json!([4.0, 0.0, 0.0]))]),
+            );
+        find_entity_mut(&mut head, "gameplay", "goblin_01")
+            .assets
+            .materials
+            .insert("armor".to_owned(), "mat_steel".to_owned());
+
+        // Agent B (`incoming`) edits goblin_01 `Transform3D.scale` + goblin_01 `assets.sound`.
+        find_entity_mut(&mut incoming, "gameplay", "goblin_01")
+            .overrides
+            .insert(
+                "Transform3D".to_owned(),
+                BTreeMap::from([("scale".to_owned(), json!([1.5, 1.5, 1.5]))]),
+            );
+        find_entity_mut(&mut incoming, "gameplay", "goblin_01")
+            .assets
+            .sound = Some("audio/boss_roar.ogg".to_owned());
+
+        let outcome = three_way_merge_workspaces(&base, &head, &incoming)
+            .unwrap()
+            .expect("disjoint prefab & entity asset overrides must auto-merge");
+        let goblin = find_entity(&outcome.workspace, "gameplay", "goblin_01");
+        assert_eq!(
+            goblin.overrides["Transform3D"]["pos"],
+            json!([4.0, 0.0, 0.0])
+        );
+        assert_eq!(
+            goblin.overrides["Transform3D"]["scale"],
+            json!([1.5, 1.5, 1.5])
+        );
+        assert_eq!(
+            goblin.assets.materials.get("armor").map(String::as_str),
+            Some("mat_steel")
+        );
+        assert_eq!(goblin.assets.sound.as_deref(), Some("audio/boss_roar.ogg"));
+
+        // Verify inherited prefab update flowed through and canonical round-trip is idempotent.
+        let resolved = outcome
+            .workspace
+            .resolve_scene_entities("scenes/level_01")
+            .unwrap();
+        let resolved_goblin = resolved.iter().find(|e| e.id == "goblin_01").unwrap();
+        assert_eq!(resolved_goblin.components["Health"]["max_hp"], json!(150));
+
+        let files_before = outcome.workspace.serialize_canonical_files().unwrap();
+        let reloaded = ProjectWorkspace::load_from_files(&files_before).unwrap();
+        let files_after = reloaded.serialize_canonical_files().unwrap();
+        assert_eq!(files_before, files_after);
+        assert_eq!(
+            outcome.workspace.revision_hash().unwrap(),
+            reloaded.revision_hash().unwrap()
+        );
+    }
+
+    #[test]
+    fn ui_document_node_keyed_merge_and_conflicts() {
+        let base = build_base_workspace();
+
+        // Disjoint UI node & style/text edits auto-merge cleanly.
+        let mut head = base.clone();
+        let mut incoming = base.clone();
+
+        head.ui_docs
+            .get_mut("ui/hud.ui.json")
+            .unwrap()
+            .root
+            .children[0]
+            .style
+            .width = UiDimension::Px(200.0);
+        head.ui_docs
+            .get_mut("ui/hud.ui.json")
+            .unwrap()
+            .root
+            .children[0]
+            .style
+            .padding
+            .left = UiLengthPercent::Px(8.0);
+
+        incoming
+            .ui_docs
+            .get_mut("ui/hud.ui.json")
+            .unwrap()
+            .root
+            .children[0]
+            .text = Some(UiTextSpec {
+            content: "HP: 100".to_owned(),
+            font_size: 20.0,
+            ..UiTextSpec::default()
+        });
+        incoming
+            .ui_docs
+            .get_mut("ui/hud.ui.json")
+            .unwrap()
+            .root
+            .children[1]
+            .visible = false;
+
+        let outcome = three_way_merge_workspaces(&base, &head, &incoming)
+            .unwrap()
+            .expect("disjoint UI node/field edits must auto-merge");
+        let hud = &outcome.workspace.ui_docs["ui/hud.ui.json"];
+        assert_eq!(hud.root.children[0].style.width, UiDimension::Px(200.0));
+        assert_eq!(
+            hud.root.children[0].style.padding.left,
+            UiLengthPercent::Px(8.0)
+        );
+        assert_eq!(hud.root.children[0].text.as_ref().unwrap().font_size, 20.0);
+        assert!(!hud.root.children[1].visible);
+
+        // Conflicting tagged-enum dimension edit (`Px(200)` vs `Percent(0.5)`) must emit clean FieldConflict.
+        let mut inc_conflict = base.clone();
+        inc_conflict
+            .ui_docs
+            .get_mut("ui/hud.ui.json")
+            .unwrap()
+            .root
+            .children[0]
+            .style
+            .width = UiDimension::Percent(0.5);
+
+        let conflicts = three_way_merge_workspaces(&base, &head, &inc_conflict)
+            .unwrap()
+            .expect_err("conflicting UI dimension variants must emit FieldConflict");
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].path, "ui/hud.ui.json::hp_label.style.width");
+        assert_eq!(conflicts[0].entity_id.as_deref(), Some("hp_label"));
+        assert_eq!(conflicts[0].component_name.as_deref(), Some("style"));
+        assert_eq!(conflicts[0].field_path.as_deref(), Some("width"));
+    }
+
+    #[test]
+    fn post_merge_validation_rejects_hierarchy_cycle_and_dangling_parent() {
+        let base = build_base_workspace();
+
+        // 2-node hierarchy cycle: Agent A sets node_a.parent = node_b, Agent B sets node_b.parent = node_a.
+        let mut head_cycle = base.clone();
+        find_entity_mut(&mut head_cycle, "gameplay", "node_a").parent = Some("node_b".to_owned());
+        let mut inc_cycle = base.clone();
+        find_entity_mut(&mut inc_cycle, "gameplay", "node_b").parent = Some("node_a".to_owned());
+
+        let err = three_way_merge_workspaces(&base, &head_cycle, &inc_cycle)
+            .expect_err("post-merge hierarchy cycle must fail validation");
+        assert_eq!(err.code, SceneErrorCode::ErrHierarchyCycle);
+
+        // Dangling parent: Agent A deletes parent_x, Agent B spawns child referencing parent_x.
+        let mut head_del_parent = base.clone();
+        remove_entity(&mut head_del_parent, "gameplay", "parent_x");
+        let mut inc_spawn_child = base.clone();
+        inc_spawn_child
+            .scenes
+            .get_mut("scenes/level_01")
+            .unwrap()
+            .layers
+            .get_mut("gameplay")
+            .unwrap()
+            .entities
+            .push(EntitySpec {
+                id: "orphan_child".to_owned(),
+                parent: Some("parent_x".to_owned()),
+                prefab: None,
+                components: BTreeMap::from([("Transform3D".to_owned(), BTreeMap::new())]),
+                overrides: BTreeMap::new(),
+                removed_components: BTreeSet::new(),
+                assets: EntityAssetBindings::default(),
+            });
+
+        let err = three_way_merge_workspaces(&base, &head_del_parent, &inc_spawn_child)
+            .expect_err("post-merge dangling parent reference must fail validation");
+        assert_eq!(err.code, SceneErrorCode::ErrEntityNotFound);
+    }
+
+    #[test]
+    fn project_config_and_component_schema_disjoint_merges_and_conflicts() {
+        let base = build_base_workspace();
+        let mut head = base.clone();
+        let mut incoming = base.clone();
+
+        head.config.input.actions.insert(
+            "jump".to_owned(),
+            ActionBindingSpec {
+                keys: vec![KeyCode::Space],
+                gamepad: Vec::new(),
+                pointer: Vec::new(),
+            },
+        );
+        incoming.config.input.actions.insert(
+            "dash".to_owned(),
+            ActionBindingSpec {
+                keys: vec![KeyCode::ShiftLeft],
+                gamepad: Vec::new(),
+                pointer: Vec::new(),
+            },
+        );
+        head.component_schema.as_mut().unwrap().components.insert(
+            "Mana".to_owned(),
+            ComponentSchemaDef {
+                fields: vec![FieldSchemaDef {
+                    name: "mp".to_owned(),
+                    field_type: PodFieldType::I32,
+                    default: Some(json!(50)),
+                }],
+            },
+        );
+        incoming
+            .component_schema
+            .as_mut()
+            .unwrap()
+            .components
+            .insert(
+                "Stamina".to_owned(),
+                ComponentSchemaDef {
+                    fields: vec![FieldSchemaDef {
+                        name: "sp".to_owned(),
+                        field_type: PodFieldType::F32,
+                        default: Some(json!(100.0)),
+                    }],
+                },
+            );
+
+        let outcome = three_way_merge_workspaces(&base, &head, &incoming)
+            .unwrap()
+            .expect("disjoint project.toml actions and component schema defs must auto-merge");
+        assert!(outcome.workspace.config.input.actions.contains_key("jump"));
+        assert!(outcome.workspace.config.input.actions.contains_key("dash"));
+        let schema = outcome.workspace.component_schema.as_ref().unwrap();
+        assert!(schema.components.contains_key("Health"));
+        assert!(schema.components.contains_key("Mana"));
+        assert!(schema.components.contains_key("Stamina"));
+    }
+
+    #[test]
+    fn text_merge_crlf_lf_normalization_and_non_adjacent_hunks_auto_merge() {
+        let base = BTreeMap::from([(
+            "scripts/player.luau".to_owned(),
+            "local speed = 5\nlocal jump = 10\nlocal gravity = 9.81\nlocal dash = 2\nlocal hp = 100\n"
+                .to_owned(),
+        )]);
+        // `head` uses CRLF and edits line 1 (`speed`).
+        let head = BTreeMap::from([(
+            "scripts/player.luau".to_owned(),
+            "local speed = 8\r\nlocal jump = 10\r\nlocal gravity = 9.81\r\nlocal dash = 2\r\nlocal hp = 100\r\n"
+                .to_owned(),
+        )]);
+        // `incoming` uses LF and edits line 5 (`hp`) — separated by 3 untouched base lines!
+        let incoming = BTreeMap::from([(
+            "scripts/player.luau".to_owned(),
+            "local speed = 5\nlocal jump = 10\nlocal gravity = 9.81\nlocal dash = 2\nlocal hp = 250\n"
+                .to_owned(),
+        )]);
+
+        let outcome = three_way_merge_text_files(&base, &head, &incoming)
+            .expect("non-adjacent hunks with CRLF/LF differences must auto-merge");
+        assert!(outcome.auto_merged);
+        assert_eq!(outcome.merged_paths, vec!["scripts/player.luau"]);
+        assert_eq!(
+            outcome.files["scripts/player.luau"],
+            "local speed = 8\nlocal jump = 10\nlocal gravity = 9.81\nlocal dash = 2\nlocal hp = 250\n"
+        );
+        assert!(!outcome.files["scripts/player.luau"].contains('\r'));
+    }
+
+    #[test]
+    fn text_merge_rejects_overlapping_adjacent_and_same_anchor_insertions() {
+        let base = BTreeMap::from([(
+            "scripts/combat.luau".to_owned(),
+            "line_1\nline_2\nline_3\nline_4\n".to_owned(),
+        )]);
+
+        // 1. Overlapping edit on the exact same line (`line_2`).
+        let head_overlap = BTreeMap::from([(
+            "scripts/combat.luau".to_owned(),
+            "line_1\nline_2_head\nline_3\nline_4\n".to_owned(),
+        )]);
+        let inc_overlap = BTreeMap::from([(
+            "scripts/combat.luau".to_owned(),
+            "line_1\nline_2_incoming\nline_3\nline_4\n".to_owned(),
+        )]);
+        let err = three_way_merge_text_files(&base, &head_overlap, &inc_overlap)
+            .expect_err("overlapping line edit must conflict");
+        assert_eq!(err.len(), 1);
+        assert_eq!(err[0].path, "scripts/combat.luau");
+        assert_eq!(err[0].file, "scripts/combat.luau");
+
+        // 2. Immediately adjacent consecutive lines (`line_2` vs `line_3`, zero untouched lines between).
+        let inc_adjacent = BTreeMap::from([(
+            "scripts/combat.luau".to_owned(),
+            "line_1\nline_2\nline_3_incoming\nline_4\n".to_owned(),
+        )]);
+        let err = three_way_merge_text_files(&base, &head_overlap, &inc_adjacent)
+            .expect_err("immediately adjacent consecutive-line edits must conflict");
+        assert_eq!(err.len(), 1);
+        assert_eq!(err[0].path, "scripts/combat.luau");
+
+        // 3. Divergent insertions at the exact same anchor (between `line_2` and `line_3`).
+        let head_ins = BTreeMap::from([(
+            "scripts/combat.luau".to_owned(),
+            "line_1\nline_2\nins_head\nline_3\nline_4\n".to_owned(),
+        )]);
+        let inc_ins = BTreeMap::from([(
+            "scripts/combat.luau".to_owned(),
+            "line_1\nline_2\nins_incoming\nline_3\nline_4\n".to_owned(),
+        )]);
+        let err = three_way_merge_text_files(&base, &head_ins, &inc_ins)
+            .expect_err("divergent insertions at the same anchor must conflict");
+        assert_eq!(err.len(), 1);
+        assert_eq!(err[0].path, "scripts/combat.luau");
+
+        // 4. Separated by 1 untouched base line (`line_1` edited in head, `line_3` edited in incoming;
+        //    `line_2` untouched) -> auto-merges cleanly!
+        let head_line1 = BTreeMap::from([(
+            "scripts/combat.luau".to_owned(),
+            "line_1_head\nline_2\nline_3\nline_4\n".to_owned(),
+        )]);
+        let outcome = three_way_merge_text_files(&base, &head_line1, &inc_adjacent)
+            .expect("hunks separated by 1 untouched base line must auto-merge");
+        assert_eq!(
+            outcome.files["scripts/combat.luau"],
+            "line_1_head\nline_2\nline_3_incoming\nline_4\n"
+        );
+
+        // 5. Identical convergent hunk on line 1 + non-adjacent edit on line 4 -> auto-merges cleanly!
+        let head_conv = BTreeMap::from([(
+            "scripts/combat.luau".to_owned(),
+            "line_1_same\nline_2\nline_3\nline_4_head\n".to_owned(),
+        )]);
+        let inc_conv = BTreeMap::from([(
+            "scripts/combat.luau".to_owned(),
+            "line_1_same\nline_2\nline_3\nline_4\n".to_owned(),
+        )]);
+        let outcome = three_way_merge_text_files(&base, &head_conv, &inc_conv)
+            .expect("convergent hunk plus non-adjacent edit must auto-merge");
+        assert_eq!(
+            outcome.files["scripts/combat.luau"],
+            "line_1_same\nline_2\nline_3\nline_4_head\n"
+        );
+    }
+
+    #[test]
+    fn text_merge_file_delete_vs_modify_conflicts_and_convergent_delete_succeeds() {
+        let base = BTreeMap::from([(
+            "shaders/water.slang".to_owned(),
+            "float wave() { return 1.0; }\n".to_owned(),
+        )]);
+        let head_deleted: BTreeMap<String, String> = BTreeMap::new();
+        let incoming_modified = BTreeMap::from([(
+            "shaders/water.slang".to_owned(),
+            "float wave() { return 2.0; }\n".to_owned(),
+        )]);
+
+        // Delete in head vs modify in incoming -> conflict.
+        let err = three_way_merge_text_files(&base, &head_deleted, &incoming_modified)
+            .expect_err("file delete vs modify must conflict");
+        assert_eq!(err.len(), 1);
+        assert_eq!(err[0].path, "shaders/water.slang");
+        assert_eq!(err[0].head, Value::Null);
+
+        // Symmetric: modify in head vs delete in incoming -> conflict.
+        let err = three_way_merge_text_files(&base, &incoming_modified, &head_deleted)
+            .expect_err("file modify vs delete must conflict");
+        assert_eq!(err.len(), 1);
+        assert_eq!(err[0].path, "shaders/water.slang");
+        assert_eq!(err[0].incoming, Value::Null);
+
+        // Both delete -> converges cleanly.
+        let outcome = three_way_merge_text_files(&base, &head_deleted, &head_deleted)
+            .expect("convergent file deletion must succeed");
+        assert!(outcome.files.is_empty());
+        assert_eq!(outcome.merged_paths, vec!["shaders/water.slang"]);
+    }
+}

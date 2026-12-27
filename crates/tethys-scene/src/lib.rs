@@ -29,6 +29,12 @@
 //! - Transactional semantic `scene.patch` parsing, validation, multi-layer/multi-UI execution,
 //!   cross-scene prefab blast-radius verification, and atomic rollback ([`ScenePatch`],
 //!   [`PatchOp`], [`PatchReceipt`]).
+//! - Shared versioned ChangeSet wire model ([`PendingChangeSet`], [`ChangeSetStatus`],
+//!   [`CriticCheckSummary`], [`CriticPlaySummary`], [`blake3_scripts_digest`],
+//!   [`blake3_shaders_digest`], [`normalize_text_lf`]).
+//! - Deterministic 3-way semantic workspace and text merge engine ([`three_way_merge_workspaces`],
+//!   [`three_way_merge_text_files`], [`FieldConflict`], [`MergeReport`],
+//!   [`WorkspaceMergeOutcome`], [`TextMergeOutcome`]).
 
 #![deny(missing_docs)]
 // `SceneError` carries 6 public structured diagnostic fields (128 bytes total) and is only
@@ -36,7 +42,9 @@
 #![allow(clippy::result_large_err)]
 
 pub mod canonical;
+pub mod changeset;
 pub mod error;
+pub mod merge;
 pub mod model;
 pub mod patch;
 pub mod prefab;
@@ -48,9 +56,18 @@ pub mod workspace;
 pub use canonical::{
     canonicalize_json_value, format_canonical_json, format_canonical_serializable,
 };
+pub use changeset::{
+    CHANGESET_SCHEMA_VERSION, ChangeSetStatus, CriticCheckSummary, CriticPlaySummary,
+    DEFAULT_CHANGESETS_DIR, PendingChangeSet, blake3_scripts_digest, blake3_shaders_digest,
+    normalize_text_lf,
+};
 pub use error::{
     SceneError, SceneErrorCode, SceneResult, escape_json_pointer_segment, join_json_pointer,
     join_json_pointer_index,
+};
+pub use merge::{
+    FieldConflict, MergeReport, TextMergeOutcome, WorkspaceMergeOutcome,
+    three_way_merge_text_files, three_way_merge_workspaces,
 };
 pub use model::{
     CameraProjection, CameraSpec, ComponentMap, EntityAssetBindings, EntitySpec, EnvironmentSpec,
