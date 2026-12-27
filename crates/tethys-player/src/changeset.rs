@@ -3107,24 +3107,28 @@ fn write_script_atomic(canonical_root: &Path, rel_path: &str, content: &str) -> 
     write_file_atomic_same_dir(&target, content.as_bytes())
 }
 
-fn remove_script_checked(canonical_root: &Path, rel_path: &str) -> PlayerResult<()> {
-    #[cfg(test)]
-    fault_injection::check(FaultPoint::RemoveScript, rel_path)?;
-    let target = validate_contained_script_path(canonical_root, rel_path)?;
-    match std::fs::symlink_metadata(&target) {
+fn remove_regular_file_checked(target: &Path, rel_path: &str, kind: &str) -> PlayerResult<()> {
+    match std::fs::symlink_metadata(target) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_file() {
                 return Err(PlayerError::PathEscape {
                     path: rel_path.to_owned(),
-                    reason: "refusing to remove non-regular or symlinked script path".to_owned(),
+                    reason: format!("refusing to remove non-regular or symlinked {kind} path"),
                 });
             }
-            std::fs::remove_file(&target)?;
+            std::fs::remove_file(target)?;
             Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(PlayerError::Io(err)),
     }
+}
+
+fn remove_script_checked(canonical_root: &Path, rel_path: &str) -> PlayerResult<()> {
+    #[cfg(test)]
+    fault_injection::check(FaultPoint::RemoveScript, rel_path)?;
+    let target = validate_contained_script_path(canonical_root, rel_path)?;
+    remove_regular_file_checked(&target, rel_path, "script")
 }
 
 fn write_shader_atomic(canonical_root: &Path, rel_path: &str, content: &str) -> PlayerResult<()> {
@@ -3135,20 +3139,7 @@ fn write_shader_atomic(canonical_root: &Path, rel_path: &str, content: &str) -> 
 
 fn remove_shader_checked(canonical_root: &Path, rel_path: &str) -> PlayerResult<()> {
     let target = validate_contained_shader_path(canonical_root, rel_path)?;
-    match std::fs::symlink_metadata(&target) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(PlayerError::PathEscape {
-                    path: rel_path.to_owned(),
-                    reason: "refusing to remove non-regular or symlinked shader path".to_owned(),
-                });
-            }
-            std::fs::remove_file(&target)?;
-            Ok(())
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(PlayerError::Io(err)),
-    }
+    remove_regular_file_checked(&target, rel_path, "shader")
 }
 
 fn check_optional_real_dir(path: &Path, display_rel: &str) -> PlayerResult<bool> {

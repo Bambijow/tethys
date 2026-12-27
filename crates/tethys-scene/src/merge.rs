@@ -2071,6 +2071,76 @@ fn reconcile_whole_scene_against_merged_parents(
     Ok(())
 }
 
+/// Reconciles a child prefab or prefab-instantiated entity created identically on both `head`
+/// and `incoming` against the merged parent prefab: drops now-redundant `removed_components`
+/// entries when the merged parent no longer carries the component, and emits a deterministic
+/// `FieldConflict` if the child overrode an inherited component that one side removed from the
+/// parent prefab.
+fn reconcile_convergent_child_against_merged_parent(
+    child_components: &ComponentMap,
+    child_removed: &mut BTreeSet<String>,
+    parent_ref: &str,
+    resolved_views: ResolvedPrefabViews<'_>,
+    file: &str,
+    entity_id: Option<&str>,
+    ctx: &mut MergeCtx,
+) -> SceneResult<()> {
+    let head_parent = lookup_resolved_prefab(parent_ref, resolved_views.head);
+    let incoming_parent = lookup_resolved_prefab(parent_ref, resolved_views.incoming);
+    let Some(merged_parent) = lookup_resolved_prefab(parent_ref, resolved_views.merged) else {
+        return Ok(());
+    };
+
+    let stale_removed: Vec<String> = child_removed
+        .iter()
+        .filter(|comp| {
+            !merged_parent.components.contains_key(*comp)
+                && (head_parent.is_some_and(|p| p.components.contains_key(*comp))
+                    || incoming_parent.is_some_and(|p| p.components.contains_key(*comp)))
+        })
+        .cloned()
+        .collect();
+    for comp in stale_removed {
+        child_removed.remove(&comp);
+        ctx.record_merged(file, entity_id, Some(&comp), None);
+    }
+
+    for (comp_name, raw_fields) in child_components {
+        if merged_parent.components.contains_key(comp_name) {
+            continue;
+        }
+        let hp_fields = head_parent.and_then(|p| p.components.get(comp_name));
+        let ip_fields = incoming_parent.and_then(|p| p.components.get(comp_name));
+        match (hp_fields, ip_fields) {
+            (Some(parent_fields), None) => {
+                push_deleted_parent_override_conflict(
+                    parent_fields,
+                    raw_fields,
+                    true,
+                    file,
+                    entity_id,
+                    comp_name,
+                    ctx,
+                )?;
+            }
+            (None, Some(parent_fields)) => {
+                push_deleted_parent_override_conflict(
+                    parent_fields,
+                    raw_fields,
+                    false,
+                    file,
+                    entity_id,
+                    comp_name,
+                    ctx,
+                )?;
+            }
+            (Some(_), Some(_)) | (None, None) => {}
+        }
+    }
+
+    Ok(())
+}
+
 fn reconcile_convergent_scene_against_merged_parents(
     scene_dir: &str,
     scene: &mut LoadedScene,
@@ -2080,62 +2150,16 @@ fn reconcile_convergent_scene_against_merged_parents(
     for (layer_name, layer_doc) in &mut scene.layers {
         let layer_file = format!("{scene_dir}/layers/{layer_name}.layer.json");
         for entity in &mut layer_doc.entities {
-            let Some(prefab_ref) = entity.prefab.as_deref() else {
-                continue;
-            };
-            let head_parent = lookup_resolved_prefab(prefab_ref, resolved_views.head);
-            let incoming_parent = lookup_resolved_prefab(prefab_ref, resolved_views.incoming);
-            let Some(merged_parent) = lookup_resolved_prefab(prefab_ref, resolved_views.merged)
-            else {
-                continue;
-            };
-
-            let stale_removed: Vec<String> = entity
-                .removed_components
-                .iter()
-                .filter(|comp| {
-                    !merged_parent.components.contains_key(*comp)
-                        && (head_parent.is_some_and(|p| p.components.contains_key(*comp))
-                            || incoming_parent.is_some_and(|p| p.components.contains_key(*comp)))
-                })
-                .cloned()
-                .collect();
-            for comp in stale_removed {
-                entity.removed_components.remove(&comp);
-                ctx.record_merged(&layer_file, Some(&entity.id), Some(&comp), None);
-            }
-
-            for (comp_name, raw_fields) in &entity.overrides {
-                if merged_parent.components.contains_key(comp_name) {
-                    continue;
-                }
-                let hp_fields = head_parent.and_then(|p| p.components.get(comp_name));
-                let ip_fields = incoming_parent.and_then(|p| p.components.get(comp_name));
-                match (hp_fields, ip_fields) {
-                    (Some(parent_fields), None) => {
-                        push_deleted_parent_override_conflict(
-                            parent_fields,
-                            raw_fields,
-                            true,
-                            &layer_file,
-                            Some(&entity.id),
-                            comp_name,
-                            ctx,
-                        )?;
-                    }
-                    (None, Some(parent_fields)) => {
-                        push_deleted_parent_override_conflict(
-                            parent_fields,
-                            raw_fields,
-                            false,
-                            &layer_file,
-                            Some(&entity.id),
-                            comp_name,
-                            ctx,
-                        )?;
-                    }
-                    (Some(_), Some(_)) | (None, None) => {}
-                }
+            if let Some(prefab_ref) = entity.prefab.as_deref() {
+                reconcile_convergent_child_against_merged_parent(
+                    &entity.overrides,
+                    &mut entity.removed_components,
+                    prefab_ref,
+                    resolved_views,
+                    &layer_file,
+                    Some(&entity.id),
+                    ctx,
+                )?;
             }
         }
     }
@@ -2304,8 +2328,26 @@ fn merge_prefabs(
                 let hv = canonical_prefab_value(h, path_str)?;
                 let iv = canonical_prefab_value(i, path_str)?;
                 if hv == iv {
+                    let mut doc = h.clone();
                     ctx.record_merged(path_str, None, None, None);
-                    Some(h.clone())
+                    if let Some(parent_ref) = doc.extends.as_deref() {
+                        let views = ResolvedPrefabViews {
+                            base: base_resolved,
+                            head: head_resolved,
+                            incoming: incoming_resolved,
+                            merged: &merged_resolved,
+                        };
+                        reconcile_convergent_child_against_merged_parent(
+                            &doc.components,
+                            &mut doc.removed_components,
+                            parent_ref,
+                            views,
+                            path_str,
+                            None,
+                            ctx,
+                        )?;
+                    }
+                    Some(doc)
                 } else {
                     ctx.push_conflict(path_str, None, None, None, Value::Null, hv, iv);
                     None
@@ -2695,11 +2737,23 @@ fn merge_single_scene(
                 if h_snap == i_snap {
                     let layer_file = format!("{scene_dir}/layers/{hl}.layer.json");
                     ctx.record_merged(&layer_file, Some(entity_id), None, None);
+                    let mut entity = he.clone();
+                    if let Some(prefab_ref) = entity.prefab.as_deref() {
+                        reconcile_convergent_child_against_merged_parent(
+                            &entity.overrides,
+                            &mut entity.removed_components,
+                            prefab_ref,
+                            resolved_views,
+                            &layer_file,
+                            Some(entity_id),
+                            ctx,
+                        )?;
+                    }
                     insert_entity_into_layer(
                         scene_dir,
                         &mut merged_layers,
                         hl,
-                        he.clone(),
+                        entity,
                         Value::Null,
                         true,
                         ctx,
@@ -6837,6 +6891,174 @@ den = 60
         assert_eq!(
             outcome_b1.workspace.serialize_canonical_files().unwrap(),
             outcome_b2.workspace.serialize_canonical_files().unwrap()
+        );
+    }
+
+    #[test]
+    fn identical_new_entity_reconciles_against_merged_parent_prefab() {
+        let base = build_base_workspace();
+
+        // 1. Stale `removed_components` pruned when one side also removes `Health` from parent.
+        let goblin_removed = EntitySpec {
+            id: "goblin_twin".to_owned(),
+            parent: None,
+            prefab: Some("prefabs/enemy.prefab.json".to_owned()),
+            components: BTreeMap::new(),
+            overrides: BTreeMap::new(),
+            removed_components: BTreeSet::from(["Health".to_owned()]),
+            assets: EntityAssetBindings::default(),
+        };
+        let mut head = base.clone();
+        head.prefabs
+            .get_mut("prefabs/enemy.prefab.json")
+            .unwrap()
+            .components
+            .remove("Health");
+        head.scenes
+            .get_mut("scenes/level_01")
+            .unwrap()
+            .layers
+            .get_mut("gameplay")
+            .unwrap()
+            .entities
+            .push(goblin_removed.clone());
+
+        let mut incoming = base.clone();
+        incoming
+            .scenes
+            .get_mut("scenes/level_01")
+            .unwrap()
+            .layers
+            .get_mut("gameplay")
+            .unwrap()
+            .entities
+            .push(goblin_removed);
+
+        let outcome = three_way_merge_workspaces(&base, &head, &incoming)
+            .unwrap()
+            .expect("identical new entity removed_components + parent removal must converge");
+        let merged_twin = find_entity(&outcome.workspace, "gameplay", "goblin_twin");
+        assert!(merged_twin.removed_components.is_empty());
+
+        // 2. Identical new entity overriding `Health` conflicts when one side deletes `Health`
+        //    from the parent prefab.
+        let goblin_override = EntitySpec {
+            id: "goblin_twin".to_owned(),
+            parent: None,
+            prefab: Some("prefabs/enemy.prefab.json".to_owned()),
+            components: BTreeMap::new(),
+            overrides: BTreeMap::from([(
+                "Health".to_owned(),
+                BTreeMap::from([("hp".to_owned(), json!(40))]),
+            )]),
+            removed_components: BTreeSet::new(),
+            assets: EntityAssetBindings::default(),
+        };
+        let mut head_ov = base.clone();
+        head_ov
+            .prefabs
+            .get_mut("prefabs/enemy.prefab.json")
+            .unwrap()
+            .components
+            .remove("Health");
+        head_ov
+            .scenes
+            .get_mut("scenes/level_01")
+            .unwrap()
+            .layers
+            .get_mut("gameplay")
+            .unwrap()
+            .entities
+            .push(goblin_override.clone());
+
+        let mut incoming_ov = base.clone();
+        incoming_ov
+            .scenes
+            .get_mut("scenes/level_01")
+            .unwrap()
+            .layers
+            .get_mut("gameplay")
+            .unwrap()
+            .entities
+            .push(goblin_override);
+
+        let conflicts = three_way_merge_workspaces(&base, &head_ov, &incoming_ov)
+            .unwrap()
+            .expect_err("identical new entity override + deleted parent component must conflict");
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(
+            conflicts[0].path,
+            "scenes/level_01/layers/gameplay.layer.json::goblin_twin.Health"
+        );
+    }
+
+    #[test]
+    fn identical_new_child_prefab_reconciles_against_merged_parent_prefab() {
+        let base = build_base_workspace();
+
+        // Both sides are fully valid workspaces: one side keeps `Health` on `enemy.prefab.json`
+        // (so `goblin_elite.components["Health"]` is an inherited override), while the other side
+        // removes `Health` from `enemy.prefab.json` (so the byte-identical
+        // `goblin_elite.components["Health"]` is a direct component with schema-default `max_hp`).
+        let child_override = PrefabDocument {
+            schema_version: 1,
+            id: "goblin_elite".to_owned(),
+            extends: Some("prefabs/enemy.prefab.json".to_owned()),
+            components: BTreeMap::from([(
+                "Health".to_owned(),
+                BTreeMap::from([("hp".to_owned(), json!(150))]),
+            )]),
+            removed_components: BTreeSet::new(),
+            assets: EntityAssetBindings::default(),
+        };
+
+        let mut side_keep_parent = base.clone();
+        side_keep_parent.prefabs.insert(
+            "prefabs/goblin_elite.prefab.json".to_owned(),
+            child_override.clone(),
+        );
+        side_keep_parent.validate_and_canonicalize().unwrap();
+
+        let mut side_remove_parent = base.clone();
+        side_remove_parent
+            .prefabs
+            .get_mut("prefabs/enemy.prefab.json")
+            .unwrap()
+            .components
+            .remove("Health");
+        side_remove_parent.prefabs.insert(
+            "prefabs/goblin_elite.prefab.json".to_owned(),
+            child_override,
+        );
+        side_remove_parent.validate_and_canonicalize().unwrap();
+
+        // Direction 1: head removes `Health` from parent, incoming keeps `Health` on parent.
+        let conflicts_hi =
+            three_way_merge_workspaces(&base, &side_remove_parent, &side_keep_parent)
+                .unwrap()
+                .expect_err(
+                    "identical new child prefab override + deleted parent component must conflict",
+                );
+        assert_eq!(conflicts_hi.len(), 1);
+        assert_eq!(
+            conflicts_hi[0].path,
+            "prefabs/goblin_elite.prefab.json::Health"
+        );
+
+        // Direction 2 (swapped): head keeps `Health` on parent, incoming removes `Health` from parent.
+        let conflicts_ih = three_way_merge_workspaces(
+            &base,
+            &side_keep_parent,
+            &side_remove_parent,
+        )
+        .unwrap()
+        .expect_err(
+            "swapped identical new child prefab override + deleted parent component must conflict",
+        );
+        assert_eq!(conflicts_ih.len(), 1);
+        assert_eq!(
+            conflicts_ih[0].path,
+            "prefabs/goblin_elite.prefab.json::Health"
         );
     }
 }

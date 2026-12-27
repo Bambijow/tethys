@@ -2013,12 +2013,13 @@ impl ChangeSetStore {
     }
 
     fn mark_finalized(&mut self, changeset_id: &str) {
-        if let Some(entry) = self.entries.get_mut(changeset_id) {
-            entry.pending_payload = None;
-        }
         if let Some(pos) = self.pending_order.iter().position(|id| id == changeset_id) {
             let _ = self.pending_order.remove(pos);
         }
+        let Some(entry) = self.entries.get_mut(changeset_id) else {
+            return;
+        };
+        entry.pending_payload = None;
         if !self.finalized_order.iter().any(|id| id == changeset_id) {
             self.finalized_order.push_back(changeset_id.to_owned());
         }
@@ -2858,36 +2859,8 @@ impl SessionPool {
         //     `Approved`, or `Conflict` on disk, synchronize in-memory state (releasing heavy
         //     snapshots) and refuse to commit without touching workspace files or overwriting the
         //     spool file.
-        if let Some(ref project_root) = current_head.project_root
-            && let Some(disk_cs) = read_spooled_changeset_if_exists(project_root, changeset_id)?
-            && disk_cs.status != ChangeSetStatus::PendingReview
-        {
-            {
-                let mut store = self.lock_changesets();
-                if let Some(entry) = store.entries.get_mut(changeset_id) {
-                    entry.changeset.status = disk_cs.status;
-                    if disk_cs.approved_rev.is_some() {
-                        entry.changeset.approved_rev = disk_cs.approved_rev;
-                    }
-                    if disk_cs.approved_scripts_digest.is_some() {
-                        entry.changeset.approved_scripts_digest = disk_cs.approved_scripts_digest;
-                    }
-                    if disk_cs.approved_shaders_digest.is_some() {
-                        entry.changeset.approved_shaders_digest = disk_cs.approved_shaders_digest;
-                    }
-                    if !disk_cs.conflicts.is_empty() {
-                        entry.changeset.conflicts = disk_cs.conflicts;
-                    }
-                }
-                store.mark_finalized(changeset_id);
-            }
-            return Err(McpError::InvalidParams {
-                reason: format!(
-                    "changeset '{changeset_id}' cannot be committed because on-disk spool status \
-                     is '{:?}' (expected 'PendingReview')",
-                    disk_cs.status
-                ),
-            });
+        if let Some(ref project_root) = current_head.project_root {
+            self.ensure_spooled_changeset_still_pending(project_root, changeset_id)?;
         }
 
         // 2. Cross-Process Disk Authority Check: when disk-backed and persisting, inspect on-disk
@@ -2995,10 +2968,13 @@ impl SessionPool {
         approved_changeset.conflicts.clear();
         approved_changeset.validate_invariants()?;
 
-        // 6. Atomically persist merged workspace + scripts + shaders + approved ChangeSet metadata
-        //    to disk (with full rollback to `current_head` on any mid-commit I/O error).
+        // 6. Re-check on-disk spool status immediately before persisting (narrowing the
+        //    cross-process external-revert window under `commit_lock`), then atomically persist
+        //    merged workspace + scripts + shaders + approved ChangeSet metadata to disk (with
+        //    full rollback to `current_head` on any mid-commit I/O error).
         let persisted_to_disk =
             if should_persist && let Some(ref project_root) = current_head.project_root {
+                self.ensure_spooled_changeset_still_pending(project_root, changeset_id)?;
                 persist_commit_to_disk_with_rollback(
                     project_root,
                     &current_head,
@@ -3034,6 +3010,44 @@ impl SessionPool {
             persisted_to_disk,
             critic_check: post_merge_check,
         })
+    }
+
+    fn ensure_spooled_changeset_still_pending(
+        &self,
+        project_root: &Path,
+        changeset_id: &str,
+    ) -> McpResult<()> {
+        if let Some(disk_cs) = read_spooled_changeset_if_exists(project_root, changeset_id)?
+            && disk_cs.status != ChangeSetStatus::PendingReview
+        {
+            {
+                let mut store = self.lock_changesets();
+                if let Some(entry) = store.entries.get_mut(changeset_id) {
+                    entry.changeset.status = disk_cs.status;
+                    if disk_cs.approved_rev.is_some() {
+                        entry.changeset.approved_rev = disk_cs.approved_rev;
+                    }
+                    if disk_cs.approved_scripts_digest.is_some() {
+                        entry.changeset.approved_scripts_digest = disk_cs.approved_scripts_digest;
+                    }
+                    if disk_cs.approved_shaders_digest.is_some() {
+                        entry.changeset.approved_shaders_digest = disk_cs.approved_shaders_digest;
+                    }
+                    if !disk_cs.conflicts.is_empty() {
+                        entry.changeset.conflicts = disk_cs.conflicts;
+                    }
+                }
+                store.mark_finalized(changeset_id);
+            }
+            return Err(McpError::InvalidParams {
+                reason: format!(
+                    "changeset '{changeset_id}' cannot be committed because on-disk spool status \
+                     is '{:?}' (expected 'PendingReview')",
+                    disk_cs.status
+                ),
+            });
+        }
+        Ok(())
     }
 }
 

@@ -281,17 +281,12 @@ impl PendingChangeSet {
     }
 }
 
-/// Computes a deterministic domain-separated BLAKE3 digest over all Luau scripts in `scripts`.
-///
-/// Uses the exact domain tag `b"tethys.player.scripts_digest.v1"` and length-prefixed framing
-/// returning `"scripts_<16 lowercase hex chars>"`.
-#[must_use]
-pub fn blake3_scripts_digest(scripts: &BTreeMap<String, String>) -> String {
+fn blake3_text_map_digest(domain: &[u8], prefix: &str, files: &BTreeMap<String, String>) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(&(SCRIPTS_DIGEST_DOMAIN.len() as u64).to_le_bytes());
-    hasher.update(SCRIPTS_DIGEST_DOMAIN);
-    hasher.update(&(scripts.len() as u64).to_le_bytes());
-    for (path, content) in scripts {
+    hasher.update(&(domain.len() as u64).to_le_bytes());
+    hasher.update(domain);
+    hasher.update(&(files.len() as u64).to_le_bytes());
+    for (path, content) in files {
         let p = path.as_bytes();
         let c = content.as_bytes();
         hasher.update(&(p.len() as u64).to_le_bytes());
@@ -300,7 +295,16 @@ pub fn blake3_scripts_digest(scripts: &BTreeMap<String, String>) -> String {
         hasher.update(c);
     }
     let hex = hasher.finalize().to_hex();
-    format!("scripts_{}", &hex[..16])
+    format!("{prefix}_{}", &hex[..16])
+}
+
+/// Computes a deterministic domain-separated BLAKE3 digest over all Luau scripts in `scripts`.
+///
+/// Uses the exact domain tag `b"tethys.player.scripts_digest.v1"` and length-prefixed framing
+/// returning `"scripts_<16 lowercase hex chars>"`.
+#[must_use]
+pub fn blake3_scripts_digest(scripts: &BTreeMap<String, String>) -> String {
+    blake3_text_map_digest(SCRIPTS_DIGEST_DOMAIN, "scripts", scripts)
 }
 
 /// Computes a deterministic domain-separated BLAKE3 digest over all Slang shaders in `shaders`.
@@ -309,20 +313,7 @@ pub fn blake3_scripts_digest(scripts: &BTreeMap<String, String>) -> String {
 /// returning `"shaders_<16 lowercase hex chars>"`.
 #[must_use]
 pub fn blake3_shaders_digest(shaders: &BTreeMap<String, String>) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(&(SHADERS_DIGEST_DOMAIN.len() as u64).to_le_bytes());
-    hasher.update(SHADERS_DIGEST_DOMAIN);
-    hasher.update(&(shaders.len() as u64).to_le_bytes());
-    for (path, content) in shaders {
-        let p = path.as_bytes();
-        let c = content.as_bytes();
-        hasher.update(&(p.len() as u64).to_le_bytes());
-        hasher.update(p);
-        hasher.update(&(c.len() as u64).to_le_bytes());
-        hasher.update(c);
-    }
-    let hex = hasher.finalize().to_hex();
-    format!("shaders_{}", &hex[..16])
+    blake3_text_map_digest(SHADERS_DIGEST_DOMAIN, "shaders", shaders)
 }
 
 /// Deterministically normalizes all `\r\n` (CRLF) and standalone `\r` (CR) line endings to `\n` (LF).
