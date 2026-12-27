@@ -1442,3 +1442,206 @@ fn astar_nodes_expanded_never_exceeds_max_expanded_nodes_cap() {
         );
     }
 }
+
+fn point_to_aabb_distance_2d(p: [f32; 2], min: [f32; 2], max: [f32; 2]) -> f32 {
+    let dx = if p[0] < min[0] {
+        min[0] - p[0]
+    } else if p[0] > max[0] {
+        p[0] - max[0]
+    } else {
+        0.0
+    };
+    let dy = if p[1] < min[1] {
+        min[1] - p[1]
+    } else if p[1] > max[1] {
+        p[1] - max[1]
+    } else {
+        0.0
+    };
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn min_segment_to_aabb_distance_2d(
+    a: [f32; 2],
+    b: [f32; 2],
+    min: [f32; 2],
+    max: [f32; 2],
+    samples: usize,
+) -> f32 {
+    let mut best = f32::INFINITY;
+    for i in 0..=samples {
+        let t = i as f32 / samples as f32;
+        let p = [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])];
+        best = best.min(point_to_aabb_distance_2d(p, min, max));
+    }
+    best
+}
+
+#[test]
+fn nav_grid_2d_los_smoothing_and_same_cell_shortcut_respect_exact_swept_capsule_clearance() {
+    // Exact counterexample: cell_size = 1.0, agent_radius = 0.35, bounds [0, 0]..[6, 3],
+    // wall x in [1.9, 2.1], y in [-5.0, 1.12]. Direct chord (0.5, 0.5) -> (5.5, 2.5) passes
+    // through (2.0, 1.10) inside the wall even though surrounding grid cells are walkable.
+    let mut b = StaticColliderSet2D::builder();
+    b.add_cuboid(Vec2::new(2.0, -1.94), Vec2::new(0.1, 3.06));
+    let colliders = b.build().unwrap();
+    let agent_radius = 0.35;
+    let grid = NavGrid2D::from_static_colliders(
+        &colliders,
+        NavGrid2DConfig {
+            cell_size: 1.0,
+            agent_radius,
+            plane: PhysicsPlane::XY,
+            bounds_min: Some([0.0, 0.0]),
+            bounds_max: Some([6.0, 3.0]),
+            ..NavGrid2DConfig::default()
+        },
+    )
+    .unwrap();
+
+    let res =
+        grid.find_path_with_config([0.5, 0.5, 0.0], [5.5, 2.5, 0.0], NavQueryConfig::default());
+    assert!(
+        res.waypoints.len() >= 3,
+        "smoothed path must detour around thin wall, got {:?}",
+        res.waypoints
+    );
+
+    let wall_min = [1.9, -5.0];
+    let wall_max = [2.1, 1.12];
+    for seg in res.waypoints.windows(2) {
+        let a = [seg[0][0], seg[0][1]];
+        let b_pt = [seg[1][0], seg[1][1]];
+        assert!(
+            !segment_intersects_aabb_2d(a, b_pt, wall_min, wall_max, 256),
+            "segment intersected wall: {seg:?}"
+        );
+        let min_dist = min_segment_to_aabb_distance_2d(a, b_pt, wall_min, wall_max, 512);
+        assert!(
+            min_dist >= agent_radius - 1e-4,
+            "segment {seg:?} violated agent_radius ({agent_radius}) clearance: min_dist={min_dist}"
+        );
+        assert!(
+            grid.segment_is_clear_2d(a, b_pt, agent_radius),
+            "segment {seg:?} failed exact swept-capsule clearance"
+        );
+    }
+
+    // Same-cell shortcut must never cross a thin wall inside a single walkable cell.
+    let mut b_cell = StaticColliderSet2D::builder();
+    b_cell.add_cuboid(Vec2::new(0.85, 0.5), Vec2::new(0.05, 0.5)); // x in [0.80, 0.90] inside cell (0, 0)
+    let cell_colliders = b_cell.build().unwrap();
+    let cell_grid = NavGrid2D::from_static_colliders(
+        &cell_colliders,
+        NavGrid2DConfig {
+            cell_size: 1.0,
+            agent_radius: 0.1,
+            plane: PhysicsPlane::XY,
+            bounds_min: Some([0.0, 0.0]),
+            bounds_max: Some([2.0, 1.0]),
+            ..NavGrid2DConfig::default()
+        },
+    )
+    .unwrap();
+    assert!(cell_grid.is_cell_walkable(0, 0));
+    let same_cell_res = cell_grid.find_path_with_config(
+        [0.2, 0.5, 0.0],
+        [0.98, 0.5, 0.0],
+        NavQueryConfig::default(),
+    );
+    assert!(
+        same_cell_res.waypoints.is_empty(),
+        "same-cell shortcut must not cross thin wall inside cell (0, 0), got {:?}",
+        same_cell_res.waypoints
+    );
+}
+
+#[test]
+fn set_nav_world_none_stops_active_agents_cleanly() {
+    let open_grid = Arc::new(
+        NavGrid2D::from_static_colliders(
+            &StaticColliderSet2D::empty(),
+            NavGrid2DConfig {
+                cell_size: 1.0,
+                agent_radius: 0.25,
+                plane: PhysicsPlane::XY,
+                bounds_min: Some([0.0, 0.0]),
+                bounds_max: Some([10.0, 10.0]),
+                ..NavGrid2DConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+
+    let mut sim = SimWorld::builder()
+        .profile(WorldProfileConfig::pure_2d(PhysicsPlane::XY).with_gravity([0.0, 0.0, 0.0]))
+        .nav_world(NavWorld::from(open_grid))
+        .build()
+        .unwrap();
+
+    let e = sim.world_mut().spawn();
+    sim.world_mut()
+        .insert(e, Transform3D::from_translation(Vec3::new(1.5, 5.5, 0.0)))
+        .unwrap();
+    sim.world_mut()
+        .insert(
+            e,
+            NavAgent::default()
+                .with_max_speed(4.0)
+                .with_target([8.5, 5.5, 0.0]),
+        )
+        .unwrap();
+
+    sim.step().unwrap();
+    let moving = *sim.world().get::<NavAgent>(e).unwrap().unwrap();
+    assert!(moving.has_path());
+    assert!(
+        moving.desired_velocity[0] > 3.5,
+        "agent should be moving before clearing nav world, got {:?}",
+        moving.desired_velocity
+    );
+
+    sim.set_nav_world(NavWorld::None);
+    sim.step().unwrap();
+
+    let stopped = *sim.world().get::<NavAgent>(e).unwrap().unwrap();
+    assert_eq!(stopped.desired_velocity, [0.0, 0.0, 0.0]);
+    assert!(!stopped.has_path());
+    assert!(!stopped.is_arrived());
+}
+
+#[test]
+fn nav_mesh_3d_coarse_cell_blocks_thin_wall_between_cell_centers() {
+    // Coarse cell_size = 4.0, agent_radius = 0.35 with cell centers at x = -2.0 and x = +2.0.
+    // A thin 0.2 m wall at x = 0.5 (x in [0.4, 0.6]) falls strictly between 0.5 and 0.75 sample
+    // points of a 3-point cylinder check, so only continuous swept-box clearance blocks this edge.
+    let mut b3 = StaticColliderSet3D::builder();
+    b3.add_cuboid(Vec3::new(0.0, -0.5, 0.0), Vec3::new(8.0, 0.5, 4.0));
+    b3.add_cuboid(Vec3::new(0.5, 1.0, 0.0), Vec3::new(0.1, 1.0, 4.5));
+    let colliders = b3.build().unwrap();
+
+    let mesh = NavMesh3D::from_static_colliders(
+        &colliders,
+        NavMesh3DConfig {
+            cell_size: 4.0,
+            agent_radius: 0.35,
+            agent_height: 1.8,
+            max_step_height: 0.5,
+            bounds_min: Some([-8.0, -1.0, -4.0]),
+            bounds_max: Some([8.0, 4.0, 4.0]),
+            ..NavMesh3DConfig::default()
+        },
+    )
+    .unwrap();
+
+    assert!(mesh.is_walkable([-2.0, 0.0, 0.0]));
+    assert!(mesh.is_walkable([2.0, 0.0, 0.0]));
+
+    let res =
+        mesh.find_path_with_config([-2.0, 0.0, 0.0], [2.0, 0.0, 0.0], NavQueryConfig::default());
+    assert!(
+        res.waypoints.is_empty(),
+        "thin 0.2 m wall at x = 0.5 between coarse cell centers must block edge, got {:?}",
+        res.waypoints
+    );
+}

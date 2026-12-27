@@ -3,7 +3,7 @@
 
 use core::f32::consts::SQRT_2;
 
-use rapier2d::geometry::{Ball, Capsule, Segment};
+use rapier2d::geometry::{Ball, Capsule, Segment, SharedShape};
 use rapier2d::math::Isometry;
 use rapier2d::na::{Point2, Translation2};
 use rapier2d::parry::query::intersection_test;
@@ -16,7 +16,7 @@ use crate::nav::astar::run_astar;
 use crate::nav::{
     NavPathResult, NavQueryConfig, canonical_point3, float_to_ordered_u32, is_finite_point3,
 };
-use crate::physics::{StaticColliderEntry2D, StaticColliderSet2D};
+use crate::physics::StaticColliderSet2D;
 
 /// Configuration for rasterizing a [`NavGrid2D`] from a [`StaticColliderSet2D`].
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -128,6 +128,14 @@ const EDGE_DOWN_RIGHT: u8 = 1 << 5;
 const EDGE_UP_LEFT: u8 = 1 << 6;
 const EDGE_UP_RIGHT: u8 = 1 << 7;
 
+#[derive(Clone, Debug)]
+struct SolidCollider2D {
+    shape: SharedShape,
+    isometry: Isometry<f32>,
+    aabb_min: [f32; 2],
+    aabb_max: [f32; 2],
+}
+
 /// Deterministic 2D walkable grid rasterized from a [`StaticColliderSet2D`].
 #[derive(Clone, Debug)]
 pub struct NavGrid2D {
@@ -137,6 +145,7 @@ pub struct NavGrid2D {
     height: usize,
     walkable: Vec<bool>,
     passable_edges: Vec<u8>,
+    solid_colliders: Vec<SolidCollider2D>,
     topology_hash: StateHash,
 }
 
@@ -152,7 +161,7 @@ impl NavGrid2D {
     ) -> SimResult<Self> {
         let config = config.validate_and_canonicalize()?;
 
-        let solid_entries: Vec<(&StaticColliderEntry2D, Isometry<f32>)> = static_colliders
+        let solid_colliders: Vec<SolidCollider2D> = static_colliders
             .entries()
             .iter()
             .filter(|entry| {
@@ -160,26 +169,31 @@ impl NavGrid2D {
                     && !(config.ignore_one_way && entry.is_one_way())
             })
             .map(|entry| {
-                let iso = Isometry::from_parts(
+                let isometry = Isometry::from_parts(
                     Translation2::new(entry.position[0], entry.position[1]),
                     entry.rotation.to_unit_complex(),
                 );
-                (entry, iso)
+                SolidCollider2D {
+                    shape: entry.shape.clone(),
+                    isometry,
+                    aabb_min: entry.aabb_min,
+                    aabb_max: entry.aabb_max,
+                }
             })
             .collect();
 
-        let (auto_min, auto_max) = if solid_entries.is_empty() {
+        let (auto_min, auto_max) = if solid_colliders.is_empty() {
             (None, None)
         } else {
             let mut min_x = f32::INFINITY;
             let mut min_y = f32::INFINITY;
             let mut max_x = f32::NEG_INFINITY;
             let mut max_y = f32::NEG_INFINITY;
-            for (entry, _) in &solid_entries {
-                min_x = min_x.min(entry.aabb_min[0]);
-                min_y = min_y.min(entry.aabb_min[1]);
-                max_x = max_x.max(entry.aabb_max[0]);
-                max_y = max_y.max(entry.aabb_max[1]);
+            for collider in &solid_colliders {
+                min_x = min_x.min(collider.aabb_min[0]);
+                min_y = min_y.min(collider.aabb_min[1]);
+                max_x = max_x.max(collider.aabb_max[0]);
+                max_y = max_y.max(collider.aabb_max[1]);
             }
             (
                 Some([
@@ -205,6 +219,7 @@ impl NavGrid2D {
                 height: 0,
                 walkable: Vec::new(),
                 passable_edges: Vec::new(),
+                solid_colliders,
                 topology_hash: hash,
             });
         };
@@ -249,20 +264,27 @@ impl NavGrid2D {
             for gx in 0..width {
                 let cx = origin[0] + (gx as f32 + 0.5) * config.cell_size;
                 let mut blocked = false;
-                for (entry, entry_iso) in &solid_entries {
-                    if cx < entry.aabb_min[0] - r_pad
-                        || cx > entry.aabb_max[0] + r_pad
-                        || cy < entry.aabb_min[1] - r_pad
-                        || cy > entry.aabb_max[1] + r_pad
+                for collider in &solid_colliders {
+                    if cx < collider.aabb_min[0] - r_pad
+                        || cx > collider.aabb_max[0] + r_pad
+                        || cy < collider.aabb_min[1] - r_pad
+                        || cy > collider.aabb_max[1] + r_pad
                     {
                         continue;
                     }
                     let hits = if let Some(ref ball) = agent_ball {
                         let cell_iso = Isometry::translation(cx, cy);
-                        intersection_test(entry_iso, entry.shape.as_ref(), &cell_iso, ball)
-                            .unwrap_or(false)
+                        intersection_test(
+                            &collider.isometry,
+                            collider.shape.as_ref(),
+                            &cell_iso,
+                            ball,
+                        )
+                        .unwrap_or(false)
                     } else {
-                        entry.shape.contains_point(entry_iso, &Point2::new(cx, cy))
+                        collider
+                            .shape
+                            .contains_point(&collider.isometry, &Point2::new(cx, cy))
                     };
                     if hits {
                         blocked = true;
@@ -294,7 +316,7 @@ impl NavGrid2D {
                         center_of(gx, gy),
                         center_of(gx + 1, gy),
                         config.agent_radius,
-                        &solid_entries,
+                        &solid_colliders,
                     )
                 {
                     passable_edges[a_idx] |= EDGE_RIGHT;
@@ -316,7 +338,7 @@ impl NavGrid2D {
                         center_of(gx, gy),
                         center_of(gx, gy + 1),
                         config.agent_radius,
-                        &solid_entries,
+                        &solid_colliders,
                     )
                 {
                     passable_edges[a_idx] |= EDGE_UP;
@@ -346,7 +368,7 @@ impl NavGrid2D {
                     center_of(gx, gy),
                     center_of(gx + 1, gy + 1),
                     config.agent_radius,
-                    &solid_entries,
+                    &solid_colliders,
                 ) {
                     passable_edges[bl] |= EDGE_UP_RIGHT;
                     passable_edges[tr] |= EDGE_DOWN_LEFT;
@@ -355,7 +377,7 @@ impl NavGrid2D {
                     center_of(gx + 1, gy),
                     center_of(gx, gy + 1),
                     config.agent_radius,
-                    &solid_entries,
+                    &solid_colliders,
                 ) {
                     passable_edges[br] |= EDGE_UP_LEFT;
                     passable_edges[tl] |= EDGE_DOWN_RIGHT;
@@ -373,6 +395,7 @@ impl NavGrid2D {
             height,
             walkable,
             passable_edges,
+            solid_colliders,
             topology_hash,
         })
     }
@@ -639,10 +662,19 @@ impl NavGrid2D {
         }
     }
 
-    /// Checks exact integer supercover DDA line-of-sight between walkable cell centers `a` and `b`.
+    /// Tests exact geometric swept-capsule clearance for the 2D segment `a -> b` inflated by
+    /// `radius` against all solid static colliders stored in this grid.
+    #[inline]
+    pub fn segment_is_clear_2d(&self, a: [f32; 2], b: [f32; 2], radius: f32) -> bool {
+        segment_is_clear_2d(a, b, radius, &self.solid_colliders)
+    }
+
+    /// Checks exact integer supercover DDA line-of-sight and geometric swept-capsule clearance
+    /// between walkable cell centers `a` and `b`.
     ///
     /// Returns `false` if the segment touches any blocked cell, crosses a thin-wall blocked edge,
-    /// or passes through a grid corner adjacent to a blocked cell.
+    /// passes through a grid corner adjacent to a blocked cell, or violates `agent_radius`
+    /// clearance against any solid static collider.
     pub fn has_line_of_sight(&self, a: (usize, usize), b: (usize, usize)) -> bool {
         if !self.is_cell_walkable(a.0, a.1) || !self.is_cell_walkable(b.0, b.1) {
             return false;
@@ -670,54 +702,56 @@ impl NavGrid2D {
                 }
                 y += sy;
             }
-            return true;
-        }
-        if ady == 0 {
+        } else if ady == 0 {
             while x != x1 {
                 if !self.can_step_ortho(x as usize, y as usize, sx, 0) {
                     return false;
                 }
                 x += sx;
             }
-            return true;
-        }
+        } else {
+            // Exact integer Amanatides-Woo supercover DDA scaled by `2 * adx * ady`.
+            let mut t_max_x: i64 = ady;
+            let mut t_max_y: i64 = adx;
+            let t_delta_x: i64 = 2 * ady;
+            let t_delta_y: i64 = 2 * adx;
 
-        // Exact integer Amanatides-Woo supercover DDA scaled by `2 * adx * ady`.
-        let mut t_max_x: i64 = ady;
-        let mut t_max_y: i64 = adx;
-        let t_delta_x: i64 = 2 * ady;
-        let t_delta_y: i64 = 2 * adx;
-
-        while x != x1 || y != y1 {
-            if t_max_x < t_max_y {
-                if !self.can_step_ortho(x as usize, y as usize, sx, 0) {
-                    return false;
+            while x != x1 || y != y1 {
+                if t_max_x < t_max_y {
+                    if !self.can_step_ortho(x as usize, y as usize, sx, 0) {
+                        return false;
+                    }
+                    x += sx;
+                    t_max_x += t_delta_x;
+                } else if t_max_y < t_max_x {
+                    if !self.can_step_ortho(x as usize, y as usize, 0, sy) {
+                        return false;
+                    }
+                    y += sy;
+                    t_max_y += t_delta_y;
+                } else {
+                    // Exact grid corner crossing: must be passable diagonally (all 4 ortho edges + diag).
+                    if !self.can_step_diag(x as usize, y as usize, sx, sy) {
+                        return false;
+                    }
+                    x += sx;
+                    y += sy;
+                    t_max_x += t_delta_x;
+                    t_max_y += t_delta_y;
                 }
-                x += sx;
-                t_max_x += t_delta_x;
-            } else if t_max_y < t_max_x {
-                if !self.can_step_ortho(x as usize, y as usize, 0, sy) {
-                    return false;
-                }
-                y += sy;
-                t_max_y += t_delta_y;
-            } else {
-                // Exact grid corner crossing: must be passable diagonally (all 4 ortho edges + diag).
-                if !self.can_step_diag(x as usize, y as usize, sx, sy) {
-                    return false;
-                }
-                x += sx;
-                y += sy;
-                t_max_x += t_delta_x;
-                t_max_y += t_delta_y;
             }
         }
 
-        true
+        self.segment_is_clear_2d(
+            self.cell_center_2d(a.0, a.1),
+            self.cell_center_2d(b.0, b.1),
+            self.config.agent_radius,
+        )
     }
 
-    /// Checks continuous supercover DDA line-of-sight between two continuous 2D world points `a`
-    /// and `b`, rejecting any segment that enters a blocked cell or crosses a blocked edge.
+    /// Checks continuous supercover DDA line-of-sight and exact swept-capsule clearance between
+    /// two continuous 2D world points `a` and `b`, rejecting any segment that enters a blocked
+    /// cell, crosses a blocked edge, or violates `agent_radius` clearance against solid colliders.
     fn has_continuous_line_of_sight_2d(&self, a: [f32; 2], b: [f32; 2]) -> bool {
         let Some((sx0, sy0)) = self.world_to_cell_2d(a) else {
             return false;
@@ -729,7 +763,7 @@ impl NavGrid2D {
             return false;
         }
         if sx0 == sx1 && sy0 == sy1 {
-            return true;
+            return self.segment_is_clear_2d(a, b, self.config.agent_radius);
         }
 
         let inv_cs = 1.0 / self.config.cell_size;
@@ -779,7 +813,7 @@ impl NavGrid2D {
         let max_steps = ((x1 - x).abs() + (y1 - y).abs() + 2) as usize;
         for _ in 0..max_steps {
             if x == x1 && y == y1 {
-                return true;
+                return self.segment_is_clear_2d(a, b, self.config.agent_radius);
             }
             if x != x1 && y != y1 && (t_max_x - t_max_y).abs() <= 1e-6 {
                 if !self.can_step_diag(x as usize, y as usize, step_x, step_y) {
@@ -806,7 +840,7 @@ impl NavGrid2D {
             }
         }
 
-        x == x1 && y == y1
+        x == x1 && y == y1 && self.segment_is_clear_2d(a, b, self.config.agent_radius)
     }
 
     fn smooth_cells(&self, cells: &[(usize, usize)]) -> Vec<(usize, usize)> {
@@ -880,6 +914,9 @@ impl NavGrid2D {
         let goal_id = (gy * self.width + gx) as u32;
 
         if start_id == goal_id {
+            if !self.segment_is_clear_2d(start_snapped, goal_snapped, self.config.agent_radius) {
+                return NavPathResult::unreachable();
+            }
             let p_start = self.unproject_2d_to_3d(start_snapped, off_plane);
             let p_goal = self.unproject_2d_to_3d(goal_snapped, off_plane);
             let dx = p_goal[0] - p_start[0];
@@ -1086,33 +1123,48 @@ fn segment_is_clear_2d(
     a: [f32; 2],
     b: [f32; 2],
     agent_radius: f32,
-    solid_entries: &[(&StaticColliderEntry2D, Isometry<f32>)],
+    solid_colliders: &[SolidCollider2D],
 ) -> bool {
     let seg_min_x = a[0].min(b[0]) - agent_radius;
     let seg_max_x = a[0].max(b[0]) + agent_radius;
     let seg_min_y = a[1].min(b[1]) - agent_radius;
     let seg_max_y = a[1].max(b[1]) + agent_radius;
 
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let is_point = dx * dx + dy * dy <= 1e-12;
     let pa = Point2::new(a[0], a[1]);
     let pb = Point2::new(b[0], b[1]);
     let identity = Isometry::identity();
-    let capsule = (agent_radius > 0.0).then(|| Capsule::new(pa, pb, agent_radius));
-    let segment = (agent_radius <= 0.0).then(|| Segment::new(pa, pb));
+    let point_iso = Isometry::translation(a[0], a[1]);
+    let ball = (is_point && agent_radius > 0.0).then(|| Ball::new(agent_radius));
+    let capsule = (!is_point && agent_radius > 0.0).then(|| Capsule::new(pa, pb, agent_radius));
+    let segment = (!is_point && agent_radius <= 0.0).then(|| Segment::new(pa, pb));
 
-    for (entry, entry_iso) in solid_entries {
-        if seg_max_x < entry.aabb_min[0]
-            || seg_min_x > entry.aabb_max[0]
-            || seg_max_y < entry.aabb_min[1]
-            || seg_min_y > entry.aabb_max[1]
+    for collider in solid_colliders {
+        if seg_max_x < collider.aabb_min[0]
+            || seg_min_x > collider.aabb_max[0]
+            || seg_max_y < collider.aabb_min[1]
+            || seg_min_y > collider.aabb_max[1]
         {
             continue;
         }
         let hits = if let Some(ref cap) = capsule {
-            intersection_test(entry_iso, entry.shape.as_ref(), &identity, cap).unwrap_or(false)
+            intersection_test(&collider.isometry, collider.shape.as_ref(), &identity, cap)
+                .unwrap_or(false)
         } else if let Some(ref seg) = segment {
-            intersection_test(entry_iso, entry.shape.as_ref(), &identity, seg).unwrap_or(false)
+            intersection_test(&collider.isometry, collider.shape.as_ref(), &identity, seg)
+                .unwrap_or(false)
+        } else if let Some(ref b_shape) = ball {
+            intersection_test(
+                &collider.isometry,
+                collider.shape.as_ref(),
+                &point_iso,
+                b_shape,
+            )
+            .unwrap_or(false)
         } else {
-            false
+            collider.shape.contains_point(&collider.isometry, &pa)
         };
         if hits {
             return false;

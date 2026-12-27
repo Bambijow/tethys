@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use rapier3d::geometry::{Cylinder, Ray};
+use rapier3d::geometry::{Cuboid, Cylinder, Ray};
 use rapier3d::math::Isometry;
 use rapier3d::na::{Point3, Quaternion, Translation3, UnitQuaternion, Vector3};
 use rapier3d::parry::query::intersection_test;
@@ -1163,26 +1163,44 @@ fn has_edge_clearance_3d(
     let y_base = y_a.max(y_b);
     let y_top = y_base + agent_height;
     let y_bot = (y_base + max_step_height + 0.01).min(y_top - 0.02);
+    let half_h = ((y_top - y_bot) * 0.5).max(0.02);
+    let body_cy = 0.5 * (y_bot + y_top);
     let radius = agent_radius.max(0.02);
-
-    let mx = 0.5 * (ax + bx);
-    let mz = 0.5 * (az + bz);
-    if !has_cylinder_clearance_3d(mx, y_bot, y_top, mz, radius, solid_entries) {
-        return false;
-    }
 
     let dx = bx - ax;
     let dz = bz - az;
-    let dist_sq = dx * dx + dz * dz;
-    if dist_sq > (2.0 * radius) * (2.0 * radius) {
-        let q1x = ax + 0.25 * dx;
-        let q1z = az + 0.25 * dz;
-        if !has_cylinder_clearance_3d(q1x, y_bot, y_top, q1z, radius, solid_entries) {
-            return false;
+    let horiz_dist = (dx * dx + dz * dz).sqrt();
+    let half_len = horiz_dist * 0.5;
+    let mx = 0.5 * (ax + bx);
+    let mz = 0.5 * (az + bz);
+
+    let (yaw, abs_cos, abs_sin) = if horiz_dist > 1e-6 {
+        let angle = (-dz).atan2(dx);
+        (angle, (dx / horiz_dist).abs(), (dz / horiz_dist).abs())
+    } else {
+        (0.0, 1.0, 0.0)
+    };
+
+    let hx = half_len + radius;
+    let hz = radius;
+    let aabb_hx = hx * abs_cos + hz * abs_sin;
+    let aabb_hz = hx * abs_sin + hz * abs_cos;
+
+    let rot = UnitQuaternion::from_axis_angle(&Vector3::y_axis(), yaw);
+    let box_iso = Isometry::from_parts(Translation3::new(mx, body_cy, mz), rot);
+    let swept_box = Cuboid::new(Vector3::new(hx, half_h, hz));
+
+    for (entry, iso) in solid_entries {
+        if mx + aabb_hx < entry.aabb_min[0] - 1e-4
+            || mx - aabb_hx > entry.aabb_max[0] + 1e-4
+            || mz + aabb_hz < entry.aabb_min[2] - 1e-4
+            || mz - aabb_hz > entry.aabb_max[2] + 1e-4
+            || y_top < entry.aabb_min[1] - 1e-4
+            || y_bot > entry.aabb_max[1] + 1e-4
+        {
+            continue;
         }
-        let q3x = ax + 0.75 * dx;
-        let q3z = az + 0.75 * dz;
-        if !has_cylinder_clearance_3d(q3x, y_bot, y_top, q3z, radius, solid_entries) {
+        if intersection_test(iso, entry.shape.as_ref(), &box_iso, &swept_box).unwrap_or(false) {
             return false;
         }
     }

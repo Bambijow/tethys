@@ -11,7 +11,8 @@ use crate::anim::{
     AnimLibrary, socket_world_transform as eval_socket_world_transform, step_animation_tick,
 };
 use crate::components::{
-    SimClock, Transform3D, UiInputTraceEvent, WorldProfileConfig, register_sim_defaults,
+    NavAgent, NavAgentFlags, SimClock, Transform3D, UiInputTraceEvent, WorldProfileConfig,
+    register_sim_defaults,
 };
 use crate::error::{SimError, SimResult};
 use crate::hierarchy::HierarchyCache;
@@ -636,11 +637,32 @@ impl SimWorld {
 
     /// Replaces the immutable shared [`NavWorld`] used during Phase 4 (`SimPhase::NavigationStep`).
     ///
-    /// Clears cached per-agent paths in [`Self::nav_runtime`] so active agents immediately replan
-    /// against the new navigation topology on the next tick.
+    /// Stops active agents cleanly (zeroing [`NavAgent::desired_velocity`] and clearing
+    /// [`NavAgentFlags::HAS_PATH`] / [`NavAgentFlags::ARRIVED`] in deterministic ascending
+    /// [`EntityId`] order) and clears cached per-agent paths in [`Self::nav_runtime`] so active
+    /// agents immediately replan against the new navigation topology (or stay cleanly stopped when
+    /// set to [`NavWorld::None`]).
     #[inline]
     pub fn set_nav_world(&mut self, nav_world: impl Into<NavWorld>) {
         self.nav_world = nav_world.into();
+        let entities: Vec<EntityId> = self.nav_runtime.agents().keys().copied().collect();
+        for entity in entities {
+            if !self.world.is_alive(entity) {
+                continue;
+            }
+            let Ok(Some(before)) = self.world.get::<NavAgent>(entity).map(|opt| opt.copied())
+            else {
+                continue;
+            };
+            let mut agent = before;
+            agent.desired_velocity = [0.0, 0.0, 0.0];
+            agent.flags &= !(NavAgentFlags::HAS_PATH | NavAgentFlags::ARRIVED);
+            if bytemuck::bytes_of(&agent) != bytemuck::bytes_of(&before) {
+                if let Ok(Some(slot)) = self.world.get_mut::<NavAgent>(entity) {
+                    *slot = agent;
+                }
+            }
+        }
         self.nav_runtime.clear();
     }
 
