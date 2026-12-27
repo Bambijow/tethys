@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use quinn::crypto::rustls::QuicClientConfig as QuinnRustlsClient;
-use quinn::{Endpoint, ReadExactError, RecvStream, TransportConfig};
+use quinn::{
+    Connection, Endpoint, ReadExactError, RecvStream, SendStream, TransportConfig, VarInt,
+};
 use rustls::pki_types::CertificateDer;
 use tethys_net::quic::{
     QuicCertPair, QuicClientConfig, QuicRelayClient, TETHYS_QUIC_ALPN, generate_self_signed_cert,
@@ -999,6 +1001,53 @@ fn clean_disconnect_reclaims_empty_rooms_up_to_max_rooms() {
     rt.block_on(server.shutdown());
 }
 
+async fn raw_join_room(
+    addr: SocketAddr,
+    cert: &QuicCertPair,
+    room_id: &str,
+    max_peers: u16,
+) -> (
+    Endpoint,
+    Connection,
+    SendStream,
+    RecvStream,
+    PeerId,
+    Vec<PeerId>,
+) {
+    let raw_cfg = build_raw_quinn_client(cert);
+    let mut ep = Endpoint::client(loopback_addr()).expect("raw client ep");
+    ep.set_default_client_config(raw_cfg);
+    let conn = ep
+        .connect(addr, "localhost")
+        .expect("connect raw client")
+        .await
+        .expect("handshake raw client");
+    let (mut send, mut recv) = conn.open_bi().await.expect("open raw bi");
+    let join = encode_client_frame(&ClientToRelay::JoinRoom {
+        room_id: room_id.to_owned(),
+        max_peers,
+        token: None,
+    })
+    .expect("encode raw join");
+    send.write_all(&join).await.expect("write raw join");
+
+    let reply = tokio::time::timeout(Duration::from_secs(3), read_raw_relay_frame(&mut recv))
+        .await
+        .expect("raw RoomJoined timeout")
+        .expect("raw RoomJoined frame");
+    match reply {
+        RelayToClient::RoomJoined {
+            assigned_peer,
+            room_id: joined_room,
+            existing_peers,
+        } => {
+            assert_eq!(joined_room, room_id);
+            (ep, conn, send, recv, assigned_peer, existing_peers)
+        }
+        other => panic!("expected RoomJoined, got {other:?}"),
+    }
+}
+
 #[test]
 fn room_full_rejection_and_abrupt_disconnect_cleanup() {
     let rt = make_runtime();
@@ -1011,57 +1060,46 @@ fn room_full_rejection_and_abrupt_disconnect_cleanup() {
         RelayServer::bind(loopback_addr(), cfg, rt.handle().clone()).expect("bind relay server");
     let addr = server.local_addr();
 
-    // First two peers fill the room (even though they request `max_peers = 4`, server clamps to 2).
-    let mut c1 = QuicRelayClient::connect(
-        addr,
-        "cap-room",
-        4,
-        None,
-        client_config(&cert),
-        rt.handle().clone(),
-    )
-    .expect("connect c1");
-    let mut c2 = QuicRelayClient::connect(
-        addr,
-        "cap-room",
-        4,
-        None,
-        client_config(&cert),
-        rt.handle().clone(),
-    )
-    .expect("connect c2");
-
-    let mut ev1 = Vec::new();
-    let mut ev2 = Vec::new();
-    drive_until(&rt, 300, || {
-        c1.poll(&mut ev1).expect("poll c1");
-        c2.poll(&mut ev2).expect("poll c2");
-        c1.is_joined() && c2.is_joined() && server.peer_count() == 2
-    });
-    let id1 = c1.local_peer_id();
-    assert_eq!(server.room_count(), 1);
-    assert_eq!(server.peer_count(), 2);
-
-    // Third peer must be rejected with `RELAY_ERR_ROOM_FULL`.
-    let raw_cfg = build_raw_quinn_client(&cert);
     rt.block_on(async {
-        let mut ep = Endpoint::client(loopback_addr()).expect("third ep");
-        ep.set_default_client_config(raw_cfg);
-        let conn = ep
+        // First two raw QUIC peers fill the room (requesting `max_peers = 4`, clamped to 2).
+        let (ep1, conn1, send1, mut recv1, id1, existing1) =
+            raw_join_room(addr, &cert, "cap-room", 4).await;
+        assert!(existing1.is_empty());
+
+        let (ep2, conn2, send2, mut recv2, id2, existing2) =
+            raw_join_room(addr, &cert, "cap-room", 4).await;
+        assert_ne!(id1, id2);
+        assert_eq!(existing2, vec![id1]);
+
+        let joined_notice =
+            tokio::time::timeout(Duration::from_secs(3), read_raw_relay_frame(&mut recv1))
+                .await
+                .expect("peer 1 PeerJoined timeout")
+                .expect("peer 1 PeerJoined frame");
+        assert_eq!(joined_notice, RelayToClient::PeerJoined { peer: id2 });
+
+        assert_eq!(server.room_count(), 1);
+        assert_eq!(server.peer_count(), 2);
+
+        // Third peer must be rejected with `RELAY_ERR_ROOM_FULL`.
+        let raw_cfg = build_raw_quinn_client(&cert);
+        let mut ep3 = Endpoint::client(loopback_addr()).expect("third ep");
+        ep3.set_default_client_config(raw_cfg);
+        let conn3 = ep3
             .connect(addr, "localhost")
             .expect("connect third")
             .await
             .expect("handshake third");
-        let (mut send, mut recv) = conn.open_bi().await.expect("third bi");
-        let join = encode_client_frame(&ClientToRelay::JoinRoom {
+        let (mut send3, mut recv3) = conn3.open_bi().await.expect("third bi");
+        let join3 = encode_client_frame(&ClientToRelay::JoinRoom {
             room_id: "cap-room".to_owned(),
             max_peers: 4,
             token: None,
         })
         .expect("encode third join");
-        send.write_all(&join).await.expect("write third join");
+        send3.write_all(&join3).await.expect("write third join");
 
-        let reply = tokio::time::timeout(Duration::from_secs(3), read_raw_relay_frame(&mut recv))
+        let reply = tokio::time::timeout(Duration::from_secs(3), read_raw_relay_frame(&mut recv3))
             .await
             .expect("third reply timeout")
             .expect("third reply frame");
@@ -1069,31 +1107,53 @@ fn room_full_rejection_and_abrupt_disconnect_cleanup() {
             RelayToClient::Error { code, .. } => assert_eq!(code, RELAY_ERR_ROOM_FULL),
             other => panic!("expected RELAY_ERR_ROOM_FULL error, got {other:?}"),
         }
-        conn.close(0u32.into(), b"rejected");
-        ep.wait_idle().await;
-    });
-    assert_eq!(server.peer_count(), 2);
+        conn3.close(0u32.into(), b"rejected");
+        ep3.wait_idle().await;
+        assert_eq!(server.peer_count(), 2);
+        assert_eq!(server.room_count(), 1);
 
-    // Abruptly drop `c1` without sending `LeaveRoom` -> `c2` sees `PeerDisconnected` and slot frees.
-    ev2.clear();
-    drop(c1);
-    let mut c2_saw_c1_left = false;
-    drive_until(&rt, 300, || {
-        c2.poll(&mut ev2).expect("poll c2");
-        for ev in ev2.drain(..) {
-            if let NetEvent::PeerDisconnected { peer, .. } = ev {
-                if peer == id1 {
-                    c2_saw_c1_left = true;
-                }
-            }
+        // Abruptly close peer 1 WITHOUT sending `LeaveRoom` or finishing `send1`.
+        conn1.close(VarInt::from_u32(99), b"simulated crash");
+
+        // Remaining peer 2 must observe `PeerLeft { peer: id1 }`.
+        let left_notice =
+            tokio::time::timeout(Duration::from_secs(3), read_raw_relay_frame(&mut recv2))
+                .await
+                .expect("peer 2 PeerLeft timeout")
+                .expect("peer 2 PeerLeft frame");
+        assert_eq!(left_notice, RelayToClient::PeerLeft { peer: id1 });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while server.peer_count() != 1 || server.room_count() != 1 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected 1 peer and 1 room after peer 1 crash, got peers={} rooms={}",
+                server.peer_count(),
+                server.room_count()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        c2_saw_c1_left && server.peer_count() == 1
-    });
 
-    // Abruptly drop `c2` without sending `LeaveRoom` -> empty room is cleaned up automatically.
-    drop(c2);
-    drive_until(&rt, 300, || {
-        server.peer_count() == 0 && server.room_count() == 0
+        // Abruptly close peer 2 WITHOUT sending `LeaveRoom` or finishing `send2`.
+        conn2.close(VarInt::from_u32(99), b"simulated crash");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while server.peer_count() != 0 || server.room_count() != 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected 0 peers and 0 rooms after peer 2 crash, got peers={} rooms={}",
+                server.peer_count(),
+                server.room_count()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let stats = server.stats();
+        assert_eq!(stats.active_peers, 0);
+        assert_eq!(stats.active_rooms, 0);
+
+        drop((send1, recv1, send2, recv2));
+        ep1.wait_idle().await;
+        ep2.wait_idle().await;
     });
 
     rt.block_on(server.shutdown());

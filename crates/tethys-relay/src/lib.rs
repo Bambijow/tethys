@@ -25,7 +25,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use quinn::crypto::rustls::QuicServerConfig as QuinnRustlsServer;
 use quinn::{
-    Connection, Endpoint, ReadExactError, RecvStream, SendStream, TransportConfig, VarInt,
+    Connecting, Connection, Endpoint, ReadExactError, RecvStream, SendStream, TransportConfig,
+    VarInt,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use tethys_net::error::{NetError, NetResult};
@@ -1090,19 +1091,14 @@ async fn run_accept_loop(
                     inc.refuse();
                     continue;
                 }
+                let Ok(connecting) = inc.accept() else {
+                    continue;
+                };
                 let conn_state = Arc::clone(&state);
                 let conn_rt = rt.clone();
                 let conn_shutdown = shutdown_rx.clone();
                 rt.spawn(async move {
-                    let conn = match inc.await {
-                        Ok(conn) => conn,
-                        Err(_) => return,
-                    };
-                    conn_state
-                        .metrics
-                        .total_connections_accepted
-                        .fetch_add(1, Ordering::AcqRel);
-                    handle_connection(conn_state, conn_rt, conn, conn_shutdown).await;
+                    handle_connection(conn_state, conn_rt, connecting, conn_shutdown).await;
                 });
             }
         }
@@ -1141,89 +1137,123 @@ enum HandshakeOutcome {
     EofBeforeJoin,
     InvalidFrame(SendStream),
     AcceptFailed,
+    ConnectFailed,
 }
 
 async fn handle_connection(
     state: Arc<RelayState>,
     rt: Handle,
-    conn: Connection,
+    connecting: Connecting,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let handshake_timeout = state.config.handshake_timeout;
 
-    // Enforce a single combined deadline across both `accept_bi()` and the initial `JoinRoom`
-    // frame read, and pass `0, 0` payload limits so unauthenticated peers can never trigger
-    // large pre-allocation for `SendReliable` / `SendDatagram` headers.
-    let handshake_res = tokio::select! {
-        _ = wait_shutdown(&mut shutdown_rx) => {
-            conn.close(VarInt::from_u32(APP_CLOSE_NORMAL), b"relay shutdown");
-            return;
+    // Enforce a single combined deadline across QUIC handshake completion (`connecting`),
+    // `accept_bi()`, and the initial `JoinRoom` frame read, passing `0, 0` payload limits so
+    // unauthenticated peers can never trigger large pre-allocation for `SendReliable` /
+    // `SendDatagram` headers and half-open QUIC handshakes cannot hold slots past timeout.
+    let mut established_conn: Option<Connection> = None;
+    let handshake_res = {
+        let conn_slot = &mut established_conn;
+        tokio::select! {
+            _ = wait_shutdown(&mut shutdown_rx) => None,
+            res = tokio::time::timeout(handshake_timeout, async {
+                let conn = match connecting.await {
+                    Ok(conn) => conn,
+                    Err(_) => return HandshakeOutcome::ConnectFailed,
+                };
+                state
+                    .metrics
+                    .total_connections_accepted
+                    .fetch_add(1, Ordering::AcqRel);
+                let conn = conn_slot.insert(conn);
+                let (send_stream, mut recv_stream) = match conn.accept_bi().await {
+                    Ok(pair) => pair,
+                    Err(_) => return HandshakeOutcome::AcceptFailed,
+                };
+                match read_client_frame(&mut recv_stream, 0, 0).await {
+                    Ok(Some(ClientToRelay::JoinRoom {
+                        room_id,
+                        max_peers,
+                        token,
+                    })) => HandshakeOutcome::Joined {
+                        send_stream,
+                        recv_stream,
+                        room_id,
+                        max_peers,
+                        token,
+                    },
+                    Ok(Some(_)) => HandshakeOutcome::UnexpectedFirstFrame(send_stream),
+                    Ok(None) => HandshakeOutcome::EofBeforeJoin,
+                    Err(_) => HandshakeOutcome::InvalidFrame(send_stream),
+                }
+            }) => Some(res),
         }
-        res = tokio::time::timeout(handshake_timeout, async {
-            let (send_stream, mut recv_stream) = match conn.accept_bi().await {
-                Ok(pair) => pair,
-                Err(_) => return HandshakeOutcome::AcceptFailed,
-            };
-            match read_client_frame(&mut recv_stream, 0, 0).await {
-                Ok(Some(ClientToRelay::JoinRoom {
-                    room_id,
-                    max_peers,
-                    token,
-                })) => HandshakeOutcome::Joined {
-                    send_stream,
-                    recv_stream,
-                    room_id,
-                    max_peers,
-                    token,
-                },
-                Ok(Some(_)) => HandshakeOutcome::UnexpectedFirstFrame(send_stream),
-                Ok(None) => HandshakeOutcome::EofBeforeJoin,
-                Err(_) => HandshakeOutcome::InvalidFrame(send_stream),
-            }
-        }) => res,
     };
 
-    let (send_stream, recv_stream, room_id, max_peers, token) = match handshake_res {
-        Ok(HandshakeOutcome::Joined {
+    let (conn, send_stream, recv_stream, room_id, max_peers, token) = match handshake_res {
+        None => {
+            if let Some(conn) = established_conn {
+                conn.close(VarInt::from_u32(APP_CLOSE_NORMAL), b"relay shutdown");
+            }
+            return;
+        }
+        Some(Ok(HandshakeOutcome::Joined {
             send_stream,
             recv_stream,
             room_id,
             max_peers,
             token,
-        }) => (send_stream, recv_stream, room_id, max_peers, token),
-        Ok(HandshakeOutcome::UnexpectedFirstFrame(send_stream)) => {
-            send_error_and_close(
-                &conn,
-                send_stream,
-                RELAY_ERR_PROTOCOL,
-                "first frame must be JoinRoom",
-                APP_CLOSE_PROTOCOL,
-                b"expected JoinRoom",
-            )
-            .await;
+        })) => {
+            let Some(conn) = established_conn else {
+                return;
+            };
+            (conn, send_stream, recv_stream, room_id, max_peers, token)
+        }
+        Some(Ok(HandshakeOutcome::UnexpectedFirstFrame(send_stream))) => {
+            if let Some(conn) = established_conn {
+                send_error_and_close(
+                    &conn,
+                    send_stream,
+                    RELAY_ERR_PROTOCOL,
+                    "first frame must be JoinRoom",
+                    APP_CLOSE_PROTOCOL,
+                    b"expected JoinRoom",
+                )
+                .await;
+            }
             return;
         }
-        Ok(HandshakeOutcome::EofBeforeJoin) => {
-            conn.close(VarInt::from_u32(APP_CLOSE_PROTOCOL), b"EOF before JoinRoom");
+        Some(Ok(HandshakeOutcome::EofBeforeJoin)) => {
+            if let Some(conn) = established_conn {
+                conn.close(VarInt::from_u32(APP_CLOSE_PROTOCOL), b"EOF before JoinRoom");
+            }
             return;
         }
-        Ok(HandshakeOutcome::InvalidFrame(send_stream)) => {
-            send_error_and_close(
-                &conn,
-                send_stream,
-                RELAY_ERR_PROTOCOL,
-                "invalid JoinRoom handshake",
-                APP_CLOSE_PROTOCOL,
-                b"invalid JoinRoom",
-            )
-            .await;
+        Some(Ok(HandshakeOutcome::InvalidFrame(send_stream))) => {
+            if let Some(conn) = established_conn {
+                send_error_and_close(
+                    &conn,
+                    send_stream,
+                    RELAY_ERR_PROTOCOL,
+                    "invalid JoinRoom handshake",
+                    APP_CLOSE_PROTOCOL,
+                    b"invalid JoinRoom",
+                )
+                .await;
+            }
             return;
         }
-        Ok(HandshakeOutcome::AcceptFailed) | Err(_) => {
-            conn.close(
-                VarInt::from_u32(APP_CLOSE_PROTOCOL),
-                b"handshake timeout or stream error",
-            );
+        Some(Ok(HandshakeOutcome::ConnectFailed)) => {
+            return;
+        }
+        Some(Ok(HandshakeOutcome::AcceptFailed)) | Some(Err(_)) => {
+            if let Some(conn) = established_conn {
+                conn.close(
+                    VarInt::from_u32(APP_CLOSE_PROTOCOL),
+                    b"handshake timeout or stream error",
+                );
+            }
             return;
         }
     };
