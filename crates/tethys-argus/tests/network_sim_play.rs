@@ -417,3 +417,165 @@ fn strict_request_boundary_validation_rejects_invalid_network_sim_configs() {
         "unknown fields must be rejected by deny_unknown_fields"
     );
 }
+
+#[test]
+fn reliable_ordered_high_latency_and_heavy_loss_drains_completely_and_converges() {
+    let (ws, scripts) = make_network_play_fixture();
+    let req = PlayRequest {
+        scene: Some("scenes/arena".to_owned()),
+        scenario: PlayScenario::Timeline {
+            entries: vec![
+                TimelineEntry::action(2, 3, "jump", None),
+                TimelineEntry::action(8, 9, "spawn_orb", None),
+                TimelineEntry::action(12, 13, "jump", None),
+            ],
+        },
+        seeds: vec![17],
+        max_ticks: 15,
+        invariants: vec![PlayInvariant::NoScriptErrors {
+            id: "no_err".to_owned(),
+        }],
+        budgets: PlayBudgets::default(),
+        recorder_config: None,
+        limits: None,
+        network_sim: Some(PlayNetworkSimConfig {
+            rtt_ms: 5_000,
+            jitter_ms: 1_000,
+            packet_loss_pct: 50.0,
+            reorder_pct: 0.0,
+            duplicate_pct: 0.0,
+            peer_count: 3,
+            channel_mode: PlayNetworkChannelMode::ReliableOrdered,
+            seed_override: None,
+        }),
+    };
+
+    let out = critic_play(&ws, &scripts, &req, None, None).expect("high-latency reliable run");
+    assert!(
+        out.report.passed,
+        "expected high-latency reliable run to pass: {:?}",
+        out.report
+    );
+    let sr = &out.report.seed_results[0];
+    let stats = sr.network_stats.as_ref().expect("network_stats populated");
+    assert!(
+        stats.endpoints_converged,
+        "expected endpoints_converged == true, got {stats:?}"
+    );
+    assert!(
+        !stats.desync_detected,
+        "expected desync_detected == false, got {stats:?}"
+    );
+    assert!(
+        stats.reliable_hol_stall_ticks > 0,
+        "expected reliable_hol_stall_ticks > 0, got {stats:?}"
+    );
+}
+
+#[test]
+fn unreliable_datagram_duplicates_and_reordering_do_not_truncate_or_double_step() {
+    let (ws, scripts) = make_network_play_fixture();
+    // With `rtt_ms = 0, jitter_ms = 0`, reordering adds <= 5 ms (< 1 tick at 60 Hz) while
+    // `duplicate_pct = 50.0` enqueues many duplicate datagrams. Without `decoded_step_idx`
+    // deduplication, duplicates would double-step remote peers and truncate late ticks (e.g.
+    // ticks 72-83), causing a false desync.
+    let req = PlayRequest {
+        scene: Some("scenes/arena".to_owned()),
+        scenario: gameplay_mutating_timeline(),
+        seeds: vec![23],
+        max_ticks: 90,
+        invariants: vec![PlayInvariant::NoScriptErrors {
+            id: "no_err".to_owned(),
+        }],
+        budgets: PlayBudgets::default(),
+        recorder_config: None,
+        limits: None,
+        network_sim: Some(PlayNetworkSimConfig {
+            rtt_ms: 0,
+            jitter_ms: 0,
+            packet_loss_pct: 0.0,
+            reorder_pct: 50.0,
+            duplicate_pct: 50.0,
+            peer_count: 3,
+            channel_mode: PlayNetworkChannelMode::UnreliableDatagram,
+            seed_override: None,
+        }),
+    };
+
+    let out = critic_play(&ws, &scripts, &req, None, None).expect("dedup unreliable run");
+    assert!(
+        out.report.passed,
+        "expected zero-loss duplicated unreliable run to converge cleanly without truncation: {:?}",
+        out.report
+    );
+    let sr = &out.report.seed_results[0];
+    let stats = sr.network_stats.as_ref().expect("network_stats populated");
+    assert_eq!(stats.packets_dropped, 0);
+    assert!(
+        stats.packets_duplicated > 0,
+        "expected packets_duplicated > 0, got {stats:?}"
+    );
+    assert!(
+        stats.packets_reordered > 0,
+        "expected packets_reordered > 0, got {stats:?}"
+    );
+    assert!(
+        stats.endpoints_converged,
+        "expected deduplicated endpoints to converge without premature tick truncation: {stats:?}"
+    );
+    assert!(!stats.desync_detected);
+
+    // Also exercise cross-tick reordering (`rtt_ms = 40, jitter_ms = 10`) with 50% duplication
+    // and 50% reordering to ensure `frame.tick` canonicalization and deduplication never error.
+    let cross_tick_req = PlayRequest {
+        network_sim: Some(PlayNetworkSimConfig {
+            rtt_ms: 40,
+            jitter_ms: 10,
+            packet_loss_pct: 0.0,
+            reorder_pct: 50.0,
+            duplicate_pct: 50.0,
+            peer_count: 3,
+            channel_mode: PlayNetworkChannelMode::UnreliableDatagram,
+            seed_override: None,
+        }),
+        ..req
+    };
+    let cross_out = critic_play(&ws, &scripts, &cross_tick_req, None, None)
+        .expect("cross-tick reordered/duplicated unreliable run completes");
+    let cross_stats = cross_out.report.seed_results[0]
+        .network_stats
+        .as_ref()
+        .expect("network_stats populated");
+    assert!(cross_stats.packets_duplicated > 0);
+    assert!(cross_stats.packets_reordered > 0);
+}
+
+#[test]
+fn validation_rejects_excessive_rtt_and_jitter_bounds() {
+    let (ws, scripts) = make_network_play_fixture();
+    for bad_cfg in [
+        PlayNetworkSimConfig {
+            rtt_ms: PlayNetworkSimConfig::MAX_NETWORK_RTT_MS + 1,
+            ..PlayNetworkSimConfig::default()
+        },
+        PlayNetworkSimConfig {
+            jitter_ms: PlayNetworkSimConfig::MAX_NETWORK_JITTER_MS + 1,
+            ..PlayNetworkSimConfig::default()
+        },
+    ] {
+        let req = PlayRequest {
+            scene: Some("scenes/arena".to_owned()),
+            scenario: PlayScenario::Timeline { entries: vec![] },
+            seeds: vec![1],
+            max_ticks: 10,
+            invariants: vec![],
+            budgets: PlayBudgets::default(),
+            recorder_config: None,
+            limits: None,
+            network_sim: Some(bad_cfg.clone()),
+        };
+        let err = critic_play(&ws, &scripts, &req, None, None)
+            .expect_err(&format!("expected InvalidConfig for {bad_cfg:?}"));
+        assert_eq!(err.code(), "ARGUS_INVALID_CONFIG");
+    }
+}

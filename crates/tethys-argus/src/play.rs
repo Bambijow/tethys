@@ -78,6 +78,14 @@ pub const MAX_GPU_BUDGET_TICKS: usize = 32;
 /// [`PlayInvariant::ReachEntityOrZone`].
 pub const REACH_CONTACT_TOLERANCE_M: f32 = 1.0e-3;
 
+/// Maximum allowed simulated round-trip time in milliseconds (`10_000 ms` = `10 s`) for
+/// [`PlayNetworkSimConfig::rtt_ms`].
+pub const MAX_NETWORK_RTT_MS: u32 = 10_000;
+
+/// Maximum allowed simulated symmetric one-way jitter in milliseconds (`5_000 ms` = `5 s`) for
+/// [`PlayNetworkSimConfig::jitter_ms`].
+pub const MAX_NETWORK_JITTER_MS: u32 = 5_000;
+
 const fn default_max_ticks_limit() -> u64 {
     DEFAULT_MAX_TICKS_LIMIT
 }
@@ -161,10 +169,34 @@ impl Default for PlayNetworkSimConfig {
 }
 
 impl PlayNetworkSimConfig {
+    /// Maximum allowed simulated round-trip time in milliseconds (`10_000 ms` = `10 s`).
+    pub const MAX_NETWORK_RTT_MS: u32 = MAX_NETWORK_RTT_MS;
+    /// Maximum allowed simulated symmetric one-way jitter in milliseconds (`5_000 ms` = `5 s`).
+    pub const MAX_NETWORK_JITTER_MS: u32 = MAX_NETWORK_JITTER_MS;
+
     /// Validates all network simulation parameters, rejecting non-finite or out-of-range
-    /// percentages `[0.0, 100.0]`, invalid `peer_count` outside `2..=16`, or any
+    /// percentages `[0.0, 100.0]`, latency/jitter above [`Self::MAX_NETWORK_RTT_MS`] /
+    /// [`Self::MAX_NETWORK_JITTER_MS`], invalid `peer_count` outside `2..=16`, or any
     /// [`NetworkSimConfig::validate`] error.
     pub fn validate(&self) -> ArgusResult<()> {
+        if self.rtt_ms > Self::MAX_NETWORK_RTT_MS {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "PlayNetworkSimConfig::rtt_ms ({}) exceeds MAX_NETWORK_RTT_MS ({})",
+                    self.rtt_ms,
+                    Self::MAX_NETWORK_RTT_MS
+                ),
+            });
+        }
+        if self.jitter_ms > Self::MAX_NETWORK_JITTER_MS {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "PlayNetworkSimConfig::jitter_ms ({}) exceeds MAX_NETWORK_JITTER_MS ({})",
+                    self.jitter_ms,
+                    Self::MAX_NETWORK_JITTER_MS
+                ),
+            });
+        }
         for (name, val) in [
             ("packet_loss_pct", self.packet_loss_pct),
             ("reorder_pct", self.reorder_pct),
@@ -1332,6 +1364,7 @@ struct RemotePeerState {
     endpoint: SimEndpoint,
     booted: BootstrappedSim,
     ticks_executed: u64,
+    seen_steps: BTreeSet<u64>,
     aborted: bool,
 }
 
@@ -1340,6 +1373,8 @@ struct MultiEndpointNetSim {
     primary_ep: SimEndpoint,
     remote_peers: Vec<RemotePeerState>,
     channel_mode: PlayNetworkChannelMode,
+    rtt_ms: u32,
+    jitter_ms: u32,
     peer_count: u16,
     scratch_events: Vec<NetEvent>,
 }
@@ -1365,6 +1400,11 @@ impl MultiEndpointNetSim {
         let remote_count = usize::from(net_cfg.peer_count.saturating_sub(1));
         let mut remote_peers = Vec::with_capacity(remote_count);
         for peer_num in 2..=net_cfg.peer_count {
+            check_cancelled(ctx.cancel, || {
+                format!(
+                    "critic.play cancelled while hydrating simulated network peer {peer_num} for seed {seed}"
+                )
+            })?;
             let peer_id = PeerId(u64::from(peer_num));
             let endpoint = SimNetwork::create_endpoint_with_id(&net, peer_id).map_err(|err| {
                 ArgusError::InvalidConfig {
@@ -1386,6 +1426,7 @@ impl MultiEndpointNetSim {
                 endpoint,
                 booted,
                 ticks_executed: 0,
+                seen_steps: BTreeSet::new(),
                 aborted: false,
             });
         }
@@ -1412,6 +1453,8 @@ impl MultiEndpointNetSim {
             primary_ep,
             remote_peers,
             channel_mode: net_cfg.channel_mode,
+            rtt_ms: net_cfg.rtt_ms,
+            jitter_ms: net_cfg.jitter_ms,
             peer_count: net_cfg.peer_count,
             scratch_events,
         })
@@ -1477,14 +1520,18 @@ impl MultiEndpointNetSim {
                     }
                     NetEvent::PeerConnected { .. } | NetEvent::PeerDisconnected { .. } => continue,
                 };
-                let (_decoded_step_idx, decoded_input): (u64, Option<TickInputFrame>) =
+                let (decoded_step_idx, decoded_input): (u64, Option<TickInputFrame>) =
                     bincode::deserialize(&payload).map_err(|err| ArgusError::InvalidConfig {
                         reason: format!("failed to decode simulated network tick envelope: {err}"),
                     })?;
+                if !remote.seen_steps.insert(decoded_step_idx) {
+                    continue;
+                }
                 if remote.aborted || remote.ticks_executed >= max_target_ticks {
                     continue;
                 }
-                if let Some(frame) = decoded_input {
+                if let Some(mut frame) = decoded_input {
+                    frame.tick = remote.ticks_executed;
                     remote.booted.sim.stage_input_frame(frame);
                 }
                 match remote.booted.scripts.step_sim_world(&mut remote.booted.sim) {
@@ -1529,40 +1576,86 @@ impl MultiEndpointNetSim {
         &mut self,
         primary_hash: StateHash,
         ticks_executed: u64,
-        aborted_mid_tick: bool,
         fixed_tick: FixedTick,
+        seed: u64,
+        cancel: Option<&AtomicBool>,
+        cancel_interval: u64,
     ) -> ArgusResult<PlayNetworkStats> {
-        if !aborted_mid_tick {
-            let max_drain_ticks = ticks_executed.saturating_mul(64).max(2_048);
-            for _ in 0..max_drain_ticks {
-                if !self.has_in_flight_packets() {
-                    break;
-                }
-                {
-                    let mut guard = self
-                        .net
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    guard.advance_tick(fixed_tick);
-                }
-                self.poll_and_step_remotes(ticks_executed)?;
-            }
+        let cancel_interval = cancel_interval.max(1);
+        let fixed_tick_us = if fixed_tick.is_valid() {
+            ((1_000_000u128 * u128::from(fixed_tick.dt_num())) / u128::from(fixed_tick.dt_den()))
+                as u64
+        } else {
+            16_666
+        };
+        let tick_us = fixed_tick_us.max(1);
+        let rtt_us = u64::from(self.rtt_ms).saturating_mul(1_000);
+        let jitter_us = u64::from(self.jitter_ms).saturating_mul(1_000);
+        let one_way_us = rtt_us / 2;
 
-            // Ensure every remote endpoint stands at `ticks_executed` (stepping missing ticks
-            // with `None` input when unreliable datagrams were dropped) before comparing hashes.
-            for remote in &mut self.remote_peers {
-                while !remote.aborted && remote.ticks_executed < ticks_executed {
-                    match remote.booted.scripts.step_sim_world(&mut remote.booted.sim) {
-                        Ok(_) => {
-                            remote.booted.scripts.clear_guards();
-                            remote.booted.scripts.clear_audio_cmds();
-                            remote.ticks_executed = remote.ticks_executed.saturating_add(1);
-                        }
-                        Err(_) => {
-                            remote.booted.scripts.clear_guards();
-                            remote.booted.scripts.clear_audio_cmds();
-                            remote.aborted = true;
-                        }
+        let max_drain_ticks = match self.channel_mode {
+            PlayNetworkChannelMode::ReliableOrdered => {
+                let worst_case_pkt_us = one_way_us.saturating_add(jitter_us).saturating_add(
+                    8u64.saturating_mul(rtt_us.max(16_666).saturating_add(jitter_us)),
+                );
+                let worst_case_ticks_per_pkt = worst_case_pkt_us.div_ceil(tick_us);
+                worst_case_ticks_per_pkt
+                    .saturating_mul(ticks_executed.clamp(1, 64))
+                    .max(worst_case_ticks_per_pkt.saturating_add(64))
+            }
+            PlayNetworkChannelMode::UnreliableDatagram => {
+                let worst_case_us = one_way_us
+                    .saturating_add(jitter_us)
+                    .saturating_add(2u64.saturating_mul(jitter_us.max(one_way_us.max(5_000))));
+                worst_case_us.div_ceil(tick_us).saturating_add(16)
+            }
+        };
+
+        for drain_step in 0..max_drain_ticks {
+            if !self.has_in_flight_packets() {
+                break;
+            }
+            if drain_step % cancel_interval == 0 {
+                check_cancelled(cancel, || {
+                    format!(
+                        "critic.play cancelled during network drain at seed {seed} step {drain_step}"
+                    )
+                })?;
+            }
+            {
+                let mut guard = self
+                    .net
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.advance_tick(fixed_tick);
+            }
+            self.poll_and_step_remotes(ticks_executed)?;
+        }
+
+        // Ensure every remote endpoint stands at `ticks_executed` (stepping missing ticks
+        // with `None` input when unreliable datagrams were dropped) before comparing hashes.
+        for remote in &mut self.remote_peers {
+            let mut catchup_step = 0u64;
+            while !remote.aborted && remote.ticks_executed < ticks_executed {
+                if catchup_step % cancel_interval == 0 {
+                    check_cancelled(cancel, || {
+                        format!(
+                            "critic.play cancelled during network peer {} catch-up at seed {seed} tick {}",
+                            remote.peer_id.0, remote.ticks_executed
+                        )
+                    })?;
+                }
+                catchup_step = catchup_step.saturating_add(1);
+                match remote.booted.scripts.step_sim_world(&mut remote.booted.sim) {
+                    Ok(_) => {
+                        remote.booted.scripts.clear_guards();
+                        remote.booted.scripts.clear_audio_cmds();
+                        remote.ticks_executed = remote.ticks_executed.saturating_add(1);
+                    }
+                    Err(_) => {
+                        remote.booted.scripts.clear_guards();
+                        remote.booted.scripts.clear_audio_cmds();
+                        remote.aborted = true;
                     }
                 }
             }
@@ -1831,8 +1924,10 @@ fn execute_single_seed(
             let stats = net_sim.drain_and_finalize(
                 final_state_hash,
                 ticks_executed,
-                aborted_mid_tick,
                 ctx.fixed_tick,
+                seed,
+                ctx.cancel,
+                ctx.cancel_interval,
             )?;
             if stats.desync_detected {
                 let primary_hex = final_state_hash.to_hex();
