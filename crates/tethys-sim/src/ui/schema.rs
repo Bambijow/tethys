@@ -95,7 +95,9 @@ pub fn hash_ui_node_id(id: &str) -> u64 {
 /// All float fields normalize `-0.0` to `+0.0` via [`canonicalize_zero_f32`] when constructed
 /// through [`UiRect`] helpers.
 #[repr(C)]
-#[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(
+    Copy, Clone, Debug, PartialEq, Serialize, Deserialize, bytemuck::Pod, bytemuck::Zeroable,
+)]
 pub struct UiRect {
     /// Left edge X coordinate in viewport pixels.
     pub x: f32,

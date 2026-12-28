@@ -16,6 +16,7 @@ use rapier2d::geometry::{
 use rapier2d::math::Isometry;
 use rapier2d::na::{Translation2, UnitComplex, Vector2};
 use rapier2d::pipeline::{ActiveEvents, EventHandler, PhysicsPipeline, QueryPipeline};
+use serde::{Deserialize, Serialize};
 use tethys_core::math::{
     Quat, Vec2, Vec3, canonical_f32_bits, canonicalize_zero_f32, ensure_finite_f32,
     ensure_unit_quat,
@@ -186,7 +187,7 @@ pub fn recompose_quat_2d(rot: UnitComplex<f32>, tilt: Quat, plane: PhysicsPlane)
 // Internal Tracking Slots & Deterministic Zero-Alloc Event Collector
 // =============================================================================
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BodySlot2D {
     pub(crate) generation: u32,
     pub(crate) handle: RigidBodyHandle,
@@ -197,7 +198,7 @@ pub(crate) struct BodySlot2D {
     pub(crate) last_global: GlobalTransform3D,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ColliderSlot2D {
     pub(crate) generation: u32,
     pub(crate) handle: ColliderHandle,
@@ -704,6 +705,11 @@ impl PhysicsBackend2D {
         let h1 = self.body_handle_of(entity1)?;
         let h2 = self.body_handle_of(entity2)?;
         Some(self.impulse_joints.insert(h1, h2, joint, wake_up))
+    }
+
+    /// Updates the cached 2D gravity projection from a 3D gravity vector.
+    pub(crate) fn set_gravity_from_3d(&mut self, gravity_3d: [f32; 3]) {
+        self.gravity = project_vec3_to_2d(gravity_3d, self.plane);
     }
 
     /// Clears transient per-tick event and removal scratch buffers (used on checkpoint restore).

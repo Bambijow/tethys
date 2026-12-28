@@ -47,14 +47,13 @@ pub use error::{
     DiagnosticSeverity, ScriptDiagnostic, ScriptError, ScriptFuelExhausted, ScriptResult,
 };
 pub use events::{AUDIO_CMD_EVENT_ID, AudioCmd, GuardBuffer, GuardEval, register_script_events};
-pub use runtime::{
-    ScriptInputState, ScriptPhase, ScriptPhaseSystem, ScriptRuntime, ScriptUiSnapshot,
-};
+pub use runtime::{ScriptPhase, ScriptPhaseSystem, ScriptRuntime, ScriptUiSnapshot};
 pub use schema::{
     CANONICAL_F32_NAN_BITS, CANONICAL_F64_NAN_BITS, COMPONENT_SCHEMA_VERSION, ComponentCatalog,
     ComponentLayout, ComponentSchemaDef, ComponentSchemaFile, FieldLayout, FieldSchemaDef,
     FloatFieldOffset, FloatKind, PodFieldType,
 };
+pub use tethys_sim::ui::ScriptInputState;
 pub use validator::{
     LuauAnalyzeMode, ValidatedScript, ValidatorConfig, generate_tethys_definitions, validate_script,
 };

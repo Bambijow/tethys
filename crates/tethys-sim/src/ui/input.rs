@@ -1576,6 +1576,41 @@ impl GameplayInputFrame {
         self.events.is_empty() && !self.capture_interrupted
     }
 
+    /// Normalizes `-0.0` to `+0.0` across all pass-through events in-place.
+    pub fn canonicalize(&mut self) {
+        for ev in &mut self.events {
+            ev.event.canonicalize();
+        }
+    }
+
+    /// Validates that all floating-point payloads in `self.events` are finite and normalizes
+    /// `-0.0` to `+0.0` in-place.
+    pub(crate) fn validate_and_canonicalize(&mut self) -> SimResult<()> {
+        for ev in &mut self.events {
+            match &mut ev.event {
+                InputEvent::PointerMove { pos } | InputEvent::PointerButton { pos, .. } => {
+                    if !pos[0].is_finite() || !pos[1].is_finite() {
+                        return Err(SimError::Serialization {
+                            reason: "resync GameplayInputFrame contains non-finite pointer coordinate",
+                        });
+                    }
+                    pos[0] = canonicalize_zero_f32(pos[0]);
+                    pos[1] = canonicalize_zero_f32(pos[1]);
+                }
+                InputEvent::Action { value, .. } => {
+                    if !value.is_finite() {
+                        return Err(SimError::Serialization {
+                            reason: "resync GameplayInputFrame contains non-finite action value",
+                        });
+                    }
+                    *value = canonicalize_zero_f32(*value);
+                }
+                InputEvent::Key { .. } | InputEvent::GamepadButton { .. } => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Feeds canonical deterministic gameplay frame state into a [`StateHasher`].
     pub fn hash_state(&self, hasher: &mut StateHasher) {
         hasher.update_u64(self.tick);

@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 
+use serde::{Deserialize, Serialize};
 use tethys_core::math::canonicalize_zero_f32;
 use tethys_core::{StateHash, StateHasher};
 
@@ -31,7 +32,7 @@ pub fn canonical_focus_score_bits(score: f32) -> Option<u32> {
     Some(canonicalize_zero_f32(score).to_bits())
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct PendingDisarm {
     active: bool,
     keys: BTreeSet<KeyCode>,
@@ -80,7 +81,7 @@ impl PendingDisarm {
 }
 
 /// Reusable, allocation-amortized rollback checkpoint for [`UiInputRouter`].
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UiRouterSnapshot {
     focused_node: Option<UiNodeIndex>,
     hovered_node: Option<UiNodeIndex>,
@@ -128,6 +129,65 @@ impl UiRouterSnapshot {
     #[inline]
     pub const fn pressed_pointer_button(&self) -> Option<PointerButton> {
         self.pressed_pointer_button
+    }
+
+    /// Validates all node indices and float payloads in a deserialized wire snapshot and
+    /// canonicalizes `-0.0` floats to `+0.0`.
+    pub(crate) fn validate_and_canonicalize(&mut self, node_count: usize) -> SimResult<()> {
+        let check_opt = |opt: Option<UiNodeIndex>| -> SimResult<()> {
+            if let Some(idx) = opt
+                && idx.as_usize() >= node_count
+            {
+                return Err(SimError::Serialization {
+                    reason: "resync UiRouterSnapshot node index out of bounds",
+                });
+            }
+            Ok(())
+        };
+
+        check_opt(self.focused_node)?;
+        check_opt(self.hovered_node)?;
+        check_opt(self.pressed_pointer_target)?;
+
+        if let Some(pos) = &mut self.last_pointer_pos {
+            if !pos[0].is_finite() || !pos[1].is_finite() {
+                return Err(SimError::Serialization {
+                    reason: "resync UiRouterSnapshot has non-finite last_pointer_pos",
+                });
+            }
+            pos[0] = canonicalize_zero_f32(pos[0]);
+            pos[1] = canonicalize_zero_f32(pos[1]);
+        }
+
+        for trace in &mut self.last_traces {
+            check_opt(trace.node_index)?;
+            if let Some(pos) = &mut trace.pointer_pos {
+                if !pos[0].is_finite() || !pos[1].is_finite() {
+                    return Err(SimError::Serialization {
+                        reason: "resync UiRouterSnapshot trace has non-finite pointer_pos",
+                    });
+                }
+                pos[0] = canonicalize_zero_f32(pos[0]);
+                pos[1] = canonicalize_zero_f32(pos[1]);
+            }
+        }
+
+        for ev in &self.last_ui_events {
+            match ev {
+                UiInteractionEvent::Clicked { node_index, .. }
+                | UiInteractionEvent::Activated { node_index, .. } => {
+                    check_opt(Some(*node_index))?;
+                }
+                UiInteractionEvent::FocusChanged { from, to }
+                | UiInteractionEvent::HoverChanged { from, to } => {
+                    check_opt(*from)?;
+                    check_opt(*to)?;
+                }
+            }
+        }
+
+        self.last_gameplay_inputs.validate_and_canonicalize()?;
+        Ok(())
     }
 }
 

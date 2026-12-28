@@ -21,6 +21,7 @@ pub use static_set::{
     encode_entity_user_data,
 };
 
+use serde::{Deserialize, Serialize};
 use tethys_core::math::{Quat, canonicalize_zero_f32, ensure_finite_f32};
 use tethys_core::{StateHash, StateHasher};
 use tethys_ecs::{ComponentColumn, EntityId, World};
@@ -33,14 +34,14 @@ use crate::physics::backend_2d::quat_normalize_algebraic;
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const MIX_PRIME: u64 = 0x9e37_79b9_7f4a_7c15;
 
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct ColliderSlotMeta {
     pub(crate) generation: u32,
     pub(crate) flags: u8,
     pub(crate) occupied: bool,
 }
 
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Copy, Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct MembershipCacheState {
     pub(crate) rb_len: u32,
     pub(crate) rb_fp: u64,

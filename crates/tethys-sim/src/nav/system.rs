@@ -4,12 +4,13 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use tethys_core::StateHasher;
 use tethys_core::math::canonicalize_zero_f32;
 use tethys_ecs::{ComponentColumn, EntityId, SimComponent, World};
 
 use crate::components::{NavAgent, NavAgentFlags, PhysicsPlane, Transform3D, WorldProfileConfig};
-use crate::error::SimResult;
+use crate::error::{SimError, SimResult};
 use crate::nav::{NavQueryConfig, NavWorld, canonical_point3, is_finite_point3};
 
 /// Maximum per-axis target delta before a direct POD write to [`NavAgent::target`] automatically
@@ -17,7 +18,7 @@ use crate::nav::{NavQueryConfig, NavWorld, canonical_point3, is_finite_point3};
 pub const TARGET_DIRTY_EPSILON: f32 = 1.0e-4;
 
 /// Per-entity cached navigation path state stored inside [`NavRuntimeState`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentNavState {
     /// Canonical target position used when `waypoints` was last planned.
     pub last_planned_target: [f32; 3],
@@ -28,6 +29,29 @@ pub struct AgentNavState {
 }
 
 impl AgentNavState {
+    pub(crate) fn validate_and_canonicalize(&mut self) -> SimResult<()> {
+        if !is_finite_point3(self.last_planned_target) {
+            return Err(SimError::Serialization {
+                reason: "resync AgentNavState has non-finite last_planned_target",
+            });
+        }
+        self.last_planned_target = canonical_point3(self.last_planned_target);
+        for wp in &mut self.waypoints {
+            if !is_finite_point3(*wp) {
+                return Err(SimError::Serialization {
+                    reason: "resync AgentNavState has non-finite waypoint",
+                });
+            }
+            *wp = canonical_point3(*wp);
+        }
+        if self.waypoint_cursor > self.waypoints.len() {
+            return Err(SimError::Serialization {
+                reason: "resync AgentNavState waypoint_cursor out of bounds",
+            });
+        }
+        Ok(())
+    }
+
     fn hash_state(&self, hasher: &mut StateHasher) {
         for &c in &self.last_planned_target {
             hasher.update_f32_canonical(c);
@@ -97,6 +121,11 @@ impl NavRuntimeState {
     /// Restores `self` from `other` in place.
     pub fn clone_from_state(&mut self, other: &Self) {
         self.agents.clone_from(&other.agents);
+    }
+
+    /// Constructs a [`NavRuntimeState`] from a validated [`BTreeMap`] of per-entity agent states.
+    pub(crate) fn from_agents(agents: BTreeMap<EntityId, AgentNavState>) -> Self {
+        Self { agents }
     }
 
     /// Folds the entire runtime state into `hasher` in strict ascending [`EntityId`] order.

@@ -2,16 +2,17 @@
 //! ancestor visibility/clip propagation, modal tracking, and bit-exact rollback snapshots.
 
 use core::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use tethys_core::math::canonicalize_zero_f32;
 use tethys_core::{StateHash, StateHasher};
 
 use crate::error::{SimError, SimResult};
 use crate::ui::schema::{
-    FocusDirection, UiDisplay, UiDocument, UiNodeIndex, UiNodeSpec, UiOverflow, UiRect,
-    UiStyleSpec, UiTextSpec, hash_ui_node_id,
+    FocusDirection, MAX_UI_DEPTH, UiDisplay, UiDocument, UiNodeIndex, UiNodeSpec, UiOverflow,
+    UiRect, UiStyleSpec, UiTextSpec, hash_ui_node_id,
 };
 use crate::ui::text_metrics::{DeterministicMonospaceMetrics, TextMetricsProvider};
 
@@ -66,8 +67,8 @@ pub struct UiNodeRecord {
     pub(crate) taffy_node: taffy::NodeId,
 }
 
-#[derive(Clone, Debug)]
-struct UiNodeSnapshot {
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct UiNodeSnapshot {
     index: UiNodeIndex,
     node_id_hash: u64,
     id: String,
@@ -87,6 +88,16 @@ struct UiNodeSnapshot {
     text: Option<UiTextSpec>,
     rect: UiRect,
     clip_rect: UiRect,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct UiTreeWireSnapshot {
+    pub(crate) viewport: [f32; 2],
+    pub(crate) nodes: Vec<UiNodeSnapshot>,
+    pub(crate) root: Option<UiNodeIndex>,
+    pub(crate) hit_order: Vec<UiNodeIndex>,
+    pub(crate) dirty: bool,
+    pub(crate) layout_resolve_count: u64,
 }
 
 impl UiNodeSnapshot {
@@ -1120,6 +1131,240 @@ impl UiTree {
         Ok(())
     }
 
+    /// Builds a wire-serializable [`UiTreeWireSnapshot`] containing strictly deterministic
+    /// simulation-owned UI state (excluding the host [`TextMetricsProvider`]).
+    pub(crate) fn to_wire_snapshot(&self) -> UiTreeWireSnapshot {
+        UiTreeWireSnapshot {
+            viewport: self.viewport,
+            nodes: self.nodes.iter().map(UiNodeSnapshot::from_record).collect(),
+            root: self.root,
+            hit_order: self.hit_order.clone(),
+            dirty: self.dirty,
+            layout_resolve_count: self.layout_resolve_count,
+        }
+    }
+
+    /// Validates a deserialized [`UiTreeWireSnapshot`] and materializes a fresh [`UiTree`] using
+    /// the receiver's preserved `metrics` provider without mutating any existing tree.
+    pub(crate) fn from_wire_snapshot(
+        wire: &UiTreeWireSnapshot,
+        metrics: Arc<dyn TextMetricsProvider>,
+    ) -> SimResult<Self> {
+        let viewport = validate_viewport(wire.viewport[0], wire.viewport[1])?;
+        let n = wire.nodes.len();
+
+        if n == 0 {
+            if wire.root.is_some() || !wire.hit_order.is_empty() {
+                return Err(SimError::Serialization {
+                    reason: "empty resync UiTree has non-empty root or hit_order",
+                });
+            }
+            let mut taffy = taffy::TaffyTree::new();
+            taffy.disable_rounding();
+            return Ok(Self {
+                taffy,
+                viewport,
+                metrics,
+                nodes: Vec::new(),
+                id_to_index: BTreeMap::new(),
+                root: None,
+                hit_order: Vec::new(),
+                dirty: wire.dirty,
+                layout_resolve_count: wire.layout_resolve_count,
+                scratch_taffy_ids: Vec::new(),
+                scratch_child_buf: Vec::new(),
+                scratch_propagate_stack: Vec::new(),
+            });
+        }
+
+        let Some(root_idx) = wire.root else {
+            return Err(SimError::Serialization {
+                reason: "non-empty resync UiTree is missing root node index",
+            });
+        };
+        if root_idx.as_usize() >= n {
+            return Err(SimError::Serialization {
+                reason: "resync UiTree root node index out of bounds",
+            });
+        }
+        if wire.hit_order.len() != n {
+            return Err(SimError::Serialization {
+                reason: "resync UiTree hit_order length mismatch",
+            });
+        }
+
+        let mut seen_ids = BTreeSet::new();
+        for (i, node) in wire.nodes.iter().enumerate() {
+            if node.index.as_usize() != i {
+                return Err(SimError::Serialization {
+                    reason: "resync UiTree node index is not dense pre-order",
+                });
+            }
+            if node.id.is_empty() || !seen_ids.insert(node.id.as_str()) {
+                return Err(SimError::Serialization {
+                    reason: "resync UiTree contains empty or duplicate node id",
+                });
+            }
+            if node.node_id_hash != hash_ui_node_id(&node.id) {
+                return Err(SimError::Serialization {
+                    reason: "resync UiTree node_id_hash mismatch",
+                });
+            }
+            if let Some(p) = node.parent {
+                if p.as_usize() >= n || p == node.index {
+                    return Err(SimError::Serialization {
+                        reason: "resync UiTree parent index out of bounds or self-referential",
+                    });
+                }
+            } else if node.index != root_idx {
+                return Err(SimError::Serialization {
+                    reason: "resync UiTree non-root node missing parent",
+                });
+            }
+            for &child in &node.children {
+                if child.as_usize() >= n || wire.nodes[child.as_usize()].parent != Some(node.index)
+                {
+                    return Err(SimError::Serialization {
+                        reason: "resync UiTree child index invalid or inconsistent with parent",
+                    });
+                }
+            }
+            for neighbor in node.focus_neighbors.into_iter().flatten() {
+                if neighbor.as_usize() >= n {
+                    return Err(SimError::Serialization {
+                        reason: "resync UiTree focus neighbor index out of bounds",
+                    });
+                }
+            }
+            node.style.validate()?;
+            if let Some(text) = &node.text {
+                text.validate()?;
+            }
+            for f in [
+                node.rect.x,
+                node.rect.y,
+                node.rect.w,
+                node.rect.h,
+                node.clip_rect.x,
+                node.clip_rect.y,
+                node.clip_rect.w,
+                node.clip_rect.h,
+            ] {
+                if !f.is_finite() {
+                    return Err(SimError::Serialization {
+                        reason: "resync UiTree contains non-finite rect coordinate",
+                    });
+                }
+            }
+        }
+
+        // Verify hit_order is a bijection over 0..n.
+        let mut seen_hit = vec![false; n];
+        for &idx in &wire.hit_order {
+            let pos = idx.as_usize();
+            if pos >= n || seen_hit[pos] {
+                return Err(SimError::Serialization {
+                    reason: "resync UiTree hit_order is not a valid permutation",
+                });
+            }
+            seen_hit[pos] = true;
+        }
+
+        // Verify tree is acyclic, connected from root, and within MAX_UI_DEPTH.
+        let mut visited = vec![false; n];
+        let mut stack: Vec<(UiNodeIndex, usize)> = vec![(root_idx, 0)];
+        let mut visited_count = 0usize;
+        while let Some((idx, depth)) = stack.pop() {
+            if depth > MAX_UI_DEPTH {
+                return Err(SimError::UiDepthExceeded {
+                    max_depth: MAX_UI_DEPTH,
+                });
+            }
+            let pos = idx.as_usize();
+            if visited[pos] {
+                return Err(SimError::Serialization {
+                    reason: "resync UiTree contains cycle or shared child",
+                });
+            }
+            visited[pos] = true;
+            visited_count += 1;
+            for &child in &wire.nodes[pos].children {
+                stack.push((child, depth + 1));
+            }
+        }
+        if visited_count != n {
+            return Err(SimError::Serialization {
+                reason: "resync UiTree contains disconnected nodes",
+            });
+        }
+
+        let mut taffy = taffy::TaffyTree::with_capacity(n);
+        taffy.disable_rounding();
+        let mut taffy_ids = Vec::with_capacity(n);
+        let mut nodes = Vec::with_capacity(n);
+        let mut id_to_index = BTreeMap::new();
+
+        for snap in &wire.nodes {
+            let mut style = snap.style.clone();
+            style.canonicalize();
+            let mut text = snap.text.clone();
+            if let Some(t) = &mut text {
+                t.canonicalize();
+            }
+            let taffy_style = effective_taffy_style(snap.visible, &style);
+            let tid = taffy
+                .new_leaf_with_context(taffy_style, Some(snap.index))
+                .map_err(|_| SimError::InvalidUiStyle {
+                    reason: "failed to rebuild taffy node during wire restore",
+                })?;
+            taffy_ids.push(tid);
+            id_to_index.insert(snap.id.clone(), snap.index);
+            let mut rec = snap.to_record(tid);
+            rec.style = style;
+            rec.text = text;
+            rec.rect.canonicalize();
+            rec.clip_rect.canonicalize();
+            nodes.push(rec);
+        }
+
+        let mut child_buf = Vec::new();
+        for (i, node) in nodes.iter().enumerate() {
+            if !node.children.is_empty() {
+                child_buf.clear();
+                child_buf.extend(node.children.iter().map(|c| taffy_ids[c.as_usize()]));
+                taffy.set_children(taffy_ids[i], &child_buf).map_err(|_| {
+                    SimError::InvalidUiStyle {
+                        reason: "failed to wire taffy children during wire restore",
+                    }
+                })?;
+            }
+        }
+        child_buf.clear();
+
+        let mut tree = Self {
+            taffy,
+            viewport,
+            metrics,
+            nodes,
+            id_to_index,
+            root: Some(root_idx),
+            hit_order: wire.hit_order.clone(),
+            dirty: wire.dirty,
+            layout_resolve_count: wire.layout_resolve_count,
+            scratch_taffy_ids: Vec::new(),
+            scratch_child_buf: child_buf,
+            scratch_propagate_stack: Vec::new(),
+        };
+
+        if !tree.dirty {
+            tree.compute_taffy_layout(root_idx)?;
+            tree.propagate_resolved_tree(root_idx)?;
+            sort_hit_order(&mut tree.hit_order, &tree.nodes);
+        }
+
+        Ok(tree)
+    }
+
     /// Feeds canonical deterministic UI tree state into a [`StateHasher`].
     pub fn hash_state(&self, hasher: &mut StateHasher) {
         hasher.update_bytes(b"tethys.sim.ui_tree.v1");
@@ -1176,6 +1421,85 @@ impl UiTree {
             }
             node.rect.hash_state(hasher);
             node.clip_rect.hash_state(hasher);
+            match &node.text {
+                None => hasher.update_bool(false),
+                Some(t) => {
+                    hasher.update_bool(true);
+                    t.hash_state(hasher);
+                }
+            }
+            node.style.hash_state(hasher);
+        }
+    }
+
+    /// Feeds platform-independent, deterministic cross-peer UI tree state into `hasher`.
+    ///
+    /// Excludes host-specific [`TextMetricsProvider::metrics_hash`] and host-metrics-dependent
+    /// resolved layout rectangles (`rect`, `clip_rect`) so peers using distinct text metrics
+    /// (for example native vs `wasm32`) produce bit-identical cross-peer state digests.
+    pub fn hash_net_state(&self, hasher: &mut StateHasher) {
+        hasher.update_bytes(b"tethys.sim.ui_tree_net.v1");
+        hasher.update_f32_canonical(self.viewport[0]);
+        hasher.update_f32_canonical(self.viewport[1]);
+        hasher.update_bool(self.dirty);
+        hasher.update_u64(self.layout_resolve_count);
+        match self.root {
+            None => hasher.update_bool(false),
+            Some(r) => {
+                hasher.update_bool(true);
+                hasher.update_u32(r.0);
+            }
+        }
+        hasher.update_u64(self.nodes.len() as u64);
+        for node in &self.nodes {
+            hasher.update_u32(node.index.0);
+            hasher.update_u64(node.node_id_hash);
+            match node.parent {
+                None => hasher.update_bool(false),
+                Some(p) => {
+                    hasher.update_bool(true);
+                    hasher.update_u32(p.0);
+                }
+            }
+            hasher.update_u64(node.children.len() as u64);
+            for &c in &node.children {
+                hasher.update_u32(c.0);
+            }
+            hasher.update_bool(node.visible);
+            hasher.update_bool(node.effective_visible);
+            hasher.update_bool(node.interactive);
+            hasher.update_bool(node.modal);
+            hasher.update_bool(node.focusable);
+            match node.explicit_z_index {
+                None => hasher.update_bool(false),
+                Some(z) => {
+                    hasher.update_bool(true);
+                    hasher.update_i32(z);
+                }
+            }
+            hasher.update_i32(node.effective_z_index);
+            hasher.update_u32(node.paint_order);
+            match node.tab_index {
+                None => hasher.update_bool(false),
+                Some(t) => {
+                    hasher.update_bool(true);
+                    hasher.update_i32(t);
+                }
+            }
+            for dir in [
+                FocusDirection::Up,
+                FocusDirection::Down,
+                FocusDirection::Left,
+                FocusDirection::Right,
+            ] {
+                match node.focus_neighbors[dir.as_index()] {
+                    None => hasher.update_bool(false),
+                    Some(n) => {
+                        hasher.update_bool(true);
+                        hasher.update_u32(n.0);
+                    }
+                }
+            }
             match &node.text {
                 None => hasher.update_bool(false),
                 Some(t) => {
