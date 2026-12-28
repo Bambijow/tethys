@@ -699,6 +699,7 @@ fn run_doorway_walk_test(
         budgets: PlayBudgets::default(),
         limits: Some(PlayLimits::default()),
         recorder_config: Some(FlightRecorderConfig::default()),
+        network_sim: None,
     };
 
     let outcome = critic_play_with_assets(&ws, &scripts, &req, None, Some(catalog), None)

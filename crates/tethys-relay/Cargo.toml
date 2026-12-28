@@ -1,0 +1,18 @@
+[package]
+name = "tethys-relay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+tethys-net = { path = "../tethys-net" }
+bytes = "1"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "macros", "sync", "signal"] }
+
+[lints]
+workspace = true

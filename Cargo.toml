@@ -10,6 +10,8 @@ members = [
     "crates/tethys-audio",
     "crates/tethys-render",
     "crates/tethys-argus",
+    "crates/tethys-net",
+    "crates/tethys-relay",
     "crates/tethys-mcp",
     "crates/tethys-player",
     "crates/tethys-cli",
@@ -37,3 +39,11 @@ unsafe_code = "deny"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 disallowed_types = "deny"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+
+[profile.release.package.tethys-relay]
+opt-level = "z"
+codegen-units = 1

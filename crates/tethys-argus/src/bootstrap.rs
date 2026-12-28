@@ -3294,6 +3294,7 @@ den = 60
             budgets: Default::default(),
             recorder_config: None,
             limits: None,
+            network_sim: None,
         };
         let outcome =
             critic_play_with_assets(&ws, &BTreeMap::new(), &play_req, None, Some(&catalog), None)

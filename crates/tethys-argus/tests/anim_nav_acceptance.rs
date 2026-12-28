@@ -324,6 +324,7 @@ fn ac1_2d_labyrinth_nav_bot_10_runs_bit_identical_determinism() {
         budgets: PlayBudgets::default(),
         recorder_config: None,
         limits: None,
+        network_sim: None,
     };
 
     let mut reference_hash = None;
@@ -428,6 +429,7 @@ fn ac1_2d_labyrinth_nav_bot_10_runs_bit_identical_determinism() {
         budgets: PlayBudgets::default(),
         recorder_config: None,
         limits: None,
+        network_sim: None,
     };
     let xz_out = critic_play(&ws_xz, &scripts, &xz_req, None, None).unwrap();
     assert!(
@@ -598,6 +600,7 @@ den = 60
         budgets: PlayBudgets::default(),
         recorder_config: None,
         limits: None,
+        network_sim: None,
     };
 
     let mut reference_hash = None;
@@ -997,6 +1000,7 @@ return M
         budgets: PlayBudgets::default(),
         recorder_config: None,
         limits: None,
+        network_sim: None,
     };
 
     let outcome =
@@ -1201,6 +1205,7 @@ return M
         budgets: PlayBudgets::default(),
         recorder_config: None,
         limits: None,
+        network_sim: None,
     };
 
     let outcome = critic_play(&ws, &scripts, &request, None, None).unwrap();
@@ -1253,6 +1258,7 @@ return M
         budgets: PlayBudgets::default(),
         recorder_config: None,
         limits: None,
+        network_sim: None,
     };
     let capped_out =
         critic_play_with_resources(&ws, &scripts, &capped_req, None, None, &capped_res, None)
@@ -1410,6 +1416,7 @@ return M
         budgets: PlayBudgets::default(),
         recorder_config: None,
         limits: None,
+        network_sim: None,
     };
 
     let bot_outcome = critic_play(&ws, &scripts, &nav_bot_req, None, None).unwrap();
@@ -1459,6 +1466,7 @@ return M
         budgets: PlayBudgets::default(),
         recorder_config: None,
         limits: None,
+        network_sim: None,
     };
 
     let replay_outcome = critic_play(&ws, &scripts, &replay_req, None, None).unwrap();
@@ -1587,6 +1595,7 @@ fn nav_bot_scenario_serde_roundtrip_and_upfront_validation() {
             budgets: PlayBudgets::default(),
             recorder_config: None,
             limits: None,
+            network_sim: None,
         };
         let err = critic_play(&ws, &scripts, &req, None, None).unwrap_err();
         assert_eq!(
@@ -1620,6 +1629,7 @@ fn nav_bot_scenario_serde_roundtrip_and_upfront_validation() {
             budgets: PlayBudgets::default(),
             recorder_config: None,
             limits: None,
+            network_sim: None,
         };
         let err = critic_play(&ws, &scripts, &req, None, None).unwrap_err();
         assert!(
@@ -1865,6 +1875,7 @@ fn direct_mode_nav_bot_rejects_export_replay() {
         budgets: PlayBudgets::default(),
         recorder_config: None,
         limits: None,
+        network_sim: None,
     };
 
     let outcome = critic_play(&ws, &scripts, &req, None, None).unwrap();

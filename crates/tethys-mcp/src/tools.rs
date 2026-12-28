@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tethys_argus::{
     Aabb3, CheckOptions, DEFAULT_RESTING_CONTACT_SLOP_M, DEFAULT_THIN_WALL_THRESHOLD_M,
-    FlightRecorderConfig, PlayBudgets, PlayInvariant, PlayLimits, PlayRequest, PlayScenario,
-    ReplayFile, critic_check_with_assets_and_shaders, critic_play_with_assets, diagnose_failure,
-    diff_entity, quantize_1e3, trace_input,
+    FlightRecorderConfig, PlayBudgets, PlayInvariant, PlayLimits, PlayNetworkSimConfig,
+    PlayRequest, PlayScenario, ReplayFile, critic_check_with_assets_and_shaders,
+    critic_play_with_assets, diagnose_failure, diff_entity, quantize_1e3, trace_input,
 };
 use tethys_assets::{
     AssetError, AssetKind, AssetProjectProfile, ColliderMode, IngestOptions,
@@ -324,7 +324,51 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     "budgets": { "type": "object" },
                     "max_ticks": { "type": "integer", "minimum": 0 },
                     "recorder_config": { "type": "object" },
-                    "limits": { "type": "object" }
+                    "limits": { "type": "object" },
+                    "network_sim": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "rtt_ms": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 10000
+                            },
+                            "jitter_ms": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 5000
+                            },
+                            "packet_loss_pct": {
+                                "type": "number",
+                                "minimum": 0.0,
+                                "maximum": 100.0
+                            },
+                            "reorder_pct": {
+                                "type": "number",
+                                "minimum": 0.0,
+                                "maximum": 100.0
+                            },
+                            "duplicate_pct": {
+                                "type": "number",
+                                "minimum": 0.0,
+                                "maximum": 100.0
+                            },
+                            "peer_count": {
+                                "type": "integer",
+                                "minimum": 2,
+                                "maximum": 16
+                            },
+                            "channel_mode": {
+                                "type": "string",
+                                "enum": ["reliable_ordered", "unreliable_datagram"]
+                            },
+                            "seed_override": {
+                                "type": "integer",
+                                "minimum": 0
+                            }
+                        }
+                    }
                 }
             }),
         },
@@ -1497,6 +1541,8 @@ struct CriticPlayArgs {
     recorder_config: Option<FlightRecorderConfig>,
     #[serde(default)]
     limits: Option<PlayLimits>,
+    #[serde(default)]
+    network_sim: Option<PlayNetworkSimConfig>,
 }
 
 fn resolve_play_scene_hint(session: &SimSession, args: &CriticPlayArgs) -> Option<String> {
@@ -1570,6 +1616,7 @@ fn handle_critic_play(
                 budgets: args.budgets,
                 recorder_config: args.recorder_config,
                 limits: args.limits,
+                network_sim: args.network_sim,
             };
 
             let (outcome_res, elapsed_ms) = measure_wall_time_ms(|| {
@@ -5050,6 +5097,7 @@ den = 60
             max_ticks: 10,
             recorder_config: None,
             limits: None,
+            network_sim: None,
         };
         let hint = pool
             .with_session(&sim_id, None, |session, _| {
@@ -5325,5 +5373,199 @@ den = 60
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn critic_play_network_sim_returns_deterministic_stats_rejects_invalid_and_preserves_legacy() {
+        let tmp = TempWorkspaceDir::new("network_sim_mcp");
+        write_test_project_on_disk(&tmp.0);
+        let base = SharedProjectBase::load_from_dir(&tmp.0).unwrap();
+        let pool = SessionPool::new(base);
+
+        let forked = call_tool(&pool, None, "session.fork", json!({})).unwrap();
+        let sid = forked["session_id"].as_str().unwrap().to_owned();
+
+        // 1. Omitting `network_sim` over JSON-RPC succeeds cleanly with `network_stats` omitted.
+        let DispatchOutcome::Response(legacy_rpc) = dispatch_json_rpc_value(
+            &pool,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "critic.play",
+                    "arguments": {
+                        "session_id": sid,
+                        "scenario": { "kind": "timeline", "entries": [] },
+                        "seeds": [42],
+                        "max_ticks": 30
+                    }
+                }
+            }),
+        ) else {
+            panic!("expected JSON-RPC response for legacy critic.play");
+        };
+        assert!(
+            legacy_rpc.get("error").is_none(),
+            "unexpected error: {legacy_rpc}"
+        );
+        let legacy = &legacy_rpc["result"]["structuredContent"];
+        assert_eq!(legacy["passed"], true);
+        assert!(legacy["seed_results"][0].get("network_stats").is_none());
+
+        // 2. Enabling `network_sim` over JSON-RPC returns deterministic `network_stats`.
+        let net_rpc_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "critic.play",
+                "arguments": {
+                    "session_id": sid,
+                    "scenario": { "kind": "timeline", "entries": [] },
+                    "seeds": [42],
+                    "max_ticks": 60,
+                    "network_sim": {
+                        "rtt_ms": 80,
+                        "jitter_ms": 15,
+                        "packet_loss_pct": 5.0,
+                        "reorder_pct": 10.0,
+                        "peer_count": 3,
+                        "channel_mode": "reliable_ordered"
+                    }
+                }
+            }
+        });
+        let DispatchOutcome::Response(net_a_rpc) =
+            dispatch_json_rpc_value(&pool, None, net_rpc_req.clone())
+        else {
+            panic!("expected JSON-RPC response for net_a");
+        };
+        let DispatchOutcome::Response(net_b_rpc) =
+            dispatch_json_rpc_value(&pool, None, net_rpc_req)
+        else {
+            panic!("expected JSON-RPC response for net_b");
+        };
+        assert!(
+            net_a_rpc.get("error").is_none(),
+            "unexpected error: {net_a_rpc}"
+        );
+        let net_a = &net_a_rpc["result"]["structuredContent"];
+        let net_b = &net_b_rpc["result"]["structuredContent"];
+        assert_eq!(net_a["passed"], true);
+        let stats_a = &net_a["seed_results"][0]["network_stats"];
+        let stats_b = &net_b["seed_results"][0]["network_stats"];
+        assert_eq!(stats_a, stats_b);
+        assert_eq!(stats_a["peer_count"], 3);
+        assert_eq!(stats_a["packets_sent"], 120);
+        assert!(stats_a["packets_dropped"].as_u64().unwrap() > 0);
+        assert!(stats_a["reliable_hol_stall_ticks"].as_u64().unwrap() > 0);
+        assert_eq!(stats_a["endpoints_converged"], true);
+        assert_eq!(stats_a["desync_detected"], false);
+
+        // 3. Invalid `network_sim` returns a structured JSON-RPC tool error (`isError: true`).
+        let DispatchOutcome::Response(bad_pct_rpc) = dispatch_json_rpc_value(
+            &pool,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "critic.play",
+                    "arguments": {
+                        "session_id": sid,
+                        "scenario": { "kind": "timeline", "entries": [] },
+                        "seeds": [42],
+                        "max_ticks": 10,
+                        "network_sim": {
+                            "packet_loss_pct": 101.0
+                        }
+                    }
+                }
+            }),
+        ) else {
+            panic!("expected JSON-RPC error response for invalid packet_loss_pct");
+        };
+        assert_eq!(bad_pct_rpc["result"]["isError"], true);
+        assert_eq!(
+            bad_pct_rpc["result"]["structuredContent"]["code"],
+            "ERR_ARGUS_ERROR"
+        );
+
+        let DispatchOutcome::Response(neg_rtt_rpc) = dispatch_json_rpc_value(
+            &pool,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "critic.play",
+                    "arguments": {
+                        "session_id": sid,
+                        "scenario": { "kind": "timeline", "entries": [] },
+                        "seeds": [42],
+                        "max_ticks": 10,
+                        "network_sim": {
+                            "rtt_ms": -10
+                        }
+                    }
+                }
+            }),
+        ) else {
+            panic!("expected JSON-RPC error response for negative rtt_ms");
+        };
+        assert_eq!(neg_rtt_rpc["result"]["isError"], true);
+        assert_eq!(
+            neg_rtt_rpc["result"]["structuredContent"]["code"],
+            "ERR_INVALID_PARAMS"
+        );
+
+        // 4. Verify `critic.play` inputSchema exposes the complete strict nested `network_sim` schema.
+        let play_def = list_tool_definitions()
+            .into_iter()
+            .find(|t| t.name == "critic.play")
+            .expect("critic.play tool definition");
+        let net_schema = &play_def.input_schema["properties"]["network_sim"];
+        assert_eq!(net_schema["type"], "object");
+        assert_eq!(net_schema["additionalProperties"], false);
+        let props = net_schema["properties"]
+            .as_object()
+            .expect("network_sim properties");
+        assert_eq!(props.len(), 8);
+        assert_eq!(
+            props["rtt_ms"],
+            json!({ "type": "integer", "minimum": 0, "maximum": 10000 })
+        );
+        assert_eq!(
+            props["jitter_ms"],
+            json!({ "type": "integer", "minimum": 0, "maximum": 5000 })
+        );
+        assert_eq!(
+            props["packet_loss_pct"],
+            json!({ "type": "number", "minimum": 0.0, "maximum": 100.0 })
+        );
+        assert_eq!(
+            props["reorder_pct"],
+            json!({ "type": "number", "minimum": 0.0, "maximum": 100.0 })
+        );
+        assert_eq!(
+            props["duplicate_pct"],
+            json!({ "type": "number", "minimum": 0.0, "maximum": 100.0 })
+        );
+        assert_eq!(
+            props["peer_count"],
+            json!({ "type": "integer", "minimum": 2, "maximum": 16 })
+        );
+        assert_eq!(
+            props["channel_mode"],
+            json!({ "type": "string", "enum": ["reliable_ordered", "unreliable_datagram"] })
+        );
+        assert_eq!(
+            props["seed_override"],
+            json!({ "type": "integer", "minimum": 0 })
+        );
     }
 }
