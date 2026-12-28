@@ -5,11 +5,12 @@
 use std::collections::BTreeMap;
 
 use tethys_argus::{
-    PlayBudgets, PlayDesyncInjection, PlayInvariant, PlayNetworkChannelMode, PlayNetworkSimConfig,
-    PlayRequest, PlayRollbackConfig, PlayScenario, TimelineEntry, critic_play, diagnose_failure,
+    MAX_ROLLBACK_CHECKSUM_INTERVAL, PlayBudgets, PlayDesyncInjection, PlayInvariant,
+    PlayNetworkChannelMode, PlayNetworkSimConfig, PlayRequest, PlayRollbackConfig, PlayScenario,
+    TimelineEntry, critic_play, diagnose_failure,
 };
 use tethys_scene::ProjectWorkspace;
-use tethys_sim::ColliderFlags;
+use tethys_sim::{ColliderFlags, Transform3D};
 
 fn make_rollback_play_fixture() -> (ProjectWorkspace, BTreeMap<String, String>) {
     let project_toml = r#"
@@ -487,7 +488,8 @@ fn ac3_authority_desync_injection_converges_without_ping_pong_and_reports_cleanl
     assert_eq!(diag.kind, "zero_desync");
 
     // Case B: Explicit authority PeerId(2), with non-authority PeerId(1) (`peer_index = 0`)
-    // mutated at tick 45 -> verifies primary peer's FlightRecorder handles resync restore cleanly!
+    // mutated at tick 45 -> verifies primary peer's FlightRecorder rebases authoritatively on
+    // resync restore (no stale diverged state left at or after `restored_tick`)!
     let mut custom_auth_req = req;
     custom_auth_req
         .network_sim
@@ -516,6 +518,177 @@ fn ac3_authority_desync_injection_converges_without_ping_pong_and_reports_cleanl
             .count(),
         1
     );
+
+    // Run a clean un-corrupted baseline with identical seed/scenario/authority=2 and verify
+    // `FlightRecorder` reconstruction matches the authoritative state at AND after `restored_tick`.
+    let mut clean_baseline_req = custom_auth_req.clone();
+    clean_baseline_req
+        .network_sim
+        .as_mut()
+        .unwrap()
+        .rollback
+        .as_mut()
+        .unwrap()
+        .inject_desync = None;
+    let baseline_out = critic_play(&ws, &scripts, &clean_baseline_req, None, None)
+        .expect("clean authority=2 baseline run succeeds");
+    assert!(baseline_out.report.passed);
+
+    let restored_tick = custom_stats.desync_recoveries[0].tick;
+    assert!(
+        restored_tick > 45 && restored_tick <= 150,
+        "expected restored_tick in (45..=150], got {restored_tick}"
+    );
+    assert!(
+        custom_out
+            .recorded_run
+            .recorder
+            .delta_ring()
+            .get_by_tick(restored_tick)
+            .is_none(),
+        "stale pre-resync delta at restored_tick ({restored_tick}) must be replaced by authoritative keyframe"
+    );
+
+    let mut custom_scratch = custom_out
+        .recorded_run
+        .build_scratch_world()
+        .expect("custom scratch world");
+    let mut baseline_scratch = baseline_out
+        .recorded_run
+        .build_scratch_world()
+        .expect("baseline scratch world");
+
+    // Pre-resync at tick 46 (first recorded tick after post-step desync injection at tick 45):
+    // primary peer's FlightRecorder genuinely recorded the diverged state.
+    custom_out
+        .recorded_run
+        .recorder
+        .reconstruct_ecs_at(46, &mut custom_scratch)
+        .expect("reconstruct custom tick 46");
+    baseline_out
+        .recorded_run
+        .recorder
+        .reconstruct_ecs_at(46, &mut baseline_scratch)
+        .expect("reconstruct baseline tick 46");
+    assert_ne!(
+        custom_scratch.state_hash(),
+        baseline_scratch.state_hash(),
+        "primary peer FlightRecorder should record the pre-resync injected divergence by tick 46"
+    );
+
+    // At `restored_tick`, immediately after (`restored_tick + 1`), and at final tick `150`:
+    // reconstructed ECS state from `FlightRecorder` must be bit-identical to authoritative baseline!
+    let mut check_ticks = vec![restored_tick, 150];
+    if restored_tick + 1 < 150 {
+        check_ticks.insert(1, restored_tick + 1);
+    }
+    let hero_id = custom_out.recorded_run.entity_ids["hero"];
+    let baseline_hero_id = baseline_out.recorded_run.entity_ids["hero"];
+    for tick in check_ticks {
+        custom_out
+            .recorded_run
+            .recorder
+            .reconstruct_ecs_at(tick, &mut custom_scratch)
+            .unwrap_or_else(|err| panic!("reconstruct custom tick {tick} failed: {err}"));
+        baseline_out
+            .recorded_run
+            .recorder
+            .reconstruct_ecs_at(tick, &mut baseline_scratch)
+            .unwrap_or_else(|err| panic!("reconstruct baseline tick {tick} failed: {err}"));
+        assert_eq!(
+            custom_scratch.state_hash(),
+            baseline_scratch.state_hash(),
+            "FlightRecorder ECS state at tick {tick} (restored_tick={restored_tick}) must match authoritative baseline"
+        );
+        let custom_pos = custom_scratch
+            .get::<Transform3D>(hero_id)
+            .unwrap()
+            .unwrap()
+            .pos;
+        let baseline_pos = baseline_scratch
+            .get::<Transform3D>(baseline_hero_id)
+            .unwrap()
+            .unwrap()
+            .pos;
+        assert_eq!(
+            custom_pos, baseline_pos,
+            "hero Transform3D.pos in FlightRecorder at tick {tick} must match authoritative state"
+        );
+    }
+}
+
+#[test]
+fn stalled_rollback_100pct_packet_loss_reports_failure_not_false_pass() {
+    let (ws, scripts) = make_rollback_play_fixture();
+
+    for invariants in [
+        vec![],
+        vec![PlayInvariant::ZeroDesync {
+            id: "zero_desync".to_owned(),
+        }],
+    ] {
+        let req = PlayRequest {
+            scene: Some("scenes/arena".to_owned()),
+            scenario: boundary_crossing_timeline(60),
+            seeds: vec![404],
+            max_ticks: 60,
+            invariants,
+            budgets: PlayBudgets::default(),
+            recorder_config: None,
+            limits: None,
+            network_sim: Some(PlayNetworkSimConfig {
+                rtt_ms: 100,
+                jitter_ms: 0,
+                packet_loss_pct: 100.0,
+                reorder_pct: 0.0,
+                duplicate_pct: 0.0,
+                peer_count: 2,
+                channel_mode: PlayNetworkChannelMode::UnreliableDatagram,
+                seed_override: None,
+                rollback: Some(PlayRollbackConfig {
+                    max_rollback_frames: 8,
+                    input_delay: 0,
+                    input_redundancy: 8,
+                    checksum_interval: 30,
+                    resync_authority_peer: None,
+                    inject_desync: None,
+                }),
+            }),
+        };
+
+        let outcome =
+            critic_play(&ws, &scripts, &req, None, None).expect("stalled rollback returns report");
+        assert!(
+            !outcome.report.passed,
+            "stalled 100% packet-loss rollback run must NEVER report false PASS: {:?}",
+            outcome.report
+        );
+
+        let sr = &outcome.report.seed_results[0];
+        assert!(!sr.passed);
+        assert!(
+            sr.ticks_executed < 60,
+            "expected stalled run to stop short of max_ticks=60, got {}",
+            sr.ticks_executed
+        );
+
+        let stats = sr.network_stats.as_ref().expect("network_stats populated");
+        assert!(!stats.endpoints_converged);
+        assert!(stats.desync_detected);
+
+        let completion = sr
+            .assertions
+            .iter()
+            .find(|a| a.id == "network_rollback_completion")
+            .expect("network_rollback_completion assertion must be emitted on stall");
+        assert!(!completion.passed);
+        assert!(completion.detail.contains("stalled"));
+        assert!(completion.detail.contains("target tick 60"));
+
+        if let Some(zd) = sr.assertions.iter().find(|a| a.id == "zero_desync") {
+            assert!(!zd.passed, "zero_desync must also fail on stalled run");
+        }
+    }
 }
 
 #[test]
@@ -591,6 +764,14 @@ fn rollback_validation_and_max_rollback_depth_failure_diagnostics() {
             peer_count: 2,
             rollback: Some(PlayRollbackConfig {
                 checksum_interval: 0,
+                ..PlayRollbackConfig::default()
+            }),
+            ..PlayNetworkSimConfig::default()
+        },
+        PlayNetworkSimConfig {
+            peer_count: 2,
+            rollback: Some(PlayRollbackConfig {
+                checksum_interval: MAX_ROLLBACK_CHECKSUM_INTERVAL + 1,
                 ..PlayRollbackConfig::default()
             }),
             ..PlayNetworkSimConfig::default()

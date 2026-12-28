@@ -96,6 +96,14 @@ pub const MAX_NETWORK_RTT_MS: u32 = 10_000;
 /// [`PlayNetworkSimConfig::jitter_ms`].
 pub const MAX_NETWORK_JITTER_MS: u32 = 5_000;
 
+/// Maximum allowed confirmed-tick checksum interval (`3_600` ticks = 60 s @ 60 Hz) for
+/// [`PlayRollbackConfig::checksum_interval`].
+pub const MAX_ROLLBACK_CHECKSUM_INTERVAL: u64 = 3_600;
+
+/// Hard upper bound on post-target drain iterations for rollback runs so stalled or extreme
+/// network configurations always terminate cleanly.
+const MAX_ROLLBACK_DRAIN_FRAMES: u64 = 16_384;
+
 const fn default_max_ticks_limit() -> u64 {
     DEFAULT_MAX_TICKS_LIMIT
 }
@@ -160,7 +168,8 @@ pub struct PlayRollbackConfig {
     /// Minimum redundant local input tail bundled per unreliable datagram (`1..=16`, default `8`).
     #[serde(default = "default_rollback_input_redundancy")]
     pub input_redundancy: u8,
-    /// Confirmed-tick interval between periodic BLAKE3 checksum exchanges (`>= 1`, default `30`).
+    /// Confirmed-tick interval between periodic BLAKE3 checksum exchanges
+    /// (`1..=3600`, default `30`).
     #[serde(default = "default_rollback_checksum_interval")]
     pub checksum_interval: u64,
     /// Optional explicit resync authority peer ID (`1..=peer_count`; defaults to lowest `PeerId(1)`).
@@ -219,9 +228,12 @@ impl PlayRollbackConfig {
                 ),
             });
         }
-        if self.checksum_interval == 0 {
+        if self.checksum_interval == 0 || self.checksum_interval > MAX_ROLLBACK_CHECKSUM_INTERVAL {
             return Err(ArgusError::InvalidConfig {
-                reason: "PlayRollbackConfig::checksum_interval must be >= 1".to_owned(),
+                reason: format!(
+                    "PlayRollbackConfig::checksum_interval ({}) must be within 1..={MAX_ROLLBACK_CHECKSUM_INTERVAL}",
+                    self.checksum_interval
+                ),
             });
         }
         if let Some(auth_id) = self.resync_authority_peer
@@ -2387,13 +2399,11 @@ impl RollbackSimulation for ArgusRollbackSim<'_> {
         self.desync_recovered = true;
         self.booted.scripts.clear_guards();
         self.booted.scripts.clear_audio_cmds();
-        if let Some(rec) = self.recorder.as_mut()
-            && rec.truncate_after(restored_tick).is_err()
-        {
-            rec.record_initial_at_tick(restored_tick, self.booted.sim.world_mut())
+        if let Some(rec) = self.recorder.as_mut() {
+            rec.rebase_after_resync(&mut self.booted.sim, restored_tick)
                 .map_err(|err| {
                     NetError::Protocol(format!(
-                        "flight recorder reset at resync tick {restored_tick} failed: {err}"
+                        "flight recorder rebase at resync tick {restored_tick} failed: {err}"
                     ))
                 })?;
         }
@@ -2693,8 +2703,14 @@ fn execute_single_seed_rollback(
     if !aborted && ctx.max_ticks > 0 {
         let max_drain_frames = rtt_ticks
             .saturating_mul(64)
-            .saturating_add(rb_cfg.checksum_interval.saturating_mul(4))
-            .saturating_add(256);
+            .saturating_add(
+                rb_cfg
+                    .checksum_interval
+                    .min(MAX_ROLLBACK_CHECKSUM_INTERVAL)
+                    .saturating_mul(4),
+            )
+            .saturating_add(256)
+            .min(MAX_ROLLBACK_DRAIN_FRAMES);
         let mut quiet_frames = 0u32;
         let mut prev_progress: Option<(u64, u64, u64, u64)> = None;
 
@@ -2810,7 +2826,8 @@ fn execute_single_seed_rollback(
     let primary_net_hash = peers[0].sim.booted.sim.net_state_hash();
 
     let mut endpoint_state_hashes = Vec::with_capacity(peers.len());
-    let mut endpoints_converged = true;
+    let mut hashes_diverged = false;
+    let mut stalled_peers = Vec::new();
     for peer in &peers {
         let h_state = peer.sim.booted.sim.state_hash();
         let h_net = peer.sim.booted.sim.net_state_hash();
@@ -2819,10 +2836,25 @@ fn execute_single_seed_rollback(
             || peer.session.current_tick() != ticks_executed
             || peer.sim.first_script_err.is_some()
         {
-            endpoints_converged = false;
+            hashes_diverged = true;
+        }
+        if !aborted {
+            let cur = peer.session.current_tick();
+            let confirmed = peer.session.confirmed_tick();
+            let in_flight_resync = peer.session.in_flight_resync_epoch().is_some();
+            let catching_up = peer.session.is_catching_up();
+            if cur != ctx.max_ticks || confirmed < ctx.max_ticks || in_flight_resync || catching_up
+            {
+                stalled_peers.push(format!(
+                    "peer {} (current_tick={cur}, confirmed_tick={confirmed}, target_tick={}, in_flight_resync={in_flight_resync}, catching_up={catching_up})",
+                    peer.session.local_peer().0,
+                    ctx.max_ticks
+                ));
+            }
         }
         endpoint_state_hashes.push(h_state.to_hex());
     }
+    let endpoints_converged = !hashes_diverged && stalled_peers.is_empty();
 
     let max_rollback_depth = peers
         .iter()
@@ -2928,7 +2960,22 @@ fn execute_single_seed_rollback(
         .map(|(inv, tracker)| tracker.finalize(inv, ticks_executed, Some(&network_stats)))
         .collect();
 
-    if network_stats.desync_detected {
+    if !stalled_peers.is_empty() {
+        assertions.push(AssertionResult {
+            id: "network_rollback_completion".to_owned(),
+            kind: "network_rollback_completion".to_owned(),
+            passed: false,
+            fail_tick: Some(ticks_executed),
+            detail: format!(
+                "rollback simulation stalled before reaching confirmed target tick {} across {} peers: {}",
+                ctx.max_ticks,
+                network_stats.peer_count,
+                stalled_peers.join("; ")
+            ),
+        });
+    }
+
+    if hashes_diverged {
         let primary_hex = final_state_hash.to_hex();
         let mismatched = network_stats
             .endpoint_state_hashes

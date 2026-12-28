@@ -936,6 +936,109 @@ impl FlightRecorder {
         Ok(())
     }
 
+    /// Authoritatively rebases this flight recorder after `sim` restored a cold-path resync
+    /// snapshot at `restored_tick`.
+    ///
+    /// Unlike [`Self::truncate_after`] (which assumes recorded history at and before `target_tick`
+    /// already matches the restored world and is a no-op when `target_tick == latest_tick()`), a
+    /// network resync replaces the local peer's state with an authoritative remote snapshot.
+    ///
+    /// - When the recorder is empty or `restored_tick` lies at/before
+    ///   [`Self::oldest_reconstructible_tick`] or strictly after [`Self::latest_tick`], resets
+    ///   the recorder to a fresh authoritative [`WorldKeyframe`] at `restored_tick`.
+    /// - Otherwise (`oldest < restored_tick <= latest`), truncates recorded future history
+    ///   `> restored_tick`, drops any stale pre-resync keyframe, delta, or lifecycle entries at
+    ///   `restored_tick`, captures a fresh full [`WorldKeyframe`] from `sim` at `restored_tick`,
+    ///   resets the generational allocator baseline and ECS dirty bits to `sim`, and enforces
+    ///   configured tick/byte budgets atomically.
+    pub fn rebase_after_resync(
+        &mut self,
+        sim: &mut SimWorld,
+        restored_tick: u64,
+    ) -> ArgusResult<()> {
+        let sim_tick = sim.tick()?;
+        if sim_tick != restored_tick {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "FlightRecorder::rebase_after_resync tick mismatch: sim.tick() = {sim_tick}, restored_tick = {restored_tick}"
+                ),
+            });
+        }
+
+        let world = sim.world_mut();
+        world.seal()?;
+
+        let can_preserve_prefix = matches!(
+            self.tick_range(),
+            Some((oldest, latest)) if restored_tick > oldest && restored_tick <= latest
+        );
+        if !can_preserve_prefix {
+            return self.record_initial_at_tick(restored_tick, world);
+        }
+
+        // Capture the fresh authoritative keyframe before mutating any internal rings so failure
+        // leaves the recorder untouched.
+        let new_kf = KeyframeRecord::from_world(world, restored_tick)?;
+        let cutoff_tick = restored_tick.saturating_add(1);
+
+        while let Some(back) = self.keyframes.back() {
+            if back.tick() >= restored_tick {
+                if let Some(removed) = self.keyframes.pop_back() {
+                    self.keyframes_bytes =
+                        self.keyframes_bytes.saturating_sub(removed.cached_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+        self.keyframes_bytes = self.keyframes_bytes.saturating_add(new_kf.cached_bytes);
+        self.keyframes.push_back(new_kf);
+
+        // Drop any stale pre-resync delta at `restored_tick` as well as deltas `> restored_tick`
+        // so reconstruction and incremental scans at `restored_tick` use the authoritative keyframe.
+        self.delta_ring.truncate_from_tick(restored_tick);
+        while let Some(&(d_tick, d_bytes)) = self.delta_sizes.back() {
+            if d_tick >= restored_tick {
+                self.delta_sizes.pop_back();
+                self.active_delta_bytes = self.active_delta_bytes.saturating_sub(d_bytes);
+            } else {
+                break;
+            }
+        }
+
+        while let Some(back) = self.input_ring.back() {
+            if back.post_tick > restored_tick {
+                if let Some(removed) = self.input_ring.pop_back() {
+                    self.input_ring_bytes =
+                        self.input_ring_bytes.saturating_sub(removed.cached_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+
+        self.causal_ring.truncate_from(cutoff_tick);
+
+        while let Some(back) = self.lifecycle_ring.back() {
+            if back.tick() >= restored_tick {
+                if let Some(removed) = self.lifecycle_ring.pop_back() {
+                    self.lifecycle_ring_bytes = self
+                        .lifecycle_ring_bytes
+                        .saturating_sub(removed.approx_bytes());
+                }
+            } else {
+                break;
+            }
+        }
+
+        self.sync_allocator_baseline(world);
+        world.clear_all_dirty_bits();
+        self.latest_tick = Some(restored_tick);
+
+        self.enforce_atomic_budgets(world, restored_tick)?;
+        Ok(())
+    }
+
     /// Returns the number of POD [`WorldKeyframe`]s currently retained.
     #[inline]
     pub fn keyframe_count(&self) -> usize {
@@ -3238,5 +3341,111 @@ return M
         let all: Vec<NetDesyncRecovered> = rec.net_desync_recoveries().cloned().collect();
         assert_eq!(all, vec![ev_early, ev_late]);
         assert!(rec.causal_ring().byte_footprint() > 0);
+    }
+
+    #[test]
+    fn rebase_after_resync_replaces_stale_state_at_and_after_restored_tick() {
+        let script = r#"
+--!strict
+local M = {}
+function M.on_pre_physics(world: World, _cmd: CommandBuffer): ()
+    world:query({ "Counter" }, function(batch)
+        if batch.count > 0 then
+            local buf = batch.Counter.buffer
+            local off: number = batch.Counter.offsets.hits
+            buffer.writeu32(buf, off, buffer.readu32(buf, off) + 1)
+        end
+    end)
+end
+return M
+"#;
+        let (ws, mut auth) = boot_minimal(script);
+        let (_ws2, mut local) = boot_minimal(script);
+        let mut scratch = local.build_scratch_world(&ws).unwrap();
+
+        // Use `keyframe_interval = 4` so tick 4 has a scheduled pre-resync keyframe!
+        let mut rec = FlightRecorder::new(FlightRecorderConfig {
+            keyframe_interval: 4,
+            ..FlightRecorderConfig::default()
+        })
+        .unwrap();
+        rec.record_initial(local.sim.world_mut()).unwrap();
+
+        // Advance both peers through tick 2 cleanly.
+        for _ in 0..2 {
+            auth.scripts.step_sim_world(&mut auth.sim).unwrap();
+            rec.step_and_record(&mut local.sim, &mut local.scripts, None)
+                .unwrap();
+        }
+
+        // Corrupt `local` at tick 2 by shifting Transform3D.pos[0] + spawning a phantom entity.
+        let local_actor = local
+            .sim
+            .world()
+            .iter_entities()
+            .find(|&e| local.sim.world().stable_name(e) == Some("actor"))
+            .unwrap();
+        local
+            .sim
+            .world_mut()
+            .get_mut::<tethys_sim::Transform3D>(local_actor)
+            .unwrap()
+            .unwrap()
+            .pos[0] += 9.5;
+        let _phantom = local.sim.world_mut().spawn_named("phantom").unwrap();
+
+        // Step both through tick 4 (so `local` records a diverged keyframe at tick 4 AND
+        // `restored_tick == latest_tick == 4`).
+        for _ in 2..4 {
+            auth.scripts.step_sim_world(&mut auth.sim).unwrap();
+            rec.step_and_record(&mut local.sim, &mut local.scripts, None)
+                .unwrap();
+        }
+        let auth_wire_t4 = auth.sim.capture_resync_snapshot().unwrap();
+        let auth_hash_t4 = auth.sim.world().state_hash();
+        assert_ne!(local.sim.world().state_hash(), auth_hash_t4);
+
+        // Case 1: `restored_tick == latest_tick == 4` (where `truncate_after` would be a no-op!).
+        assert_eq!(local.sim.restore_resync_snapshot(&auth_wire_t4).unwrap(), 4);
+        rec.rebase_after_resync(&mut local.sim, 4).unwrap();
+        assert_eq!(rec.latest_tick(), Some(4));
+        assert!(
+            rec.delta_ring().get_by_tick(4).is_none(),
+            "stale pre-resync delta at restored_tick must be removed"
+        );
+        rec.reconstruct_ecs_at(4, &mut scratch).unwrap();
+        assert_eq!(
+            scratch.state_hash(),
+            auth_hash_t4,
+            "reconstructing at restored_tick == latest_tick must match authoritative snapshot"
+        );
+        assert_eq!(scratch.entity_count(), auth.sim.world().entity_count());
+
+        // Step both forward to tick 6 and verify post-resync deltas reconstruct identically.
+        for expected_tick in 5..=6u64 {
+            auth.scripts.step_sim_world(&mut auth.sim).unwrap();
+            let t = rec
+                .step_and_record(&mut local.sim, &mut local.scripts, None)
+                .unwrap();
+            assert_eq!(t, expected_tick);
+            rec.reconstruct_ecs_at(expected_tick, &mut scratch).unwrap();
+            assert_eq!(scratch.state_hash(), auth.sim.world().state_hash());
+        }
+
+        // Case 2: `oldest < restored_tick < latest_tick` (resync back to tick 4 from tick 6).
+        assert_eq!(local.sim.restore_resync_snapshot(&auth_wire_t4).unwrap(), 4);
+        rec.rebase_after_resync(&mut local.sim, 4).unwrap();
+        assert_eq!(rec.latest_tick(), Some(4));
+        rec.reconstruct_ecs_at(4, &mut scratch).unwrap();
+        assert_eq!(scratch.state_hash(), auth_hash_t4);
+
+        // Case 3: `restored_tick > latest_tick` (authority ahead at tick 6 while local is at 4).
+        let auth_wire_t6 = auth.sim.capture_resync_snapshot().unwrap();
+        let auth_hash_t6 = auth.sim.world().state_hash();
+        assert_eq!(local.sim.restore_resync_snapshot(&auth_wire_t6).unwrap(), 6);
+        rec.rebase_after_resync(&mut local.sim, 6).unwrap();
+        assert_eq!(rec.tick_range(), Some((6, 6)));
+        rec.reconstruct_ecs_at(6, &mut scratch).unwrap();
+        assert_eq!(scratch.state_hash(), auth_hash_t6);
     }
 }
