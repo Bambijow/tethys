@@ -30,17 +30,29 @@ const MSG_CONTROL_CAPABILITIES: u8 = 0x02;
 const MSG_CONTROL_CHECKSUM: u8 = 0x03;
 const MSG_CONTROL_RESYNC_REQUEST: u8 = 0x04;
 const MSG_RESYNC_SNAPSHOT: u8 = 0x10;
+const MSG_RESYNC_CHUNK: u8 = 0x11;
 
 /// Fixed byte length of an input datagram header:
 /// `magic(4) + version(1) + msg_type(1) + acked_tick(8) + entry_count(1)`.
-const INPUT_DATAGRAM_HEADER_LEN: usize = 15;
+pub(crate) const INPUT_DATAGRAM_HEADER_LEN: usize = 15;
 
 /// Fixed byte overhead per `(tick, input_bytes)` entry in an input datagram:
 /// `tick(8) + input_len(2)`.
-const INPUT_ENTRY_OVERHEAD: usize = 10;
+pub(crate) const INPUT_ENTRY_OVERHEAD: usize = 10;
 
 /// Hard cap on input entries carried in a single datagram to bound pre-allocation.
-const MAX_INPUT_ENTRIES_PER_DATAGRAM: usize = 64;
+pub const MAX_INPUT_ENTRIES_PER_DATAGRAM: usize = 64;
+
+/// Maximum payload bytes carried in a single `ChannelId::RESYNC` chunk frame (`512 KiB`),
+/// leaving generous headroom beneath [`crate::MAX_RELIABLE_FRAME_BYTES`].
+pub const MAX_RESYNC_CHUNK_PAYLOAD_BYTES: usize = 512 * 1024;
+
+/// Fixed byte length of a `ChannelId::RESYNC` chunk header:
+/// `magic(4) + version(1) + msg_type(1) + flags(1) + reserved(1) + epoch(8) + chunk_idx(2) + chunk_count(2) + total_encoded_len(4)`.
+pub const RESYNC_CHUNK_HEADER_LEN: usize = 24;
+
+/// Hard cap on total chunks allowed for a single reassembled `ChannelId::RESYNC` snapshot stream.
+pub const MAX_RESYNC_CHUNKS: u16 = 64;
 
 /// Fixed byte length of a control message header:
 /// `magic(4) + version(1) + msg_type(1)`.
@@ -551,6 +563,208 @@ pub struct ResyncSnapshotHeader {
     pub blake3_hash: [u8; 32],
 }
 
+/// Parsed wire header of a `ChannelId::RESYNC` chunked snapshot frame.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ResyncChunkHeader {
+    /// Monotonic resync epoch identifier (`>= 1`).
+    pub epoch: u64,
+    /// Zero-based index of this chunk (`0..chunk_count`).
+    pub chunk_idx: u16,
+    /// Total number of chunks in this resync stream (`1..=MAX_RESYNC_CHUNKS`).
+    pub chunk_count: u16,
+    /// Exact byte length of the complete reassembled `MSG_RESYNC_SNAPSHOT` frame.
+    pub total_encoded_len: u32,
+}
+
+/// Decoded top-level framing discriminator for an inbound `ChannelId::RESYNC` message.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ResyncWireFrame<'a> {
+    /// Complete single-frame `MSG_RESYNC_SNAPSHOT` bytes (including its 64-byte header).
+    Snapshot(&'a [u8]),
+    /// One chunk of a multi-frame `MSG_RESYNC_CHUNK` stream plus its chunk payload slice.
+    Chunk(ResyncChunkHeader, &'a [u8]),
+}
+
+/// Returns the maximum permitted total wire byte length of an encoded `MSG_RESYNC_SNAPSHOT` frame
+/// (including [`RESYNC_SNAPSHOT_HEADER_LEN`] and minor worst-case zstd framing slack) for a given
+/// `max_uncompressed_bytes` cap.
+pub const fn max_resync_encoded_frame_bytes(max_uncompressed_bytes: usize) -> usize {
+    let zstd_slack = (max_uncompressed_bytes >> 8).saturating_add(128);
+    RESYNC_SNAPSHOT_HEADER_LEN
+        .saturating_add(max_uncompressed_bytes)
+        .saturating_add(zstd_slack)
+}
+
+/// Splits a complete encoded `MSG_RESYNC_SNAPSHOT` frame into deterministic `MSG_RESYNC_CHUNK`
+/// frames, each carrying at most [`MAX_RESYNC_CHUNK_PAYLOAD_BYTES`] bytes of payload.
+pub fn encode_resync_chunks(epoch: u64, encoded_frame: &[u8]) -> NetResult<Vec<Bytes>> {
+    if epoch == 0 {
+        return Err(NetError::Protocol(
+            "resync chunk epoch must be >= 1".to_owned(),
+        ));
+    }
+    if encoded_frame.len() < RESYNC_SNAPSHOT_HEADER_LEN {
+        return Err(NetError::Protocol(format!(
+            "encoded resync frame too short to chunk: {} bytes (minimum {RESYNC_SNAPSHOT_HEADER_LEN})",
+            encoded_frame.len()
+        )));
+    }
+    let max_encoded = max_resync_encoded_frame_bytes(MAX_RESYNC_UNCOMPRESSED_BYTES);
+    if encoded_frame.len() > max_encoded {
+        return Err(NetError::PayloadTooLarge {
+            size: encoded_frame.len(),
+            max: max_encoded,
+        });
+    }
+    let total_encoded_len =
+        u32::try_from(encoded_frame.len()).map_err(|_| NetError::PayloadTooLarge {
+            size: encoded_frame.len(),
+            max: max_encoded,
+        })?;
+    let chunk_count_usize = encoded_frame.len().div_ceil(MAX_RESYNC_CHUNK_PAYLOAD_BYTES);
+    if chunk_count_usize == 0 || chunk_count_usize > usize::from(MAX_RESYNC_CHUNKS) {
+        return Err(NetError::PayloadTooLarge {
+            size: encoded_frame.len(),
+            max: usize::from(MAX_RESYNC_CHUNKS) * MAX_RESYNC_CHUNK_PAYLOAD_BYTES,
+        });
+    }
+    let chunk_count = chunk_count_usize as u16;
+
+    let mut out = Vec::with_capacity(chunk_count_usize);
+    for (idx, chunk) in encoded_frame
+        .chunks(MAX_RESYNC_CHUNK_PAYLOAD_BYTES)
+        .enumerate()
+    {
+        let mut buf = BytesMut::with_capacity(RESYNC_CHUNK_HEADER_LEN + chunk.len());
+        buf.put_slice(&ROLLBACK_WIRE_MAGIC);
+        buf.put_u8(ROLLBACK_WIRE_VERSION);
+        buf.put_u8(MSG_RESYNC_CHUNK);
+        buf.put_u8(0); // reserved flags
+        buf.put_u8(0); // reserved pad
+        buf.put_u64(epoch);
+        buf.put_u16(idx as u16);
+        buf.put_u16(chunk_count);
+        buf.put_u32(total_encoded_len);
+        buf.put_slice(chunk);
+        out.push(buf.freeze());
+    }
+    Ok(out)
+}
+
+/// Parses and validates a `MSG_RESYNC_CHUNK` frame header and returns `(header, chunk_payload)`
+/// without allocating heap buffers.
+pub fn decode_resync_chunk_frame(
+    bytes: &[u8],
+    max_encoded_bytes: usize,
+) -> NetResult<(ResyncChunkHeader, &[u8])> {
+    if bytes.len() < RESYNC_CHUNK_HEADER_LEN {
+        return Err(NetError::Protocol(format!(
+            "resync chunk frame too short: {} bytes (minimum {RESYNC_CHUNK_HEADER_LEN})",
+            bytes.len()
+        )));
+    }
+    validate_wire_prefix(bytes, MSG_RESYNC_CHUNK)?;
+
+    if bytes[6] != 0 || bytes[7] != 0 {
+        return Err(NetError::Protocol(format!(
+            "resync chunk header has non-zero reserved bytes: 0x{:02X}, 0x{:02X}",
+            bytes[6], bytes[7]
+        )));
+    }
+    let epoch = read_be_u64(bytes, 8)?;
+    if epoch == 0 {
+        return Err(NetError::Protocol(
+            "resync chunk epoch must be >= 1".to_owned(),
+        ));
+    }
+    let chunk_idx = read_be_u16(bytes, 16)?;
+    let chunk_count = read_be_u16(bytes, 18)?;
+    if chunk_count == 0 || chunk_count > MAX_RESYNC_CHUNKS {
+        return Err(NetError::Protocol(format!(
+            "resync chunk_count ({chunk_count}) must be in 1..={MAX_RESYNC_CHUNKS}"
+        )));
+    }
+    if chunk_idx >= chunk_count {
+        return Err(NetError::Protocol(format!(
+            "resync chunk_idx ({chunk_idx}) out of bounds for chunk_count ({chunk_count})"
+        )));
+    }
+    let total_encoded_len = read_be_u32(bytes, 20)?;
+    let total_usize = total_encoded_len as usize;
+    if total_usize < RESYNC_SNAPSHOT_HEADER_LEN {
+        return Err(NetError::Protocol(format!(
+            "resync chunk total_encoded_len ({total_usize}) < minimum snapshot header ({RESYNC_SNAPSHOT_HEADER_LEN})"
+        )));
+    }
+    if total_usize > max_encoded_bytes {
+        return Err(NetError::PayloadTooLarge {
+            size: total_usize,
+            max: max_encoded_bytes,
+        });
+    }
+
+    let payload = &bytes[RESYNC_CHUNK_HEADER_LEN..];
+    if payload.is_empty() {
+        return Err(NetError::Protocol(
+            "resync chunk payload cannot be empty".to_owned(),
+        ));
+    }
+    if payload.len() > MAX_RESYNC_CHUNK_PAYLOAD_BYTES {
+        return Err(NetError::PayloadTooLarge {
+            size: payload.len(),
+            max: MAX_RESYNC_CHUNK_PAYLOAD_BYTES,
+        });
+    }
+    if payload.len() > total_usize {
+        return Err(NetError::Protocol(format!(
+            "resync chunk payload ({}) exceeds declared total_encoded_len ({total_usize})",
+            payload.len()
+        )));
+    }
+
+    Ok((
+        ResyncChunkHeader {
+            epoch,
+            chunk_idx,
+            chunk_count,
+            total_encoded_len,
+        },
+        payload,
+    ))
+}
+
+/// Validates the wire prefix of an inbound `ChannelId::RESYNC` message and classifies it as either
+/// a complete [`ResyncWireFrame::Snapshot`] or a validated [`ResyncWireFrame::Chunk`].
+pub fn decode_resync_wire_frame(
+    bytes: &[u8],
+    max_encoded_bytes: usize,
+) -> NetResult<ResyncWireFrame<'_>> {
+    if bytes.len() < 6 {
+        return Err(NetError::Protocol("resync wire frame too short".to_owned()));
+    }
+    if bytes[0..4] != ROLLBACK_WIRE_MAGIC {
+        return Err(NetError::Protocol(
+            "invalid rollback wire magic header".to_owned(),
+        ));
+    }
+    if bytes[4] != ROLLBACK_WIRE_VERSION {
+        return Err(NetError::Protocol(format!(
+            "unsupported rollback wire version: {} (expected {ROLLBACK_WIRE_VERSION})",
+            bytes[4]
+        )));
+    }
+    match bytes[5] {
+        MSG_RESYNC_SNAPSHOT => Ok(ResyncWireFrame::Snapshot(bytes)),
+        MSG_RESYNC_CHUNK => {
+            let (header, payload) = decode_resync_chunk_frame(bytes, max_encoded_bytes)?;
+            Ok(ResyncWireFrame::Chunk(header, payload))
+        }
+        other => Err(NetError::Protocol(format!(
+            "unexpected resync message type: 0x{other:02X}"
+        ))),
+    }
+}
+
 /// Compresses `raw_bytes` using `codec` into `out_encoded` (reusing its capacity).
 pub fn compress_snapshot_payload(
     raw_bytes: &[u8],
@@ -769,8 +983,11 @@ fn decompress_zstd_bounded(
     use std::io::{Cursor, Read};
 
     let hard_cap = expected_uncompressed.min(max_uncompressed_bytes);
-    let decoder = zstd::stream::read::Decoder::new(Cursor::new(compressed))
+    let mut decoder = zstd::stream::read::Decoder::new(Cursor::new(compressed))
         .map_err(|err| NetError::Protocol(format!("invalid zstd resync stream header: {err}")))?;
+    decoder.window_log_max(24).map_err(|err| {
+        NetError::Protocol(format!("failed to configure zstd window_log_max: {err}"))
+    })?;
 
     // Read at most `hard_cap + 1` bytes so we immediately detect streams that exceed either the
     // declared uncompressed length or `max_uncompressed_bytes` without unbounded allocation.

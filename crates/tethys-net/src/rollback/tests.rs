@@ -1565,3 +1565,1148 @@ fn test_9_two_player_authority_mutation_does_not_ping_pong_and_wire_codec_bounds
     assert_eq!(sess_auth.current_tick(), sess_client.current_tick());
     assert_eq!(sim_auth.state_hash(), sim_client.state_hash());
 }
+
+#[test]
+fn test_10_high_rtt_200ms_zero_loss_does_not_starve_newest_inputs_or_stall() {
+    // 2-player 200ms RTT (12 ticks RTT > default input_redundancy = 8), 0% loss.
+    // Input redundancy must act as a MINIMUM tail, never capping newest local ticks.
+    let (net, mut ep_a, mut ep_b) = SimNetwork::connect_pair(NetworkSimConfig {
+        rtt_ms: 200,
+        jitter_ms: 0,
+        packet_loss_pct: 0.0,
+        reorder_pct: 0.0,
+        duplicate_pct: 0.0,
+        seed: 1010,
+        ..NetworkSimConfig::default()
+    })
+    .unwrap();
+    let peers = vec![ep_a.local_peer_id(), ep_b.local_peer_id()];
+
+    let cfg_a = RollbackConfig::new(peers[0], peers.clone());
+    let cfg_b = RollbackConfig::new(peers[1], peers.clone());
+    assert_eq!(cfg_a.input_redundancy, 8);
+    assert_eq!(cfg_a.max_rollback_frames, 8);
+
+    let mut sim_a = MockSim::new(&peers, cfg_a.required_checkpoint_slots());
+    let mut sim_b = MockSim::new(&peers, cfg_b.required_checkpoint_slots());
+    let mut sess_a = RollbackSession::<MockInput>::new(cfg_a).unwrap();
+    let mut sess_b = RollbackSession::<MockInput>::new(cfg_b).unwrap();
+
+    for frame in 0..240 {
+        let _ = sess_a
+            .advance_tick_no_observer(&mut sim_a, &mut ep_a, deterministic_input(peers[0], frame))
+            .unwrap();
+        let _ = sess_b
+            .advance_tick_no_observer(&mut sim_b, &mut ep_b, deterministic_input(peers[1], frame))
+            .unwrap();
+        net.lock().unwrap().advance_tick(FixedTick::HZ_60);
+    }
+
+    let target = sess_a.current_tick().max(sess_b.current_tick());
+    for s in 0..60 {
+        if sess_a.current_tick() < target {
+            let _ = sess_a
+                .advance_tick_no_observer(
+                    &mut sim_a,
+                    &mut ep_a,
+                    deterministic_input(peers[0], 240 + s),
+                )
+                .unwrap();
+        } else {
+            sess_a
+                .poll_network_no_observer(&mut sim_a, &mut ep_a)
+                .unwrap();
+        }
+        if sess_b.current_tick() < target {
+            let _ = sess_b
+                .advance_tick_no_observer(
+                    &mut sim_b,
+                    &mut ep_b,
+                    deterministic_input(peers[1], 240 + s),
+                )
+                .unwrap();
+        } else {
+            sess_b
+                .poll_network_no_observer(&mut sim_b, &mut ep_b)
+                .unwrap();
+        }
+        net.lock().unwrap().advance_tick(FixedTick::HZ_60);
+    }
+
+    assert!(
+        sess_a.stats().stall_ticks <= 2,
+        "peer A stalled {} times under 200ms RTT 0% loss (expected <= 2)",
+        sess_a.stats().stall_ticks
+    );
+    assert!(
+        sess_b.stats().stall_ticks <= 2,
+        "peer B stalled {} times under 200ms RTT 0% loss (expected <= 2)",
+        sess_b.stats().stall_ticks
+    );
+    assert!(
+        sess_a.current_tick() >= 238,
+        "peer A throttled to tick {} out of 240",
+        sess_a.current_tick()
+    );
+    assert_eq!(sess_a.current_tick(), sess_b.current_tick());
+    assert_eq!(sim_a.state_hash(), sim_b.state_hash());
+    assert_eq!(sess_a.stats().desyncs_detected, 0);
+    assert_eq!(sess_b.stats().desyncs_detected, 0);
+
+    // Also verify large inputs (250 bytes/tick -> only 4 fit per 1200-byte datagram) under 200ms
+    // RTT: oldest-unacked datagram advances `remote_acked` AND newest-tail datagram ensures
+    // `latest_local_tick` is never starved!
+    #[derive(Clone, Debug)]
+    struct LargeInputSim {
+        tick: u64,
+        hash_acc: u64,
+        slots: Vec<(u64, u64)>,
+    }
+    impl LargeInputSim {
+        fn new(slot_count: usize) -> Self {
+            Self {
+                tick: 0,
+                hash_acc: 0x517C_C1B7_2722_0A95,
+                slots: vec![(0, 0x517C_C1B7_2722_0A95); slot_count],
+            }
+        }
+    }
+    impl RollbackSimulation for LargeInputSim {
+        type Input = Vec<u8>;
+        fn save_checkpoint(&mut self, slot: usize) -> NetResult<()> {
+            self.slots[slot] = (self.tick, self.hash_acc);
+            Ok(())
+        }
+        fn load_checkpoint(&mut self, slot: usize) -> NetResult<()> {
+            let (t, h) = self.slots[slot];
+            self.tick = t;
+            self.hash_acc = h;
+            Ok(())
+        }
+        fn step(&mut self, tick: u64, inputs: &[(PeerId, Self::Input)]) -> NetResult<()> {
+            assert_eq!(self.tick, tick);
+            let mut h = self
+                .hash_acc
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(tick);
+            for (peer, bytes) in inputs {
+                h ^= peer.0.rotate_left(7);
+                for &b in bytes.iter().take(8) {
+                    h = h.rotate_left(5) ^ u64::from(b);
+                }
+            }
+            self.hash_acc = h;
+            self.tick = tick + 1;
+            Ok(())
+        }
+        fn state_hash(&self) -> [u8; 32] {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&self.tick.to_be_bytes());
+            hasher.update(&self.hash_acc.to_be_bytes());
+            *hasher.finalize().as_bytes()
+        }
+        fn capture_resync_snapshot_into(&mut self, out: &mut Vec<u8>) -> NetResult<()> {
+            out.clear();
+            out.extend_from_slice(&self.tick.to_be_bytes());
+            out.extend_from_slice(&self.hash_acc.to_be_bytes());
+            Ok(())
+        }
+        fn restore_resync_snapshot(&mut self, bytes: &[u8]) -> NetResult<u64> {
+            self.tick = u64::from_be_bytes(bytes[0..8].try_into().unwrap());
+            self.hash_acc = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
+            Ok(self.tick)
+        }
+    }
+
+    let (net_l, mut ep_la, mut ep_lb) = SimNetwork::connect_pair(NetworkSimConfig {
+        rtt_ms: 200,
+        jitter_ms: 0,
+        packet_loss_pct: 0.0,
+        seed: 1011,
+        ..NetworkSimConfig::default()
+    })
+    .unwrap();
+    let peers_l = vec![ep_la.local_peer_id(), ep_lb.local_peer_id()];
+    let cfg_la = RollbackConfig::new(peers_l[0], peers_l.clone());
+    let cfg_lb = RollbackConfig::new(peers_l[1], peers_l.clone());
+    let mut sim_la = LargeInputSim::new(cfg_la.required_checkpoint_slots());
+    let mut sim_lb = LargeInputSim::new(cfg_lb.required_checkpoint_slots());
+    let mut sess_la = RollbackSession::<Vec<u8>>::new(cfg_la).unwrap();
+    let mut sess_lb = RollbackSession::<Vec<u8>>::new(cfg_lb).unwrap();
+
+    for frame in 0..90u64 {
+        let in_a = vec![(frame & 0xFF) as u8; 250];
+        let in_b = vec![((frame.wrapping_mul(3) + 1) & 0xFF) as u8; 250];
+        let _ = sess_la
+            .advance_tick_no_observer(&mut sim_la, &mut ep_la, in_a)
+            .unwrap();
+        let _ = sess_lb
+            .advance_tick_no_observer(&mut sim_lb, &mut ep_lb, in_b)
+            .unwrap();
+        net_l.lock().unwrap().advance_tick(FixedTick::HZ_60);
+    }
+    let target_l = sess_la.current_tick().max(sess_lb.current_tick());
+    for s in 0..40u64 {
+        if sess_la.current_tick() < target_l {
+            let _ = sess_la
+                .advance_tick_no_observer(&mut sim_la, &mut ep_la, vec![s as u8; 250])
+                .unwrap();
+        } else {
+            sess_la
+                .poll_network_no_observer(&mut sim_la, &mut ep_la)
+                .unwrap();
+        }
+        if sess_lb.current_tick() < target_l {
+            let _ = sess_lb
+                .advance_tick_no_observer(&mut sim_lb, &mut ep_lb, vec![(s + 7) as u8; 250])
+                .unwrap();
+        } else {
+            sess_lb
+                .poll_network_no_observer(&mut sim_lb, &mut ep_lb)
+                .unwrap();
+        }
+        net_l.lock().unwrap().advance_tick(FixedTick::HZ_60);
+    }
+    assert!(
+        sess_la.stats().stall_ticks <= 2 && sess_lb.stats().stall_ticks <= 2,
+        "large inputs under 200ms RTT must not starve newest inputs (stalls: a={}, b={})",
+        sess_la.stats().stall_ticks,
+        sess_lb.stats().stall_ticks
+    );
+    assert_eq!(sess_la.current_tick(), sess_lb.current_tick());
+    assert_eq!(sim_la.state_hash(), sim_lb.state_hash());
+    assert_eq!(sess_la.stats().desyncs_detected, 0);
+}
+
+#[test]
+fn test_11_poll_error_in_batch_preserves_rollback_and_remaining_events() {
+    use bytes::BytesMut;
+
+    use crate::rollback::encode_input_datagram_into;
+
+    // 3-player setup: peer 1 (victim/authority), peer 2 (valid sender), peer 3 (malicious/malformed).
+    let net = SimNetwork::new_shared(NetworkSimConfig {
+        rtt_ms: 0,
+        packet_loss_pct: 0.0,
+        seed: 1111,
+        ..NetworkSimConfig::default()
+    })
+    .unwrap();
+    let mut ep1 = SimNetwork::create_endpoint(&net);
+    let mut ep2 = SimNetwork::create_endpoint(&net);
+    let mut ep3 = SimNetwork::create_endpoint(&net);
+    let peers = vec![
+        ep1.local_peer_id(),
+        ep2.local_peer_id(),
+        ep3.local_peer_id(),
+    ];
+
+    let cfg1 = RollbackConfig::new(peers[0], peers.clone());
+    let cfg2 = RollbackConfig::new(peers[1], peers.clone());
+    let cfg3 = RollbackConfig::new(peers[2], peers.clone());
+    let mut sim1 = MockSim::new(&peers, cfg1.required_checkpoint_slots());
+    let mut sim2 = MockSim::new(&peers, cfg2.required_checkpoint_slots());
+    let mut sim3 = MockSim::new(&peers, cfg3.required_checkpoint_slots());
+    let mut sess1 = RollbackSession::<MockInput>::new(cfg1).unwrap();
+    let mut sess2 = RollbackSession::<MockInput>::new(cfg2).unwrap();
+    let mut sess3 = RollbackSession::<MockInput>::new(cfg3).unwrap();
+    let mut obs1 = RecordingObserver::default();
+
+    // Advance peer 1 for 4 ticks before peer 2 & 3 send anything (peer 1 predicts default inputs).
+    for frame in 0..4 {
+        let _ = sess1
+            .advance_tick(
+                &mut sim1,
+                &mut ep1,
+                deterministic_input(peers[0], frame),
+                &mut obs1,
+            )
+            .unwrap();
+    }
+    assert_eq!(sess1.current_tick(), 4);
+    assert_eq!(sess1.stats().total_rollbacks, 0);
+
+    // Advance peers 2 & 3 for the same 4 ticks so their true inputs are sent to peer 1,
+    // AND inject a malformed datagram + unsolicited RESYNC from peer 3 into the SAME poll batch!
+    for frame in 0..4 {
+        let _ = sess2
+            .advance_tick_no_observer(&mut sim2, &mut ep2, deterministic_input(peers[1], frame))
+            .unwrap();
+        let _ = sess3
+            .advance_tick_no_observer(&mut sim3, &mut ep3, deterministic_input(peers[2], frame))
+            .unwrap();
+    }
+
+    // Queue a malformed datagram AND an unsolicited non-authority RESYNC in peer 1's mailbox
+    // alongside the valid mispredicting datagrams from peers 2 and 3.
+    ep3.send_datagram(peers[0], Bytes::from_static(b"GARBAGE_BAD_MAGIC"))
+        .unwrap();
+    ep3.send_reliable(
+        peers[0],
+        ChannelId::RESYNC,
+        Bytes::from_static(b"THRN\x01\x10forged"),
+    )
+    .unwrap();
+
+    // Also send a valid datagram from peer 2 AFTER the malformed packets to verify remaining
+    // events in the drained batch are still processed.
+    let mut item_scratch = Vec::new();
+    let mut dgram_buf = BytesMut::new();
+    let extra_in = deterministic_input(peers[1], 3);
+    encode_input_datagram_into(4, &[(3, &extra_in)], &mut item_scratch, &mut dgram_buf).unwrap();
+    ep2.send_datagram(peers[0], Bytes::copy_from_slice(&dgram_buf))
+        .unwrap();
+
+    // Single poll on peer 1 MUST return Err(Protocol), yet STILL execute the rollback cleanly!
+    let err = sess1
+        .poll_network(&mut sim1, &mut ep1, &mut obs1)
+        .unwrap_err();
+    assert!(matches!(err, NetError::Protocol(_)), "got {err:?}");
+    assert_eq!(
+        sess1.stats().total_rollbacks,
+        1,
+        "scheduled rollback must still run despite decode/protocol error in same poll batch"
+    );
+    assert_observer_grammar(&obs1.events);
+
+    // Poll peers 2 & 3 so all three peers have processed each other's 4 ticks of inputs.
+    sess2.poll_network_no_observer(&mut sim2, &mut ep2).unwrap();
+    sess3.poll_network_no_observer(&mut sim3, &mut ep3).unwrap();
+
+    assert_eq!(sess1.current_tick(), 4);
+    assert_eq!(sess2.current_tick(), 4);
+    assert_eq!(sess3.current_tick(), 4);
+    assert_eq!(
+        sim1.state_hash(),
+        sim2.state_hash(),
+        "peer 1 must converge identically to peer 2 after rollback despite batch error"
+    );
+    assert_eq!(sim1.state_hash(), sim3.state_hash());
+}
+
+#[test]
+fn test_12_chunked_resync_over_1mib_raw_snapshot_and_forged_oversized_chunk_rejection() {
+    use bytes::{BufMut, BytesMut};
+
+    use crate::relay_protocol::MAX_RELIABLE_FRAME_BYTES;
+    use crate::rollback::{
+        ROLLBACK_WIRE_MAGIC, ROLLBACK_WIRE_VERSION, ResyncWireFrame, decode_resync_wire_frame,
+        encode_resync_chunks, max_resync_encoded_frame_bytes,
+    };
+
+    // Part A: Real > 1 MiB (1.2 MiB) Raw snapshot resync over SimNetwork.
+    let (net, ep_auth_raw, mut ep_client) = SimNetwork::connect_pair(NetworkSimConfig {
+        rtt_ms: 40,
+        packet_loss_pct: 0.0,
+        seed: 1212,
+        ..NetworkSimConfig::default()
+    })
+    .unwrap();
+    let mut ep_auth = SpyTransport::new(ep_auth_raw);
+    let peers = vec![ep_auth.local_peer_id(), ep_client.local_peer_id()];
+
+    let cfg_auth = RollbackConfig::new(peers[0], peers.clone());
+    let mut cfg_client = RollbackConfig::new(peers[1], peers.clone());
+    cfg_client.local_codecs = SnapshotCodecMask::RAW;
+
+    let mut sim_auth = MockSim::new(&peers, cfg_auth.required_checkpoint_slots());
+    let mut sim_client = MockSim::new(&peers, cfg_client.required_checkpoint_slots());
+    // 1.2 MiB padding -> raw snapshot exceeds MAX_RELIABLE_FRAME_BYTES (1 MiB).
+    sim_auth.padding_len = 1_258_291;
+    sim_client.padding_len = 1_258_291;
+    sim_client.arm_step_divergence(10, 0xCAFE_BABE_0001);
+
+    let mut sess_auth = RollbackSession::<MockInput>::new(cfg_auth).unwrap();
+    let mut sess_client = RollbackSession::<MockInput>::new(cfg_client).unwrap();
+
+    for frame in 0..90 {
+        let _ = sess_auth
+            .advance_tick_no_observer(
+                &mut sim_auth,
+                &mut ep_auth,
+                deterministic_input(peers[0], frame),
+            )
+            .unwrap();
+        let _ = sess_client
+            .advance_tick_no_observer(
+                &mut sim_client,
+                &mut ep_client,
+                deterministic_input(peers[1], frame),
+            )
+            .unwrap();
+        net.lock().unwrap().advance_tick(FixedTick::HZ_60);
+    }
+
+    let target = sess_auth.current_tick().max(sess_client.current_tick());
+    for s in 0..50 {
+        if sess_auth.current_tick() < target {
+            let _ = sess_auth
+                .advance_tick_no_observer(
+                    &mut sim_auth,
+                    &mut ep_auth,
+                    deterministic_input(peers[0], 90 + s),
+                )
+                .unwrap();
+        } else {
+            sess_auth
+                .poll_network_no_observer(&mut sim_auth, &mut ep_auth)
+                .unwrap();
+        }
+        if sess_client.current_tick() < target {
+            let _ = sess_client
+                .advance_tick_no_observer(
+                    &mut sim_client,
+                    &mut ep_client,
+                    deterministic_input(peers[1], 90 + s),
+                )
+                .unwrap();
+        } else {
+            sess_client
+                .poll_network_no_observer(&mut sim_client, &mut ep_client)
+                .unwrap();
+        }
+        net.lock().unwrap().advance_tick(FixedTick::HZ_60);
+    }
+
+    assert!(
+        ep_auth.outbound_resync_frames.len() >= 3,
+        "expected >= 3 chunk frames for 1.2 MiB raw snapshot, got {}",
+        ep_auth.outbound_resync_frames.len()
+    );
+    let max_encoded = max_resync_encoded_frame_bytes(MAX_RESYNC_UNCOMPRESSED_BYTES);
+    for (_, chunk_bytes) in &ep_auth.outbound_resync_frames {
+        assert!(
+            chunk_bytes.len() <= MAX_RELIABLE_FRAME_BYTES,
+            "chunk frame {} exceeded MAX_RELIABLE_FRAME_BYTES",
+            chunk_bytes.len()
+        );
+        assert!(matches!(
+            decode_resync_wire_frame(chunk_bytes, max_encoded).unwrap(),
+            ResyncWireFrame::Chunk(_, _)
+        ));
+    }
+
+    assert_eq!(sess_auth.stats().resyncs_sent, 1);
+    assert_eq!(sess_client.stats().desyncs_recovered, 1);
+    assert_eq!(
+        sess_client.stats().desync_recoveries[0].codec,
+        SnapshotCodec::Raw
+    );
+    assert!(
+        sess_client.stats().desync_recoveries[0].uncompressed_bytes as usize
+            > MAX_RELIABLE_FRAME_BYTES
+    );
+    assert!(!sess_client.has_pending_resync_assembly());
+    assert_eq!(sess_auth.current_tick(), sess_client.current_tick());
+    assert_eq!(sim_auth.state_hash(), sim_client.state_hash());
+
+    // Part B: Forged & oversized chunk streams must be rejected without mutating simulation.
+    let net2 = SimNetwork::new_shared(NetworkSimConfig::default()).unwrap();
+    let mut ep_a = SimNetwork::create_endpoint(&net2);
+    let mut ep_b = SimNetwork::create_endpoint(&net2);
+    let mut ep_c = SimNetwork::create_endpoint(&net2);
+    let p3 = vec![
+        ep_a.local_peer_id(),
+        ep_b.local_peer_id(),
+        ep_c.local_peer_id(),
+    ];
+
+    let mut cfg_c = RollbackConfig::new(p3[2], p3.clone());
+    cfg_c.max_resync_uncompressed_bytes = 256;
+    let mut sim_c = MockSim::new(&p3, cfg_c.required_checkpoint_slots());
+    let mut sess_c = RollbackSession::<MockInput>::new(cfg_c).unwrap();
+    let orig_hash = sim_c.state_hash();
+
+    // 1. Non-authority chunk stream rejected BEFORE buffering.
+    let mut donor = MockSim::new(&p3, 8);
+    donor.padding_len = 32;
+    let mut donor_raw = Vec::new();
+    donor.capture_resync_snapshot_into(&mut donor_raw).unwrap();
+    let donor_frame = encode_resync_frame_from_encoded(
+        SnapshotCodec::Raw,
+        1,
+        0,
+        donor_raw.len(),
+        *blake3::hash(&donor_raw).as_bytes(),
+        &donor_raw,
+        MAX_RESYNC_UNCOMPRESSED_BYTES,
+    )
+    .unwrap();
+    let valid_chunks = encode_resync_chunks(1, &donor_frame).unwrap();
+    ep_b.send_reliable(p3[2], ChannelId::RESYNC, valid_chunks[0].clone())
+        .unwrap();
+    let err = sess_c
+        .poll_network_no_observer(&mut sim_c, &mut ep_c)
+        .unwrap_err();
+    assert!(matches!(err, NetError::Protocol(_)));
+    assert!(!sess_c.has_pending_resync_assembly());
+    assert_eq!(sim_c.state_hash(), orig_hash);
+    assert_eq!(sim_c.restore_resync_calls, 0);
+
+    // 2. Oversized chunk header from authority claiming total_encoded_len > cap rejected.
+    let mut oversize_chunk = BytesMut::new();
+    oversize_chunk.put_slice(&ROLLBACK_WIRE_MAGIC);
+    oversize_chunk.put_u8(ROLLBACK_WIRE_VERSION);
+    oversize_chunk.put_u8(0x11); // MSG_RESYNC_CHUNK
+    oversize_chunk.put_u8(0);
+    oversize_chunk.put_u8(0);
+    oversize_chunk.put_u64(1); // epoch
+    oversize_chunk.put_u16(0); // chunk_idx
+    oversize_chunk.put_u16(4); // chunk_count
+    oversize_chunk.put_u32(1_000_000); // > max_resync_encoded_frame_bytes(256)
+    oversize_chunk.put_slice(&[0xAAu8; 64]);
+    ep_a.send_reliable(p3[2], ChannelId::RESYNC, oversize_chunk.freeze())
+        .unwrap();
+    let err = sess_c
+        .poll_network_no_observer(&mut sim_c, &mut ep_c)
+        .unwrap_err();
+    assert!(
+        matches!(err, NetError::PayloadTooLarge { .. }),
+        "got {err:?}"
+    );
+    assert!(!sess_c.has_pending_resync_assembly());
+    assert_eq!(sim_c.state_hash(), orig_hash);
+    assert_eq!(sim_c.restore_resync_calls, 0);
+
+    // 3. Forged chunk stream whose chunk epoch disagrees with inner snapshot epoch.
+    let mismatched_chunks = encode_resync_chunks(9, &donor_frame).unwrap();
+    for ch in mismatched_chunks {
+        ep_a.send_reliable(p3[2], ChannelId::RESYNC, ch).unwrap();
+    }
+    let err = sess_c
+        .poll_network_no_observer(&mut sim_c, &mut ep_c)
+        .unwrap_err();
+    assert!(matches!(err, NetError::Protocol(_)), "got {err:?}");
+    assert!(!sess_c.has_pending_resync_assembly());
+    assert_eq!(sim_c.state_hash(), orig_hash);
+    assert_eq!(sim_c.restore_resync_calls, 0);
+
+    // Part C: One peer's send_reliable error must NOT drop pending resync sends for other peers.
+    struct FailResyncToPeerTransport {
+        inner: SimEndpoint,
+        fail_peer: PeerId,
+    }
+    impl NetTransport for FailResyncToPeerTransport {
+        fn local_peer_id(&self) -> PeerId {
+            self.inner.local_peer_id()
+        }
+        fn connected_peers(&self, out_peers: &mut Vec<PeerId>) {
+            self.inner.connected_peers(out_peers);
+        }
+        fn send_datagram(&mut self, to: PeerId, payload: Bytes) -> NetResult<()> {
+            self.inner.send_datagram(to, payload)
+        }
+        fn send_reliable(
+            &mut self,
+            to: PeerId,
+            channel: ChannelId,
+            payload: Bytes,
+        ) -> NetResult<()> {
+            if channel == ChannelId::RESYNC && to == self.fail_peer {
+                return Err(NetError::Disconnected(format!(
+                    "injected send_reliable failure for {to}"
+                )));
+            }
+            self.inner.send_reliable(to, channel, payload)
+        }
+        fn poll(&mut self, out_events: &mut Vec<NetEvent>) -> NetResult<()> {
+            self.inner.poll(out_events)
+        }
+        fn disconnect_peer(&mut self, peer: PeerId, reason: &str) -> NetResult<()> {
+            self.inner.disconnect_peer(peer, reason)
+        }
+    }
+
+    let net3 = SimNetwork::new_shared(NetworkSimConfig::default()).unwrap();
+    let ep_auth3 = SimNetwork::create_endpoint(&net3);
+    let mut ep_p2 = SimNetwork::create_endpoint(&net3);
+    let mut ep_p3 = SimNetwork::create_endpoint(&net3);
+    let peers3 = vec![
+        ep_auth3.local_peer_id(),
+        ep_p2.local_peer_id(),
+        ep_p3.local_peer_id(),
+    ];
+    let mut ep_auth3 = FailResyncToPeerTransport {
+        inner: ep_auth3,
+        fail_peer: peers3[1],
+    };
+
+    let mut sess_auth3 =
+        RollbackSession::<MockInput>::new(RollbackConfig::new(peers3[0], peers3.clone())).unwrap();
+    let mut sim_auth3 = MockSim::new(&peers3, 8);
+    let mut sess_p3 =
+        RollbackSession::<MockInput>::new(RollbackConfig::new(peers3[2], peers3.clone())).unwrap();
+    let mut sim_p3 = MockSim::new(&peers3, 8);
+    sim_p3.inject_corruption(0xBEEF);
+
+    // Queue ResyncRequests from BOTH peer 2 (will fail) and peer 3 (must still be serviced!).
+    let req_msg =
+        crate::rollback::encode_control_message(&crate::rollback::ControlMessage::ResyncRequest {
+            epoch: 1,
+            mismatch_tick: 0,
+            local_hash: [0x11; 32],
+            supported_codecs: SnapshotCodecMask::RAW,
+        });
+    ep_p2
+        .send_reliable(peers3[0], ChannelId::CONTROL, req_msg.clone())
+        .unwrap();
+    ep_p3
+        .send_reliable(peers3[0], ChannelId::CONTROL, req_msg)
+        .unwrap();
+
+    let err = sess_auth3
+        .poll_network_no_observer(&mut sim_auth3, &mut ep_auth3)
+        .unwrap_err();
+    assert!(matches!(err, NetError::Disconnected(_)));
+    assert_eq!(
+        sess_auth3.stats().resyncs_sent,
+        1,
+        "peer 3's resync request must still be serviced after peer 2's send_reliable fails"
+    );
+
+    sess_p3
+        .poll_network_no_observer(&mut sim_p3, &mut ep_p3)
+        .unwrap();
+    assert_eq!(sess_p3.stats().desyncs_recovered, 1);
+    assert_eq!(sim_p3.state_hash(), sim_auth3.state_hash());
+}
+
+#[test]
+fn test_13_far_future_input_and_checksum_ticks_bounded_and_convergent() {
+    use bytes::BytesMut;
+
+    use crate::rollback::{ControlMessage, encode_control_message, encode_input_datagram_into};
+
+    let (net, mut ep_a, mut ep_b) = SimNetwork::connect_pair(NetworkSimConfig {
+        rtt_ms: 40,
+        packet_loss_pct: 0.0,
+        seed: 1313,
+        ..NetworkSimConfig::default()
+    })
+    .unwrap();
+    let peers = vec![ep_a.local_peer_id(), ep_b.local_peer_id()];
+
+    let cfg_a = RollbackConfig::new(peers[0], peers.clone());
+    let cfg_b = RollbackConfig::new(peers[1], peers.clone());
+    let mut sim_a = MockSim::new(&peers, cfg_a.required_checkpoint_slots());
+    let mut sim_b = MockSim::new(&peers, cfg_b.required_checkpoint_slots());
+    let mut sess_a = RollbackSession::<MockInput>::new(cfg_a).unwrap();
+    let mut sess_b = RollbackSession::<MockInput>::new(cfg_b).unwrap();
+
+    // Run 15 normal frames first.
+    for frame in 0..15 {
+        let _ = sess_a
+            .advance_tick_no_observer(&mut sim_a, &mut ep_a, deterministic_input(peers[0], frame))
+            .unwrap();
+        let _ = sess_b
+            .advance_tick_no_observer(&mut sim_b, &mut ep_b, deterministic_input(peers[1], frame))
+            .unwrap();
+        net.lock().unwrap().advance_tick(FixedTick::HZ_60);
+    }
+
+    // Inject far-future input datagrams (`u64::MAX - 5`, etc.) and far-future checksums from B -> A.
+    let mut item_scratch = Vec::new();
+    let mut dgram_buf = BytesMut::new();
+    let forged_input = MockInput {
+        dx: 7,
+        dy: -7,
+        buttons: 99,
+    };
+    for batch in 0..5u64 {
+        let far_ticks = [
+            u64::MAX - 5 - batch * 3,
+            u64::MAX - 4 - batch * 3,
+            1_000_000_000 + batch * 100,
+        ];
+        let entries: Vec<(u64, &MockInput)> =
+            far_ticks.iter().map(|&t| (t, &forged_input)).collect();
+        encode_input_datagram_into(u64::MAX, &entries, &mut item_scratch, &mut dgram_buf).unwrap();
+        ep_b.send_datagram(peers[0], Bytes::copy_from_slice(&dgram_buf))
+            .unwrap();
+
+        let far_checksum_tick = (u64::MAX / 30 - 1 - batch) * 30;
+        let cs_bytes = encode_control_message(&ControlMessage::Checksum {
+            tick: far_checksum_tick,
+            state_hash: [0xEE; 32],
+        });
+        ep_b.send_reliable(peers[0], ChannelId::CONTROL, cs_bytes)
+            .unwrap();
+    }
+
+    // Continue running 90 more normal frames and verify bounded maps & clean convergence!
+    for frame in 15..105 {
+        let _ = sess_a
+            .advance_tick_no_observer(&mut sim_a, &mut ep_a, deterministic_input(peers[0], frame))
+            .unwrap();
+        let _ = sess_b
+            .advance_tick_no_observer(&mut sim_b, &mut ep_b, deterministic_input(peers[1], frame))
+            .unwrap();
+        assert!(
+            sess_a.remote_received_len(peers[1]) <= 128,
+            "remote received map grew unexpectedly to {}",
+            sess_a.remote_received_len(peers[1])
+        );
+        assert!(
+            sess_a.pending_remote_checksums_len() <= 8,
+            "pending_remote_checksums grew unexpectedly to {}",
+            sess_a.pending_remote_checksums_len()
+        );
+        assert_eq!(
+            sess_a.catchup_target_tick(),
+            None,
+            "far-future inputs must not trap catchup_target_tick"
+        );
+        net.lock().unwrap().advance_tick(FixedTick::HZ_60);
+    }
+
+    let target = sess_a.current_tick().max(sess_b.current_tick());
+    for s in 0..40 {
+        if sess_a.current_tick() < target {
+            let _ = sess_a
+                .advance_tick_no_observer(
+                    &mut sim_a,
+                    &mut ep_a,
+                    deterministic_input(peers[0], 105 + s),
+                )
+                .unwrap();
+        } else {
+            sess_a
+                .poll_network_no_observer(&mut sim_a, &mut ep_a)
+                .unwrap();
+        }
+        if sess_b.current_tick() < target {
+            let _ = sess_b
+                .advance_tick_no_observer(
+                    &mut sim_b,
+                    &mut ep_b,
+                    deterministic_input(peers[1], 105 + s),
+                )
+                .unwrap();
+        } else {
+            sess_b
+                .poll_network_no_observer(&mut sim_b, &mut ep_b)
+                .unwrap();
+        }
+        net.lock().unwrap().advance_tick(FixedTick::HZ_60);
+    }
+
+    assert_eq!(sess_a.current_tick(), sess_b.current_tick());
+    assert_eq!(sim_a.state_hash(), sim_b.state_hash());
+    assert_eq!(sess_a.stats().desyncs_detected, 0);
+    assert_eq!(sess_b.stats().desyncs_detected, 0);
+    assert_eq!(sess_a.pending_remote_checksums_len(), 0);
+}
+
+#[test]
+fn test_14_peer_disconnect_surfaces_explicit_deterministic_outcome() {
+    let net = SimNetwork::new_shared(NetworkSimConfig {
+        rtt_ms: 20,
+        packet_loss_pct: 0.0,
+        seed: 1414,
+        ..NetworkSimConfig::default()
+    })
+    .unwrap();
+    let mut ep1 = SimNetwork::create_endpoint(&net);
+    let mut ep2 = SimNetwork::create_endpoint(&net);
+    let mut ep3 = SimNetwork::create_endpoint(&net);
+    let peers = vec![
+        ep1.local_peer_id(),
+        ep2.local_peer_id(),
+        ep3.local_peer_id(),
+    ];
+
+    let mut sim1 = MockSim::new(&peers, 8);
+    let mut sim2 = MockSim::new(&peers, 8);
+    let mut sim3 = MockSim::new(&peers, 8);
+    let mut sess1 =
+        RollbackSession::<MockInput>::new(RollbackConfig::new(peers[0], peers.clone())).unwrap();
+    let mut sess2 =
+        RollbackSession::<MockInput>::new(RollbackConfig::new(peers[1], peers.clone())).unwrap();
+    let mut sess3 =
+        RollbackSession::<MockInput>::new(RollbackConfig::new(peers[2], peers.clone())).unwrap();
+
+    for frame in 0..20 {
+        let _ = sess1
+            .advance_tick_no_observer(&mut sim1, &mut ep1, deterministic_input(peers[0], frame))
+            .unwrap();
+        let _ = sess2
+            .advance_tick_no_observer(&mut sim2, &mut ep2, deterministic_input(peers[1], frame))
+            .unwrap();
+        let _ = sess3
+            .advance_tick_no_observer(&mut sim3, &mut ep3, deterministic_input(peers[2], frame))
+            .unwrap();
+        net.lock().unwrap().advance_tick(FixedTick::HZ_60);
+    }
+
+    assert!(sess1.disconnected_peers().is_empty());
+    assert!(sess3.disconnected_peers().is_empty());
+
+    // Disconnect peer 2 cleanly from the network.
+    ep2.disconnect_peer(peers[1], "player quit").unwrap();
+
+    // Remaining peers must receive explicit deterministic `PeerDisconnected`, NOT spin in `Stalled`.
+    let stalls_before_1 = sess1.stats().stall_ticks;
+    let stalls_before_3 = sess3.stats().stall_ticks;
+    for frame in 20..30 {
+        let out1 = sess1
+            .advance_tick_no_observer(&mut sim1, &mut ep1, deterministic_input(peers[0], frame))
+            .unwrap();
+        let out3 = sess3
+            .advance_tick_no_observer(&mut sim3, &mut ep3, deterministic_input(peers[2], frame))
+            .unwrap();
+        assert!(
+            matches!(out1, RollbackStepOutcome::PeerDisconnected { peer, .. } if peer == peers[1]),
+            "expected PeerDisconnected for {}, got {out1:?}",
+            peers[1]
+        );
+        assert!(
+            matches!(out3, RollbackStepOutcome::PeerDisconnected { peer, .. } if peer == peers[1]),
+            "expected PeerDisconnected for {}, got {out3:?}",
+            peers[1]
+        );
+        net.lock().unwrap().advance_tick(FixedTick::HZ_60);
+    }
+
+    assert_eq!(sess1.disconnected_peers(), vec![peers[1]]);
+    assert_eq!(sess3.disconnected_peers(), vec![peers[1]]);
+    assert_eq!(
+        sess1.stats().stall_ticks,
+        stalls_before_1,
+        "peer disconnect must not accumulate horizon stall_ticks"
+    );
+    assert_eq!(
+        sess3.stats().stall_ticks,
+        stalls_before_3,
+        "peer disconnect must not accumulate horizon stall_ticks"
+    );
+}
+
+#[test]
+fn test_15_quick_hardening_capture_error_readvance_and_stalled_resync_retry() {
+    use crate::rollback::{ControlMessage, decode_control_message};
+
+    // Part A: If `capture_resync_snapshot_into` fails after `load_checkpoint(confirmed_slot)`,
+    // authority sim MUST be deterministically re-advanced back to `current_tick` before returning Err.
+    struct FailOnceCaptureSim {
+        inner: MockSim,
+        fail_next_capture: bool,
+    }
+    impl RollbackSimulation for FailOnceCaptureSim {
+        type Input = MockInput;
+        fn save_checkpoint(&mut self, slot: usize) -> NetResult<()> {
+            self.inner.save_checkpoint(slot)
+        }
+        fn load_checkpoint(&mut self, slot: usize) -> NetResult<()> {
+            self.inner.load_checkpoint(slot)
+        }
+        fn step(&mut self, tick: u64, inputs: &[(PeerId, Self::Input)]) -> NetResult<()> {
+            self.inner.step(tick, inputs)
+        }
+        fn state_hash(&self) -> [u8; 32] {
+            self.inner.state_hash()
+        }
+        fn capture_resync_snapshot_into(&mut self, out: &mut Vec<u8>) -> NetResult<()> {
+            if self.fail_next_capture {
+                self.fail_next_capture = false;
+                return Err(NetError::Protocol(
+                    "injected snapshot capture failure".to_owned(),
+                ));
+            }
+            self.inner.capture_resync_snapshot_into(out)
+        }
+        fn restore_resync_snapshot(&mut self, bytes: &[u8]) -> NetResult<u64> {
+            self.inner.restore_resync_snapshot(bytes)
+        }
+    }
+
+    let (net, mut ep_a, mut ep_b) = SimNetwork::connect_pair(NetworkSimConfig {
+        rtt_ms: 100,
+        packet_loss_pct: 0.0,
+        seed: 1515,
+        ..NetworkSimConfig::default()
+    })
+    .unwrap();
+    let peers = vec![ep_a.local_peer_id(), ep_b.local_peer_id()];
+    let mut sim_a = FailOnceCaptureSim {
+        inner: MockSim::new(&peers, 8),
+        fail_next_capture: true,
+    };
+    let mut sess_a =
+        RollbackSession::<MockInput>::new(RollbackConfig::new(peers[0], peers.clone())).unwrap();
+
+    // Advance authority 5 ticks without peer B so `confirmed_tick (0) < current_tick (5)`.
+    for frame in 0..5 {
+        let _ = sess_a
+            .advance_tick_no_observer(&mut sim_a, &mut ep_a, deterministic_input(peers[0], frame))
+            .unwrap();
+    }
+    assert_eq!(sess_a.current_tick(), 5);
+    assert_eq!(sess_a.confirmed_tick(), 0);
+    let hash_before_capture_err = sim_a.state_hash();
+
+    // Send a ResyncRequest from peer B -> authority to trigger `capture_confirmed_snapshot_into`.
+    let req_bytes = crate::rollback::encode_control_message(&ControlMessage::ResyncRequest {
+        epoch: 1,
+        mismatch_tick: 0,
+        local_hash: [0x22; 32],
+        supported_codecs: SnapshotCodecMask::RAW,
+    });
+    ep_b.send_reliable(peers[0], ChannelId::CONTROL, req_bytes)
+        .unwrap();
+    for _ in 0..5 {
+        net.lock().unwrap().advance_tick(FixedTick::HZ_60);
+    }
+
+    let err = sess_a
+        .poll_network_no_observer(&mut sim_a, &mut ep_a)
+        .unwrap_err();
+    assert!(matches!(err, NetError::Protocol(_)));
+    assert_eq!(
+        sim_a.inner.state.tick, 5,
+        "authority sim must be re-advanced to tip tick 5 even after capture error"
+    );
+    assert_eq!(
+        sim_a.state_hash(),
+        hash_before_capture_err,
+        "authority sim state_hash must match pre-capture tip hash after re-advance"
+    );
+
+    // Part B: Stalled non-authority peer whose ResyncRequest is lost retries cleanly after
+    // cooldown using the monotonic poll/step timer, and does NOT set `in_flight_resync_epoch`
+    // when sending fails / authority is disconnected.
+    struct DropFirstResyncRequestTransport {
+        inner: SimEndpoint,
+        drop_remaining: usize,
+        observed_epochs: Vec<u64>,
+    }
+    impl NetTransport for DropFirstResyncRequestTransport {
+        fn local_peer_id(&self) -> PeerId {
+            self.inner.local_peer_id()
+        }
+        fn connected_peers(&self, out_peers: &mut Vec<PeerId>) {
+            self.inner.connected_peers(out_peers);
+        }
+        fn send_datagram(&mut self, to: PeerId, payload: Bytes) -> NetResult<()> {
+            self.inner.send_datagram(to, payload)
+        }
+        fn send_reliable(
+            &mut self,
+            to: PeerId,
+            channel: ChannelId,
+            payload: Bytes,
+        ) -> NetResult<()> {
+            if channel == ChannelId::CONTROL {
+                if let Ok(ControlMessage::ResyncRequest { epoch, .. }) =
+                    decode_control_message(&payload)
+                {
+                    self.observed_epochs.push(epoch);
+                    if self.drop_remaining > 0 {
+                        self.drop_remaining -= 1;
+                        // Silently drop the ResyncRequest on the wire to simulate loss.
+                        return Ok(());
+                    }
+                }
+            }
+            self.inner.send_reliable(to, channel, payload)
+        }
+        fn poll(&mut self, out_events: &mut Vec<NetEvent>) -> NetResult<()> {
+            self.inner.poll(out_events)
+        }
+        fn disconnect_peer(&mut self, peer: PeerId, reason: &str) -> NetResult<()> {
+            self.inner.disconnect_peer(peer, reason)
+        }
+    }
+
+    let (net2, mut ep_auth2, ep_cli_raw) = SimNetwork::connect_pair(NetworkSimConfig {
+        rtt_ms: 0,
+        packet_loss_pct: 0.0,
+        seed: 1516,
+        ..NetworkSimConfig::default()
+    })
+    .unwrap();
+    let mut ep_cli2 = DropFirstResyncRequestTransport {
+        inner: ep_cli_raw,
+        drop_remaining: 1,
+        observed_epochs: Vec::new(),
+    };
+    let peers2 = vec![ep_auth2.local_peer_id(), ep_cli2.local_peer_id()];
+
+    let mut cfg_auth2 = RollbackConfig::new(peers2[0], peers2.clone());
+    cfg_auth2.checksum_interval = 10;
+    cfg_auth2.resync_cooldown_ticks = 5;
+    let mut cfg_cli2 = RollbackConfig::new(peers2[1], peers2.clone());
+    cfg_cli2.checksum_interval = 10;
+    cfg_cli2.resync_cooldown_ticks = 5;
+
+    let mut sim_auth2 = MockSim::new(&peers2, cfg_auth2.required_checkpoint_slots());
+    let mut sim_cli2 = MockSim::new(&peers2, cfg_cli2.required_checkpoint_slots());
+    sim_cli2.arm_step_divergence(5, 0x9999);
+
+    let mut sess_auth2 = RollbackSession::<MockInput>::new(cfg_auth2).unwrap();
+    let mut sess_cli2 = RollbackSession::<MockInput>::new(cfg_cli2).unwrap();
+
+    // Advance 12 ticks together so tick 10 checksum graduates & mismatches -> epoch 1 sent & dropped.
+    for frame in 0..12 {
+        let _ = sess_auth2
+            .advance_tick_no_observer(
+                &mut sim_auth2,
+                &mut ep_auth2,
+                deterministic_input(peers2[0], frame),
+            )
+            .unwrap();
+        let _ = sess_cli2
+            .advance_tick_no_observer(
+                &mut sim_cli2,
+                &mut ep_cli2,
+                deterministic_input(peers2[1], frame),
+            )
+            .unwrap();
+        net2.lock().unwrap().advance_tick(FixedTick::HZ_60);
+    }
+    sess_cli2
+        .poll_network_no_observer(&mut sim_cli2, &mut ep_cli2)
+        .unwrap();
+    assert_eq!(sess_cli2.in_flight_resync_epoch(), Some(1));
+    assert_eq!(ep_cli2.observed_epochs, vec![1]);
+
+    // Freeze authority (so client hits horizon stall and `current_tick` stops advancing!).
+    // Keep advancing/polling client: monotonic timer MUST time out epoch 1 and retry with epoch 2!
+    let mut saw_stall = false;
+    for frame in 12..40 {
+        let out = sess_cli2
+            .advance_tick_no_observer(
+                &mut sim_cli2,
+                &mut ep_cli2,
+                deterministic_input(peers2[1], frame),
+            )
+            .unwrap();
+        if matches!(out, RollbackStepOutcome::Stalled { .. }) {
+            saw_stall = true;
+        }
+        sess_auth2
+            .poll_network_no_observer(&mut sim_auth2, &mut ep_auth2)
+            .unwrap();
+        net2.lock().unwrap().advance_tick(FixedTick::HZ_60);
+    }
+
+    assert!(
+        saw_stall,
+        "expected client to hit horizon stall while authority was paused"
+    );
+    assert_eq!(
+        ep_cli2.observed_epochs,
+        vec![1, 2],
+        "stalled peer must retry lost ResyncRequest with epoch 2 after cooldown"
+    );
+    assert_eq!(
+        sess_cli2.stats().desyncs_recovered,
+        1,
+        "retry epoch 2 must deliver authoritative snapshot and recover"
+    );
+    assert_eq!(sess_cli2.in_flight_resync_epoch(), None);
+
+    // Part C: If authority is disconnected (or `send_reliable` fails) when mismatch is detected,
+    // `in_flight_resync_epoch` must remain `None` (never lock single-flight without sending).
+    struct FailResyncSendTransport {
+        inner: SimEndpoint,
+        fail_resync_request: bool,
+    }
+    impl NetTransport for FailResyncSendTransport {
+        fn local_peer_id(&self) -> PeerId {
+            self.inner.local_peer_id()
+        }
+        fn connected_peers(&self, out_peers: &mut Vec<PeerId>) {
+            self.inner.connected_peers(out_peers);
+        }
+        fn send_datagram(&mut self, to: PeerId, payload: Bytes) -> NetResult<()> {
+            self.inner.send_datagram(to, payload)
+        }
+        fn send_reliable(
+            &mut self,
+            to: PeerId,
+            channel: ChannelId,
+            payload: Bytes,
+        ) -> NetResult<()> {
+            if self.fail_resync_request && channel == ChannelId::CONTROL {
+                if let Ok(ControlMessage::ResyncRequest { .. }) = decode_control_message(&payload) {
+                    return Err(NetError::Disconnected(
+                        "authority disconnected during ResyncRequest send".to_owned(),
+                    ));
+                }
+            }
+            self.inner.send_reliable(to, channel, payload)
+        }
+        fn poll(&mut self, out_events: &mut Vec<NetEvent>) -> NetResult<()> {
+            self.inner.poll(out_events)
+        }
+        fn disconnect_peer(&mut self, peer: PeerId, reason: &str) -> NetResult<()> {
+            self.inner.disconnect_peer(peer, reason)
+        }
+    }
+
+    let (net3, mut ep_auth3, ep_cli3_raw) =
+        SimNetwork::connect_pair(NetworkSimConfig::default()).unwrap();
+    let mut ep_cli3 = FailResyncSendTransport {
+        inner: ep_cli3_raw,
+        fail_resync_request: true,
+    };
+    let peers3 = vec![ep_auth3.local_peer_id(), ep_cli3.local_peer_id()];
+    let mut cfg_auth3 = RollbackConfig::new(peers3[0], peers3.clone());
+    cfg_auth3.checksum_interval = 5;
+    let mut cfg_cli3 = RollbackConfig::new(peers3[1], peers3.clone());
+    cfg_cli3.checksum_interval = 5;
+
+    let mut sim_auth3 = MockSim::new(&peers3, cfg_auth3.required_checkpoint_slots());
+    let mut sim_cli3 = MockSim::new(&peers3, cfg_cli3.required_checkpoint_slots());
+    sim_cli3.arm_step_divergence(2, 0x7777);
+    let mut sess_auth3 = RollbackSession::<MockInput>::new(cfg_auth3).unwrap();
+    let mut sess_cli3 = RollbackSession::<MockInput>::new(cfg_cli3).unwrap();
+
+    let mut saw_disconnect_err = false;
+    for frame in 0..7 {
+        let _ = sess_auth3
+            .advance_tick_no_observer(
+                &mut sim_auth3,
+                &mut ep_auth3,
+                deterministic_input(peers3[0], frame),
+            )
+            .unwrap();
+        match sess_cli3.advance_tick_no_observer(
+            &mut sim_cli3,
+            &mut ep_cli3,
+            deterministic_input(peers3[1], frame),
+        ) {
+            Ok(_) => {}
+            Err(NetError::Disconnected(_)) => {
+                saw_disconnect_err = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+        net3.lock().unwrap().advance_tick(FixedTick::HZ_60);
+    }
+    assert!(
+        saw_disconnect_err,
+        "expected Disconnected error when authority rejects ResyncRequest send"
+    );
+    assert_eq!(
+        sess_cli3.in_flight_resync_epoch(),
+        None,
+        "in_flight_resync_epoch must not be set when sending ResyncRequest fails"
+    );
+
+    // Also verify when PeerDisconnected is already observed before checksum mismatch is evaluated:
+    ep_auth3
+        .disconnect_peer(peers3[0], "authority gone")
+        .unwrap();
+    ep_cli3.fail_resync_request = false;
+    sess_cli3
+        .poll_network_no_observer(&mut sim_cli3, &mut ep_cli3)
+        .unwrap();
+    assert_eq!(sess_cli3.disconnected_peers(), vec![peers3[0]]);
+    assert_eq!(
+        sess_cli3.in_flight_resync_epoch(),
+        None,
+        "in_flight_resync_epoch must remain None while authority is disconnected"
+    );
+}

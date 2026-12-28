@@ -33,12 +33,15 @@ use crate::transport::PeerId;
 
 pub use session::{RollbackSession, RollbackStepOutcome};
 pub use wire::{
-    ControlMessage, DEFAULT_ZSTD_COMPRESSION_LEVEL, InputDatagram, MAX_RESYNC_UNCOMPRESSED_BYTES,
-    RESYNC_SNAPSHOT_HEADER_LEN, ROLLBACK_WIRE_MAGIC, ROLLBACK_WIRE_VERSION, ResyncSnapshotHeader,
-    RollbackInput, SnapshotCodec, SnapshotCodecMask, ZSTD_FRAME_MAGIC, compress_snapshot_payload,
-    decode_control_message, decode_input_datagram, decode_resync_frame_header,
-    decode_resync_frame_into, encode_control_message, encode_control_message_into,
-    encode_input_datagram_into, encode_resync_frame_from_encoded,
+    ControlMessage, DEFAULT_ZSTD_COMPRESSION_LEVEL, InputDatagram, MAX_INPUT_ENTRIES_PER_DATAGRAM,
+    MAX_RESYNC_CHUNK_PAYLOAD_BYTES, MAX_RESYNC_CHUNKS, MAX_RESYNC_UNCOMPRESSED_BYTES,
+    RESYNC_CHUNK_HEADER_LEN, RESYNC_SNAPSHOT_HEADER_LEN, ROLLBACK_WIRE_MAGIC,
+    ROLLBACK_WIRE_VERSION, ResyncChunkHeader, ResyncSnapshotHeader, ResyncWireFrame, RollbackInput,
+    SnapshotCodec, SnapshotCodecMask, ZSTD_FRAME_MAGIC, compress_snapshot_payload,
+    decode_control_message, decode_input_datagram, decode_resync_chunk_frame,
+    decode_resync_frame_header, decode_resync_frame_into, decode_resync_wire_frame,
+    encode_control_message, encode_control_message_into, encode_input_datagram_into,
+    encode_resync_chunks, encode_resync_frame_from_encoded, max_resync_encoded_frame_bytes,
 };
 
 /// Minimum number of active peers in a rollback session (`2`).
@@ -84,7 +87,10 @@ pub struct RollbackConfig {
     pub max_rollback_frames: u8,
     /// Local input delay in ticks (`0..=3`, default `0`).
     pub input_delay: u8,
-    /// Number of recent local inputs bundled redundantly per datagram (`1..=16`, default `8`).
+    /// Minimum redundancy tail of recent local inputs bundled per datagram (`1..=16`, default `8`).
+    ///
+    /// When RTT or packet loss leaves more unacknowledged ticks than `input_redundancy`, all
+    /// unacknowledged ticks through the newest local tick are sent up to datagram size limits.
     pub input_redundancy: u8,
     /// Confirmed-tick interval between periodic BLAKE3 state-hash exchanges (`>= 1`, default `30`).
     pub checksum_interval: u64,
