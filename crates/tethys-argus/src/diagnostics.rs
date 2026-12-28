@@ -1152,6 +1152,47 @@ pub fn diagnose_failure(
                 omitted_fields: 0,
             }
         }
+        PlayInvariant::ZeroDesync { .. } => {
+            let win_start = raw_fail_tick.saturating_sub(120).max(oldest);
+            let recent_guards = collect_recent_guards(run, win_start, raw_fail_tick, 4);
+            FailureDiagnosis {
+                assertion_id: assertion_id.to_owned(),
+                kind: "zero_desync".to_owned(),
+                seed: run.retained_seed,
+                fail_tick: raw_fail_tick,
+                analysis_window: [win_start, raw_fail_tick],
+                summary: format!("network desync failure: {}", assertion.detail),
+                reach: None,
+                bounds: None,
+                script_error: None,
+                predicate: None,
+                recent_guards,
+                truncated: false,
+                omitted_fields: 0,
+            }
+        }
+        PlayInvariant::MaxRollbackDepth { max_depth, .. } => {
+            let win_start = raw_fail_tick.saturating_sub(120).max(oldest);
+            let recent_guards = collect_recent_guards(run, win_start, raw_fail_tick, 4);
+            FailureDiagnosis {
+                assertion_id: assertion_id.to_owned(),
+                kind: "max_rollback_depth".to_owned(),
+                seed: run.retained_seed,
+                fail_tick: raw_fail_tick,
+                analysis_window: [win_start, raw_fail_tick],
+                summary: format!(
+                    "rollback depth exceeded max_depth = {max_depth}: {}",
+                    assertion.detail
+                ),
+                reach: None,
+                bounds: None,
+                script_error: None,
+                predicate: None,
+                recent_guards,
+                truncated: false,
+                omitted_fields: 0,
+            }
+        }
     };
 
     prune_failure_diagnosis(&mut diagnosis, token_budget)?;

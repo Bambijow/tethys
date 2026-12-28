@@ -19,8 +19,6 @@
 
 #![deny(missing_docs)]
 
-use {bincode as _, serde as _};
-
 pub mod anim;
 pub mod audio;
 pub mod character;
@@ -29,6 +27,7 @@ pub mod error;
 pub mod hierarchy;
 pub mod nav;
 pub mod physics;
+pub mod resync;
 pub mod schedule;
 pub mod sim_world;
 pub mod ui;
@@ -77,6 +76,7 @@ pub use physics::{
     StaticColliders, decode_entity_user_data, decompose_quat_2d, encode_entity_user_data,
     recompose_quat_2d, unit_complex_to_twist_quat,
 };
+pub use resync::{RESYNC_SNAPSHOT_MAGIC, RESYNC_SNAPSHOT_VERSION};
 pub use schedule::{FixedMainSchedule, FixedMainScheduleBuilder, FnSystem, SimPhase, SimSystem};
 pub use sim_world::{SimWorld, SimWorldBuilder};
 pub use ui::{
@@ -87,10 +87,10 @@ pub use ui::{
     DEFAULT_UI_VIEWPORT_HEIGHT, DEFAULT_UI_VIEWPORT_WIDTH, DeterministicMonospaceMetrics,
     FocusDirection, FocusNeighborsSpec, GamepadButton, GameplayInputEvent, GameplayInputFrame,
     InputActionMap, InputButtonState, InputEvent, InputTrace, InputTraceOutcome, KeyCode,
-    MAX_UI_DEPTH, PointerButton, TextMetricsProvider, TickInputFrame, UI_SCHEMA_VERSION,
-    UiAlignContent, UiAlignItems, UiAlignSelf, UiDimension, UiDisplay, UiDocument, UiEdges,
-    UiFlexDirection, UiFlexWrap, UiGridAutoFlow, UiGridLine, UiGridPlacement, UiGridTrack,
-    UiGridTrackRepetition, UiGridTrackSize, UiHitInfo, UiInputKind, UiInputRouter,
+    MAX_UI_DEPTH, PointerButton, ScriptInputState, TextMetricsProvider, TickInputFrame,
+    UI_SCHEMA_VERSION, UiAlignContent, UiAlignItems, UiAlignSelf, UiDimension, UiDisplay,
+    UiDocument, UiEdges, UiFlexDirection, UiFlexWrap, UiGridAutoFlow, UiGridLine, UiGridPlacement,
+    UiGridTrack, UiGridTrackRepetition, UiGridTrackSize, UiHitInfo, UiInputKind, UiInputRouter,
     UiInteractionEvent, UiJustifyContent, UiLengthPercent, UiLengthPercentAuto, UiMaxTrackSize,
     UiMinTrackSize, UiNodeIndex, UiNodeRecord, UiNodeSpec, UiOverflow, UiPosition, UiRect,
     UiRouterSnapshot, UiSize, UiStyleSpec, UiTextSpec, UiTree, UiTreeSnapshot,

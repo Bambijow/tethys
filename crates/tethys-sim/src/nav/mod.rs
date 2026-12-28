@@ -13,8 +13,9 @@ pub mod system;
 
 use std::sync::Arc;
 
-use tethys_core::StateHash;
+use serde::{Deserialize, Serialize};
 use tethys_core::math::{canonical_f32_bits, canonicalize_zero_f32};
+use tethys_core::{StateHash, StateHasher};
 
 pub use astar::{AStarKey, AStarSearchOutcome, run_astar};
 pub use funnel::{NavPortalEdge, string_pull_3d};
@@ -66,7 +67,7 @@ pub(crate) fn ordered_point3_key(p: [f32; 3]) -> (u32, u32, u32) {
 }
 
 /// Per-query configuration controlling A* work budgets and path smoothing.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NavQueryConfig {
     /// Maximum number of A* nodes expanded before terminating cleanly.
     pub max_expanded_nodes: u32,
@@ -76,6 +77,15 @@ pub struct NavQueryConfig {
     /// When `true`, applies deterministic line-of-sight smoothing (2D) or SSFA funnel
     /// string-pulling (3D).
     pub smooth_path: bool,
+}
+
+impl NavQueryConfig {
+    /// Feeds canonical deterministic navigation query configuration into `hasher`.
+    pub fn hash_state(&self, hasher: &mut StateHasher) {
+        hasher.update_u32(self.max_expanded_nodes);
+        hasher.update_bool(self.return_partial_on_cap);
+        hasher.update_bool(self.smooth_path);
+    }
 }
 
 impl Default for NavQueryConfig {

@@ -20,12 +20,17 @@ use crate::nav::{NavQueryConfig, NavRuntimeState, NavWorld, step_navigation_tick
 use crate::physics::{
     PhysicsBackend2D, PhysicsBackend3D, PhysicsSnapshotPool, PhysicsWorld, StaticColliders,
 };
+pub use crate::resync::{RESYNC_SNAPSHOT_MAGIC, RESYNC_SNAPSHOT_VERSION};
+use crate::resync::{
+    decode_header_v1, decode_resync_payload, encode_resync_snapshot_into,
+    validate_and_build_nav_runtime, validate_and_prepare_physics,
+};
 use crate::schedule::{FixedMainSchedule, SimPhase};
 use crate::ui::{
     DEFAULT_UI_VIEWPORT_HEIGHT, DEFAULT_UI_VIEWPORT_WIDTH, DeterministicMonospaceMetrics,
-    GameplayInputFrame, InputActionMap, InputTrace, TextMetricsProvider, TickInputFrame,
-    UiDocument, UiInputRouter, UiInteractionEvent, UiRect, UiRouterSnapshot, UiTree,
-    UiTreeSnapshot,
+    GameplayInputFrame, InputActionMap, InputTrace, ScriptInputState, TextMetricsProvider,
+    TickInputFrame, UiDocument, UiInputRouter, UiInteractionEvent, UiRect, UiRouterSnapshot,
+    UiTree, UiTreeSnapshot,
 };
 
 #[derive(Copy, Clone, Debug)]
@@ -45,6 +50,7 @@ struct UiCheckpointSlot {
     tick: u64,
     tree: UiTreeSnapshot,
     router: UiRouterSnapshot,
+    script_input: ScriptInputState,
     action_map: InputActionMap,
     staged_input: Option<TickInputFrame>,
 }
@@ -294,8 +300,10 @@ pub struct SimWorld {
     physics: PhysicsWorld,
     physics_pool: PhysicsSnapshotPool,
     ecs_keyframes: Vec<Option<WorldKeyframe>>,
+    resync_keyframe_scratch: WorldKeyframe,
     ui_tree: UiTree,
     ui_router: UiInputRouter,
+    script_input: ScriptInputState,
     input_action_map: InputActionMap,
     staged_input: Option<TickInputFrame>,
     ui_snapshots: Vec<Option<UiCheckpointSlot>>,
@@ -474,8 +482,10 @@ impl SimWorld {
             physics,
             physics_pool,
             ecs_keyframes,
+            resync_keyframe_scratch: WorldKeyframe::new(),
             ui_tree: UiTree::new_empty(),
             ui_router: UiInputRouter::new(),
+            script_input: ScriptInputState::new(),
             input_action_map: InputActionMap::default(),
             staged_input: None,
             ui_snapshots,
@@ -823,6 +833,31 @@ impl SimWorld {
         &mut self.input_action_map
     }
 
+    /// Returns the currently staged uncommitted [`TickInputFrame`], if any.
+    #[inline]
+    pub fn staged_input(&self) -> Option<&TickInputFrame> {
+        self.staged_input.as_ref()
+    }
+
+    /// Returns a shared reference to the authoritative deterministic [`ScriptInputState`]
+    /// synchronized from [`Self::ui_router`] during Phase 1 (`InputIngest`).
+    #[inline]
+    pub fn script_input(&self) -> &ScriptInputState {
+        &self.script_input
+    }
+
+    /// Returns a mutable reference to the authoritative deterministic [`ScriptInputState`].
+    #[inline]
+    pub fn script_input_mut(&mut self) -> &mut ScriptInputState {
+        &mut self.script_input
+    }
+
+    /// Synchronizes [`Self::script_input`] from the current [`Self::ui_router`] state.
+    #[inline]
+    pub fn sync_script_input_from_router(&mut self) {
+        self.script_input.sync_from_router(&self.ui_router);
+    }
+
     /// Returns the resolved bounding [`UiRect`] for `node_id`, if present in [`Self::ui_tree`].
     #[inline]
     pub fn ui_rect(&self, node_id: &str) -> Option<UiRect> {
@@ -900,6 +935,24 @@ impl SimWorld {
     where
         F: FnMut(SimPhase, &mut World, &mut UiTree, &mut UiInputRouter) -> SimResult<()>,
     {
+        self.step_with_full_phase_hook(|phase, world, ui_tree, ui_router, _script_input| {
+            on_phase(phase, world, ui_tree, ui_router)
+        })
+    }
+
+    /// Executes one full 9-phase fixed-timestep simulation tick while invoking `on_phase` once per
+    /// [`SimPhase`] with access to the ECS [`World`], [`UiTree`], [`UiInputRouter`], and
+    /// authoritative post-Phase-1 [`ScriptInputState`].
+    pub fn step_with_full_phase_hook<F>(&mut self, mut on_phase: F) -> SimResult<u64>
+    where
+        F: FnMut(
+            SimPhase,
+            &mut World,
+            &mut UiTree,
+            &mut UiInputRouter,
+            &ScriptInputState,
+        ) -> SimResult<()>,
+    {
         self.world.seal()?;
 
         // Phase 1: InputIngest (tick-barrier double-buffered event swap first).
@@ -920,11 +973,13 @@ impl SimWorld {
                     .send_event(UiInputTraceEvent::from_trace(trace))?;
             }
         }
+        self.script_input.sync_from_router(&self.ui_router);
         on_phase(
             SimPhase::InputIngest,
             &mut self.world,
             &mut self.ui_tree,
             &mut self.ui_router,
+            &self.script_input,
         )?;
         self.schedule
             .run_phase(SimPhase::InputIngest, &mut self.world)?;
@@ -937,6 +992,7 @@ impl SimWorld {
             &mut self.world,
             &mut self.ui_tree,
             &mut self.ui_router,
+            &self.script_input,
         )?;
 
         // Phase 3: AnimationTick (built-in deterministic Q16 playback, AnimEvent emission,
@@ -949,6 +1005,7 @@ impl SimWorld {
             &mut self.world,
             &mut self.ui_tree,
             &mut self.ui_router,
+            &self.script_input,
         )?;
 
         // Phase 4: NavigationStep (built-in deterministic pathfinding, steering, and
@@ -966,6 +1023,7 @@ impl SimWorld {
             &mut self.world,
             &mut self.ui_tree,
             &mut self.ui_router,
+            &self.script_input,
         )?;
 
         // Phase 5: PhysicsStep.
@@ -977,6 +1035,7 @@ impl SimWorld {
             &mut self.world,
             &mut self.ui_tree,
             &mut self.ui_router,
+            &self.script_input,
         )?;
 
         // Phase 6: ScriptPostPhysics.
@@ -987,6 +1046,7 @@ impl SimWorld {
             &mut self.world,
             &mut self.ui_tree,
             &mut self.ui_router,
+            &self.script_input,
         )?;
 
         // Phase 7: UiLayoutResolve + post-layout router reconciliation.
@@ -997,6 +1057,7 @@ impl SimWorld {
             &mut self.world,
             &mut self.ui_tree,
             &mut self.ui_router,
+            &self.script_input,
         )?;
         if !self.ui_tree.is_empty()
             || self.ui_tree.is_dirty()
@@ -1017,6 +1078,7 @@ impl SimWorld {
             &mut self.world,
             &mut self.ui_tree,
             &mut self.ui_router,
+            &self.script_input,
         )?;
 
         // Phase 9: SnapshotAndEmit + explicit SimClock tick advance.
@@ -1027,6 +1089,7 @@ impl SimWorld {
             &mut self.world,
             &mut self.ui_tree,
             &mut self.ui_router,
+            &self.script_input,
         )?;
         let new_tick = {
             let clock = self.world.resource_mut::<SimClock>()?;
@@ -1073,6 +1136,7 @@ impl SimWorld {
             ui_slot.tick = tick;
             self.ui_tree.capture_snapshot_into(&mut ui_slot.tree);
             self.ui_router.capture_snapshot_into(&mut ui_slot.router);
+            ui_slot.script_input.copy_from(&self.script_input);
             ui_slot.action_map.clone_from(&self.input_action_map);
             clone_option_tick_input_frame(&mut ui_slot.staged_input, &self.staged_input);
         } else {
@@ -1084,6 +1148,7 @@ impl SimWorld {
                 tick,
                 tree,
                 router,
+                script_input: self.script_input.clone(),
                 action_map: self.input_action_map.clone(),
                 staged_input: self.staged_input.clone(),
             });
@@ -1139,12 +1204,235 @@ impl SimWorld {
         let restored_tick = self.physics_pool.restore_slot(slot, &mut self.physics)?;
         self.ui_tree.restore_snapshot(&ui_slot.tree)?;
         self.ui_router.restore_snapshot(&ui_slot.router);
+        self.script_input.copy_from(&ui_slot.script_input);
         self.input_action_map.clone_from(&ui_slot.action_map);
         clone_option_tick_input_frame(&mut self.staged_input, &ui_slot.staged_input);
         self.nav_runtime.clone_from_state(&nav_slot.runtime);
         self.nav_query_config = nav_slot.query_config;
         self.hierarchy.invalidate();
         Ok(restored_tick)
+    }
+
+    /// Serializes a cold-path wire `THRS` v1 resync snapshot directly into `out`, clearing `out`
+    /// while reusing its existing heap capacity.
+    ///
+    /// Serializes ONLY deterministic simulation-owned state (ECS keyframe, 2D/3D Rapier physics +
+    /// slot metadata, deterministic UI tree/router state excluding host [`TextMetricsProvider`],
+    /// [`ScriptInputState`], and navigation runtime/query state). Client-local
+    /// [`InputActionMap`], uncommitted `staged_input`, and host [`TextMetricsProvider`] are never
+    /// written to the wire.
+    pub fn capture_resync_snapshot_into(&mut self, out: &mut Vec<u8>) -> SimResult<()> {
+        self.world.seal()?;
+        let tick = self.tick()?;
+        let mut profile = self.profile_config()?;
+        profile.canonicalize();
+        let expected_net_state_hash = self.net_state_hash();
+
+        self.world
+            .capture_keyframe_into(tick, &mut self.resync_keyframe_scratch)?;
+
+        let ui_tree_wire = self.ui_tree.to_wire_snapshot();
+        let mut ui_router_wire = UiRouterSnapshot::new();
+        self.ui_router.capture_snapshot_into(&mut ui_router_wire);
+
+        let anim_library_hash = if self.anim_library.is_empty() {
+            None
+        } else {
+            Some(*self.anim_library.library_hash())
+        };
+        let nav_topology_hash = self.nav_world.topology_hash().map(|h| *h.as_bytes());
+
+        encode_resync_snapshot_into(
+            tick,
+            expected_net_state_hash,
+            profile,
+            self.resync_keyframe_scratch.as_bytes(),
+            &self.physics,
+            ui_tree_wire,
+            ui_router_wire,
+            &self.script_input,
+            anim_library_hash,
+            nav_topology_hash,
+            self.nav_query_config,
+            &self.nav_runtime,
+            out,
+        )
+    }
+
+    /// Allocates and returns a cold-path wire `THRS` v1 resync snapshot by delegating to
+    /// [`Self::capture_resync_snapshot_into`].
+    pub fn capture_resync_snapshot(&mut self) -> SimResult<Vec<u8>> {
+        let mut out = Vec::new();
+        self.capture_resync_snapshot_into(&mut out)?;
+        Ok(out)
+    }
+
+    /// Atomically validates and restores a cold-path wire `THRS` v1 resync snapshot, returning
+    /// the restored [`SimClock`] tick.
+    ///
+    /// Pre-validates header magic/version/bounds, [`WorldProfileConfig`], static collider and
+    /// navigation topology hashes, animation library hash, UI tree/router bounds, ECS keyframe
+    /// validity, and post-restore [`Self::net_state_hash`] equality before committing. On any
+    /// failure, leaves `self` completely untouched.
+    ///
+    /// Preserves the receiver's client-local [`InputActionMap`], uncommitted `staged_input`, and
+    /// host [`TextMetricsProvider`].
+    pub fn restore_resync_snapshot(&mut self, bytes: &[u8]) -> SimResult<u64> {
+        let (header, payload_bytes) = decode_header_v1(bytes)?;
+
+        // Check world profile dimensionality and plane before mutating anything.
+        let local_profile = self.profile_config()?;
+        if header.world_profile.profile != local_profile.profile
+            || header.world_profile.physics_plane != local_profile.physics_plane
+        {
+            return Err(SimError::InvalidPhysicsConfig {
+                reason: "resync snapshot WorldProfileConfig does not match target SimWorld",
+            });
+        }
+
+        let mut payload = decode_resync_payload(payload_bytes)?;
+
+        let local_anim_hash = if self.anim_library.is_empty() {
+            None
+        } else {
+            Some(*self.anim_library.library_hash())
+        };
+        if payload.anim_library_hash != local_anim_hash {
+            return Err(SimError::Serialization {
+                reason: "resync snapshot AnimLibrary hash does not match target SimWorld",
+            });
+        }
+
+        let local_nav_hash = self.nav_world.topology_hash().map(|h| *h.as_bytes());
+        if payload.nav_topology_hash != local_nav_hash {
+            return Err(SimError::Serialization {
+                reason: "resync snapshot NavWorld topology hash does not match target SimWorld",
+            });
+        }
+
+        let nav_entries = payload.take_nav_runtime();
+        let mut prepared_physics = validate_and_prepare_physics(payload.physics, &self.physics)?;
+
+        // Build candidate UiTree preserving the receiver's host TextMetricsProvider.
+        let mut next_ui_tree =
+            UiTree::from_wire_snapshot(&payload.ui_tree, Arc::clone(self.ui_tree.metrics()))?;
+
+        payload
+            .ui_router
+            .validate_and_canonicalize(next_ui_tree.len())?;
+        let mut next_ui_router = UiInputRouter::new();
+        next_ui_router.restore_snapshot(&payload.ui_router);
+
+        payload.script_input.validate_and_canonicalize()?;
+        let mut next_script_input = payload.script_input;
+
+        let mut next_nav_runtime = validate_and_build_nav_runtime(nav_entries)?;
+        let mut next_nav_query_config = payload.nav_query_config;
+
+        // Capture a rollback backup of the ECS world so even a post-restore tick or
+        // net_state_hash mismatch leaves `self` completely untouched.
+        let backup_tick = self.tick()?;
+        self.world
+            .capture_keyframe_into(backup_tick, &mut self.resync_keyframe_scratch)?;
+
+        // `restore_keyframe_bytes` pre-validates the entire THKF buffer before mutating `world`.
+        self.world.restore_keyframe_bytes(&payload.ecs_keyframe)?;
+
+        // Swap prepared subsystems in O(1) so we can verify tick, profile, and `net_state_hash`.
+        prepared_physics.swap_with(&mut self.physics);
+        core::mem::swap(&mut self.ui_tree, &mut next_ui_tree);
+        core::mem::swap(&mut self.ui_router, &mut next_ui_router);
+        core::mem::swap(&mut self.script_input, &mut next_script_input);
+        core::mem::swap(&mut self.nav_runtime, &mut next_nav_runtime);
+        core::mem::swap(&mut self.nav_query_config, &mut next_nav_query_config);
+
+        let verify_result: SimResult<()> = (|| {
+            let restored_tick = self.tick()?;
+            if restored_tick != header.tick {
+                return Err(SimError::Serialization {
+                    reason: "resync snapshot ECS tick does not match THRS header tick",
+                });
+            }
+            let mut restored_profile = self.profile_config()?;
+            restored_profile.canonicalize();
+            if restored_profile != header.world_profile {
+                return Err(SimError::Serialization {
+                    reason: "resync snapshot ECS WorldProfileConfig does not match THRS header",
+                });
+            }
+            let actual_net_hash = self.net_state_hash();
+            if actual_net_hash != header.expected_net_state_hash {
+                return Err(SimError::Serialization {
+                    reason: "resync snapshot net_state_hash verification failed",
+                });
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = verify_result {
+            // Roll back all O(1) swapped subsystems and restore backup ECS keyframe atomically.
+            prepared_physics.swap_with(&mut self.physics);
+            core::mem::swap(&mut self.ui_tree, &mut next_ui_tree);
+            core::mem::swap(&mut self.ui_router, &mut next_ui_router);
+            core::mem::swap(&mut self.script_input, &mut next_script_input);
+            core::mem::swap(&mut self.nav_runtime, &mut next_nav_runtime);
+            core::mem::swap(&mut self.nav_query_config, &mut next_nav_query_config);
+            let _ = self.world.restore_keyframe(&self.resync_keyframe_scratch);
+            return Err(err);
+        }
+
+        // Commit succeeded: update backend gravity cache, clear transient physics scratch, and
+        // invalidate HierarchyCache.
+        match &mut self.physics {
+            PhysicsWorld::Physics2D(backend) => {
+                backend.set_gravity_from_3d(header.world_profile.gravity);
+                backend.clear_transient_scratch();
+            }
+            PhysicsWorld::Physics3D(backend) => {
+                backend.set_gravity_from_3d(header.world_profile.gravity);
+                backend.clear_transient_scratch();
+            }
+        }
+        self.hierarchy.invalidate();
+        Ok(header.tick)
+    }
+
+    /// Computes a deterministic 256-bit BLAKE3 digest over cross-peer simulation-owned state
+    /// (`b"tethys.sim.world_net_state_hash.v1"`): ECS world, 2D/3D Rapier physics, platform-
+    /// independent UI tree state (excluding host [`TextMetricsProvider`] and host-metrics-dependent
+    /// layout rectangles), [`UiInputRouter`], [`ScriptInputState`], [`AnimLibrary`], [`NavWorld`],
+    /// [`NavQueryConfig`], and [`NavRuntimeState`].
+    ///
+    /// Strictly excludes client-local [`InputActionMap`], uncommitted `staged_input`, and host
+    /// [`TextMetricsProvider`] metrics so peers with distinct local bindings, staged input, or
+    /// host text metrics (e.g. native vs `wasm32`) produce bit-identical network checksums.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the world was constructed via `*_unsealed` and has not yet been sealed via
+    /// [`Self::seal`], [`Self::step`], or [`Self::capture_checkpoint`].
+    pub fn net_state_hash(&self) -> StateHash {
+        let mut hasher = StateHasher::new();
+        hasher.update_bytes(b"tethys.sim.world_net_state_hash.v1");
+        hasher.update_hash(&self.world.state_hash());
+        self.physics.hash_state(&mut hasher);
+        self.ui_tree.hash_net_state(&mut hasher);
+        self.ui_router.hash_state(&mut hasher);
+        self.script_input.hash_state(&mut hasher);
+        if !self.anim_library.is_empty() {
+            hasher.update_bytes(b"tethys.sim.anim_library.v1");
+            hasher.update_bytes(self.anim_library.library_hash());
+        }
+        match self.nav_world.topology_hash() {
+            None => hasher.update_bool(false),
+            Some(hash) => {
+                hasher.update_bool(true);
+                hasher.update_hash(&hash);
+            }
+        }
+        self.nav_query_config.hash_state(&mut hasher);
+        self.nav_runtime.hash_state(&mut hasher);
+        hasher.finish()
     }
 
     /// Computes a deterministic 256-bit BLAKE3 digest combining domain tag
@@ -1163,6 +1451,7 @@ impl SimWorld {
         self.physics.hash_state(&mut hasher);
         self.ui_tree.hash_state(&mut hasher);
         self.ui_router.hash_state(&mut hasher);
+        self.script_input.hash_state(&mut hasher);
         self.input_action_map.hash_state(&mut hasher);
         match &self.staged_input {
             None => hasher.update_bool(false),
@@ -2564,5 +2853,851 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[derive(Debug)]
+    struct CustomHostTextMetrics {
+        scale_x: f32,
+        scale_y: f32,
+        tag: &'static str,
+    }
+
+    impl TextMetricsProvider for CustomHostTextMetrics {
+        fn measure(
+            &self,
+            text: &crate::ui::UiTextSpec,
+            _available_width: Option<f32>,
+            known_width: Option<f32>,
+            known_height: Option<f32>,
+        ) -> [f32; 2] {
+            let char_count = text.content.chars().count() as f32;
+            let w = known_width.unwrap_or(char_count * text.font_size * self.scale_x);
+            let h = known_height.unwrap_or(text.font_size * self.scale_y);
+            [w.max(0.0), h.max(0.0)]
+        }
+
+        fn metrics_hash(&self, hasher: &mut StateHasher) {
+            hasher.update_str(self.tag);
+            hasher.update_f32_canonical(self.scale_x);
+            hasher.update_f32_canonical(self.scale_y);
+        }
+    }
+
+    fn make_text_ui_document() -> UiDocument {
+        use crate::ui::{UiDimension, UiLengthPercentAuto, UiNodeSpec, UiPosition, UiTextSpec};
+
+        let mut root = UiNodeSpec::new("root");
+        root.style.width = UiDimension::Percent(1.0);
+        root.style.height = UiDimension::Percent(1.0);
+
+        let mut label = UiNodeSpec::new("status_label");
+        label.text = Some(UiTextSpec::new("Wave 01 - Ready"));
+
+        let mut hud_btn = UiNodeSpec::new("hud_btn");
+        hud_btn.z_index = Some(10);
+        hud_btn.interactive = true;
+        hud_btn.focusable = true;
+        hud_btn.style.position = UiPosition::Absolute;
+        hud_btn.style.inset.left = UiLengthPercentAuto::Px(20.0);
+        hud_btn.style.inset.top = UiLengthPercentAuto::Px(20.0);
+        hud_btn.style.width = UiDimension::Px(120.0);
+        hud_btn.style.height = UiDimension::Px(40.0);
+
+        let mut modal = UiNodeSpec::new("PauseModal");
+        modal.z_index = Some(100);
+        modal.visible = false;
+        modal.interactive = true;
+        modal.modal = true;
+        modal.style.position = UiPosition::Absolute;
+        modal.style.inset.left = UiLengthPercentAuto::Px(180.0);
+        modal.style.inset.top = UiLengthPercentAuto::Px(100.0);
+        modal.style.width = UiDimension::Px(320.0);
+        modal.style.height = UiDimension::Px(200.0);
+
+        root.children.push(label);
+        root.children.push(hud_btn);
+        root.children.push(modal);
+        UiDocument::new(root)
+    }
+
+    #[test]
+    fn wire_resync_round_trip_2d_matches_hashes_and_120_ticks_bit_identical() {
+        use crate::nav::{NavGrid2D, NavGrid2DConfig};
+        use crate::ui::{InputButtonState, KeyCode};
+
+        let mut static_b = StaticColliderSet2D::builder();
+        static_b
+            .add_cuboid(Vec2::new(0.0, -1.0), Vec2::new(25.0, 1.0))
+            .add_cuboid(Vec2::new(-8.0, 3.0), Vec2::new(0.5, 4.0))
+            .add_cuboid(Vec2::new(8.0, 3.0), Vec2::new(0.5, 4.0));
+        let static_set = static_b.build_arc().unwrap();
+
+        let nav_grid = Arc::new(
+            NavGrid2D::from_static_colliders(
+                &static_set,
+                NavGrid2DConfig {
+                    plane: PhysicsPlane::XY,
+                    bounds_min: Some([-6.0, 0.0]),
+                    bounds_max: Some([6.0, 8.0]),
+                    cell_size: 1.0,
+                    agent_radius: 0.3,
+                    ..NavGrid2DConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+
+        let build_2d_peer = || {
+            let mut action_map = InputActionMap::default();
+            action_map.bind_key(KeyCode::Space, "jump");
+
+            let mut sim = SimWorld::builder()
+                .seed(0x0A11_CE2D)
+                .clock(SimClock::HZ_60)
+                .profile(WorldProfileConfig::side_25d())
+                .static_colliders(Arc::clone(&static_set))
+                .nav_world(Arc::clone(&nav_grid))
+                .ui_viewport(800.0, 600.0)
+                .ui_document(make_text_ui_document())
+                .input_action_map(action_map)
+                .checkpoint_slots(4)
+                .build()
+                .unwrap();
+
+            let box_a = sim.world_mut().spawn();
+            let churn = sim.world_mut().spawn();
+            let anchor = sim.world_mut().spawn();
+            let bob = sim.world_mut().spawn();
+            let nav_ent = sim.world_mut().spawn();
+
+            for (e, pos) in [
+                (box_a, Vec3::new(0.0, 0.8, 1.0)),
+                (churn, Vec3::new(3.0, 2.0, 0.0)),
+            ] {
+                sim.world_mut()
+                    .insert(e, Transform3D::from_translation(pos))
+                    .unwrap();
+                sim.world_mut().insert(e, RigidBody::dynamic()).unwrap();
+                sim.world_mut()
+                    .insert(e, Collider::cuboid_2d(0.5, 0.5))
+                    .unwrap();
+            }
+
+            sim.world_mut()
+                .insert(
+                    anchor,
+                    Transform3D::from_translation(Vec3::new(-3.0, 5.0, 0.0)),
+                )
+                .unwrap();
+            sim.world_mut().insert(anchor, RigidBody::fixed()).unwrap();
+
+            sim.world_mut()
+                .insert(
+                    bob,
+                    Transform3D::from_translation(Vec3::new(-1.5, 5.0, 0.0)),
+                )
+                .unwrap();
+            sim.world_mut().insert(bob, RigidBody::dynamic()).unwrap();
+            sim.world_mut().insert(bob, Collider::ball(0.4)).unwrap();
+
+            sim.world_mut()
+                .insert(
+                    nav_ent,
+                    Transform3D::from_translation(Vec3::new(-4.0, 2.0, 0.0)),
+                )
+                .unwrap();
+            sim.world_mut()
+                .insert(
+                    nav_ent,
+                    NavAgent::default()
+                        .with_max_speed(2.5)
+                        .with_arrival_radius(0.25)
+                        .with_target([4.0, 5.0, 0.0]),
+                )
+                .unwrap();
+
+            sim.step().unwrap();
+            let joint = RevoluteJointBuilder2D::new()
+                .local_anchor1(rapier2d::na::Point2::new(0.0, 0.0))
+                .local_anchor2(rapier2d::na::Point2::new(-1.5, 0.0));
+            assert!(sim.add_impulse_joint_2d(anchor, bob, joint, true).is_some());
+
+            // Advance Rapier arena generation before resync capture.
+            sim.world_mut().despawn(churn).unwrap();
+            let recycled = sim.world_mut().spawn();
+            sim.world_mut()
+                .insert(
+                    recycled,
+                    Transform3D::from_translation(Vec3::new(2.0, 3.5, 0.0)),
+                )
+                .unwrap();
+            sim.world_mut()
+                .insert(
+                    recycled,
+                    RigidBody::dynamic().with_linear_velocity(Vec3::new(-2.0, 0.0, 0.0)),
+                )
+                .unwrap();
+            sim.world_mut()
+                .insert(recycled, Collider::ball(0.4))
+                .unwrap();
+
+            (sim, recycled)
+        };
+
+        let (mut authority, auth_recycled) = build_2d_peer();
+        let (mut peer, peer_recycled) = build_2d_peer();
+        assert_eq!(auth_recycled, peer_recycled);
+
+        // Step authority 25 ticks with active input & script_input state.
+        authority.stage_input_frame(TickInputFrame::new(1).key_down(KeyCode::Space).action(
+            "throttle",
+            0.75,
+            InputButtonState::Pressed,
+        ));
+        authority.step_n(25).unwrap();
+        assert!(authority.script_input().is_pressed("jump"));
+        assert!(!authority.nav_runtime().is_empty());
+
+        // Heavily diverge peer: despawn entities, spawn extras, mutate UI, step 40 ticks.
+        peer.world_mut().despawn(peer_recycled).unwrap();
+        for i in 0..6 {
+            let extra = peer.world_mut().spawn();
+            peer.world_mut()
+                .insert(
+                    extra,
+                    Transform3D::from_translation(Vec3::new(i as f32 * 0.5, 4.0, 0.0)),
+                )
+                .unwrap();
+            peer.world_mut()
+                .insert(extra, RigidBody::dynamic())
+                .unwrap();
+            peer.world_mut().insert(extra, Collider::ball(0.3)).unwrap();
+        }
+        peer.ui_tree_mut().set_visible("PauseModal", true).unwrap();
+        peer.step_n(40).unwrap();
+        assert_ne!(authority.net_state_hash(), peer.net_state_hash());
+        assert_ne!(authority.state_hash(), peer.state_hash());
+
+        // Capture wire THRS v1 snapshot from authority and restore onto diverged peer!
+        let mut wire = Vec::new();
+        authority.capture_resync_snapshot_into(&mut wire).unwrap();
+        assert_eq!(&wire[0..4], &RESYNC_SNAPSHOT_MAGIC);
+        assert_eq!(
+            u16::from_le_bytes([wire[4], wire[5]]),
+            RESYNC_SNAPSHOT_VERSION
+        );
+
+        let restored_tick = peer.restore_resync_snapshot(&wire).unwrap();
+        assert_eq!(restored_tick, authority.tick().unwrap());
+        assert_eq!(peer.tick().unwrap(), authority.tick().unwrap());
+        assert_eq!(authority.net_state_hash(), peer.net_state_hash());
+        assert_eq!(authority.state_hash(), peer.state_hash());
+        assert_eq!(
+            authority
+                .backend_2d()
+                .unwrap()
+                .collider_handle_of(auth_recycled)
+                .unwrap()
+                .into_raw_parts(),
+            peer.backend_2d()
+                .unwrap()
+                .collider_handle_of(peer_recycled)
+                .unwrap()
+                .into_raw_parts()
+        );
+
+        // Advance both peers 120 ticks and assert bit-identical net_state_hash and state_hash!
+        for _ in 0..120 {
+            authority.step().unwrap();
+            peer.step().unwrap();
+            assert_eq!(authority.net_state_hash(), peer.net_state_hash());
+            assert_eq!(authority.state_hash(), peer.state_hash());
+        }
+    }
+
+    #[test]
+    fn wire_resync_round_trip_3d_matches_hashes_and_120_ticks_bit_identical() {
+        use crate::nav::{NavMesh3D, NavMesh3DConfig};
+        use crate::ui::KeyCode;
+
+        let mut static_b = StaticColliderSet3D::builder();
+        static_b.add_cuboid(Vec3::new(0.0, -0.5, 0.0), Vec3::new(25.0, 0.5, 25.0));
+        let static_set = static_b.build_arc().unwrap();
+
+        let nav_mesh = Arc::new(
+            NavMesh3D::from_static_colliders(
+                &static_set,
+                NavMesh3DConfig {
+                    bounds_min: Some([-6.0, -1.0, -6.0]),
+                    bounds_max: Some([6.0, 4.0, 6.0]),
+                    cell_size: 1.0,
+                    agent_radius: 0.35,
+                    agent_height: 1.8,
+                    max_step_height: 0.4,
+                    max_slope_cos: 0.7,
+                    ..NavMesh3DConfig::default()
+                },
+            )
+            .unwrap(),
+        );
+
+        let build_3d_peer = || {
+            let mut action_map = InputActionMap::default();
+            action_map.bind_key(KeyCode::KeyW, "forward");
+
+            let mut sim = SimWorld::builder()
+                .seed(0x000B_0B3D)
+                .clock(SimClock::HZ_60)
+                .profile(WorldProfileConfig::full_3d())
+                .static_colliders(Arc::clone(&static_set))
+                .nav_world(Arc::clone(&nav_mesh))
+                .ui_viewport(1024.0, 768.0)
+                .ui_document(make_text_ui_document())
+                .input_action_map(action_map)
+                .checkpoint_slots(4)
+                .build()
+                .unwrap();
+
+            let b1 = sim.world_mut().spawn();
+            let temp = sim.world_mut().spawn();
+            let anchor = sim.world_mut().spawn();
+            let pendulum = sim.world_mut().spawn();
+            let agent = sim.world_mut().spawn();
+
+            for (e, pos) in [
+                (b1, Vec3::new(0.0, 0.6, 0.0)),
+                (temp, Vec3::new(3.0, 2.0, 1.0)),
+            ] {
+                sim.world_mut()
+                    .insert(e, Transform3D::from_translation(pos))
+                    .unwrap();
+                sim.world_mut().insert(e, RigidBody::dynamic()).unwrap();
+                sim.world_mut()
+                    .insert(e, Collider::cuboid(0.5, 0.5, 0.5))
+                    .unwrap();
+            }
+
+            sim.world_mut()
+                .insert(
+                    anchor,
+                    Transform3D::from_translation(Vec3::new(-3.0, 4.0, 0.0)),
+                )
+                .unwrap();
+            sim.world_mut().insert(anchor, RigidBody::fixed()).unwrap();
+
+            sim.world_mut()
+                .insert(
+                    pendulum,
+                    Transform3D::from_translation(Vec3::new(-1.5, 4.0, 0.5)),
+                )
+                .unwrap();
+            sim.world_mut()
+                .insert(pendulum, RigidBody::dynamic())
+                .unwrap();
+            sim.world_mut()
+                .insert(pendulum, Collider::ball(0.4))
+                .unwrap();
+
+            sim.world_mut()
+                .insert(
+                    agent,
+                    Transform3D::from_translation(Vec3::new(-3.0, 0.0, -3.0)),
+                )
+                .unwrap();
+            sim.world_mut()
+                .insert(
+                    agent,
+                    NavAgent::default()
+                        .with_max_speed(3.0)
+                        .with_arrival_radius(0.3)
+                        .with_target([3.0, 0.0, 3.0]),
+                )
+                .unwrap();
+
+            sim.step().unwrap();
+            let joint = SphericalJointBuilder3D::new()
+                .local_anchor1(rapier3d::na::Point3::new(0.0, 0.0, 0.0))
+                .local_anchor2(rapier3d::na::Point3::new(-1.5, 0.0, -0.5));
+            assert!(
+                sim.add_impulse_joint_3d(anchor, pendulum, joint, true)
+                    .is_some()
+            );
+
+            sim.world_mut().despawn(temp).unwrap();
+            let recycled = sim.world_mut().spawn();
+            sim.world_mut()
+                .insert(
+                    recycled,
+                    Transform3D::from_translation(Vec3::new(2.0, 3.0, 0.0)),
+                )
+                .unwrap();
+            sim.world_mut()
+                .insert(
+                    recycled,
+                    RigidBody::dynamic().with_linear_velocity(Vec3::new(-2.5, 0.0, 0.5)),
+                )
+                .unwrap();
+            sim.world_mut()
+                .insert(recycled, Collider::capsule_y(0.3, 0.25))
+                .unwrap();
+
+            (sim, recycled)
+        };
+
+        let (mut authority, auth_recycled) = build_3d_peer();
+        let (mut peer, peer_recycled) = build_3d_peer();
+
+        authority.stage_input_frame(TickInputFrame::new(1).key_down(KeyCode::KeyW));
+        authority.step_n(20).unwrap();
+
+        // Diverge peer heavily.
+        peer.world_mut().despawn(peer_recycled).unwrap();
+        peer.step_n(35).unwrap();
+        assert_ne!(authority.net_state_hash(), peer.net_state_hash());
+
+        let wire = authority.capture_resync_snapshot().unwrap();
+        let restored_tick = peer.restore_resync_snapshot(&wire).unwrap();
+        assert_eq!(restored_tick, authority.tick().unwrap());
+        assert_eq!(authority.net_state_hash(), peer.net_state_hash());
+        assert_eq!(authority.state_hash(), peer.state_hash());
+        assert_eq!(
+            authority
+                .backend_3d()
+                .unwrap()
+                .collider_handle_of(auth_recycled)
+                .unwrap()
+                .into_raw_parts(),
+            peer.backend_3d()
+                .unwrap()
+                .collider_handle_of(peer_recycled)
+                .unwrap()
+                .into_raw_parts()
+        );
+
+        for _ in 0..120 {
+            authority.step().unwrap();
+            peer.step().unwrap();
+            assert_eq!(authority.net_state_hash(), peer.net_state_hash());
+            assert_eq!(authority.state_hash(), peer.state_hash());
+        }
+    }
+
+    #[test]
+    fn wire_resync_isolates_client_local_bindings_staged_input_and_text_metrics() {
+        use crate::ui::{KeyCode, UiTextSpec};
+
+        let mut map_a = InputActionMap::default();
+        map_a.bind_key(KeyCode::KeyW, "jump");
+        map_a.bind_key(KeyCode::KeyE, "interact");
+
+        let mut map_b = InputActionMap::default();
+        map_b.bind_key(KeyCode::Space, "jump");
+        map_b.bind_key(KeyCode::KeyF, "interact");
+        map_b.bind_key(KeyCode::KeyJ, "local_emote");
+
+        let metrics_a: Arc<dyn TextMetricsProvider> =
+            Arc::new(DeterministicMonospaceMetrics::default());
+        let metrics_b: Arc<dyn TextMetricsProvider> = Arc::new(CustomHostTextMetrics {
+            scale_x: 1.15,
+            scale_y: 1.75,
+            tag: "wasm32.canvas.font.v1",
+        });
+
+        let mut peer_a = SimWorld::builder()
+            .seed(42)
+            .profile(WorldProfileConfig::pure_2d(PhysicsPlane::XY))
+            .ui_viewport(800.0, 600.0)
+            .ui_document(make_text_ui_document())
+            .ui_text_metrics(Arc::clone(&metrics_a))
+            .input_action_map(map_a)
+            .build()
+            .unwrap();
+
+        let mut peer_b = SimWorld::builder()
+            .seed(42)
+            .profile(WorldProfileConfig::pure_2d(PhysicsPlane::XY))
+            .ui_viewport(800.0, 600.0)
+            .ui_document(make_text_ui_document())
+            .ui_text_metrics(Arc::clone(&metrics_b))
+            .input_action_map(map_b.clone())
+            .build()
+            .unwrap();
+
+        // Distinct TextMetricsProviders produce distinct host label rects and local state_hash,
+        // yet identical cross-peer net_state_hash!
+        assert_ne!(
+            peer_a.ui_rect("status_label"),
+            peer_b.ui_rect("status_label")
+        );
+        assert_ne!(peer_a.state_hash(), peer_b.state_hash());
+        assert_eq!(peer_a.net_state_hash(), peer_b.net_state_hash());
+
+        // Advance Peer A with simulation mutations & UI text change, while Peer B diverges.
+        let e_a = peer_a.world_mut().spawn();
+        peer_a
+            .world_mut()
+            .insert(e_a, Transform3D::from_translation(Vec3::new(1.0, 5.0, 0.0)))
+            .unwrap();
+        peer_a
+            .world_mut()
+            .insert(e_a, RigidBody::dynamic())
+            .unwrap();
+        peer_a.world_mut().insert(e_a, Collider::ball(0.5)).unwrap();
+        peer_a
+            .ui_tree_mut()
+            .set_text("status_label", Some(UiTextSpec::new("Wave 02 - Fighting")))
+            .unwrap();
+        peer_a.step_n(12).unwrap();
+        // Stage an uncommitted local input on Peer A too — must NOT leak onto the wire.
+        peer_a.stage_input_frame(TickInputFrame::new(12).key_down(KeyCode::KeyE));
+
+        peer_b.step_n(5).unwrap();
+        let local_staged_b = TickInputFrame::new(5).key_down(KeyCode::KeyJ);
+        peer_b.stage_input_frame(local_staged_b.clone());
+        assert_ne!(peer_a.net_state_hash(), peer_b.net_state_hash());
+
+        // Restore Peer A's wire snapshot onto Peer B.
+        let wire = peer_a.capture_resync_snapshot().unwrap();
+        let restored_tick = peer_b.restore_resync_snapshot(&wire).unwrap();
+        assert_eq!(restored_tick, 12);
+
+        // 1. Peer B preserved its own client-local InputActionMap, staged_input, and TextMetricsProvider!
+        assert_eq!(peer_b.input_action_map(), &map_b);
+        assert_eq!(peer_b.staged_input(), Some(&local_staged_b));
+        assert!(Arc::ptr_eq(peer_b.ui_tree().metrics(), &metrics_b));
+        // Peer B's resolved label rect uses Peer B's custom TextMetricsProvider (wider than A's).
+        let rect_a = peer_a.ui_rect("status_label").unwrap();
+        let rect_b = peer_b.ui_rect("status_label").unwrap();
+        assert!(rect_b.w > rect_a.w);
+
+        // 2. Cross-peer net_state_hash matches bit-for-bit despite distinct local bindings,
+        //    uncommitted staged input, and host TextMetricsProvider!
+        assert_eq!(peer_a.net_state_hash(), peer_b.net_state_hash());
+        assert_ne!(peer_a.state_hash(), peer_b.state_hash());
+    }
+
+    #[test]
+    fn script_input_state_edge_transitions_survive_checkpoint_and_wire_resync() {
+        use crate::ui::{InputButtonState, KeyCode};
+
+        let build_sim = || {
+            let mut map = InputActionMap::default();
+            map.bind_key(KeyCode::Space, "jump");
+
+            SimWorld::builder()
+                .seed(11)
+                .profile(WorldProfileConfig::pure_2d(PhysicsPlane::XY))
+                .ui_viewport(800.0, 600.0)
+                .ui_document(make_text_ui_document())
+                .input_action_map(map)
+                .checkpoint_slots(4)
+                .build()
+                .unwrap()
+        };
+
+        let mut authority = build_sim();
+        let mut peer = build_sim();
+
+        // Tick 0 -> 1: press "jump" & analog "throttle" -> just_pressed == true, is_pressed == true.
+        authority.stage_input_frame(TickInputFrame::new(0).key_down(KeyCode::Space).action(
+            "throttle",
+            0.5,
+            InputButtonState::Pressed,
+        ));
+        assert_eq!(authority.step().unwrap(), 1);
+        assert!(authority.script_input().just_pressed("jump"));
+        assert!(authority.script_input().is_pressed("jump"));
+        assert!(!authority.script_input().just_released("jump"));
+        assert_eq!(authority.script_input().value("throttle"), 0.5);
+
+        // Capture both in-memory checkpoint AND wire snapshot right at the just_pressed tick!
+        assert_eq!(authority.capture_checkpoint(0).unwrap(), 1);
+        let mut wire_t1 = Vec::new();
+        authority
+            .capture_resync_snapshot_into(&mut wire_t1)
+            .unwrap();
+
+        // Advance authority: Tick 1 -> 2 (held, just_pressed == false), Tick 2 -> 3 (released, just_released == true).
+        assert_eq!(authority.step().unwrap(), 2);
+        assert!(!authority.script_input().just_pressed("jump"));
+        assert!(authority.script_input().is_pressed("jump"));
+        assert!(!authority.script_input().just_released("jump"));
+
+        authority.stage_input_frame(TickInputFrame::new(2).key_up(KeyCode::Space).action(
+            "throttle",
+            0.0,
+            InputButtonState::Released,
+        ));
+        assert_eq!(authority.step().unwrap(), 3);
+        assert!(!authority.script_input().just_pressed("jump"));
+        assert!(!authority.script_input().is_pressed("jump"));
+        assert!(authority.script_input().just_released("jump"));
+        assert_eq!(authority.script_input().value("throttle"), 0.0);
+
+        let hash_at_t3 = authority.net_state_hash();
+
+        // 1. In-memory checkpoint restore back to tick 1 restores exact just_pressed edge state!
+        assert_eq!(authority.restore_checkpoint(0).unwrap(), 1);
+        assert!(authority.script_input().just_pressed("jump"));
+        assert!(authority.script_input().is_pressed("jump"));
+        assert!(!authority.script_input().just_released("jump"));
+        assert_eq!(authority.script_input().value("throttle"), 0.5);
+
+        // Re-simulate ticks 1 -> 3 after checkpoint restore.
+        assert_eq!(authority.step().unwrap(), 2);
+        assert!(!authority.script_input().just_pressed("jump"));
+        assert!(authority.script_input().is_pressed("jump"));
+        authority.stage_input_frame(TickInputFrame::new(2).key_up(KeyCode::Space).action(
+            "throttle",
+            0.0,
+            InputButtonState::Released,
+        ));
+        assert_eq!(authority.step().unwrap(), 3);
+        assert!(authority.script_input().just_released("jump"));
+        assert_eq!(authority.net_state_hash(), hash_at_t3);
+
+        // 2. Wire resync restore onto diverged peer restores exact tick-1 just_pressed edge state!
+        peer.step_n(7).unwrap();
+        assert_eq!(peer.restore_resync_snapshot(&wire_t1).unwrap(), 1);
+        assert!(peer.script_input().just_pressed("jump"));
+        assert!(peer.script_input().is_pressed("jump"));
+        assert!(!peer.script_input().just_released("jump"));
+        assert_eq!(peer.script_input().value("throttle"), 0.5);
+
+        // Replay ticks 1 -> 3 on wire-restored peer -> bit-identical edges and hash!
+        assert_eq!(peer.step().unwrap(), 2);
+        assert!(!peer.script_input().just_pressed("jump"));
+        assert!(peer.script_input().is_pressed("jump"));
+        peer.stage_input_frame(TickInputFrame::new(2).key_up(KeyCode::Space).action(
+            "throttle",
+            0.0,
+            InputButtonState::Released,
+        ));
+        assert_eq!(peer.step().unwrap(), 3);
+        assert!(peer.script_input().just_released("jump"));
+        assert_eq!(peer.net_state_hash(), hash_at_t3);
+    }
+
+    #[test]
+    fn wire_resync_atomic_failure_handling_leaves_target_untouched() {
+        use crate::nav::{NavGrid2D, NavGrid2DConfig};
+        use crate::ui::KeyCode;
+
+        let mut static_a_b = StaticColliderSet2D::builder();
+        static_a_b.add_cuboid(Vec2::new(0.0, -1.0), Vec2::new(10.0, 0.5));
+        let static_a = static_a_b.build_arc().unwrap();
+
+        let mut static_b_b = StaticColliderSet2D::builder();
+        static_b_b.add_cuboid(Vec2::new(0.0, -3.0), Vec2::new(10.0, 0.5));
+        let static_b = static_b_b.build_arc().unwrap();
+
+        let mut src = SimWorld::builder()
+            .seed(1)
+            .profile(WorldProfileConfig::pure_2d(PhysicsPlane::XY))
+            .static_colliders(Arc::clone(&static_a))
+            .ui_viewport(800.0, 600.0)
+            .ui_document(make_text_ui_document())
+            .build()
+            .unwrap();
+        let e = src.world_mut().spawn();
+        src.world_mut()
+            .insert(e, Transform3D::from_translation(Vec3::new(0.0, 2.0, 0.0)))
+            .unwrap();
+        src.world_mut().insert(e, RigidBody::dynamic()).unwrap();
+        src.world_mut().insert(e, Collider::ball(0.5)).unwrap();
+        src.step_n(10).unwrap();
+        let valid_bytes = src.capture_resync_snapshot().unwrap();
+
+        // Target world with same topology for corruption tests.
+        let mut target = SimWorld::builder()
+            .seed(999)
+            .profile(WorldProfileConfig::pure_2d(PhysicsPlane::XY))
+            .static_colliders(Arc::clone(&static_a))
+            .ui_viewport(800.0, 600.0)
+            .ui_document(make_text_ui_document())
+            .build()
+            .unwrap();
+        target.step_n(3).unwrap();
+        target.stage_input_frame(TickInputFrame::new(3).key_down(KeyCode::Space));
+        let orig_state_hash = target.state_hash();
+        let orig_net_hash = target.net_state_hash();
+        let orig_tick = target.tick().unwrap();
+
+        let assert_unchanged = |sim: &SimWorld| {
+            assert_eq!(sim.state_hash(), orig_state_hash);
+            assert_eq!(sim.net_state_hash(), orig_net_hash);
+            assert_eq!(sim.tick().unwrap(), orig_tick);
+        };
+
+        // 1. Truncated bytes (empty, partial header, header only, missing last byte).
+        for truncated in [
+            &valid_bytes[..0],
+            &valid_bytes[..12],
+            &valid_bytes[..100],
+            &valid_bytes[..valid_bytes.len() - 1],
+        ] {
+            assert!(target.restore_resync_snapshot(truncated).is_err());
+            assert_unchanged(&target);
+        }
+
+        // 2. Trailing garbage byte.
+        let mut trailing = valid_bytes.clone();
+        trailing.push(0xAA);
+        assert!(target.restore_resync_snapshot(&trailing).is_err());
+        assert_unchanged(&target);
+
+        // 3. Wrong magic.
+        let mut bad_magic = valid_bytes.clone();
+        bad_magic[0..4].copy_from_slice(b"XXXX");
+        assert!(target.restore_resync_snapshot(&bad_magic).is_err());
+        assert_unchanged(&target);
+
+        // 4. Wrong version.
+        let mut bad_ver = valid_bytes.clone();
+        bad_ver[4..6].copy_from_slice(&2u16.to_le_bytes());
+        assert!(target.restore_resync_snapshot(&bad_ver).is_err());
+        assert_unchanged(&target);
+
+        // 5. Non-zero reserved flags.
+        let mut bad_flags = valid_bytes.clone();
+        bad_flags[6..8].copy_from_slice(&1u16.to_le_bytes());
+        assert!(target.restore_resync_snapshot(&bad_flags).is_err());
+        assert_unchanged(&target);
+
+        // 6. Corrupted payload bytes (caught by BLAKE3 payload integrity checksum).
+        let mut bad_payload = valid_bytes.clone();
+        let mid = 100 + (bad_payload.len() - 100) / 2;
+        bad_payload[mid] ^= 0xFF;
+        assert!(target.restore_resync_snapshot(&bad_payload).is_err());
+        assert_unchanged(&target);
+
+        // 6b. Corrupted bincode payload WITH recomputed payload checksum (exercises decoder error).
+        let mut bad_bincode = valid_bytes.clone();
+        bad_bincode[100] ^= 0xFF;
+        bad_bincode[101] ^= 0xFF;
+        let forged_sum = *blake3::hash(&bad_bincode[100..]).as_bytes();
+        bad_bincode[68..100].copy_from_slice(&forged_sum);
+        assert!(target.restore_resync_snapshot(&bad_bincode).is_err());
+        assert_unchanged(&target);
+
+        // 7. Tampered expected_net_state_hash (exercises O(1) swap rollback!).
+        let mut bad_hash = valid_bytes.clone();
+        bad_hash[16] ^= 0x01;
+        assert!(target.restore_resync_snapshot(&bad_hash).is_err());
+        assert_unchanged(&target);
+
+        // 8. Tampered header tick (exercises O(1) swap rollback!).
+        let mut bad_tick = valid_bytes.clone();
+        bad_tick[8..16].copy_from_slice(&999u64.to_le_bytes());
+        assert!(target.restore_resync_snapshot(&bad_tick).is_err());
+        assert_unchanged(&target);
+
+        // 9. Mismatched static_topology_hash -> SimError::StaticTopologyMismatch without mutation.
+        let mut diff_static = SimWorld::builder()
+            .seed(5)
+            .profile(WorldProfileConfig::pure_2d(PhysicsPlane::XY))
+            .static_colliders(static_b)
+            .build()
+            .unwrap();
+        let diff_static_before = diff_static.state_hash();
+        assert_eq!(
+            diff_static
+                .restore_resync_snapshot(&valid_bytes)
+                .unwrap_err(),
+            SimError::StaticTopologyMismatch
+        );
+        assert_eq!(diff_static.state_hash(), diff_static_before);
+
+        // 10. Mismatched WorldProfileConfig (2D snapshot into 3D world).
+        let mut world_3d = SimWorld::builder()
+            .seed(5)
+            .profile(WorldProfileConfig::full_3d())
+            .build()
+            .unwrap();
+        let world_3d_before = world_3d.state_hash();
+        assert!(world_3d.restore_resync_snapshot(&valid_bytes).is_err());
+        assert_eq!(world_3d.state_hash(), world_3d_before);
+
+        // 11. Mismatched nav_topology_hash.
+        let nav_grid = NavGrid2D::from_static_colliders(
+            &static_a,
+            NavGrid2DConfig {
+                plane: PhysicsPlane::XY,
+                bounds_min: Some([-4.0, 0.0]),
+                bounds_max: Some([4.0, 6.0]),
+                cell_size: 1.0,
+                agent_radius: 0.3,
+                ..NavGrid2DConfig::default()
+            },
+        )
+        .unwrap();
+        let mut diff_nav = SimWorld::builder()
+            .seed(5)
+            .profile(WorldProfileConfig::pure_2d(PhysicsPlane::XY))
+            .static_colliders(Arc::clone(&static_a))
+            .nav_world(nav_grid)
+            .build()
+            .unwrap();
+        let diff_nav_before = diff_nav.state_hash();
+        assert!(diff_nav.restore_resync_snapshot(&valid_bytes).is_err());
+        assert_eq!(diff_nav.state_hash(), diff_nav_before);
+    }
+
+    #[test]
+    fn capture_resync_snapshot_into_reuses_buffer_capacity_across_calls() {
+        let mut static_b = StaticColliderSet2D::builder();
+        static_b.add_cuboid(Vec2::new(0.0, -1.0), Vec2::new(15.0, 0.5));
+        let static_set = static_b.build_arc().unwrap();
+
+        let mut sim = SimWorld::builder()
+            .seed(77)
+            .profile(WorldProfileConfig::pure_2d(PhysicsPlane::XY))
+            .static_colliders(static_set)
+            .ui_viewport(800.0, 600.0)
+            .ui_document(make_text_ui_document())
+            .build()
+            .unwrap();
+
+        for i in 0..4 {
+            let e = sim.world_mut().spawn();
+            sim.world_mut()
+                .insert(
+                    e,
+                    Transform3D::from_translation(Vec3::new(i as f32 * 1.2, 2.0, 0.0)),
+                )
+                .unwrap();
+            sim.world_mut().insert(e, RigidBody::dynamic()).unwrap();
+            sim.world_mut().insert(e, Collider::ball(0.4)).unwrap();
+        }
+        sim.step_n(5).unwrap();
+
+        // Pre-size scratch buffer generously and verify pointer + capacity remain strictly constant.
+        let mut buf = Vec::with_capacity(128 * 1024);
+        let initial_cap = buf.capacity();
+        let initial_ptr = buf.as_ptr();
+
+        for _ in 0..5 {
+            sim.capture_resync_snapshot_into(&mut buf).unwrap();
+            assert!(!buf.is_empty());
+            assert_eq!(
+                buf.capacity(),
+                initial_cap,
+                "capture_resync_snapshot_into must not shrink or reallocate pre-sized buffer"
+            );
+            assert_eq!(buf.as_ptr(), initial_ptr);
+            sim.step().unwrap();
+        }
+
+        // Also verify warming a fresh empty buffer reuses its grown capacity on steady-state calls.
+        let mut warmed = Vec::new();
+        sim.capture_resync_snapshot_into(&mut warmed).unwrap();
+        let warmed_cap = warmed.capacity();
+        let warmed_ptr = warmed.as_ptr();
+        assert!(warmed_cap >= warmed.len());
+
+        // Calling again on the exact same state reuses exact capacity and allocation pointer.
+        sim.capture_resync_snapshot_into(&mut warmed).unwrap();
+        assert_eq!(warmed.capacity(), warmed_cap);
+        assert_eq!(warmed.as_ptr(), warmed_ptr);
     }
 }

@@ -8,12 +8,14 @@ repository.workspace = true
 authors.workspace = true
 
 [features]
-default = ["quic", "webtransport"]
+default = ["quic", "webtransport", "resync-zstd"]
 quic = ["dep:quinn", "dep:rustls", "dep:tokio", "dep:rcgen"]
 webtransport = ["dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys"]
+resync-zstd = ["dep:zstd"]
 
 [dependencies]
 tethys-core = { path = "../tethys-core" }
+blake3.workspace = true
 bytes = "1"
 serde = { version = "1", features = ["derive"] }
 thiserror.workspace = true
@@ -23,11 +25,22 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
 tokio = { version = "1", default-features = false, features = ["rt", "net", "time", "macros", "sync"], optional = true }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"], optional = true }
+zstd = { version = "0.13", default-features = false, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = { version = "0.2", optional = true }
 wasm-bindgen-futures = { version = "0.4", optional = true }
 js-sys = { version = "0.3", optional = true }
+
+[dev-dependencies]
+tethys-ecs = { path = "../tethys-ecs" }
+tethys-sim = { path = "../tethys-sim" }
+tethys-audio = { path = "../tethys-audio", default-features = false }
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "rollback_bench"
+harness = false
 
 [lints]
 workspace = true

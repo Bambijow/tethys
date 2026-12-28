@@ -16,6 +16,7 @@ pub mod error;
 #[cfg(all(feature = "quic", not(target_arch = "wasm32")))]
 pub mod quic;
 pub mod relay_protocol;
+pub mod rollback;
 pub mod sim_network;
 pub mod transport;
 #[cfg(all(feature = "webtransport", target_arch = "wasm32"))]
@@ -33,6 +34,22 @@ pub use relay_protocol::{
     RELAY_PROTOCOL_VERSION, RelayTarget, RelayToClient, decode_client_datagram,
     decode_client_frame, decode_relay_datagram, decode_relay_frame, encode_client_datagram,
     encode_client_frame, encode_relay_datagram, encode_relay_frame,
+};
+pub use rollback::{
+    ControlMessage, DEFAULT_CHECKSUM_INTERVAL, DEFAULT_INPUT_REDUNDANCY,
+    DEFAULT_MAX_CATCHUP_STEPS_PER_TICK, DEFAULT_MAX_ROLLBACK_FRAMES, DEFAULT_RESYNC_COOLDOWN_TICKS,
+    DEFAULT_ZSTD_COMPRESSION_LEVEL, DesyncRecoveredEvent, InputDatagram, MAX_INPUT_DELAY,
+    MAX_INPUT_ENTRIES_PER_DATAGRAM, MAX_INPUT_REDUNDANCY, MAX_RESYNC_CHUNK_PAYLOAD_BYTES,
+    MAX_RESYNC_CHUNKS, MAX_RESYNC_UNCOMPRESSED_BYTES, MAX_ROLLBACK_FRAMES_LIMIT,
+    MAX_ROLLBACK_PEERS, MIN_ROLLBACK_PEERS, NoopRollbackObserver, RESYNC_CHUNK_HEADER_LEN,
+    RESYNC_SNAPSHOT_HEADER_LEN, ROLLBACK_WIRE_MAGIC, ROLLBACK_WIRE_VERSION, ResyncChunkHeader,
+    ResyncSnapshotHeader, ResyncWireFrame, RollbackConfig, RollbackInput, RollbackObserver,
+    RollbackSession, RollbackSimulation, RollbackStats, RollbackStepOutcome, SnapshotCodec,
+    SnapshotCodecMask, ZSTD_FRAME_MAGIC, compress_snapshot_payload, decode_control_message,
+    decode_input_datagram, decode_resync_chunk_frame, decode_resync_frame_header,
+    decode_resync_frame_into, decode_resync_wire_frame, encode_control_message,
+    encode_control_message_into, encode_input_datagram_into, encode_resync_chunks,
+    encode_resync_frame_from_encoded, max_resync_encoded_frame_bytes,
 };
 pub use sim_network::{
     NET_SIM_RNG_SALT, NetworkSimConfig, NetworkSimStats, SimEndpoint, SimNetwork,

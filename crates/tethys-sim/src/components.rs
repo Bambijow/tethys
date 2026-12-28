@@ -4,6 +4,7 @@
 //! [`tethys_core::math::canonicalize_zero_f32`] so raw ECS page bytes and state digests remain
 //! bit-for-bit identical across architectures and mutation histories.
 
+use serde::{Deserialize, Serialize};
 use tethys_core::math::{
     Mat4, Quat, Vec2, Vec3, canonical_f32_bits, canonicalize_zero_f32, ensure_finite_f32,
     ensure_finite_vec3, ensure_unit_quat,
@@ -59,7 +60,9 @@ fn canonical_f32_array<const N: usize>(mut arr: [f32; N]) -> [f32; N] {
 /// Used across all world profiles (`Pure2D`, `Side25D`, `Hd2D`, `Full3D`). In 2D physics
 /// profiles, the off-plane visual coordinate is preserved verbatim for unified 3D rendering.
 #[repr(C)]
-#[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(
+    Copy, Clone, Debug, PartialEq, Serialize, Deserialize, bytemuck::Pod, bytemuck::Zeroable,
+)]
 pub struct Transform3D {
     /// Local translation `[x, y, z]` in meters.
     pub pos: [f32; 3],
@@ -164,7 +167,9 @@ impl Transform3D {
 
 /// Propagated world-space 4x4 column-major transform matrix.
 #[repr(C)]
-#[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(
+    Copy, Clone, Debug, PartialEq, Serialize, Deserialize, bytemuck::Pod, bytemuck::Zeroable,
+)]
 pub struct GlobalTransform3D {
     /// Four matrix columns (`x_axis`, `y_axis`, `z_axis`, `w_axis`) in column-major order.
     pub cols: [[f32; 4]; 4],
@@ -311,7 +316,9 @@ impl RigidBodyFlags {
 
 /// Deterministic POD rigid-body configuration and runtime velocity state.
 #[repr(C)]
-#[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(
+    Copy, Clone, Debug, PartialEq, Serialize, Deserialize, bytemuck::Pod, bytemuck::Zeroable,
+)]
 pub struct RigidBody {
     /// Discriminant matching [`RigidBodyType`].
     pub body_type: u8,
@@ -504,7 +511,9 @@ impl ColliderFlags {
 
 /// Deterministic POD collider shape, material, and collision-filtering component.
 #[repr(C)]
-#[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(
+    Copy, Clone, Debug, PartialEq, Serialize, Deserialize, bytemuck::Pod, bytemuck::Zeroable,
+)]
 pub struct Collider {
     /// Discriminant matching [`ColliderShapeKind`].
     pub shape_kind: u8,

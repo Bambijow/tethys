@@ -16,6 +16,7 @@ use rapier3d::geometry::{
 use rapier3d::math::Isometry;
 use rapier3d::na::{Quaternion, Translation3, UnitQuaternion, Vector3};
 use rapier3d::pipeline::{ActiveEvents, EventHandler, PhysicsPipeline, QueryPipeline};
+use serde::{Deserialize, Serialize};
 use tethys_core::math::{
     Quat, Vec3, canonical_f32_bits, canonicalize_zero_f32, ensure_finite_f32, ensure_unit_quat,
 };
@@ -44,7 +45,7 @@ use crate::physics::{
     validate_rigid_body_params,
 };
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BodySlot3D {
     pub(crate) generation: u32,
     pub(crate) handle: RigidBodyHandle,
@@ -54,7 +55,7 @@ pub(crate) struct BodySlot3D {
     pub(crate) last_global: GlobalTransform3D,
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ColliderSlot3D {
     pub(crate) generation: u32,
     pub(crate) handle: ColliderHandle,
@@ -543,6 +544,15 @@ impl PhysicsBackend3D {
         let h1 = self.body_handle_of(entity1)?;
         let h2 = self.body_handle_of(entity2)?;
         Some(self.impulse_joints.insert(h1, h2, joint, wake_up))
+    }
+
+    /// Updates the cached 3D gravity vector (canonicalizing `-0.0` to `+0.0`).
+    pub(crate) fn set_gravity_from_3d(&mut self, gravity_3d: [f32; 3]) {
+        self.gravity = [
+            canonicalize_zero_f32(gravity_3d[0]),
+            canonicalize_zero_f32(gravity_3d[1]),
+            canonicalize_zero_f32(gravity_3d[2]),
+        ];
     }
 
     /// Clears transient per-tick event and removal scratch buffers (used on checkpoint restore).

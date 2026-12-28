@@ -45,18 +45,19 @@ pub use diagnostics::{
 };
 pub use error::{ArgusError, ArgusResult, validate_and_canonicalize_input_frame};
 pub use play::{
-    Aabb3, AssertionResult, CompareOp, DEFAULT_CANCEL_CHECK_INTERVAL, DEFAULT_MAX_SEEDS_LIMIT,
-    DEFAULT_MAX_TICKS_LIMIT, DEFAULT_ROLLBACK_EVERY_N_TICKS, GpuBudgetObservation,
-    MAX_GPU_BUDGET_TICKS, NavBotActionMapping, NavBotScenario, PlayBudgets, PlayInvariant,
+    Aabb3, AssertionResult, CompareOp, DEFAULT_CANCEL_CHECK_INTERVAL, DEFAULT_MAX_ROLLBACK_DEPTH,
+    DEFAULT_MAX_SEEDS_LIMIT, DEFAULT_MAX_TICKS_LIMIT, DEFAULT_ROLLBACK_EVERY_N_TICKS,
+    GpuBudgetObservation, MAX_GPU_BUDGET_TICKS, MAX_ROLLBACK_CHECKSUM_INTERVAL,
+    NavBotActionMapping, NavBotScenario, PlayBudgets, PlayDesyncInjection, PlayInvariant,
     PlayLimits, PlayNetworkChannelMode, PlayNetworkSimConfig, PlayNetworkStats, PlayOutcome,
-    PlayReport, PlayRequest, PlayScenario, PredicateMode, REACH_CONTACT_TOLERANCE_M, RecordedRun,
-    RecordedSceneSnapshot, SeedRunReport, TimelineEntry, critic_play, critic_play_with_assets,
-    critic_play_with_resources,
+    PlayReport, PlayRequest, PlayRollbackConfig, PlayScenario, PredicateMode,
+    REACH_CONTACT_TOLERANCE_M, RecordedRun, RecordedSceneSnapshot, SeedRunReport, TimelineEntry,
+    critic_play, critic_play_with_assets, critic_play_with_resources,
 };
 pub use recorder::{
     CausalRing, DEFAULT_KEYFRAME_INTERVAL, DEFAULT_MAX_BYTES, DEFAULT_MAX_TICKS,
     EntityLifecycleEvent, EntityLifecycleSummary, EntityLookup, FlightRecorder,
-    FlightRecorderConfig, ScriptErrorRecord, TickCausalRecord,
+    FlightRecorderConfig, NetDesyncRecovered, ScriptErrorRecord, TickCausalRecord,
 };
 pub use replay::{MAX_REPLAY_BYTES, REPLAY_MAGIC, REPLAY_VERSION, ReplayFile};
 

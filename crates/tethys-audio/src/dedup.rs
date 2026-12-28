@@ -195,17 +195,23 @@ impl DedupRegistry {
         absent
     }
 
+    /// Removes and returns all recorded entries at or after `first_cancelled_tick`
+    /// (`entry.tick >= first_cancelled_tick`) in deterministic `(tick, key)` order.
+    pub fn drain_from_tick(&mut self, first_cancelled_tick: u64) -> Vec<DedupEntry> {
+        self.entries_by_tick
+            .split_off(&first_cancelled_tick)
+            .into_values()
+            .flat_map(BTreeMap::into_values)
+            .collect()
+    }
+
     /// Removes and returns all recorded entries strictly after `settled_tick` (`entry.tick >
     /// settled_tick`) in deterministic `(tick, key)` order.
     pub fn drain_after_tick(&mut self, settled_tick: u64) -> Vec<DedupEntry> {
         let Some(split_tick) = settled_tick.checked_add(1) else {
             return Vec::new();
         };
-        self.entries_by_tick
-            .split_off(&split_tick)
-            .into_values()
-            .flat_map(BTreeMap::into_values)
-            .collect()
+        self.drain_from_tick(split_tick)
     }
 
     /// Evicts all tick buckets where `tick + window_ticks <= high_water_tick`.
@@ -338,6 +344,23 @@ mod tests {
         assert_eq!(drained[9].key.tick, 150);
         assert!(reg.contains(&make_key(140, 1, 1, 1, 0)));
         assert!(!reg.contains(&make_key(141, 1, 1, 1, 0)));
+
+        // Drain inclusively from tick 140 -> drains tick 140 as well.
+        let drained_from = reg.drain_from_tick(140);
+        assert_eq!(drained_from.len(), 1);
+        assert_eq!(drained_from[0].key.tick, 140);
+        assert!(!reg.contains(&make_key(140, 1, 1, 1, 0)));
+
+        // Drain from tick 0 clears everything including tick 0.
+        reg.insert(DedupEntry {
+            key: make_key(0, 1, 1, 1, 0),
+            voice_id: Some(VoiceId(999)),
+            is_looping: false,
+            bus: AudioBus::Sfx,
+        });
+        let drained_all = reg.drain_from_tick(0);
+        assert_eq!(drained_all[0].key.tick, 0);
+        assert!(reg.is_empty());
     }
 
     #[test]

@@ -18,6 +18,7 @@ pub mod input;
 pub mod layout;
 pub mod router;
 pub mod schema;
+pub mod script_input;
 pub mod text_metrics;
 
 pub use input::{
@@ -40,6 +41,7 @@ pub use schema::{
     UiMinTrackSize, UiNodeIndex, UiNodeSpec, UiOverflow, UiPosition, UiRect, UiSize, UiStyleSpec,
     UiTextSpec, hash_ui_node_id,
 };
+pub use script_input::ScriptInputState;
 pub use text_metrics::{
     DEFAULT_MONOSPACE_ADVANCE_RATIO, DEFAULT_MONOSPACE_LINE_HEIGHT_RATIO,
     DeterministicMonospaceMetrics, TextMetricsProvider,

@@ -22,6 +22,7 @@ use tethys_core::StateHash;
 use tethys_ecs::{
     DELTA_MAGIC, DeltaRingBuffer, EntityId, KEYFRAME_MAGIC, SNAPSHOT_VERSION, World, WorldKeyframe,
 };
+use tethys_net::{DesyncRecoveredEvent, SnapshotCodec};
 use tethys_script::{GuardEval, ScriptError, ScriptFuelExhausted, ScriptRuntime};
 use tethys_sim::{
     CharacterCollisionEvent, CollisionEvent, InputEvent, InputTrace, SimError, SimPhase, SimWorld,
@@ -392,6 +393,60 @@ pub struct EntityLifecycleSummary {
     pub events: Vec<EntityLifecycleEvent>,
 }
 
+/// Structured telemetry event recorded when a simulated rollback peer recovers from a confirmed
+/// BLAKE3 state-hash divergence via an authoritative `ChannelId::RESYNC` snapshot.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NetDesyncRecovered {
+    /// Post-step simulation tick restored by the authoritative snapshot.
+    pub tick: u64,
+    /// Confirmed checksum tick at which the divergence was detected.
+    pub detected_at_tick: u64,
+    /// Peer identifier that applied the authoritative resync snapshot.
+    pub peer_id: u64,
+    /// Authority peer identifier that produced the resync snapshot.
+    pub authority_peer_id: u64,
+    /// Monotonic resync epoch identifier.
+    pub epoch: u64,
+    /// Local peer's diverged BLAKE3 state hash at `detected_at_tick` (hex).
+    pub local_hash: String,
+    /// Authority peer's reference BLAKE3 state hash at `detected_at_tick` (hex).
+    pub authority_hash: String,
+    /// Wire snapshot compression codec negotiated for this resync (`"zstd"` or `"raw"`).
+    pub codec: String,
+    /// Uncompressed snapshot payload size in bytes.
+    pub uncompressed_bytes: u32,
+    /// Compressed (wire) payload size in bytes.
+    pub compressed_bytes: u32,
+}
+
+impl NetDesyncRecovered {
+    /// Converts a [`tethys_net::DesyncRecoveredEvent`] into a serializable [`NetDesyncRecovered`].
+    pub fn from_net_event(event: &DesyncRecoveredEvent) -> Self {
+        Self {
+            tick: event.tick,
+            detected_at_tick: event.detected_at_tick,
+            peer_id: event.peer_id.0,
+            authority_peer_id: event.authority_peer.0,
+            epoch: event.epoch,
+            local_hash: StateHash::from_bytes(event.local_hash).to_hex(),
+            authority_hash: StateHash::from_bytes(event.authority_hash).to_hex(),
+            codec: match event.codec {
+                SnapshotCodec::Raw => "raw".to_owned(),
+                SnapshotCodec::Zstd => "zstd".to_owned(),
+            },
+            uncompressed_bytes: event.uncompressed_bytes,
+            compressed_bytes: event.compressed_bytes,
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.local_hash
+            .capacity()
+            .saturating_add(self.authority_hash.capacity())
+            .saturating_add(self.codec.capacity())
+    }
+}
+
 /// Per-tick compact causal telemetry record stored inside [`CausalRing`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TickCausalRecord {
@@ -407,11 +462,14 @@ pub struct TickCausalRecord {
     pub character_collisions: Vec<CharacterCollisionEvent>,
     /// Any Luau script errors encountered during this tick.
     pub script_errors: Vec<ScriptErrorRecord>,
+    /// Any authoritative rollback resync recoveries associated with this tick.
+    pub net_desync_recoveries: Vec<NetDesyncRecovered>,
     cached_bytes: usize,
 }
 
 impl TickCausalRecord {
-    /// Returns `true` if no traces, guards, collisions, or script errors occurred on this tick.
+    /// Returns `true` if no traces, guards, collisions, script errors, or resync recoveries
+    /// occurred on this tick.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.input_traces.is_empty()
@@ -419,6 +477,7 @@ impl TickCausalRecord {
             && self.collisions.is_empty()
             && self.character_collisions.is_empty()
             && self.script_errors.is_empty()
+            && self.net_desync_recoveries.is_empty()
     }
 
     fn compute_bytes(&self) -> usize {
@@ -451,6 +510,12 @@ impl TickCausalRecord {
             total.saturating_add(self.script_errors.capacity() * size_of::<ScriptErrorRecord>());
         for e in &self.script_errors {
             total = total.saturating_add(e.approx_bytes());
+        }
+        total = total.saturating_add(
+            self.net_desync_recoveries.capacity() * size_of::<NetDesyncRecovered>(),
+        );
+        for r in &self.net_desync_recoveries {
+            total = total.saturating_add(r.heap_bytes());
         }
         total
     }
@@ -519,8 +584,9 @@ impl CausalRing {
             .take_while(move |rec| rec.tick <= end_tick)
     }
 
-    fn take_script_errors_at(&mut self, tick: u64) -> Vec<ScriptErrorRecord> {
-        let mut carried = Vec::new();
+    fn take_carried_at(&mut self, tick: u64) -> (Vec<ScriptErrorRecord>, Vec<NetDesyncRecovered>) {
+        let mut carried_errors = Vec::new();
+        let mut carried_recoveries = Vec::new();
         while let Some(back) = self.records.back() {
             if back.tick > tick {
                 if let Some(removed) = self.records.pop_back() {
@@ -529,14 +595,41 @@ impl CausalRing {
             } else if back.tick == tick {
                 if let Some(removed) = self.records.pop_back() {
                     self.total_bytes = self.total_bytes.saturating_sub(removed.cached_bytes);
-                    carried = removed.script_errors;
+                    carried_errors = removed.script_errors;
+                    carried_recoveries = removed.net_desync_recoveries;
                 }
                 break;
             } else {
                 break;
             }
         }
-        carried
+        (carried_errors, carried_recoveries)
+    }
+
+    fn insert_net_desync_recovered(&mut self, event: NetDesyncRecovered) {
+        let target_tick = event.tick;
+        match self
+            .records
+            .binary_search_by_key(&target_tick, |rec| rec.tick)
+        {
+            Ok(idx) => {
+                let rec = &mut self.records[idx];
+                self.total_bytes = self.total_bytes.saturating_sub(rec.cached_bytes);
+                rec.net_desync_recoveries.push(event);
+                rec.cached_bytes = rec.compute_bytes();
+                self.total_bytes = self.total_bytes.saturating_add(rec.cached_bytes);
+            }
+            Err(idx) => {
+                let mut record = TickCausalRecord {
+                    tick: target_tick,
+                    net_desync_recoveries: vec![event],
+                    ..TickCausalRecord::default()
+                };
+                record.cached_bytes = record.compute_bytes();
+                self.total_bytes = self.total_bytes.saturating_add(record.cached_bytes);
+                self.records.insert(idx, record);
+            }
+        }
     }
 
     fn truncate_from(&mut self, cutoff_tick: u64) {
@@ -843,6 +936,109 @@ impl FlightRecorder {
         Ok(())
     }
 
+    /// Authoritatively rebases this flight recorder after `sim` restored a cold-path resync
+    /// snapshot at `restored_tick`.
+    ///
+    /// Unlike [`Self::truncate_after`] (which assumes recorded history at and before `target_tick`
+    /// already matches the restored world and is a no-op when `target_tick == latest_tick()`), a
+    /// network resync replaces the local peer's state with an authoritative remote snapshot.
+    ///
+    /// - When the recorder is empty or `restored_tick` lies at/before
+    ///   [`Self::oldest_reconstructible_tick`] or strictly after [`Self::latest_tick`], resets
+    ///   the recorder to a fresh authoritative [`WorldKeyframe`] at `restored_tick`.
+    /// - Otherwise (`oldest < restored_tick <= latest`), truncates recorded future history
+    ///   `> restored_tick`, drops any stale pre-resync keyframe, delta, or lifecycle entries at
+    ///   `restored_tick`, captures a fresh full [`WorldKeyframe`] from `sim` at `restored_tick`,
+    ///   resets the generational allocator baseline and ECS dirty bits to `sim`, and enforces
+    ///   configured tick/byte budgets atomically.
+    pub fn rebase_after_resync(
+        &mut self,
+        sim: &mut SimWorld,
+        restored_tick: u64,
+    ) -> ArgusResult<()> {
+        let sim_tick = sim.tick()?;
+        if sim_tick != restored_tick {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "FlightRecorder::rebase_after_resync tick mismatch: sim.tick() = {sim_tick}, restored_tick = {restored_tick}"
+                ),
+            });
+        }
+
+        let world = sim.world_mut();
+        world.seal()?;
+
+        let can_preserve_prefix = matches!(
+            self.tick_range(),
+            Some((oldest, latest)) if restored_tick > oldest && restored_tick <= latest
+        );
+        if !can_preserve_prefix {
+            return self.record_initial_at_tick(restored_tick, world);
+        }
+
+        // Capture the fresh authoritative keyframe before mutating any internal rings so failure
+        // leaves the recorder untouched.
+        let new_kf = KeyframeRecord::from_world(world, restored_tick)?;
+        let cutoff_tick = restored_tick.saturating_add(1);
+
+        while let Some(back) = self.keyframes.back() {
+            if back.tick() >= restored_tick {
+                if let Some(removed) = self.keyframes.pop_back() {
+                    self.keyframes_bytes =
+                        self.keyframes_bytes.saturating_sub(removed.cached_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+        self.keyframes_bytes = self.keyframes_bytes.saturating_add(new_kf.cached_bytes);
+        self.keyframes.push_back(new_kf);
+
+        // Drop any stale pre-resync delta at `restored_tick` as well as deltas `> restored_tick`
+        // so reconstruction and incremental scans at `restored_tick` use the authoritative keyframe.
+        self.delta_ring.truncate_from_tick(restored_tick);
+        while let Some(&(d_tick, d_bytes)) = self.delta_sizes.back() {
+            if d_tick >= restored_tick {
+                self.delta_sizes.pop_back();
+                self.active_delta_bytes = self.active_delta_bytes.saturating_sub(d_bytes);
+            } else {
+                break;
+            }
+        }
+
+        while let Some(back) = self.input_ring.back() {
+            if back.post_tick > restored_tick {
+                if let Some(removed) = self.input_ring.pop_back() {
+                    self.input_ring_bytes =
+                        self.input_ring_bytes.saturating_sub(removed.cached_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+
+        self.causal_ring.truncate_from(cutoff_tick);
+
+        while let Some(back) = self.lifecycle_ring.back() {
+            if back.tick() >= restored_tick {
+                if let Some(removed) = self.lifecycle_ring.pop_back() {
+                    self.lifecycle_ring_bytes = self
+                        .lifecycle_ring_bytes
+                        .saturating_sub(removed.approx_bytes());
+                }
+            } else {
+                break;
+            }
+        }
+
+        self.sync_allocator_baseline(world);
+        world.clear_all_dirty_bits();
+        self.latest_tick = Some(restored_tick);
+
+        self.enforce_atomic_budgets(world, restored_tick)?;
+        Ok(())
+    }
+
     /// Returns the number of POD [`WorldKeyframe`]s currently retained.
     #[inline]
     pub fn keyframe_count(&self) -> usize {
@@ -864,6 +1060,24 @@ impl FlightRecorder {
     #[inline]
     pub const fn causal_ring(&self) -> &CausalRing {
         &self.causal_ring
+    }
+
+    /// Iterates over all [`NetDesyncRecovered`] telemetry records currently retained in
+    /// [`Self::causal_ring`] in ascending tick order.
+    pub fn net_desync_recoveries(&self) -> impl Iterator<Item = &NetDesyncRecovered> + '_ {
+        self.causal_ring
+            .records()
+            .iter()
+            .flat_map(|rec| rec.net_desync_recoveries.iter())
+    }
+
+    /// Records a [`NetDesyncRecovered`] causal telemetry event at `event.tick` inside
+    /// [`Self::causal_ring`] while respecting [`FlightRecorderConfig::max_bytes`].
+    pub fn record_net_desync_recovered(&mut self, event: NetDesyncRecovered) {
+        self.causal_ring.insert_net_desync_recovered(event);
+        while self.keyframes.len() >= 2 && self.total_bytes() > self.config.max_bytes {
+            self.evict_oldest_keyframe_epoch();
+        }
     }
 
     /// Returns all retained generational [`EntityLifecycleEvent`]s in ascending tick order.
@@ -1065,24 +1279,25 @@ impl FlightRecorder {
 
         scripts.sync_nav_from_sim(sim);
 
-        let step_res = sim.step_with_phase_hook(|phase, world, ui_tree, ui_router| {
-            let phase_res = match phase {
-                SimPhase::InputIngest => {
-                    scripts.sync_inputs_from_router(ui_router);
-                    scripts.sync_ui_state(ui_tree, ui_router);
-                    Ok(())
+        let step_res =
+            sim.step_with_full_phase_hook(|phase, world, ui_tree, ui_router, script_input| {
+                let phase_res = match phase {
+                    SimPhase::InputIngest => {
+                        scripts.restore_input_state(script_input);
+                        scripts.sync_ui_state(ui_tree, ui_router);
+                        Ok(())
+                    }
+                    SimPhase::ScriptPrePhysics => scripts.run_pre_physics_with_ui(world, ui_tree),
+                    SimPhase::ScriptPostPhysics => scripts.run_post_physics_with_ui(world, ui_tree),
+                    _ => Ok(()),
+                };
+                if let Err(err) = phase_res {
+                    let code = err.code();
+                    captured_script_err = Some(err);
+                    return Err(SimError::InvalidInputConfig { reason: code });
                 }
-                SimPhase::ScriptPrePhysics => scripts.run_pre_physics_with_ui(world, ui_tree),
-                SimPhase::ScriptPostPhysics => scripts.run_post_physics_with_ui(world, ui_tree),
-                _ => Ok(()),
-            };
-            if let Err(err) = phase_res {
-                let code = err.code();
-                captured_script_err = Some(err);
-                return Err(SimError::InvalidInputConfig { reason: code });
-            }
-            Ok(())
-        });
+                Ok(())
+            });
 
         let post_tick = pre_tick.saturating_add(1);
         let new_guards: Vec<GuardEval> = if scripts.guards().entries().len() >= guards_before {
@@ -1484,7 +1699,8 @@ impl FlightRecorder {
         guards: &[GuardEval],
         script_errors: &[ScriptErrorRecord],
     ) -> ArgusResult<()> {
-        let mut merged_script_errors = self.causal_ring.take_script_errors_at(tick);
+        let (mut merged_script_errors, merged_desync_recoveries) =
+            self.causal_ring.take_carried_at(tick);
         if !script_errors.is_empty() {
             merged_script_errors.extend_from_slice(script_errors);
         }
@@ -1504,6 +1720,7 @@ impl FlightRecorder {
             && collisions.is_empty()
             && character_collisions.is_empty()
             && merged_script_errors.is_empty()
+            && merged_desync_recoveries.is_empty()
         {
             return Ok(());
         }
@@ -1515,6 +1732,7 @@ impl FlightRecorder {
             collisions,
             character_collisions,
             script_errors: merged_script_errors,
+            net_desync_recoveries: merged_desync_recoveries,
             cached_bytes: 0,
         };
         self.causal_ring.push(record);
@@ -2980,5 +3198,254 @@ return M
             .unwrap()
             .unwrap();
         assert_eq!(bytemuck::bytes_of(&post_tf), bytemuck::bytes_of(&pre_tf));
+    }
+
+    #[test]
+    fn step_and_record_preserves_held_action_parity_after_checkpoint_and_resync_restore() {
+        let script = r#"
+--!strict
+local M = {}
+function M.on_pre_physics(world: World, _cmd: CommandBuffer): ()
+    if tethys.input.just_pressed("jump") then
+        world:query({ "Transform3D" }, function(batch)
+            local buf = batch.Transform3D.buffer
+            local offs = batch.Transform3D.offsets
+            local cur: number = buffer.readf32(buf, offs.pos_x)
+            buffer.writef32(buf, offs.pos_x, cur + 1.0)
+        end)
+    end
+end
+return M
+"#;
+
+        let (_ws, mut booted) = boot_minimal(script);
+        booted
+            .sim
+            .input_action_map_mut()
+            .bind_key(KeyCode::Space, "jump");
+
+        let entity = booted.hydrated.entity_ids["actor"];
+        let mut rec = FlightRecorder::new(FlightRecorderConfig::default()).unwrap();
+        rec.record_initial(booted.sim.world_mut()).unwrap();
+
+        let read_pos_x = |sim: &SimWorld| -> f32 {
+            sim.world()
+                .get::<tethys_sim::Transform3D>(entity)
+                .unwrap()
+                .unwrap()
+                .pos[0]
+        };
+
+        // Tick 0 -> 1: Press Space -> `just_pressed("jump")` fires once (pos_x: 0.0 -> 1.0).
+        rec.step_and_record(
+            &mut booted.sim,
+            &mut booted.scripts,
+            Some(TickInputFrame::new(0).key_down(KeyCode::Space)),
+        )
+        .unwrap();
+        assert_eq!(read_pos_x(&booted.sim), 1.0);
+
+        // Capture both an in-memory checkpoint slot and a wire THRS resync snapshot at tick 1
+        // while `jump` is HELD.
+        assert_eq!(booted.sim.capture_checkpoint(0).unwrap(), 1);
+        let wire_t1 = booted.sim.capture_resync_snapshot().unwrap();
+
+        // Tick 1 -> 2: Release Space so `scripts`'s local `ScriptInputState` marks `jump` released.
+        rec.step_and_record(
+            &mut booted.sim,
+            &mut booted.scripts,
+            Some(TickInputFrame::new(1).key_up(KeyCode::Space)),
+        )
+        .unwrap();
+        assert_eq!(read_pos_x(&booted.sim), 1.0);
+
+        // 1. Restore checkpoint slot 0 (back to tick 1 while `jump` is held) WITHOUT calling
+        //    `scripts.restore_input_state(...)` manually, then call `step_and_record` with no
+        //    release event (`jump` remains held). Must NOT spuriously re-fire `just_pressed`!
+        assert_eq!(booted.sim.restore_checkpoint(0).unwrap(), 1);
+        rec.truncate_after(1).unwrap();
+        rec.step_and_record(&mut booted.sim, &mut booted.scripts, None)
+            .unwrap();
+        assert_eq!(
+            read_pos_x(&booted.sim),
+            1.0,
+            "checkpoint restore + step_and_record must not spuriously re-fire just_pressed while action is held"
+        );
+        let expected_hash_t2 = booted.sim.net_state_hash();
+
+        // Release `jump` again so `scripts`'s local state diverges from tick 1 once more.
+        rec.step_and_record(
+            &mut booted.sim,
+            &mut booted.scripts,
+            Some(TickInputFrame::new(2).key_up(KeyCode::Space)),
+        )
+        .unwrap();
+        assert_eq!(read_pos_x(&booted.sim), 1.0);
+
+        // 2. Restore wire THRS resync snapshot back to tick 1 WITHOUT calling
+        //    `scripts.restore_input_state(...)` manually, then call `step_and_record`.
+        assert_eq!(booted.sim.restore_resync_snapshot(&wire_t1).unwrap(), 1);
+        rec.truncate_after(1).unwrap();
+        rec.step_and_record(&mut booted.sim, &mut booted.scripts, None)
+            .unwrap();
+        assert_eq!(
+            read_pos_x(&booted.sim),
+            1.0,
+            "wire resync restore + step_and_record must not spuriously re-fire just_pressed while action is held"
+        );
+        assert_eq!(booted.sim.net_state_hash(), expected_hash_t2);
+    }
+
+    #[test]
+    fn record_net_desync_recovered_tracks_bytes_and_preserves_sorted_causal_ring() {
+        let mut rec = FlightRecorder::new(FlightRecorderConfig::default()).unwrap();
+        let ev_late = NetDesyncRecovered {
+            tick: 90,
+            detected_at_tick: 90,
+            peer_id: 2,
+            authority_peer_id: 1,
+            epoch: 2,
+            local_hash: "aa".repeat(32),
+            authority_hash: "bb".repeat(32),
+            codec: "zstd".to_owned(),
+            uncompressed_bytes: 4096,
+            compressed_bytes: 512,
+        };
+        let ev_early = NetDesyncRecovered {
+            tick: 60,
+            detected_at_tick: 60,
+            peer_id: 2,
+            authority_peer_id: 1,
+            epoch: 1,
+            local_hash: "11".repeat(32),
+            authority_hash: "22".repeat(32),
+            codec: "zstd".to_owned(),
+            uncompressed_bytes: 4096,
+            compressed_bytes: 480,
+        };
+
+        rec.record_net_desync_recovered(ev_late.clone());
+        rec.record_net_desync_recovered(ev_early.clone());
+
+        assert_eq!(rec.causal_ring().len(), 2);
+        let ticks: Vec<u64> = rec.causal_ring().records().iter().map(|r| r.tick).collect();
+        assert_eq!(ticks, vec![60, 90]);
+        assert_eq!(
+            rec.causal_ring().get(60).unwrap().net_desync_recoveries,
+            vec![ev_early.clone()]
+        );
+        assert_eq!(
+            rec.causal_ring().get(90).unwrap().net_desync_recoveries,
+            vec![ev_late.clone()]
+        );
+        let all: Vec<NetDesyncRecovered> = rec.net_desync_recoveries().cloned().collect();
+        assert_eq!(all, vec![ev_early, ev_late]);
+        assert!(rec.causal_ring().byte_footprint() > 0);
+    }
+
+    #[test]
+    fn rebase_after_resync_replaces_stale_state_at_and_after_restored_tick() {
+        let script = r#"
+--!strict
+local M = {}
+function M.on_pre_physics(world: World, _cmd: CommandBuffer): ()
+    world:query({ "Counter" }, function(batch)
+        if batch.count > 0 then
+            local buf = batch.Counter.buffer
+            local off: number = batch.Counter.offsets.hits
+            buffer.writeu32(buf, off, buffer.readu32(buf, off) + 1)
+        end
+    end)
+end
+return M
+"#;
+        let (ws, mut auth) = boot_minimal(script);
+        let (_ws2, mut local) = boot_minimal(script);
+        let mut scratch = local.build_scratch_world(&ws).unwrap();
+
+        // Use `keyframe_interval = 4` so tick 4 has a scheduled pre-resync keyframe!
+        let mut rec = FlightRecorder::new(FlightRecorderConfig {
+            keyframe_interval: 4,
+            ..FlightRecorderConfig::default()
+        })
+        .unwrap();
+        rec.record_initial(local.sim.world_mut()).unwrap();
+
+        // Advance both peers through tick 2 cleanly.
+        for _ in 0..2 {
+            auth.scripts.step_sim_world(&mut auth.sim).unwrap();
+            rec.step_and_record(&mut local.sim, &mut local.scripts, None)
+                .unwrap();
+        }
+
+        // Corrupt `local` at tick 2 by shifting Transform3D.pos[0] + spawning a phantom entity.
+        let local_actor = local
+            .sim
+            .world()
+            .iter_entities()
+            .find(|&e| local.sim.world().stable_name(e) == Some("actor"))
+            .unwrap();
+        local
+            .sim
+            .world_mut()
+            .get_mut::<tethys_sim::Transform3D>(local_actor)
+            .unwrap()
+            .unwrap()
+            .pos[0] += 9.5;
+        let _phantom = local.sim.world_mut().spawn_named("phantom").unwrap();
+
+        // Step both through tick 4 (so `local` records a diverged keyframe at tick 4 AND
+        // `restored_tick == latest_tick == 4`).
+        for _ in 2..4 {
+            auth.scripts.step_sim_world(&mut auth.sim).unwrap();
+            rec.step_and_record(&mut local.sim, &mut local.scripts, None)
+                .unwrap();
+        }
+        let auth_wire_t4 = auth.sim.capture_resync_snapshot().unwrap();
+        let auth_hash_t4 = auth.sim.world().state_hash();
+        assert_ne!(local.sim.world().state_hash(), auth_hash_t4);
+
+        // Case 1: `restored_tick == latest_tick == 4` (where `truncate_after` would be a no-op!).
+        assert_eq!(local.sim.restore_resync_snapshot(&auth_wire_t4).unwrap(), 4);
+        rec.rebase_after_resync(&mut local.sim, 4).unwrap();
+        assert_eq!(rec.latest_tick(), Some(4));
+        assert!(
+            rec.delta_ring().get_by_tick(4).is_none(),
+            "stale pre-resync delta at restored_tick must be removed"
+        );
+        rec.reconstruct_ecs_at(4, &mut scratch).unwrap();
+        assert_eq!(
+            scratch.state_hash(),
+            auth_hash_t4,
+            "reconstructing at restored_tick == latest_tick must match authoritative snapshot"
+        );
+        assert_eq!(scratch.entity_count(), auth.sim.world().entity_count());
+
+        // Step both forward to tick 6 and verify post-resync deltas reconstruct identically.
+        for expected_tick in 5..=6u64 {
+            auth.scripts.step_sim_world(&mut auth.sim).unwrap();
+            let t = rec
+                .step_and_record(&mut local.sim, &mut local.scripts, None)
+                .unwrap();
+            assert_eq!(t, expected_tick);
+            rec.reconstruct_ecs_at(expected_tick, &mut scratch).unwrap();
+            assert_eq!(scratch.state_hash(), auth.sim.world().state_hash());
+        }
+
+        // Case 2: `oldest < restored_tick < latest_tick` (resync back to tick 4 from tick 6).
+        assert_eq!(local.sim.restore_resync_snapshot(&auth_wire_t4).unwrap(), 4);
+        rec.rebase_after_resync(&mut local.sim, 4).unwrap();
+        assert_eq!(rec.latest_tick(), Some(4));
+        rec.reconstruct_ecs_at(4, &mut scratch).unwrap();
+        assert_eq!(scratch.state_hash(), auth_hash_t4);
+
+        // Case 3: `restored_tick > latest_tick` (authority ahead at tick 6 while local is at 4).
+        let auth_wire_t6 = auth.sim.capture_resync_snapshot().unwrap();
+        let auth_hash_t6 = auth.sim.world().state_hash();
+        assert_eq!(local.sim.restore_resync_snapshot(&auth_wire_t6).unwrap(), 6);
+        rec.rebase_after_resync(&mut local.sim, 6).unwrap();
+        assert_eq!(rec.tick_range(), Some((6, 6)));
+        rec.reconstruct_ecs_at(6, &mut scratch).unwrap();
+        assert_eq!(scratch.state_hash(), auth_hash_t6);
     }
 }
