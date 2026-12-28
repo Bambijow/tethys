@@ -4,6 +4,9 @@
 //! All decoders validate magic bytes, protocol version, message discriminants, hard length caps,
 //! finite floats, and input invariants **before** allocating buffers or exposing decoded state.
 
+use core::fmt;
+use std::collections::BTreeSet;
+
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
@@ -67,7 +70,7 @@ pub const PREDICTION_RESYNC_CHUNK_HEADER_LEN: usize = 20;
 
 /// Reusable scratch buffers shared across prediction wire encoding and decoding calls so the
 /// 60 Hz hot path avoids steady-state intermediate heap allocations.
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub struct PredictionWireScratch {
     /// Reusable buffer for uncompressed snapshot or message body bytes.
     pub raw_buf: Vec<u8>,
@@ -77,6 +80,34 @@ pub struct PredictionWireScratch {
     pub frame_buf: Vec<u8>,
     /// Reusable buffer for encoding individual [`PredictionInput`] entries.
     pub input_buf: Vec<u8>,
+    #[cfg(all(feature = "resync-zstd", not(target_arch = "wasm32")))]
+    zstd_compressor: Option<zstd::bulk::Compressor<'static>>,
+}
+
+impl Clone for PredictionWireScratch {
+    fn clone(&self) -> Self {
+        Self {
+            raw_buf: self.raw_buf.clone(),
+            comp_buf: self.comp_buf.clone(),
+            frame_buf: self.frame_buf.clone(),
+            input_buf: self.input_buf.clone(),
+            #[cfg(all(feature = "resync-zstd", not(target_arch = "wasm32")))]
+            zstd_compressor: None,
+        }
+    }
+}
+
+impl fmt::Debug for PredictionWireScratch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("PredictionWireScratch");
+        s.field("raw_buf", &self.raw_buf)
+            .field("comp_buf", &self.comp_buf)
+            .field("frame_buf", &self.frame_buf)
+            .field("input_buf", &self.input_buf);
+        #[cfg(all(feature = "resync-zstd", not(target_arch = "wasm32")))]
+        s.field("has_zstd_compressor", &self.zstd_compressor.is_some());
+        s.finish()
+    }
 }
 
 impl PredictionWireScratch {
@@ -291,6 +322,8 @@ pub enum PredictionControlMessage {
         server_tick: u64,
         /// Snapshot emission interval in simulation ticks (`>= 1`).
         snapshot_interval_ticks: u16,
+        /// Maximum payload bytes per `ChannelId::RESYNC` chunk frame (`1..=max_chunk_payload`).
+        resync_chunk_payload_bytes: u32,
     },
     /// Reliable snapshot acknowledgment sent from client to server.
     SnapshotAck {
@@ -321,6 +354,7 @@ pub fn encode_prediction_control_into(
             assigned_entity,
             server_tick,
             snapshot_interval_ticks,
+            resync_chunk_payload_bytes,
         } => {
             let validated = SnapshotCodecMask::from_wire_u8(server_codecs.bits())?;
             if snapshot_interval_ticks == 0 {
@@ -328,6 +362,7 @@ pub fn encode_prediction_control_into(
                     "Welcome snapshot_interval_ticks must be >= 1".to_owned(),
                 ));
             }
+            validate_welcome_resync_chunk_payload_bytes(resync_chunk_payload_bytes)?;
             scratch.frame_buf.push(MSG_CONTROL_WELCOME);
             scratch.frame_buf.push(validated.bits());
             scratch
@@ -339,6 +374,9 @@ pub fn encode_prediction_control_into(
             scratch
                 .frame_buf
                 .extend_from_slice(&snapshot_interval_ticks.to_be_bytes());
+            scratch
+                .frame_buf
+                .extend_from_slice(&resync_chunk_payload_bytes.to_be_bytes());
         }
         PredictionControlMessage::SnapshotAck {
             snapshot_seq,
@@ -394,9 +432,9 @@ pub fn decode_prediction_control(bytes: &[u8]) -> NetResult<PredictionControlMes
             Ok(PredictionControlMessage::Hello { client_codecs })
         }
         MSG_CONTROL_WELCOME => {
-            if bytes.len() != 25 {
+            if bytes.len() != 29 {
                 return Err(NetError::Protocol(format!(
-                    "invalid Welcome control frame length: {} (expected 25)",
+                    "invalid Welcome control frame length: {} (expected 29)",
                     bytes.len()
                 )));
             }
@@ -409,11 +447,14 @@ pub fn decode_prediction_control(bytes: &[u8]) -> NetResult<PredictionControlMes
                     "Welcome snapshot_interval_ticks must be >= 1".to_owned(),
                 ));
             }
+            let resync_chunk_payload_bytes = read_be_u32(bytes, 25)?;
+            validate_welcome_resync_chunk_payload_bytes(resync_chunk_payload_bytes)?;
             Ok(PredictionControlMessage::Welcome {
                 server_codecs,
                 assigned_entity,
                 server_tick,
                 snapshot_interval_ticks,
+                resync_chunk_payload_bytes,
             })
         }
         MSG_CONTROL_SNAPSHOT_ACK => {
@@ -760,6 +801,13 @@ impl SnapshotPayload {
                 self.baseline_seq, self.snapshot_seq
             )));
         }
+        if self.baseline_seq == 0 && (!self.updated.is_empty() || !self.removed.is_empty()) {
+            return Err(NetError::Protocol(format!(
+                "full keyframe SnapshotPayload (baseline_seq == 0) cannot contain updated ({}) or removed ({}) entries",
+                self.updated.len(),
+                self.removed.len()
+            )));
+        }
         let active_count = self.spawned.len().saturating_add(self.updated.len());
         if active_count > MAX_ENTITIES_PER_SNAPSHOT {
             return Err(NetError::PayloadTooLarge {
@@ -773,17 +821,35 @@ impl SnapshotPayload {
                 max: MAX_ENTITIES_PER_SNAPSHOT,
             });
         }
+        let mut seen_ids = BTreeSet::new();
         for entity in &self.spawned {
             entity.validate()?;
+            if !seen_ids.insert(entity.entity_id) {
+                return Err(NetError::Protocol(format!(
+                    "duplicate NetEntityId {} in SnapshotPayload",
+                    entity.entity_id
+                )));
+            }
         }
         for delta in &self.updated {
             delta.validate()?;
+            if !seen_ids.insert(delta.entity_id) {
+                return Err(NetError::Protocol(format!(
+                    "duplicate NetEntityId {} in SnapshotPayload",
+                    delta.entity_id
+                )));
+            }
         }
         for &removed_id in &self.removed {
             if removed_id.is_none() {
                 return Err(NetError::Protocol(
                     "SnapshotPayload removed list cannot contain NetEntityId::NONE (0)".to_owned(),
                 ));
+            }
+            if !seen_ids.insert(removed_id) {
+                return Err(NetError::Protocol(format!(
+                    "duplicate NetEntityId {removed_id} in SnapshotPayload"
+                )));
             }
         }
         Ok(())
@@ -838,7 +904,11 @@ pub fn encode_snapshot_frame_into(
         if negotiated_codec == SnapshotCodec::Zstd && raw_bytes >= min_zstd_payload_bytes {
             #[cfg(all(feature = "resync-zstd", not(target_arch = "wasm32")))]
             {
-                compress_zstd_into(&scratch.raw_buf, &mut scratch.comp_buf)?;
+                compress_zstd_into(
+                    &scratch.raw_buf,
+                    &mut scratch.zstd_compressor,
+                    &mut scratch.comp_buf,
+                )?;
                 if scratch.comp_buf.len() < raw_bytes {
                     SnapshotCodec::Zstd
                 } else {
@@ -984,7 +1054,7 @@ pub fn decode_snapshot_frame_with_scratch(
 
 /// Wire header for a bounded [`crate::ChannelId::RESYNC`] prediction snapshot chunk frame.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct ResyncChunkHeader {
+pub struct PredictionResyncChunkHeader {
     /// Snapshot sequence number being transmitted across these chunks (`>= 1`).
     pub snapshot_seq: u32,
     /// Zero-based index of this chunk (`0..total_chunks`).
@@ -1124,7 +1194,7 @@ pub fn decode_snapshot_resync_chunk(
     frame: &[u8],
     chunk_payload_cap: usize,
     max_uncompressed_bytes: usize,
-) -> NetResult<(ResyncChunkHeader, &[u8])> {
+) -> NetResult<(PredictionResyncChunkHeader, &[u8])> {
     let max_chunk_payload =
         MAX_RELIABLE_FRAME_BYTES.saturating_sub(PREDICTION_RESYNC_CHUNK_HEADER_LEN);
     if chunk_payload_cap == 0 || chunk_payload_cap > max_chunk_payload {
@@ -1194,9 +1264,10 @@ pub fn decode_snapshot_resync_chunk(
             max: max_encoded,
         });
     }
-    if usize::from(total_chunks).saturating_mul(chunk_payload_cap) < total_usize {
+    let expected_total_chunks = total_usize.div_ceil(chunk_payload_cap);
+    if usize::from(total_chunks) != expected_total_chunks {
         return Err(NetError::Protocol(format!(
-            "prediction resync total_chunks ({total_chunks}) * chunk_payload_cap ({chunk_payload_cap}) cannot cover total_encoded_len ({total_usize})"
+            "prediction resync total_chunks ({total_chunks}) != expected ({expected_total_chunks}) for total_encoded_len ({total_usize}) and chunk_payload_cap ({chunk_payload_cap})"
         )));
     }
 
@@ -1212,15 +1283,20 @@ pub fn decode_snapshot_resync_chunk(
             max: chunk_payload_cap,
         });
     }
-    if payload.len() > total_usize {
+    let expected_payload_len = if chunk_index + 1 < total_chunks {
+        chunk_payload_cap
+    } else {
+        total_usize - usize::from(total_chunks - 1) * chunk_payload_cap
+    };
+    if payload.len() != expected_payload_len {
         return Err(NetError::Protocol(format!(
-            "prediction resync chunk payload ({}) exceeds declared total_encoded_len ({total_usize})",
+            "prediction resync chunk {chunk_index}/{total_chunks} payload length ({}) != expected ({expected_payload_len})",
             payload.len()
         )));
     }
 
     Ok((
-        ResyncChunkHeader {
+        PredictionResyncChunkHeader {
             snapshot_seq,
             chunk_index,
             total_chunks,
@@ -1335,6 +1411,11 @@ fn decode_snapshot_body(bytes: &[u8]) -> NetResult<SnapshotPayload> {
             "snapshot body baseline_seq ({baseline_seq}) must be < snapshot_seq ({snapshot_seq})"
         )));
     }
+    if baseline_seq == 0 && (updated_count > 0 || removed_count > 0) {
+        return Err(NetError::Protocol(format!(
+            "full keyframe snapshot body (baseline_seq == 0) cannot contain updated ({updated_count}) or removed ({removed_count}) entries"
+        )));
+    }
     let active_count = spawned_count.saturating_add(updated_count);
     if active_count > MAX_ENTITIES_PER_SNAPSHOT {
         return Err(NetError::PayloadTooLarge {
@@ -1361,6 +1442,7 @@ fn decode_snapshot_body(bytes: &[u8]) -> NetResult<SnapshotPayload> {
     }
 
     let mut cursor = SNAPSHOT_BODY_HEADER_LEN;
+    let mut seen_ids = BTreeSet::new();
 
     let mut spawned = Vec::with_capacity(spawned_count);
     for _ in 0..spawned_count {
@@ -1396,6 +1478,12 @@ fn decode_snapshot_body(bytes: &[u8]) -> NetResult<SnapshotPayload> {
         };
         entity.canonicalize();
         entity.validate()?;
+        if !seen_ids.insert(entity.entity_id) {
+            return Err(NetError::Protocol(format!(
+                "duplicate NetEntityId {} in snapshot body",
+                entity.entity_id
+            )));
+        }
         spawned.push(entity);
     }
 
@@ -1466,6 +1554,12 @@ fn decode_snapshot_body(bytes: &[u8]) -> NetResult<SnapshotPayload> {
             custom_state,
         };
         delta.validate()?;
+        if !seen_ids.insert(delta.entity_id) {
+            return Err(NetError::Protocol(format!(
+                "duplicate NetEntityId {} in snapshot body",
+                delta.entity_id
+            )));
+        }
         updated.push(delta);
     }
 
@@ -1476,6 +1570,11 @@ fn decode_snapshot_body(bytes: &[u8]) -> NetResult<SnapshotPayload> {
             return Err(NetError::Protocol(
                 "snapshot removed list cannot contain NetEntityId::NONE (0)".to_owned(),
             ));
+        }
+        if !seen_ids.insert(id) {
+            return Err(NetError::Protocol(format!(
+                "duplicate NetEntityId {id} in snapshot body"
+            )));
         }
         removed.push(id);
     }
@@ -1499,20 +1598,29 @@ fn decode_snapshot_body(bytes: &[u8]) -> NetResult<SnapshotPayload> {
 }
 
 #[cfg(all(feature = "resync-zstd", not(target_arch = "wasm32")))]
-fn compress_zstd_into(raw_bytes: &[u8], out_comp: &mut Vec<u8>) -> NetResult<()> {
-    use std::io::Write;
+fn compress_zstd_into(
+    raw_bytes: &[u8],
+    compressor_slot: &mut Option<zstd::bulk::Compressor<'static>>,
+    out_comp: &mut Vec<u8>,
+) -> NetResult<()> {
+    let compressor = match compressor_slot {
+        Some(c) => c,
+        None => {
+            let c = zstd::bulk::Compressor::new(DEFAULT_ZSTD_COMPRESSION_LEVEL).map_err(|err| {
+                NetError::Protocol(format!("failed to initialize zstd compressor: {err}"))
+            })?;
+            compressor_slot.insert(c)
+        }
+    };
 
+    let bound = zstd::zstd_safe::compress_bound(raw_bytes.len());
     out_comp.clear();
-    let mut encoder = zstd::stream::write::Encoder::new(out_comp, DEFAULT_ZSTD_COMPRESSION_LEVEL)
-        .map_err(|err| {
-        NetError::Protocol(format!("failed to initialize zstd encoder: {err}"))
-    })?;
-    encoder
-        .write_all(raw_bytes)
+    if out_comp.capacity() < bound {
+        out_comp.reserve(bound);
+    }
+    compressor
+        .compress_to_buffer(raw_bytes, out_comp)
         .map_err(|err| NetError::Protocol(format!("zstd snapshot compression failed: {err}")))?;
-    let _ = encoder.finish().map_err(|err| {
-        NetError::Protocol(format!("zstd snapshot compression finish failed: {err}"))
-    })?;
     Ok(())
 }
 
@@ -1523,7 +1631,7 @@ fn decompress_zstd_bounded(
     max_uncompressed_bytes: usize,
     out_raw: &mut Vec<u8>,
 ) -> NetResult<()> {
-    use std::io::{Cursor, Read};
+    use std::io::Read;
 
     if compressed.len() < 4
         || u32::from_le_bytes([compressed[0], compressed[1], compressed[2], compressed[3]])
@@ -1535,7 +1643,7 @@ fn decompress_zstd_bounded(
     }
 
     let hard_cap = expected_uncompressed.min(max_uncompressed_bytes);
-    let mut decoder = zstd::stream::read::Decoder::new(Cursor::new(compressed))
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(compressed)
         .map_err(|err| NetError::Protocol(format!("invalid zstd snapshot stream header: {err}")))?;
     decoder.window_log_max(24).map_err(|err| {
         NetError::Protocol(format!("failed to configure zstd window_log_max: {err}"))
@@ -1608,6 +1716,22 @@ fn write_vec4(out: &mut Vec<u8>, v: [f32; 4]) {
     out.extend_from_slice(&v[1].to_be_bytes());
     out.extend_from_slice(&v[2].to_be_bytes());
     out.extend_from_slice(&v[3].to_be_bytes());
+}
+
+fn validate_welcome_resync_chunk_payload_bytes(resync_chunk_payload_bytes: u32) -> NetResult<()> {
+    let max_chunk_payload =
+        MAX_RELIABLE_FRAME_BYTES.saturating_sub(PREDICTION_RESYNC_CHUNK_HEADER_LEN);
+    let Some(bytes_usize) = usize::try_from(resync_chunk_payload_bytes).ok() else {
+        return Err(NetError::Protocol(format!(
+            "Welcome resync_chunk_payload_bytes ({resync_chunk_payload_bytes}) exceeds platform bounds"
+        )));
+    };
+    if bytes_usize == 0 || bytes_usize > max_chunk_payload {
+        return Err(NetError::Protocol(format!(
+            "Welcome resync_chunk_payload_bytes ({resync_chunk_payload_bytes}) must be in 1..={max_chunk_payload}"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_wire_prefix(bytes: &[u8], expected_type: u8) -> NetResult<()> {
@@ -1816,6 +1940,7 @@ mod tests {
                 assigned_entity: NetEntityId::from_parts(42, 3),
                 server_tick: 1200,
                 snapshot_interval_ticks: 3,
+                resync_chunk_payload_bytes: DEFAULT_RESYNC_CHUNK_PAYLOAD_BYTES as u32,
             },
             PredictionControlMessage::SnapshotAck {
                 snapshot_seq: 99,
@@ -1828,6 +1953,33 @@ mod tests {
             let decoded = decode_prediction_control(&wire).expect("decode");
             assert_eq!(decoded, msg);
         }
+
+        // Reject Welcome with resync_chunk_payload_bytes == 0 or exceeding reliable frame bounds.
+        let bad_zero = PredictionControlMessage::Welcome {
+            server_codecs: SnapshotCodecMask::RAW,
+            assigned_entity: NetEntityId::from_parts(1, 1),
+            server_tick: 1,
+            snapshot_interval_ticks: 1,
+            resync_chunk_payload_bytes: 0,
+        };
+        assert!(matches!(
+            encode_prediction_control_into(&bad_zero, &mut scratch),
+            Err(NetError::Protocol(_))
+        ));
+
+        let max_chunk_payload =
+            MAX_RELIABLE_FRAME_BYTES.saturating_sub(PREDICTION_RESYNC_CHUNK_HEADER_LEN) as u32;
+        let bad_oversized = PredictionControlMessage::Welcome {
+            server_codecs: SnapshotCodecMask::RAW,
+            assigned_entity: NetEntityId::from_parts(1, 1),
+            server_tick: 1,
+            snapshot_interval_ticks: 1,
+            resync_chunk_payload_bytes: max_chunk_payload + 1,
+        };
+        assert!(matches!(
+            encode_prediction_control_into(&bad_oversized, &mut scratch),
+            Err(NetError::Protocol(_))
+        ));
     }
 
     #[test]
@@ -1903,7 +2055,7 @@ mod tests {
                 .map(|i| sample_entity(i, [i as f32, 0.0, 0.0], vec![0x42; 64]))
                 .collect(),
             updated: Vec::new(),
-            removed: vec![NetEntityId::from_parts(999, 1)],
+            removed: Vec::new(),
         };
 
         let large_encoded = encode_snapshot_frame_into(
@@ -1933,11 +2085,12 @@ mod tests {
     #[cfg(all(feature = "resync-zstd", not(target_arch = "wasm32")))]
     #[test]
     fn zstd_zip_bomb_is_rejected_without_unbounded_allocation() {
+        let mut compressor = None;
         let mut compressed = Vec::new();
         // Compress 128 KiB of zeros (tiny compressed payload), then forge a frame claiming only
         // 512 bytes uncompressed and also test exceeding max_uncompressed_bytes.
         let bomb_raw = vec![0u8; 128 * 1024];
-        compress_zstd_into(&bomb_raw, &mut compressed).expect("compress bomb");
+        compress_zstd_into(&bomb_raw, &mut compressor, &mut compressed).expect("compress bomb");
         assert!(compressed.len() < 1024);
 
         let mut forged = Vec::with_capacity(PREDICTION_SNAPSHOT_HEADER_LEN + compressed.len());
@@ -2058,6 +2211,175 @@ mod tests {
                 chunk_cap,
                 DEFAULT_MAX_SNAPSHOT_UNCOMPRESSED_BYTES
             ),
+            Err(NetError::Protocol(_))
+        ));
+
+        // Reject truncated non-final chunk (must be exact `chunk_payload_cap`).
+        let mut truncated_non_final = chunks[0].to_vec();
+        truncated_non_final.pop();
+        assert!(matches!(
+            decode_snapshot_resync_chunk(
+                &truncated_non_final,
+                chunk_cap,
+                DEFAULT_MAX_SNAPSHOT_UNCOMPRESSED_BYTES
+            ),
+            Err(NetError::Protocol(_))
+        ));
+
+        // Reject truncated final chunk (must match exact remaining tail bytes).
+        let mut truncated_final = chunks.last().expect("final chunk").to_vec();
+        truncated_final.pop();
+        assert!(matches!(
+            decode_snapshot_resync_chunk(
+                &truncated_final,
+                chunk_cap,
+                DEFAULT_MAX_SNAPSHOT_UNCOMPRESSED_BYTES
+            ),
+            Err(NetError::Protocol(_))
+        ));
+
+        // Reject over-counted total_chunks.
+        let mut overcounted_total = chunks[0].to_vec();
+        overcounted_total[14..16].copy_from_slice(&((chunks.len() as u16) + 1).to_be_bytes());
+        assert!(matches!(
+            decode_snapshot_resync_chunk(
+                &overcounted_total,
+                chunk_cap,
+                DEFAULT_MAX_SNAPSHOT_UNCOMPRESSED_BYTES
+            ),
+            Err(NetError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn snapshot_rejects_duplicate_entity_ids_and_keyframe_with_deltas_or_removals() {
+        let entity_a = sample_entity(10, [1.0, 2.0, 3.0], vec![1]);
+        let delta_a = EntityDelta {
+            entity_id: entity_a.entity_id,
+            mask: EntityDeltaMask::FLAGS,
+            owner_peer: None,
+            position: None,
+            rotation: None,
+            velocity: None,
+            flags: Some(7),
+            custom_state: None,
+        };
+
+        // 1. Keyframe (baseline_seq == 0) with non-empty updated must fail validate() & decode.
+        let keyframe_with_updated = SnapshotPayload {
+            server_tick: 10,
+            snapshot_seq: 1,
+            baseline_seq: 0,
+            last_processed_input_tick: 5,
+            spawned: Vec::new(),
+            updated: vec![delta_a.clone()],
+            removed: Vec::new(),
+        };
+        assert!(matches!(
+            keyframe_with_updated.validate(),
+            Err(NetError::Protocol(_))
+        ));
+        let mut body = Vec::new();
+        encode_snapshot_body_into(&keyframe_with_updated, &mut body).expect("encode body");
+        assert!(matches!(
+            decode_snapshot_body(&body),
+            Err(NetError::Protocol(_))
+        ));
+
+        // 2. Keyframe (baseline_seq == 0) with non-empty removed must fail validate() & decode.
+        let keyframe_with_removed = SnapshotPayload {
+            server_tick: 10,
+            snapshot_seq: 1,
+            baseline_seq: 0,
+            last_processed_input_tick: 5,
+            spawned: Vec::new(),
+            updated: Vec::new(),
+            removed: vec![entity_a.entity_id],
+        };
+        assert!(matches!(
+            keyframe_with_removed.validate(),
+            Err(NetError::Protocol(_))
+        ));
+        encode_snapshot_body_into(&keyframe_with_removed, &mut body).expect("encode body");
+        assert!(matches!(
+            decode_snapshot_body(&body),
+            Err(NetError::Protocol(_))
+        ));
+
+        // 3. Duplicate entity ID within spawned.
+        let dup_spawned = SnapshotPayload {
+            server_tick: 20,
+            snapshot_seq: 2,
+            baseline_seq: 0,
+            last_processed_input_tick: 15,
+            spawned: vec![entity_a.clone(), entity_a.clone()],
+            updated: Vec::new(),
+            removed: Vec::new(),
+        };
+        assert!(matches!(dup_spawned.validate(), Err(NetError::Protocol(_))));
+        encode_snapshot_body_into(&dup_spawned, &mut body).expect("encode body");
+        assert!(matches!(
+            decode_snapshot_body(&body),
+            Err(NetError::Protocol(_))
+        ));
+
+        // 4. Duplicate entity ID across spawned and updated.
+        let dup_spawned_updated = SnapshotPayload {
+            server_tick: 20,
+            snapshot_seq: 2,
+            baseline_seq: 1,
+            last_processed_input_tick: 15,
+            spawned: vec![entity_a.clone()],
+            updated: vec![delta_a.clone()],
+            removed: Vec::new(),
+        };
+        assert!(matches!(
+            dup_spawned_updated.validate(),
+            Err(NetError::Protocol(_))
+        ));
+        encode_snapshot_body_into(&dup_spawned_updated, &mut body).expect("encode body");
+        assert!(matches!(
+            decode_snapshot_body(&body),
+            Err(NetError::Protocol(_))
+        ));
+
+        // 5. Duplicate entity ID across updated and removed.
+        let dup_updated_removed = SnapshotPayload {
+            server_tick: 20,
+            snapshot_seq: 2,
+            baseline_seq: 1,
+            last_processed_input_tick: 15,
+            spawned: Vec::new(),
+            updated: vec![delta_a],
+            removed: vec![entity_a.entity_id],
+        };
+        assert!(matches!(
+            dup_updated_removed.validate(),
+            Err(NetError::Protocol(_))
+        ));
+        encode_snapshot_body_into(&dup_updated_removed, &mut body).expect("encode body");
+        assert!(matches!(
+            decode_snapshot_body(&body),
+            Err(NetError::Protocol(_))
+        ));
+
+        // 6. Duplicate entity ID across spawned and removed.
+        let dup_spawned_removed = SnapshotPayload {
+            server_tick: 20,
+            snapshot_seq: 2,
+            baseline_seq: 1,
+            last_processed_input_tick: 15,
+            spawned: vec![entity_a.clone()],
+            updated: Vec::new(),
+            removed: vec![entity_a.entity_id],
+        };
+        assert!(matches!(
+            dup_spawned_removed.validate(),
+            Err(NetError::Protocol(_))
+        ));
+        encode_snapshot_body_into(&dup_spawned_removed, &mut body).expect("encode body");
+        assert!(matches!(
+            decode_snapshot_body(&body),
             Err(NetError::Protocol(_))
         ));
     }

@@ -26,11 +26,11 @@ pub use aoi::SpatialAoiGrid;
 pub use wire::{
     ClientInputDatagram, EncodedSnapshotFrame, EntityDelta, EntityDeltaMask,
     PREDICTION_RESYNC_CHUNK_HEADER_LEN, PREDICTION_SNAPSHOT_HEADER_LEN, PREDICTION_WIRE_MAGIC,
-    PREDICTION_WIRE_VERSION, PredictionControlMessage, PredictionWireScratch, ResyncChunkHeader,
-    SnapshotPayload, apply_entity_delta, decode_client_input_datagram, decode_prediction_control,
-    decode_snapshot_frame, decode_snapshot_frame_with_scratch, decode_snapshot_resync_chunk,
-    diff_entity_state, encode_client_input_datagram_into, encode_prediction_control_into,
-    encode_snapshot_frame_into, encode_snapshot_resync_chunks_into,
+    PREDICTION_WIRE_VERSION, PredictionControlMessage, PredictionResyncChunkHeader,
+    PredictionWireScratch, SnapshotPayload, apply_entity_delta, decode_client_input_datagram,
+    decode_prediction_control, decode_snapshot_frame, decode_snapshot_frame_with_scratch,
+    decode_snapshot_resync_chunk, diff_entity_state, encode_client_input_datagram_into,
+    encode_prediction_control_into, encode_snapshot_frame_into, encode_snapshot_resync_chunks_into,
     max_prediction_encoded_snapshot_bytes, max_prediction_resync_chunks,
 };
 
@@ -84,7 +84,8 @@ pub const DEFAULT_BASELINE_HISTORY: usize = 32;
 /// Default maximum client-side speculative prediction window in ticks (`64`).
 pub const DEFAULT_MAX_PREDICTION_WINDOW: usize = 64;
 
-/// Default maximum ticks ahead of the server tick accepted from a client input datagram (`12`).
+/// Default maximum ticks ahead of `last_processed_input_tick` accepted from a client input
+/// datagram (`last_processed_input_tick + max_future_input_ticks`, default `12`).
 pub const DEFAULT_MAX_FUTURE_INPUT_TICKS: u64 = 12;
 
 /// Default maximum consecutive ticks the server repeats a starved client's last valid input (`2`).
@@ -469,7 +470,8 @@ pub struct PredictionServerConfig {
     pub aoi_hysteresis: f32,
     /// Number of historical baseline snapshots retained per client (`>= 1`).
     pub baseline_history: usize,
-    /// Maximum client input lead ahead of current server tick before dropping.
+    /// Maximum client input lead ahead of `last_processed_input_tick`
+    /// (`last_processed_input_tick + max_future_input_ticks`) before dropping (`>= 1`).
     pub max_future_input_ticks: u64,
     /// Maximum consecutive ticks to repeat a starved client's last valid input.
     pub max_starvation_repeat_ticks: u8,
@@ -553,6 +555,11 @@ impl PredictionServerConfig {
         if self.baseline_history == 0 {
             return Err(NetError::InvalidConfig(
                 "baseline_history must be >= 1".to_owned(),
+            ));
+        }
+        if self.max_future_input_ticks == 0 {
+            return Err(NetError::InvalidConfig(
+                "max_future_input_ticks must be >= 1".to_owned(),
             ));
         }
         validate_local_codecs(self.local_codecs)?;
@@ -935,6 +942,13 @@ mod tests {
         bad_server.aoi_radius = 0.0;
         assert!(matches!(
             bad_server.validate(),
+            Err(NetError::InvalidConfig(_))
+        ));
+
+        let mut bad_future_ticks = server.clone();
+        bad_future_ticks.max_future_input_ticks = 0;
+        assert!(matches!(
+            bad_future_ticks.validate(),
             Err(NetError::InvalidConfig(_))
         ));
 

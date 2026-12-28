@@ -229,7 +229,7 @@ impl SpatialAoiGrid {
         }
 
         out_indices.sort_unstable_by_key(|&idx| (entities[idx].entity_id, idx));
-        out_indices.dedup();
+        out_indices.dedup_by_key(|idx| entities[*idx].entity_id);
     }
 }
 
@@ -422,5 +422,26 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, vec![1]);
+    }
+
+    #[test]
+    fn query_visible_deduplicates_duplicate_entity_ids_in_input() {
+        let mut grid = SpatialAoiGrid::new(25.0).expect("valid cell size");
+        let entities = vec![
+            make_entity(7, [1.0, 0.0, 0.0]),
+            make_entity(7, [2.0, 0.0, 0.0]),
+            make_entity(3, [3.0, 0.0, 0.0]),
+        ];
+        grid.rebuild(&entities);
+
+        let mut out = Vec::new();
+        let prev = BTreeSet::new();
+        grid.query_visible(&entities, [0.0, 0.0, 0.0], None, &prev, 50.0, 5.0, &mut out);
+
+        let visible_ids: Vec<NetEntityId> = out.iter().map(|&i| entities[i].entity_id).collect();
+        assert_eq!(
+            visible_ids,
+            vec![NetEntityId::from_parts(3, 1), NetEntityId::from_parts(7, 1)]
+        );
     }
 }
