@@ -236,6 +236,7 @@ struct PhysicsWire2DRef<'a> {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub(crate) struct PhysicsWire2DOwned {
     plane: u8,
     static_topology_hash: [u8; 32],
@@ -279,6 +280,7 @@ struct PhysicsWire3DRef<'a> {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub(crate) struct PhysicsWire3DOwned {
     static_topology_hash: [u8; 32],
     rigid_bodies: rapier3d::dynamics::RigidBodySet,
@@ -306,6 +308,7 @@ enum PhysicsWireRef<'a> {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub(crate) enum PhysicsWireOwned {
     Dim2(PhysicsWire2DOwned),
     Dim3(PhysicsWire3DOwned),
@@ -325,6 +328,7 @@ struct ResyncPayloadRef<'a> {
 }
 
 #[derive(Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub(crate) struct ResyncPayloadOwned {
     pub(crate) ecs_keyframe: Vec<u8>,
     pub(crate) physics: PhysicsWireOwned,
@@ -545,8 +549,29 @@ fn validate_and_prepare_physics_2d(
         }
     }
 
+    let max_idx_out_of_bounds = if w.collider_meta_by_slot.is_empty() {
+        w.max_collider_arena_index != 0
+    } else {
+        (w.max_collider_arena_index as usize) >= w.collider_meta_by_slot.len()
+    };
+    if max_idx_out_of_bounds {
+        return Err(SimError::Serialization {
+            reason: "resync 2D physics snapshot max_collider_arena_index exceeds collider_meta_by_slot bounds",
+        });
+    }
+
     let tracked_entities: Vec<EntityId> = w.tracked_entities.into_iter().map(Into::into).collect();
+    if tracked_entities.iter().any(|e| !e.is_valid()) {
+        return Err(SimError::Serialization {
+            reason: "resync 2D physics snapshot tracked_entities contains invalid EntityId",
+        });
+    }
     let active_entities: Vec<EntityId> = w.active_entities.into_iter().map(Into::into).collect();
+    if active_entities.iter().any(|e| !e.is_valid()) {
+        return Err(SimError::Serialization {
+            reason: "resync 2D physics snapshot active_entities contains invalid EntityId",
+        });
+    }
 
     Ok(PreparedPhysics::Dim2(Box::new(PreparedPhysics2D {
         rigid_bodies: w.rigid_bodies,
@@ -604,8 +629,29 @@ fn validate_and_prepare_physics_3d(
         }
     }
 
+    let max_idx_out_of_bounds = if w.collider_meta_by_slot.is_empty() {
+        w.max_collider_arena_index != 0
+    } else {
+        (w.max_collider_arena_index as usize) >= w.collider_meta_by_slot.len()
+    };
+    if max_idx_out_of_bounds {
+        return Err(SimError::Serialization {
+            reason: "resync 3D physics snapshot max_collider_arena_index exceeds collider_meta_by_slot bounds",
+        });
+    }
+
     let tracked_entities: Vec<EntityId> = w.tracked_entities.into_iter().map(Into::into).collect();
+    if tracked_entities.iter().any(|e| !e.is_valid()) {
+        return Err(SimError::Serialization {
+            reason: "resync 3D physics snapshot tracked_entities contains invalid EntityId",
+        });
+    }
     let active_entities: Vec<EntityId> = w.active_entities.into_iter().map(Into::into).collect();
+    if active_entities.iter().any(|e| !e.is_valid()) {
+        return Err(SimError::Serialization {
+            reason: "resync 3D physics snapshot active_entities contains invalid EntityId",
+        });
+    }
 
     Ok(PreparedPhysics::Dim3(Box::new(PreparedPhysics3D {
         rigid_bodies: w.rigid_bodies,
@@ -728,5 +774,157 @@ pub(crate) fn decode_resync_payload(payload: &[u8]) -> SimResult<ResyncPayloadOw
 impl ResyncPayloadOwned {
     pub(crate) fn take_nav_runtime(&mut self) -> Vec<(WireEntityId, AgentNavState)> {
         core::mem::take(&mut self.nav_runtime)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::{Collider, RigidBody, Transform3D};
+    use crate::physics::{StaticColliderSet2D, StaticColliderSet3D};
+    use crate::sim_world::SimWorld;
+    use tethys_core::math::{Vec2, Vec3};
+
+    fn forge_snapshot_payload(
+        valid_wire: &[u8],
+        mutate: impl FnOnce(&mut ResyncPayloadOwned),
+    ) -> Vec<u8> {
+        let (mut header, payload_bytes) = decode_header_v1(valid_wire).unwrap();
+        let mut payload = decode_resync_payload(payload_bytes).unwrap();
+        mutate(&mut payload);
+
+        let encoded_payload = bincode_options().serialize(&payload).unwrap();
+        header.payload_len = u32::try_from(encoded_payload.len()).unwrap();
+        header.payload_checksum = *blake3::hash(&encoded_payload).as_bytes();
+
+        let mut forged = Vec::with_capacity(RESYNC_HEADER_SIZE + encoded_payload.len());
+        forged.extend_from_slice(&encode_header_v1(&header));
+        forged.extend_from_slice(&encoded_payload);
+        forged
+    }
+
+    #[test]
+    fn resync_rejects_forged_max_collider_arena_index_2d() {
+        let mut static_b = StaticColliderSet2D::builder();
+        static_b.add_cuboid(Vec2::new(0.0, -1.0), Vec2::new(10.0, 0.5));
+        let static_set = static_b.build_arc().unwrap();
+
+        let mut source = SimWorld::builder()
+            .seed(11)
+            .profile(WorldProfileConfig::pure_2d(PhysicsPlane::XY))
+            .static_colliders(static_set.clone())
+            .build()
+            .unwrap();
+        let e = source.world_mut().spawn();
+        source
+            .world_mut()
+            .insert(e, Transform3D::from_translation(Vec3::new(0.0, 2.0, 0.0)))
+            .unwrap();
+        source.world_mut().insert(e, RigidBody::dynamic()).unwrap();
+        source.world_mut().insert(e, Collider::ball(0.5)).unwrap();
+        source.step_n(2).unwrap();
+
+        let valid_wire = source.capture_resync_snapshot().unwrap();
+
+        let mut target = SimWorld::builder()
+            .seed(11)
+            .profile(WorldProfileConfig::pure_2d(PhysicsPlane::XY))
+            .static_colliders(static_set)
+            .build()
+            .unwrap();
+        target.step_n(1).unwrap();
+        let orig_state_hash = target.state_hash();
+        let orig_net_hash = target.net_state_hash();
+
+        for forged_idx in [u32::MAX, 1024] {
+            let forged = forge_snapshot_payload(&valid_wire, |p| match &mut p.physics {
+                PhysicsWireOwned::Dim2(w) => w.max_collider_arena_index = forged_idx,
+                PhysicsWireOwned::Dim3(_) => unreachable!(),
+            });
+            let err = target.restore_resync_snapshot(&forged).unwrap_err();
+            assert!(
+                matches!(err, SimError::Serialization { .. }),
+                "expected SimError::Serialization for forged 2D max_collider_arena_index={forged_idx}, got {err:?}"
+            );
+            assert_eq!(target.state_hash(), orig_state_hash);
+            assert_eq!(target.net_state_hash(), orig_net_hash);
+        }
+    }
+
+    #[test]
+    fn resync_rejects_forged_max_collider_arena_index_3d() {
+        let mut static_b = StaticColliderSet3D::builder();
+        static_b.add_cuboid(Vec3::new(0.0, -1.0, 0.0), Vec3::new(10.0, 0.5, 10.0));
+        let static_set = static_b.build_arc().unwrap();
+
+        let mut source = SimWorld::builder()
+            .seed(22)
+            .profile(WorldProfileConfig::full_3d())
+            .static_colliders(static_set.clone())
+            .build()
+            .unwrap();
+        let e = source.world_mut().spawn();
+        source
+            .world_mut()
+            .insert(e, Transform3D::from_translation(Vec3::new(0.0, 2.0, 0.0)))
+            .unwrap();
+        source.world_mut().insert(e, RigidBody::dynamic()).unwrap();
+        source.world_mut().insert(e, Collider::ball(0.5)).unwrap();
+        source.step_n(2).unwrap();
+
+        let valid_wire = source.capture_resync_snapshot().unwrap();
+
+        let mut target = SimWorld::builder()
+            .seed(22)
+            .profile(WorldProfileConfig::full_3d())
+            .static_colliders(static_set)
+            .build()
+            .unwrap();
+        target.step_n(1).unwrap();
+        let orig_state_hash = target.state_hash();
+        let orig_net_hash = target.net_state_hash();
+
+        for forged_idx in [u32::MAX, 1024] {
+            let forged = forge_snapshot_payload(&valid_wire, |p| match &mut p.physics {
+                PhysicsWireOwned::Dim3(w) => w.max_collider_arena_index = forged_idx,
+                PhysicsWireOwned::Dim2(_) => unreachable!(),
+            });
+            let err = target.restore_resync_snapshot(&forged).unwrap_err();
+            assert!(
+                matches!(err, SimError::Serialization { .. }),
+                "expected SimError::Serialization for forged 3D max_collider_arena_index={forged_idx}, got {err:?}"
+            );
+            assert_eq!(target.state_hash(), orig_state_hash);
+            assert_eq!(target.net_state_hash(), orig_net_hash);
+        }
+    }
+
+    #[test]
+    fn resync_rejects_nonzero_max_collider_arena_index_when_collider_meta_empty() {
+        let mut source = SimWorld::builder()
+            .seed(33)
+            .profile(WorldProfileConfig::pure_2d(PhysicsPlane::XY))
+            .build()
+            .unwrap();
+        source.step_n(1).unwrap();
+        let valid_wire = source.capture_resync_snapshot().unwrap();
+
+        let mut target = SimWorld::builder()
+            .seed(33)
+            .profile(WorldProfileConfig::pure_2d(PhysicsPlane::XY))
+            .build()
+            .unwrap();
+        let orig_state_hash = target.state_hash();
+
+        let forged = forge_snapshot_payload(&valid_wire, |p| match &mut p.physics {
+            PhysicsWireOwned::Dim2(w) => {
+                assert!(w.collider_meta_by_slot.is_empty());
+                w.max_collider_arena_index = 1;
+            }
+            PhysicsWireOwned::Dim3(_) => unreachable!(),
+        });
+        let err = target.restore_resync_snapshot(&forged).unwrap_err();
+        assert!(matches!(err, SimError::Serialization { .. }));
+        assert_eq!(target.state_hash(), orig_state_hash);
     }
 }
