@@ -14,7 +14,7 @@ tethys-sim = { path = "../tethys-sim" }
 tethys-script = { path = "../tethys-script" }
 tethys-scene = { path = "../tethys-scene" }
 tethys-assets = { path = "../tethys-assets", default-features = false }
-tethys-net = { path = "../tethys-net", default-features = false }
+tethys-net = { path = "../tethys-net", default-features = false, features = ["resync-zstd"] }
 bincode = "1.3"
 blake3.workspace = true
 bytemuck.workspace = true

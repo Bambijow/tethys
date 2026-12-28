@@ -28,8 +28,11 @@ use tethys_core::math::{Quat, Vec2, Vec3, canonicalize_zero_f32};
 use tethys_core::{FixedTick, StateHash};
 use tethys_ecs::{ComponentId, EntityId, SimComponent, World};
 use tethys_net::{
-    ChannelId, MAX_DATAGRAM_BYTES, NetEvent, NetTransport, NetworkSimConfig, PeerId, SimEndpoint,
-    SimNetwork,
+    ChannelId, DEFAULT_CHECKSUM_INTERVAL, DEFAULT_INPUT_REDUNDANCY, DEFAULT_MAX_ROLLBACK_FRAMES,
+    DesyncRecoveredEvent, MAX_DATAGRAM_BYTES, MAX_INPUT_DELAY, MAX_INPUT_REDUNDANCY,
+    MAX_ROLLBACK_FRAMES_LIMIT, MAX_ROLLBACK_PEERS, MIN_ROLLBACK_PEERS, NetError, NetEvent,
+    NetResult, NetTransport, NetworkSimConfig, PeerId, RollbackConfig, RollbackInput,
+    RollbackObserver, RollbackSession, RollbackSimulation, SimEndpoint, SimNetwork,
 };
 use tethys_scene::{
     CameraSpec, EntityAssetBindings, EnvironmentSpec, LoadedScene, ProjectWorkspace,
@@ -57,7 +60,7 @@ use crate::bootstrap::{
 };
 use crate::decode::decode_component_field;
 use crate::error::{ArgusError, ArgusResult, validate_and_canonicalize_input_frame};
-use crate::recorder::{FlightRecorder, FlightRecorderConfig};
+use crate::recorder::{FlightRecorder, FlightRecorderConfig, NetDesyncRecovered};
 use crate::replay::ReplayFile;
 
 /// Default hard upper bound on `PlayRequest::max_ticks` (`18_000` ticks = 5 min @ 60 Hz).
@@ -71,6 +74,9 @@ pub const DEFAULT_CANCEL_CHECK_INTERVAL: u64 = 64;
 
 /// Default rollback injection interval in ticks for [`PlayInvariant::DeterminismCheck`] (`30`).
 pub const DEFAULT_ROLLBACK_EVERY_N_TICKS: u32 = 30;
+
+/// Default maximum allowed rollback depth in frames for [`PlayInvariant::MaxRollbackDepth`] (`8`).
+pub const DEFAULT_MAX_ROLLBACK_DEPTH: u32 = DEFAULT_MAX_ROLLBACK_FRAMES as u32;
 
 /// Maximum number of explicit simulation ticks allowed in [`PlayBudgets::gpu_budget_ticks`] (`32`).
 ///
@@ -106,8 +112,144 @@ const fn default_rollback_every_n_ticks() -> Option<u32> {
     Some(DEFAULT_ROLLBACK_EVERY_N_TICKS)
 }
 
+const fn default_max_rollback_depth() -> u32 {
+    DEFAULT_MAX_ROLLBACK_DEPTH
+}
+
 const fn default_network_peer_count() -> u16 {
     2
+}
+
+const fn default_rollback_max_frames() -> u8 {
+    DEFAULT_MAX_ROLLBACK_FRAMES
+}
+
+const fn default_rollback_input_redundancy() -> u8 {
+    DEFAULT_INPUT_REDUNDANCY
+}
+
+const fn default_rollback_checksum_interval() -> u64 {
+    DEFAULT_CHECKSUM_INTERVAL
+}
+
+/// Optional deterministic desync injection targeting one simulated peer at a specific post-step
+/// simulation tick during rollback execution in [`critic_play`].
+///
+/// `peer_index` is 0-based into the sorted active peer list (`0..peer_count`, where `0` maps to
+/// `PeerId(1)`, `1` maps to `PeerId(2)`, etc.).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlayDesyncInjection {
+    /// Post-step simulation tick (`>= 1`) at which the targeted peer's live simulation state is
+    /// deterministically perturbed to trigger BLAKE3 checksum divergence.
+    pub tick: u64,
+    /// 0-based index into the sorted active peer list (`0..peer_count`, where `0` = `PeerId(1)`).
+    pub peer_index: u16,
+}
+
+/// Deterministic rollback netcode configuration nested inside [`PlayNetworkSimConfig::rollback`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlayRollbackConfig {
+    /// Maximum rollback window depth in simulation ticks (`1..=16`, default `8`).
+    #[serde(default = "default_rollback_max_frames")]
+    pub max_rollback_frames: u8,
+    /// Local input delay in simulation ticks (`0..=3`, default `0`).
+    #[serde(default)]
+    pub input_delay: u8,
+    /// Minimum redundant local input tail bundled per unreliable datagram (`1..=16`, default `8`).
+    #[serde(default = "default_rollback_input_redundancy")]
+    pub input_redundancy: u8,
+    /// Confirmed-tick interval between periodic BLAKE3 checksum exchanges (`>= 1`, default `30`).
+    #[serde(default = "default_rollback_checksum_interval")]
+    pub checksum_interval: u64,
+    /// Optional explicit resync authority peer ID (`1..=peer_count`; defaults to lowest `PeerId(1)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resync_authority_peer: Option<u64>,
+    /// Optional deterministic desync injection targeting a single peer at a specific tick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inject_desync: Option<PlayDesyncInjection>,
+}
+
+impl Default for PlayRollbackConfig {
+    fn default() -> Self {
+        Self {
+            max_rollback_frames: DEFAULT_MAX_ROLLBACK_FRAMES,
+            input_delay: 0,
+            input_redundancy: DEFAULT_INPUT_REDUNDANCY,
+            checksum_interval: DEFAULT_CHECKSUM_INTERVAL,
+            resync_authority_peer: None,
+            inject_desync: None,
+        }
+    }
+}
+
+impl PlayRollbackConfig {
+    /// Validates rollback configuration bounds against `peer_count`.
+    pub fn validate(&self, peer_count: u16) -> ArgusResult<()> {
+        if (peer_count as usize) < MIN_ROLLBACK_PEERS || (peer_count as usize) > MAX_ROLLBACK_PEERS
+        {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "PlayNetworkSimConfig::peer_count ({peer_count}) must be within {MIN_ROLLBACK_PEERS}..={MAX_ROLLBACK_PEERS} when rollback is enabled"
+                ),
+            });
+        }
+        if self.max_rollback_frames == 0 || self.max_rollback_frames > MAX_ROLLBACK_FRAMES_LIMIT {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "PlayRollbackConfig::max_rollback_frames ({}) must be within 1..={MAX_ROLLBACK_FRAMES_LIMIT}",
+                    self.max_rollback_frames
+                ),
+            });
+        }
+        if self.input_delay > MAX_INPUT_DELAY {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "PlayRollbackConfig::input_delay ({}) must be within 0..={MAX_INPUT_DELAY}",
+                    self.input_delay
+                ),
+            });
+        }
+        if self.input_redundancy == 0 || self.input_redundancy > MAX_INPUT_REDUNDANCY {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "PlayRollbackConfig::input_redundancy ({}) must be within 1..={MAX_INPUT_REDUNDANCY}",
+                    self.input_redundancy
+                ),
+            });
+        }
+        if self.checksum_interval == 0 {
+            return Err(ArgusError::InvalidConfig {
+                reason: "PlayRollbackConfig::checksum_interval must be >= 1".to_owned(),
+            });
+        }
+        if let Some(auth_id) = self.resync_authority_peer
+            && (auth_id == 0 || auth_id > u64::from(peer_count))
+        {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "PlayRollbackConfig::resync_authority_peer ({auth_id}) must be within 1..={peer_count}"
+                ),
+            });
+        }
+        if let Some(inj) = self.inject_desync {
+            if inj.tick == 0 {
+                return Err(ArgusError::InvalidConfig {
+                    reason: "PlayDesyncInjection::tick must be >= 1".to_owned(),
+                });
+            }
+            if inj.peer_index >= peer_count {
+                return Err(ArgusError::InvalidConfig {
+                    reason: format!(
+                        "PlayDesyncInjection::peer_index ({}) must be < peer_count ({peer_count})",
+                        inj.peer_index
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Transport channel mode used when routing per-tick input frames through
@@ -155,6 +297,10 @@ pub struct PlayNetworkSimConfig {
     /// simulation seed when `None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_override: Option<u64>,
+    /// Optional deterministic rollback netcode configuration (2–8 peers using
+    /// [`tethys_net::RollbackSession`] and [`SimWorld`]'s unified checkpoint/resync API).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback: Option<PlayRollbackConfig>,
 }
 
 impl Default for PlayNetworkSimConfig {
@@ -168,6 +314,7 @@ impl Default for PlayNetworkSimConfig {
             peer_count: default_network_peer_count(),
             channel_mode: PlayNetworkChannelMode::default(),
             seed_override: None,
+            rollback: None,
         }
     }
 }
@@ -222,6 +369,9 @@ impl PlayNetworkSimConfig {
                 ),
             });
         }
+        if let Some(ref rollback) = self.rollback {
+            rollback.validate(self.peer_count)?;
+        }
         self.to_net_sim_config(0)
             .validate()
             .map_err(|err| ArgusError::InvalidConfig {
@@ -269,6 +419,22 @@ pub struct PlayNetworkStats {
     pub desync_detected: bool,
     /// Canonical hex [`StateHash`] per endpoint in ascending [`PeerId`] order.
     pub endpoint_state_hashes: Vec<String>,
+    /// Deepest single rollback depth observed across all simulated peers (`0` when rollback is disabled).
+    #[serde(default)]
+    pub max_rollback_depth: u32,
+    /// Total rollback re-simulation passes executed across all simulated peers.
+    #[serde(default)]
+    pub total_rollbacks: u64,
+    /// Total confirmed-tick BLAKE3 checksum comparisons that matched across peers.
+    #[serde(default)]
+    pub checksums_verified: u64,
+    /// Total confirmed-tick BLAKE3 checksum mismatches detected across peers (or `1` on legacy
+    /// non-rollback endpoint divergence).
+    #[serde(default)]
+    pub desync_count: u64,
+    /// Ordered log of [`NetDesyncRecovered`] recoveries applied by simulated peers.
+    #[serde(default)]
+    pub desync_recoveries: Vec<NetDesyncRecovered>,
 }
 
 mod serde_state_hash {
@@ -643,6 +809,25 @@ pub enum PlayInvariant {
         #[serde(default = "default_rollback_every_n_ticks")]
         rollback_every_n_ticks: Option<u32>,
     },
+    /// Asserts zero confirmed-tick desyncs, zero resync recoveries, and bit-identical final
+    /// `net_state_hash()` convergence across all simulated network peers.
+    ///
+    /// Requires [`PlayRequest::network_sim`] to be configured.
+    ZeroDesync {
+        /// Unique assertion identifier.
+        id: String,
+    },
+    /// Asserts that the deepest single rollback depth across all simulated network peers does not
+    /// exceed `max_depth` frames (default [`DEFAULT_MAX_ROLLBACK_DEPTH`] = `8`).
+    ///
+    /// Requires [`PlayRequest::network_sim`] to be configured.
+    MaxRollbackDepth {
+        /// Unique assertion identifier.
+        id: String,
+        /// Maximum allowed rollback depth in frames (default `8`).
+        #[serde(default = "default_max_rollback_depth")]
+        max_depth: u32,
+    },
 }
 
 impl PlayInvariant {
@@ -654,7 +839,9 @@ impl PlayInvariant {
             | Self::NoScriptErrors { id }
             | Self::NoFuelExhausted { id }
             | Self::ComponentPredicate { id, .. }
-            | Self::DeterminismCheck { id, .. } => id,
+            | Self::DeterminismCheck { id, .. }
+            | Self::ZeroDesync { id }
+            | Self::MaxRollbackDepth { id, .. } => id,
         }
     }
 
@@ -667,6 +854,8 @@ impl PlayInvariant {
             Self::NoFuelExhausted { .. } => "no_fuel_exhausted",
             Self::ComponentPredicate { .. } => "component_predicate",
             Self::DeterminismCheck { .. } => "determinism_check",
+            Self::ZeroDesync { .. } => "zero_desync",
+            Self::MaxRollbackDepth { .. } => "max_rollback_depth",
         }
     }
 }
@@ -1297,7 +1486,11 @@ pub fn critic_play_with_resources(
 
     // Build a probe catalog to pre-validate and pre-compile all invariants before `par_iter`.
     let probe_catalog = build_probe_catalog(workspace, fixed_tick, profile)?;
-    let compiled_invariants = compile_invariants(&request.invariants, &probe_catalog)?;
+    let compiled_invariants = compile_invariants(
+        &request.invariants,
+        &probe_catalog,
+        request.network_sim.is_some(),
+    )?;
 
     let loaded_script_paths: Vec<String> = workspace
         .config
@@ -1908,8 +2101,938 @@ impl MultiEndpointNetSim {
             endpoints_converged,
             desync_detected: !endpoints_converged,
             endpoint_state_hashes,
+            max_rollback_depth: 0,
+            total_rollbacks: 0,
+            checksums_verified: 0,
+            desync_count: u64::from(!endpoints_converged),
+            desync_recoveries: Vec::new(),
         })
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct RollbackTickInput {
+    events: Vec<InputEvent>,
+}
+
+impl RollbackTickInput {
+    fn from_frame(frame: Option<&TickInputFrame>) -> Self {
+        match frame {
+            Some(f) if !f.events.is_empty() => Self {
+                events: f.events.clone(),
+            },
+            _ => Self::default(),
+        }
+    }
+}
+
+impl RollbackInput for RollbackTickInput {
+    fn encode_input(&self, out: &mut Vec<u8>) -> NetResult<()> {
+        if self.events.is_empty() {
+            return Ok(());
+        }
+        bincode::serialize_into(out, &self.events)
+            .map_err(|err| NetError::Protocol(format!("failed to encode RollbackTickInput: {err}")))
+    }
+
+    fn decode_input(bytes: &[u8]) -> NetResult<Self> {
+        if bytes.is_empty() {
+            return Ok(Self::default());
+        }
+        let events: Vec<InputEvent> = bincode::deserialize(bytes).map_err(|err| {
+            NetError::Protocol(format!("failed to decode RollbackTickInput: {err}"))
+        })?;
+        Ok(Self { events })
+    }
+}
+
+#[derive(Default)]
+struct ArgusRollbackObserver {
+    desync_recoveries: Vec<NetDesyncRecovered>,
+}
+
+impl RollbackObserver for ArgusRollbackObserver {
+    fn on_desync_recovered(&mut self, event: &DesyncRecoveredEvent) {
+        self.desync_recoveries
+            .push(NetDesyncRecovered::from_net_event(event));
+    }
+}
+
+fn inject_deterministic_desync(sim: &mut SimWorld) {
+    let world = sim.world_mut();
+    // Always advance deterministic SimRng so even entity-free scenes diverge cleanly.
+    let _ = world.rng_mut().next_u64();
+    // Also perturb the first dynamic RigidBody's Transform3D (or first Transform3D) if present.
+    let target_entity = world
+        .iter_entities()
+        .find(|&e| {
+            world
+                .get::<RigidBody>(e)
+                .ok()
+                .flatten()
+                .is_some_and(|rb| rb.body_type == RigidBodyType::Dynamic as u8)
+                && world.get::<Transform3D>(e).ok().flatten().is_some()
+        })
+        .or_else(|| {
+            world
+                .iter_entities()
+                .find(|&e| world.get::<Transform3D>(e).ok().flatten().is_some())
+        });
+    if let Some(eid) = target_entity
+        && let Ok(Some(tf)) = world.get_mut::<Transform3D>(eid)
+    {
+        tf.pos[0] = canonicalize_zero_f32(tf.pos[0] + 0.25);
+    }
+}
+
+struct ArgusRollbackSim<'a> {
+    booted: BootstrappedSim,
+    recorder: Option<FlightRecorder>,
+    trackers: Option<Vec<InvariantTracker>>,
+    compiled_invariants: &'a [CompiledInvariant],
+    budgets: &'a PlayBudgets,
+    loaded_script_paths: &'a [String],
+    profile: WorldProfileConfig,
+    bot_entity: Option<&'a str>,
+    bot_path: Vec<[f32; 3]>,
+    inject_desync_at_tick: Option<u64>,
+    desync_recovered: bool,
+    first_script_err: Option<(u64, ScriptError)>,
+    max_script_fuel_observed: u64,
+    max_active_entities_observed: u32,
+    max_dynamic_bodies_observed: u32,
+    first_fuel_budget_violation: Option<(u64, u64)>,
+    first_entity_budget_violation: Option<(u64, u32)>,
+    first_body_budget_violation: Option<(u64, u32)>,
+    last_observed_tick: u64,
+}
+
+impl RollbackSimulation for ArgusRollbackSim<'_> {
+    type Input = RollbackTickInput;
+
+    fn save_checkpoint(&mut self, slot: usize) -> NetResult<()> {
+        self.booted.sim.capture_checkpoint(slot).map_err(|err| {
+            NetError::Protocol(format!("capture_checkpoint({slot}) failed: {err}"))
+        })?;
+        Ok(())
+    }
+
+    fn load_checkpoint(&mut self, slot: usize) -> NetResult<()> {
+        let restored_tick = self.booted.sim.restore_checkpoint(slot).map_err(|err| {
+            NetError::Protocol(format!("restore_checkpoint({slot}) failed: {err}"))
+        })?;
+        self.booted.scripts.clear_guards();
+        self.booted.scripts.clear_audio_cmds();
+        if let Some(rec) = self.recorder.as_mut()
+            && rec.truncate_after(restored_tick).is_err()
+        {
+            rec.record_initial_at_tick(restored_tick, self.booted.sim.world_mut())
+                .map_err(|err| {
+                    NetError::Protocol(format!(
+                        "flight recorder reset at checkpoint tick {restored_tick} failed: {err}"
+                    ))
+                })?;
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, tick: u64, inputs: &[(PeerId, Self::Input)]) -> NetResult<()> {
+        let mut merged_events = Vec::new();
+        for (_, peer_in) in inputs {
+            if !peer_in.events.is_empty() {
+                merged_events.extend(peer_in.events.iter().cloned());
+            }
+        }
+        let opt_frame = if merged_events.is_empty() {
+            None
+        } else {
+            Some(TickInputFrame {
+                tick,
+                events: merged_events,
+            })
+        };
+
+        let post_tick = tick.saturating_add(1);
+        if let Some(rec) = self.recorder.as_mut() {
+            match rec.step_and_record(&mut self.booted.sim, &mut self.booted.scripts, opt_frame) {
+                Ok(_) => {}
+                Err(ArgusError::Script(script_err)) => {
+                    if let ScriptError::FuelExhausted(ref payload) = script_err {
+                        if payload.budget > self.max_script_fuel_observed {
+                            self.max_script_fuel_observed = payload.budget;
+                        }
+                        if self.first_fuel_budget_violation.is_none()
+                            && let Some(limit) = self.budgets.max_script_fuel_per_tick
+                            && payload.budget > limit
+                        {
+                            self.first_fuel_budget_violation = Some((post_tick, payload.budget));
+                        }
+                    }
+                    if let Some(ref mut trackers) = self.trackers {
+                        for (inv, tracker) in
+                            self.compiled_invariants.iter().zip(trackers.iter_mut())
+                        {
+                            tracker.observe_script_error(post_tick, &script_err, inv);
+                        }
+                    }
+                    self.first_script_err = Some((post_tick, script_err));
+                    return Err(NetError::Protocol("script_abort".to_owned()));
+                }
+                Err(other) => {
+                    return Err(NetError::Protocol(format!(
+                        "step_and_record failed at tick {post_tick}: {other}"
+                    )));
+                }
+            }
+        } else {
+            if let Some(frame) = opt_frame {
+                self.booted.sim.stage_input_frame(frame);
+            }
+            if let Err(script_err) = self.booted.scripts.step_sim_world(&mut self.booted.sim) {
+                self.booted.scripts.clear_guards();
+                self.booted.scripts.clear_audio_cmds();
+                self.first_script_err = Some((post_tick, script_err));
+                return Err(NetError::Protocol("script_abort".to_owned()));
+            }
+        }
+        self.booted.scripts.clear_guards();
+        self.booted.scripts.clear_audio_cmds();
+
+        if self.inject_desync_at_tick == Some(post_tick) && !self.desync_recovered {
+            inject_deterministic_desync(&mut self.booted.sim);
+        }
+
+        if post_tick > self.last_observed_tick {
+            self.last_observed_tick = post_tick;
+            if let Some(bot_name) = self.bot_entity
+                && let Ok(Some(pos)) = sample_named_entity_pos(self.booted.sim.world(), bot_name)
+            {
+                self.bot_path.push(pos);
+            }
+            if self.trackers.is_some() {
+                let tick_fuel = sum_tick_script_fuel(&self.booted, self.loaded_script_paths);
+                if tick_fuel > self.max_script_fuel_observed {
+                    self.max_script_fuel_observed = tick_fuel;
+                }
+                if self.first_fuel_budget_violation.is_none()
+                    && let Some(limit) = self.budgets.max_script_fuel_per_tick
+                    && tick_fuel > limit
+                {
+                    self.first_fuel_budget_violation = Some((post_tick, tick_fuel));
+                }
+
+                let active_entities = self.booted.sim.world().entity_count();
+                if active_entities > self.max_active_entities_observed {
+                    self.max_active_entities_observed = active_entities;
+                }
+                if self.first_entity_budget_violation.is_none()
+                    && let Some(limit) = self.budgets.max_active_entities
+                    && active_entities > limit
+                {
+                    self.first_entity_budget_violation = Some((post_tick, active_entities));
+                }
+
+                let dynamic_bodies = count_dynamic_bodies(self.booted.sim.world());
+                if dynamic_bodies > self.max_dynamic_bodies_observed {
+                    self.max_dynamic_bodies_observed = dynamic_bodies;
+                }
+                if self.first_body_budget_violation.is_none()
+                    && let Some(limit) = self.budgets.max_dynamic_bodies
+                    && dynamic_bodies > limit
+                {
+                    self.first_body_budget_violation = Some((post_tick, dynamic_bodies));
+                }
+
+                if let Some(ref mut trackers) = self.trackers {
+                    for (inv, tracker) in self.compiled_invariants.iter().zip(trackers.iter_mut()) {
+                        tracker
+                            .observe_world_state(
+                                post_tick,
+                                self.booted.sim.world(),
+                                inv,
+                                self.profile,
+                            )
+                            .map_err(|err| {
+                                NetError::Protocol(format!(
+                                    "invariant observation failed at tick {post_tick}: {err}"
+                                ))
+                            })?;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn state_hash(&self) -> [u8; 32] {
+        *self.booted.sim.net_state_hash().as_bytes()
+    }
+
+    fn capture_resync_snapshot_into(&mut self, out: &mut Vec<u8>) -> NetResult<()> {
+        self.booted
+            .sim
+            .capture_resync_snapshot_into(out)
+            .map_err(|err| {
+                NetError::Protocol(format!("capture_resync_snapshot_into failed: {err}"))
+            })
+    }
+
+    fn restore_resync_snapshot(&mut self, bytes: &[u8]) -> NetResult<u64> {
+        let restored_tick = self
+            .booted
+            .sim
+            .restore_resync_snapshot(bytes)
+            .map_err(|err| NetError::Protocol(format!("restore_resync_snapshot failed: {err}")))?;
+        self.desync_recovered = true;
+        self.booted.scripts.clear_guards();
+        self.booted.scripts.clear_audio_cmds();
+        if let Some(rec) = self.recorder.as_mut()
+            && rec.truncate_after(restored_tick).is_err()
+        {
+            rec.record_initial_at_tick(restored_tick, self.booted.sim.world_mut())
+                .map_err(|err| {
+                    NetError::Protocol(format!(
+                        "flight recorder reset at resync tick {restored_tick} failed: {err}"
+                    ))
+                })?;
+        }
+        Ok(restored_tick)
+    }
+}
+
+struct RollbackPeerRuntime<'a> {
+    endpoint: SimEndpoint,
+    session: RollbackSession<RollbackTickInput>,
+    sim: ArgusRollbackSim<'a>,
+    observer: ArgusRollbackObserver,
+}
+
+#[allow(clippy::too_many_lines)]
+fn execute_single_seed_rollback(
+    seed_idx: usize,
+    seed: u64,
+    net_cfg: &PlayNetworkSimConfig,
+    rb_cfg: &PlayRollbackConfig,
+    ctx: SeedExecContext<'_>,
+) -> ArgusResult<SeedWorkerSummary> {
+    check_cancelled(ctx.cancel, || {
+        format!("critic.play rollback cancelled before seed {seed}")
+    })?;
+
+    let net = SimNetwork::new_shared(net_cfg.to_net_sim_config(seed)).map_err(|err| {
+        ArgusError::InvalidConfig {
+            reason: err.to_string(),
+        }
+    })?;
+
+    let peer_ids: Vec<PeerId> = (1..=net_cfg.peer_count)
+        .map(|n| PeerId(u64::from(n)))
+        .collect();
+    let authority_peer = rb_cfg
+        .resync_authority_peer
+        .map(PeerId)
+        .unwrap_or(PeerId(1));
+
+    let mut peers: Vec<RollbackPeerRuntime<'_>> = Vec::with_capacity(peer_ids.len());
+    for (idx, &peer_id) in peer_ids.iter().enumerate() {
+        check_cancelled(ctx.cancel, || {
+            format!(
+                "critic.play rollback cancelled while hydrating peer {} for seed {seed}",
+                peer_id.0
+            )
+        })?;
+
+        let endpoint = SimNetwork::create_endpoint_with_id(&net, peer_id).map_err(|err| {
+            ArgusError::InvalidConfig {
+                reason: err.to_string(),
+            }
+        })?;
+
+        let mut rcfg = RollbackConfig::new(peer_id, peer_ids.clone());
+        rcfg.resync_authority = Some(authority_peer);
+        rcfg.max_rollback_frames = rb_cfg.max_rollback_frames;
+        rcfg.input_delay = rb_cfg.input_delay;
+        rcfg.input_redundancy = rb_cfg.input_redundancy;
+        rcfg.checksum_interval = rb_cfg.checksum_interval;
+        let checkpoint_slots = rcfg.required_checkpoint_slots();
+        let session = RollbackSession::<RollbackTickInput>::new(rcfg).map_err(|err| {
+            ArgusError::InvalidConfig {
+                reason: err.to_string(),
+            }
+        })?;
+
+        let direct_bot_schedule = match ctx.compiled_nav_bot {
+            Some(bot) if bot.action_mapping.is_none() => Some(build_direct_nav_bot_schedule(bot)?),
+            _ => None,
+        };
+        let mut booted = build_scene_sim_internal(
+            ctx.workspace,
+            ctx.scripts,
+            ctx.scene_dir,
+            seed,
+            Some(Arc::clone(ctx.shared_static)),
+            ctx.assets,
+            ctx.worker_resources,
+            direct_bot_schedule,
+            checkpoint_slots,
+            None,
+        )?;
+        if let Some(bot) = ctx.compiled_nav_bot
+            && bot.action_mapping.is_none()
+        {
+            initialize_direct_nav_bot_agent(&mut booted.sim, bot)?;
+        }
+
+        let is_primary = idx == 0;
+        let mut bot_path = if is_primary && ctx.compiled_nav_bot.is_some() {
+            Vec::with_capacity((ctx.max_ticks as usize).saturating_add(1).min(65_536))
+        } else {
+            Vec::new()
+        };
+        if is_primary
+            && let Some(bot) = ctx.compiled_nav_bot
+            && let Some(pos) = sample_named_entity_pos(booted.sim.world(), &bot.entity)?
+        {
+            bot_path.push(pos);
+        }
+
+        let (recorder, trackers, max_entities, max_bodies, ent_viol, body_viol) = if is_primary {
+            let mut rec = FlightRecorder::new(ctx.recorder_config)?;
+            rec.record_initial(booted.sim.world_mut())?;
+            let mut trks: Vec<InvariantTracker> = ctx
+                .compiled_invariants
+                .iter()
+                .map(|inv| InvariantTracker::new(inv, &booted))
+                .collect();
+            for (inv, tracker) in ctx.compiled_invariants.iter().zip(trks.iter_mut()) {
+                tracker.observe_world_state(0, booted.sim.world(), inv, ctx.profile)?;
+            }
+            let init_entities = booted.sim.world().entity_count();
+            let init_bodies = count_dynamic_bodies(booted.sim.world());
+            let ent_v = ctx
+                .budgets
+                .max_active_entities
+                .filter(|&limit| init_entities > limit)
+                .map(|_| (0u64, init_entities));
+            let body_v = ctx
+                .budgets
+                .max_dynamic_bodies
+                .filter(|&limit| init_bodies > limit)
+                .map(|_| (0u64, init_bodies));
+            (
+                Some(rec),
+                Some(trks),
+                init_entities,
+                init_bodies,
+                ent_v,
+                body_v,
+            )
+        } else {
+            (None, None, 0, 0, None, None)
+        };
+
+        let inject_desync_at_tick = rb_cfg
+            .inject_desync
+            .filter(|inj| usize::from(inj.peer_index) == idx)
+            .map(|inj| inj.tick);
+
+        peers.push(RollbackPeerRuntime {
+            endpoint,
+            session,
+            sim: ArgusRollbackSim {
+                booted,
+                recorder,
+                trackers,
+                compiled_invariants: ctx.compiled_invariants,
+                budgets: ctx.budgets,
+                loaded_script_paths: ctx.loaded_script_paths,
+                profile: ctx.profile,
+                bot_entity: if is_primary {
+                    ctx.compiled_nav_bot.map(|b| b.entity.as_str())
+                } else {
+                    None
+                },
+                bot_path,
+                inject_desync_at_tick,
+                desync_recovered: false,
+                first_script_err: None,
+                max_script_fuel_observed: 0,
+                max_active_entities_observed: max_entities,
+                max_dynamic_bodies_observed: max_bodies,
+                first_fuel_budget_violation: None,
+                first_entity_budget_violation: ent_viol,
+                first_body_budget_violation: body_viol,
+                last_observed_tick: 0,
+            },
+            observer: ArgusRollbackObserver::default(),
+        });
+    }
+
+    let mut action_bot_driver = ctx
+        .compiled_nav_bot
+        .filter(|bot| bot.action_mapping.is_some())
+        .map(|_| NavBotInputDriver::new());
+    let mut cached_bot_inputs: BTreeMap<u64, RollbackTickInput> = BTreeMap::new();
+
+    let fixed_tick_us = if ctx.fixed_tick.is_valid() {
+        ((1_000_000u128 * u128::from(ctx.fixed_tick.dt_num()))
+            / u128::from(ctx.fixed_tick.dt_den())) as u64
+    } else {
+        16_666
+    };
+    let rtt_ticks = u64::from(net_cfg.rtt_ms)
+        .saturating_mul(1_000)
+        .div_ceil(fixed_tick_us.max(1))
+        .max(1);
+    let max_driver_frames = ctx
+        .max_ticks
+        .saturating_mul(4)
+        .saturating_add(rtt_ticks.saturating_mul(64))
+        .saturating_add(512);
+
+    let mut all_recoveries: Vec<NetDesyncRecovered> = Vec::new();
+    let mut aborted = false;
+
+    // 1. Main rollback simulation loop until every peer reaches `ctx.max_ticks`.
+    for frame_idx in 0..max_driver_frames {
+        if frame_idx % ctx.cancel_interval == 0 {
+            check_cancelled(ctx.cancel, || {
+                format!("critic.play rollback cancelled at seed {seed} frame {frame_idx}")
+            })?;
+        }
+
+        if peers
+            .iter()
+            .all(|p| p.session.current_tick() >= ctx.max_ticks)
+        {
+            break;
+        }
+
+        for (idx, peer) in peers.iter_mut().enumerate() {
+            let cur_tick = peer.session.current_tick();
+            if cur_tick < ctx.max_ticks {
+                let local_input = if idx == 0 {
+                    let target_tick = cur_tick.saturating_add(u64::from(rb_cfg.input_delay));
+                    if let (Some(bot), Some(driver)) =
+                        (ctx.compiled_nav_bot, action_bot_driver.as_mut())
+                    {
+                        if let Some(existing) = cached_bot_inputs.get(&target_tick) {
+                            existing.clone()
+                        } else {
+                            let frame = driver.compute_tick_input(
+                                target_tick,
+                                peer.sim.booted.sim.world(),
+                                bot,
+                                ctx.bot_nav_world,
+                                ctx.profile,
+                            )?;
+                            let rb_in = RollbackTickInput::from_frame(frame.as_ref());
+                            cached_bot_inputs.insert(target_tick, rb_in.clone());
+                            rb_in
+                        }
+                    } else {
+                        RollbackTickInput::from_frame(ctx.compiled_inputs.get_for_tick(target_tick))
+                    }
+                } else {
+                    RollbackTickInput::default()
+                };
+
+                if let Err(err) = peer.session.advance_tick(
+                    &mut peer.sim,
+                    &mut peer.endpoint,
+                    local_input,
+                    &mut peer.observer,
+                ) {
+                    if peer.sim.first_script_err.is_some() {
+                        aborted = true;
+                        break;
+                    }
+                    return Err(ArgusError::InvalidConfig {
+                        reason: format!(
+                            "rollback advance_tick failed on peer {}: {err}",
+                            peer.session.local_peer().0
+                        ),
+                    });
+                }
+            } else if let Err(err) =
+                peer.session
+                    .poll_network(&mut peer.sim, &mut peer.endpoint, &mut peer.observer)
+            {
+                if peer.sim.first_script_err.is_some() {
+                    aborted = true;
+                    break;
+                }
+                return Err(ArgusError::InvalidConfig {
+                    reason: format!(
+                        "rollback poll_network failed on peer {}: {err}",
+                        peer.session.local_peer().0
+                    ),
+                });
+            }
+
+            if !peer.observer.desync_recoveries.is_empty() {
+                all_recoveries.append(&mut peer.observer.desync_recoveries);
+            }
+        }
+
+        if aborted {
+            break;
+        }
+
+        {
+            let mut guard = net
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.advance_tick(ctx.fixed_tick);
+        }
+    }
+
+    // 2. Bounded drain & settlement loop so confirmed ticks, periodic BLAKE3 checksums, and any
+    //    triggered `ChannelId::RESYNC` snapshots finish cleanly across all peers.
+    if !aborted && ctx.max_ticks > 0 {
+        let max_drain_frames = rtt_ticks
+            .saturating_mul(64)
+            .saturating_add(rb_cfg.checksum_interval.saturating_mul(4))
+            .saturating_add(256);
+        let mut quiet_frames = 0u32;
+        let mut prev_progress: Option<(u64, u64, u64, u64)> = None;
+
+        for drain_idx in 0..max_drain_frames {
+            if drain_idx % ctx.cancel_interval == 0 {
+                check_cancelled(ctx.cancel, || {
+                    format!("critic.play rollback drain cancelled at seed {seed} step {drain_idx}")
+                })?;
+            }
+
+            for (idx, peer) in peers.iter_mut().enumerate() {
+                let cur_tick = peer.session.current_tick();
+                let res = if cur_tick < ctx.max_ticks {
+                    let local_input = if idx == 0 {
+                        let target_tick = cur_tick.saturating_add(u64::from(rb_cfg.input_delay));
+                        RollbackTickInput::from_frame(ctx.compiled_inputs.get_for_tick(target_tick))
+                    } else {
+                        RollbackTickInput::default()
+                    };
+                    peer.session
+                        .advance_tick(
+                            &mut peer.sim,
+                            &mut peer.endpoint,
+                            local_input,
+                            &mut peer.observer,
+                        )
+                        .map(|_| ())
+                } else {
+                    peer.session
+                        .poll_network(&mut peer.sim, &mut peer.endpoint, &mut peer.observer)
+                        .map(|_| ())
+                };
+                if let Err(err) = res {
+                    if peer.sim.first_script_err.is_some() {
+                        aborted = true;
+                        break;
+                    }
+                    return Err(ArgusError::InvalidConfig {
+                        reason: format!(
+                            "rollback drain failed on peer {}: {err}",
+                            peer.session.local_peer().0
+                        ),
+                    });
+                }
+                if !peer.observer.desync_recoveries.is_empty() {
+                    all_recoveries.append(&mut peer.observer.desync_recoveries);
+                }
+            }
+
+            if aborted {
+                break;
+            }
+
+            let net_stats_snap = {
+                let mut guard = net
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.advance_tick(ctx.fixed_tick);
+                guard.stats().clone()
+            };
+
+            let all_at_target = peers
+                .iter()
+                .all(|p| p.session.current_tick() >= ctx.max_ticks);
+            let all_confirmed = peers
+                .iter()
+                .all(|p| p.session.confirmed_tick() >= ctx.max_ticks);
+            let none_in_flight = peers.iter().all(|p| {
+                p.session.in_flight_resync_epoch().is_none() && !p.session.is_catching_up()
+            });
+            let reliable_settled =
+                net_stats_snap.reliable_delivered >= net_stats_snap.reliable_sent;
+
+            let total_verified: u64 = peers
+                .iter()
+                .map(|p| p.session.stats().checksums_verified)
+                .sum();
+            let total_detected: u64 = peers
+                .iter()
+                .map(|p| p.session.stats().desyncs_detected)
+                .sum();
+            let total_recovered: u64 = peers
+                .iter()
+                .map(|p| p.session.stats().desyncs_recovered)
+                .sum();
+            let progress = (
+                net_stats_snap.reliable_sent,
+                total_verified,
+                total_detected,
+                total_recovered,
+            );
+
+            if all_at_target && all_confirmed && none_in_flight && reliable_settled {
+                if prev_progress == Some(progress) {
+                    quiet_frames = quiet_frames.saturating_add(1);
+                    if quiet_frames >= 2 {
+                        break;
+                    }
+                } else {
+                    quiet_frames = 0;
+                }
+            } else {
+                quiet_frames = 0;
+            }
+            prev_progress = Some(progress);
+        }
+    }
+
+    // 3. Collect rollback telemetry, record `NetDesyncRecovered` events into `FlightRecorder`,
+    //    and verify final `net_state_hash()` & `state_hash()` convergence across all peers.
+    let ticks_executed = peers[0].session.current_tick();
+    let final_state_hash = peers[0].sim.booted.sim.state_hash();
+    let primary_net_hash = peers[0].sim.booted.sim.net_state_hash();
+
+    let mut endpoint_state_hashes = Vec::with_capacity(peers.len());
+    let mut endpoints_converged = true;
+    for peer in &peers {
+        let h_state = peer.sim.booted.sim.state_hash();
+        let h_net = peer.sim.booted.sim.net_state_hash();
+        if h_net != primary_net_hash
+            || h_state != final_state_hash
+            || peer.session.current_tick() != ticks_executed
+            || peer.sim.first_script_err.is_some()
+        {
+            endpoints_converged = false;
+        }
+        endpoint_state_hashes.push(h_state.to_hex());
+    }
+
+    let max_rollback_depth = peers
+        .iter()
+        .map(|p| u32::from(p.session.stats().max_rollback_depth))
+        .max()
+        .unwrap_or(0);
+    let total_rollbacks: u64 = peers
+        .iter()
+        .map(|p| p.session.stats().total_rollbacks)
+        .sum();
+    let checksums_verified: u64 = peers
+        .iter()
+        .filter(|p| !p.session.is_resync_authority())
+        .map(|p| p.session.stats().checksums_verified)
+        .sum();
+    let non_auth_desyncs: u64 = peers
+        .iter()
+        .filter(|p| !p.session.is_resync_authority())
+        .map(|p| p.session.stats().desyncs_detected)
+        .sum();
+    let auth_desyncs: u64 = peers
+        .iter()
+        .filter(|p| p.session.is_resync_authority())
+        .map(|p| p.session.stats().desyncs_detected)
+        .sum();
+    let desync_count = non_auth_desyncs.max(auth_desyncs);
+
+    let net_stats = net
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .stats()
+        .clone();
+
+    let network_stats = PlayNetworkStats {
+        effective_seed: net_stats.effective_seed,
+        peer_count: net_cfg.peer_count,
+        packets_sent: net_stats.packets_sent,
+        packets_dropped: net_stats.packets_dropped,
+        packets_reordered: net_stats.packets_reordered,
+        packets_duplicated: net_stats.packets_duplicated,
+        reliable_retransmits: net_stats.reliable_retransmits,
+        reliable_hol_stall_ticks: net_stats.reliable_hol_stall_ticks,
+        endpoints_converged,
+        desync_detected: !endpoints_converged,
+        endpoint_state_hashes,
+        max_rollback_depth,
+        total_rollbacks,
+        checksums_verified,
+        desync_count,
+        desync_recoveries: all_recoveries.clone(),
+    };
+
+    let primary = peers.remove(0);
+    let mut recorder = primary
+        .sim
+        .recorder
+        .expect("primary peer always owns FlightRecorder");
+    for ev in &all_recoveries {
+        recorder.record_net_desync_recovered(ev.clone());
+    }
+
+    let mut trackers = primary
+        .sim
+        .trackers
+        .expect("primary peer always owns InvariantTrackers");
+    let runtime_abort_err = primary.sim.first_script_err;
+    let aborted_mid_tick = runtime_abort_err.is_some();
+    let expected_abort = runtime_abort_err
+        .as_ref()
+        .map(|(abort_tick, err)| (*abort_tick, err.code()));
+
+    let mut extra_verification_ticks = 0u64;
+    for (inv, tracker) in ctx.compiled_invariants.iter().zip(trackers.iter_mut()) {
+        if let CompiledInvariant::DeterminismCheck {
+            id,
+            rollback_every_n_ticks,
+        } = inv
+        {
+            let outcome = run_hot_vm_single_slot_rollback_check(
+                seed,
+                *rollback_every_n_ticks,
+                ticks_executed,
+                final_state_hash,
+                expected_abort,
+                ctx,
+            )?;
+            extra_verification_ticks =
+                extra_verification_ticks.saturating_add(outcome.ticks_stepped);
+            tracker.determinism_result = Some(AssertionResult {
+                id: id.clone(),
+                kind: "determinism_check".to_owned(),
+                passed: outcome.passed,
+                fail_tick: outcome.fail_tick,
+                detail: outcome.detail,
+            });
+        }
+    }
+
+    let mut assertions: Vec<AssertionResult> = ctx
+        .compiled_invariants
+        .iter()
+        .zip(trackers)
+        .map(|(inv, tracker)| tracker.finalize(inv, ticks_executed, Some(&network_stats)))
+        .collect();
+
+    if network_stats.desync_detected {
+        let primary_hex = final_state_hash.to_hex();
+        let mismatched = network_stats
+            .endpoint_state_hashes
+            .iter()
+            .skip(1)
+            .filter(|h| h.as_str() != primary_hex.as_str())
+            .count();
+        assertions.push(AssertionResult {
+            id: "network_endpoint_convergence".to_owned(),
+            kind: "network_convergence".to_owned(),
+            passed: false,
+            fail_tick: Some(ticks_executed),
+            detail: format!(
+                "network endpoint state_hash diverged across {} peers at tick {}: primary={} ({mismatched} remote endpoint(s) mismatched)",
+                network_stats.peer_count, ticks_executed, primary_hex
+            ),
+        });
+    }
+
+    let mut budget_violations = Vec::new();
+    if let (Some(limit), Some((tick, observed))) = (
+        ctx.budgets.max_script_fuel_per_tick,
+        primary.sim.first_fuel_budget_violation,
+    ) {
+        budget_violations.push(format!(
+            "max_script_fuel_per_tick exceeded at tick {tick}: observed {observed} > limit {limit}"
+        ));
+    }
+    if let (Some(limit), Some((tick, observed))) = (
+        ctx.budgets.max_active_entities,
+        primary.sim.first_entity_budget_violation,
+    ) {
+        budget_violations.push(format!(
+            "max_active_entities exceeded at tick {tick}: observed {observed} > limit {limit}"
+        ));
+    }
+    if let (Some(limit), Some((tick, observed))) = (
+        ctx.budgets.max_dynamic_bodies,
+        primary.sim.first_body_budget_violation,
+    ) {
+        budget_violations.push(format!(
+            "max_dynamic_bodies exceeded at tick {tick}: observed {observed} > limit {limit}"
+        ));
+    }
+    if let Some((abort_tick, ref script_err)) = runtime_abort_err {
+        let covered_by_assertion = assertions
+            .iter()
+            .any(|a| !a.passed && (a.kind == "no_script_errors" || a.kind == "no_fuel_exhausted"));
+        if !covered_by_assertion {
+            budget_violations.push(format!(
+                "unhandled script abort at tick {abort_tick} ({}): {}",
+                script_err.code(),
+                script_err
+            ));
+        }
+    }
+
+    let passed = assertions.iter().all(|a| a.passed)
+        && budget_violations.is_empty()
+        && runtime_abort_err.is_none();
+
+    let report = SeedRunReport {
+        seed,
+        passed,
+        ticks_executed,
+        final_state_hash,
+        max_script_fuel_observed: primary.sim.max_script_fuel_observed,
+        max_active_entities_observed: primary.sim.max_active_entities_observed,
+        max_dynamic_bodies_observed: primary.sim.max_dynamic_bodies_observed,
+        assertions,
+        budget_violations,
+        network_stats: Some(network_stats),
+    };
+
+    let failed = !report.passed;
+    {
+        let mut guard = ctx
+            .retained_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let should_retain = match guard.as_ref() {
+            None => true,
+            Some(existing) => RetainedRecorderCandidate::beats(failed, seed_idx, existing),
+        };
+        if should_retain {
+            *guard = Some(RetainedRecorderCandidate {
+                seed_idx,
+                seed,
+                failed,
+                aborted_mid_tick,
+                recorder,
+                catalog: primary.sim.booted.catalog,
+                entity_ids: primary.sim.booted.hydrated.entity_ids,
+                bot_path: primary.sim.bot_path,
+                base_rev: primary.sim.booted.base_rev,
+            });
+        }
+    }
+
+    Ok(SeedWorkerSummary {
+        seed_idx,
+        report,
+        extra_verification_ticks,
+    })
 }
 
 fn run_seed_isolated(
@@ -1946,6 +3069,12 @@ fn execute_single_seed(
     check_cancelled(ctx.cancel, || {
         format!("critic.play cancelled before seed {seed}")
     })?;
+
+    if let Some(net_cfg) = ctx.network_sim
+        && let Some(ref rb_cfg) = net_cfg.rollback
+    {
+        return execute_single_seed_rollback(seed_idx, seed, net_cfg, rb_cfg, ctx);
+    }
 
     // Normal recorded pass uses `checkpoint_slots = 0` because `FlightRecorder` captures POD ECS
     // keyframes/deltas directly without allocating Rapier physics snapshot pools.
@@ -2173,46 +3302,46 @@ fn execute_single_seed(
         }
     }
 
+    let network_stats = match multi_net.as_mut() {
+        Some(net_sim) => Some(net_sim.drain_and_finalize(
+            final_state_hash,
+            ticks_executed,
+            ctx.fixed_tick,
+            seed,
+            ctx.cancel,
+            ctx.cancel_interval,
+        )?),
+        None => None,
+    };
+
     let mut assertions: Vec<AssertionResult> = ctx
         .compiled_invariants
         .iter()
         .zip(trackers)
-        .map(|(inv, tracker)| tracker.finalize(inv, ticks_executed))
+        .map(|(inv, tracker)| tracker.finalize(inv, ticks_executed, network_stats.as_ref()))
         .collect();
 
-    let network_stats = match multi_net.as_mut() {
-        Some(net_sim) => {
-            let stats = net_sim.drain_and_finalize(
-                final_state_hash,
-                ticks_executed,
-                ctx.fixed_tick,
-                seed,
-                ctx.cancel,
-                ctx.cancel_interval,
-            )?;
-            if stats.desync_detected {
-                let primary_hex = final_state_hash.to_hex();
-                let mismatched = stats
-                    .endpoint_state_hashes
-                    .iter()
-                    .skip(1)
-                    .filter(|h| h.as_str() != primary_hex.as_str())
-                    .count();
-                assertions.push(AssertionResult {
-                    id: "network_endpoint_convergence".to_owned(),
-                    kind: "network_convergence".to_owned(),
-                    passed: false,
-                    fail_tick: Some(ticks_executed),
-                    detail: format!(
-                        "network endpoint state_hash diverged across {} peers at tick {}: primary={} ({mismatched} remote endpoint(s) mismatched)",
-                        stats.peer_count, ticks_executed, primary_hex
-                    ),
-                });
-            }
-            Some(stats)
-        }
-        None => None,
-    };
+    if let Some(ref stats) = network_stats
+        && stats.desync_detected
+    {
+        let primary_hex = final_state_hash.to_hex();
+        let mismatched = stats
+            .endpoint_state_hashes
+            .iter()
+            .skip(1)
+            .filter(|h| h.as_str() != primary_hex.as_str())
+            .count();
+        assertions.push(AssertionResult {
+            id: "network_endpoint_convergence".to_owned(),
+            kind: "network_convergence".to_owned(),
+            passed: false,
+            fail_tick: Some(ticks_executed),
+            detail: format!(
+                "network endpoint state_hash diverged across {} peers at tick {}: primary={} ({mismatched} remote endpoint(s) mismatched)",
+                stats.peer_count, ticks_executed, primary_hex
+            ),
+        });
+    }
 
     let mut budget_violations = Vec::new();
     if let (Some(limit), Some((tick, observed))) = (
@@ -2383,7 +3512,6 @@ fn run_hot_vm_single_slot_rollback_check(
             let k_rb = k_rb_max.min(target_ticks - step_idx);
             if k_rb > 0 {
                 rb.sim.capture_checkpoint(0)?;
-                let saved_input = rb.scripts.snapshot_input_state();
                 let saved_driver = action_bot_driver.clone();
 
                 let mut lookahead_cursor = main_cursor;
@@ -2428,10 +3556,9 @@ fn run_hot_vm_single_slot_rollback_check(
 
                 let lookahead_hash = rb.sim.state_hash();
 
-                // Restore single rolling slot `0` and `ScriptInputState` on the EXACT SAME hot
-                // `ScriptRuntime` instance!
+                // Restore single rolling slot `0` (which owns `ScriptInputState` inside `SimWorld`)
+                // on the EXACT SAME hot `ScriptRuntime` instance!
                 rb.sim.restore_checkpoint(0)?;
-                rb.scripts.restore_input_state(&saved_input);
                 action_bot_driver = saved_driver;
                 rb.scripts.clear_guards();
                 rb.scripts.clear_audio_cmds();
@@ -3548,6 +4675,12 @@ impl CompiledInputSchedule {
             None
         }
     }
+
+    #[inline]
+    fn get_for_tick(&self, tick: u64) -> Option<&TickInputFrame> {
+        let idx = self.frames.binary_search_by_key(&tick, |f| f.tick).ok()?;
+        self.frames.get(idx)
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -3795,11 +4928,19 @@ enum CompiledInvariant {
         id: String,
         rollback_every_n_ticks: u32,
     },
+    ZeroDesync {
+        id: String,
+    },
+    MaxRollbackDepth {
+        id: String,
+        max_depth: u32,
+    },
 }
 
 fn compile_invariants(
     invariants: &[PlayInvariant],
     catalog: &ComponentCatalog,
+    has_network_sim: bool,
 ) -> ArgusResult<Vec<CompiledInvariant>> {
     let mut seen_ids = BTreeSet::new();
     let mut out = Vec::with_capacity(invariants.len());
@@ -3912,6 +5053,29 @@ fn compile_invariants(
                 out.push(CompiledInvariant::DeterminismCheck {
                     id: id.clone(),
                     rollback_every_n_ticks: n,
+                });
+            }
+            PlayInvariant::ZeroDesync { id } => {
+                if !has_network_sim {
+                    return Err(ArgusError::InvalidConfig {
+                        reason: format!(
+                            "invariant '{id}' (zero_desync) requires network_sim to be configured"
+                        ),
+                    });
+                }
+                out.push(CompiledInvariant::ZeroDesync { id: id.clone() });
+            }
+            PlayInvariant::MaxRollbackDepth { id, max_depth } => {
+                if !has_network_sim {
+                    return Err(ArgusError::InvalidConfig {
+                        reason: format!(
+                            "invariant '{id}' (max_rollback_depth) requires network_sim to be configured"
+                        ),
+                    });
+                }
+                out.push(CompiledInvariant::MaxRollbackDepth {
+                    id: id.clone(),
+                    max_depth: *max_depth,
                 });
             }
         }
@@ -4632,7 +5796,9 @@ impl InvariantTracker {
             },
             CompiledInvariant::NoScriptErrors { .. }
             | CompiledInvariant::NoFuelExhausted { .. }
-            | CompiledInvariant::DeterminismCheck { .. } => {}
+            | CompiledInvariant::DeterminismCheck { .. }
+            | CompiledInvariant::ZeroDesync { .. }
+            | CompiledInvariant::MaxRollbackDepth { .. } => {}
         }
         Ok(())
     }
@@ -4667,7 +5833,12 @@ impl InvariantTracker {
         }
     }
 
-    fn finalize(self, inv: &CompiledInvariant, ticks_executed: u64) -> AssertionResult {
+    fn finalize(
+        self,
+        inv: &CompiledInvariant,
+        ticks_executed: u64,
+        network_stats: Option<&PlayNetworkStats>,
+    ) -> AssertionResult {
         match inv {
             CompiledInvariant::ReachEntityOrZone {
                 id,
@@ -4879,6 +6050,103 @@ impl InvariantTracker {
                     fail_tick: Some(ticks_executed),
                     detail: "determinism_check did not execute".to_owned(),
                 })
+            }
+            CompiledInvariant::ZeroDesync { id } => {
+                let Some(stats) = network_stats else {
+                    return AssertionResult {
+                        id: id.clone(),
+                        kind: "zero_desync".to_owned(),
+                        passed: false,
+                        fail_tick: Some(ticks_executed),
+                        detail: "zero_desync requires network_sim statistics".to_owned(),
+                    };
+                };
+                let all_hashes_match = stats
+                    .endpoint_state_hashes
+                    .first()
+                    .is_some_and(|first| stats.endpoint_state_hashes.iter().all(|h| h == first));
+                let passed = stats.desync_count == 0
+                    && !stats.desync_detected
+                    && stats.endpoints_converged
+                    && stats.desync_recoveries.is_empty()
+                    && all_hashes_match;
+                let fail_tick = if passed {
+                    None
+                } else {
+                    stats
+                        .desync_recoveries
+                        .first()
+                        .map(|ev| ev.detected_at_tick)
+                        .or(Some(ticks_executed))
+                };
+                let detail = if passed {
+                    format!(
+                        "zero desyncs across {} peers ({} checksum(s) verified, {} rollback(s), max depth {})",
+                        stats.peer_count,
+                        stats.checksums_verified,
+                        stats.total_rollbacks,
+                        stats.max_rollback_depth
+                    )
+                } else if let Some(first) = stats.desync_recoveries.first() {
+                    format!(
+                        "network desync detected across {} peers: desync_count={}, recoveries={}, first detected at tick {} on peer {} (authority={}, codec={}, restored_tick={}, endpoints_converged={})",
+                        stats.peer_count,
+                        stats.desync_count,
+                        stats.desync_recoveries.len(),
+                        first.detected_at_tick,
+                        first.peer_id,
+                        first.authority_peer_id,
+                        first.codec,
+                        first.tick,
+                        stats.endpoints_converged
+                    )
+                } else {
+                    format!(
+                        "network desync detected across {} peers: desync_count={}, endpoints_converged={}, desync_detected={}",
+                        stats.peer_count,
+                        stats.desync_count,
+                        stats.endpoints_converged,
+                        stats.desync_detected
+                    )
+                };
+                AssertionResult {
+                    id: id.clone(),
+                    kind: "zero_desync".to_owned(),
+                    passed,
+                    fail_tick,
+                    detail,
+                }
+            }
+            CompiledInvariant::MaxRollbackDepth { id, max_depth } => {
+                let Some(stats) = network_stats else {
+                    return AssertionResult {
+                        id: id.clone(),
+                        kind: "max_rollback_depth".to_owned(),
+                        passed: false,
+                        fail_tick: Some(ticks_executed),
+                        detail: "max_rollback_depth requires network_sim statistics".to_owned(),
+                    };
+                };
+                let passed = stats.max_rollback_depth <= *max_depth;
+                let fail_tick = (!passed).then_some(ticks_executed);
+                let detail = if passed {
+                    format!(
+                        "max rollback depth {} <= limit {} across {} total rollback(s)",
+                        stats.max_rollback_depth, max_depth, stats.total_rollbacks
+                    )
+                } else {
+                    format!(
+                        "max rollback depth {} exceeded limit {} across {} total rollback(s)",
+                        stats.max_rollback_depth, max_depth, stats.total_rollbacks
+                    )
+                };
+                AssertionResult {
+                    id: id.clone(),
+                    kind: "max_rollback_depth".to_owned(),
+                    passed,
+                    fail_tick,
+                    detail,
+                }
             }
         }
     }

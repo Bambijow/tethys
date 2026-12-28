@@ -158,6 +158,53 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
         }
     });
 
+    let rollback_schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "max_rollback_frames": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 16
+            },
+            "input_delay": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3
+            },
+            "input_redundancy": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 16
+            },
+            "checksum_interval": {
+                "type": "integer",
+                "minimum": 1
+            },
+            "resync_authority_peer": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 8
+            },
+            "inject_desync": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["tick", "peer_index"],
+                "properties": {
+                    "tick": {
+                        "type": "integer",
+                        "minimum": 1
+                    },
+                    "peer_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 7
+                    }
+                }
+            }
+        }
+    });
+
     vec![
         ToolDefinition {
             name: "project.info".to_owned(),
@@ -319,6 +366,7 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "invariants": {
                         "type": "array",
+                        "description": "Playtest invariants (kind: \"reach_entity_or_zone\" | \"stay_within_bounds\" | \"no_script_errors\" | \"no_fuel_exhausted\" | \"component_predicate\" | \"determinism_check\" | \"zero_desync\" | \"max_rollback_depth\").",
                         "items": { "type": "object" }
                     },
                     "budgets": { "type": "object" },
@@ -366,7 +414,8 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                             "seed_override": {
                                 "type": "integer",
                                 "minimum": 0
-                            }
+                            },
+                            "rollback": rollback_schema
                         }
                     }
                 }
@@ -5534,7 +5583,7 @@ den = 60
         let props = net_schema["properties"]
             .as_object()
             .expect("network_sim properties");
-        assert_eq!(props.len(), 8);
+        assert_eq!(props.len(), 9);
         assert_eq!(
             props["rtt_ms"],
             json!({ "type": "integer", "minimum": 0, "maximum": 10000 })
@@ -5566,6 +5615,219 @@ den = 60
         assert_eq!(
             props["seed_override"],
             json!({ "type": "integer", "minimum": 0 })
+        );
+        assert_eq!(
+            props["rollback"],
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "max_rollback_frames": { "type": "integer", "minimum": 1, "maximum": 16 },
+                    "input_delay": { "type": "integer", "minimum": 0, "maximum": 3 },
+                    "input_redundancy": { "type": "integer", "minimum": 1, "maximum": 16 },
+                    "checksum_interval": { "type": "integer", "minimum": 1 },
+                    "resync_authority_peer": { "type": "integer", "minimum": 1, "maximum": 8 },
+                    "inject_desync": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["tick", "peer_index"],
+                        "properties": {
+                            "tick": { "type": "integer", "minimum": 1 },
+                            "peer_index": { "type": "integer", "minimum": 0, "maximum": 7 }
+                        }
+                    }
+                }
+            })
+        );
+        let invariants_desc = play_def.input_schema["properties"]["invariants"]["description"]
+            .as_str()
+            .expect("invariants description");
+        assert!(invariants_desc.contains("zero_desync"));
+        assert!(invariants_desc.contains("max_rollback_depth"));
+    }
+
+    #[test]
+    fn critic_play_rollback_mcp_schema_and_invariants_preserve_legacy_compat() {
+        let tmp = TempWorkspaceDir::new("rollback_mcp_e2e");
+        write_test_project_on_disk(&tmp.0);
+        let base = SharedProjectBase::load_from_dir(&tmp.0).unwrap();
+        let pool = SessionPool::new(base);
+
+        let forked = call_tool(&pool, None, "session.fork", json!({})).unwrap();
+        let sid = forked["session_id"].as_str().unwrap().to_owned();
+
+        // 1. Legacy T-25 `network_sim` (no `rollback` field) continues to pass with `zero_desync`
+        //    and `max_rollback_depth`.
+        let DispatchOutcome::Response(legacy_net_rpc) = dispatch_json_rpc_value(
+            &pool,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "critic.play",
+                    "arguments": {
+                        "session_id": sid,
+                        "scenario": { "kind": "timeline", "entries": [] },
+                        "seeds": [42],
+                        "max_ticks": 30,
+                        "invariants": [
+                            { "kind": "zero_desync", "id": "zd_legacy" },
+                            { "kind": "max_rollback_depth", "id": "mrd_legacy" }
+                        ],
+                        "network_sim": {
+                            "rtt_ms": 40,
+                            "packet_loss_pct": 0.0,
+                            "peer_count": 2,
+                            "channel_mode": "reliable_ordered"
+                        }
+                    }
+                }
+            }),
+        ) else {
+            panic!("expected JSON-RPC response for legacy network_sim");
+        };
+        let legacy_sc = &legacy_net_rpc["result"]["structuredContent"];
+        assert_eq!(
+            legacy_sc["passed"], true,
+            "legacy_net_rpc: {legacy_net_rpc}"
+        );
+        assert_eq!(
+            legacy_sc["seed_results"][0]["network_stats"]["max_rollback_depth"],
+            0
+        );
+        assert_eq!(
+            legacy_sc["seed_results"][0]["network_stats"]["desync_count"],
+            0
+        );
+
+        // 2. Rollback mode with `zero_desync` + `max_rollback_depth` passes cleanly over JSON-RPC.
+        let DispatchOutcome::Response(rb_rpc) = dispatch_json_rpc_value(
+            &pool,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "critic.play",
+                    "arguments": {
+                        "session_id": sid,
+                        "scenario": {
+                            "kind": "timeline",
+                            "entries": [
+                                { "tick_start": 28, "tick_end": 30, "action": "jump" },
+                                { "tick_start": 58, "tick_end": 60, "action": "jump" }
+                            ]
+                        },
+                        "seeds": [42],
+                        "max_ticks": 90,
+                        "invariants": [
+                            { "kind": "zero_desync", "id": "zd_rb" },
+                            { "kind": "max_rollback_depth", "id": "mrd_rb", "max_depth": 8 }
+                        ],
+                        "network_sim": {
+                            "rtt_ms": 100,
+                            "packet_loss_pct": 5.0,
+                            "peer_count": 2,
+                            "rollback": {
+                                "max_rollback_frames": 8,
+                                "input_delay": 0,
+                                "input_redundancy": 8,
+                                "checksum_interval": 30
+                            }
+                        }
+                    }
+                }
+            }),
+        ) else {
+            panic!("expected JSON-RPC response for rollback critic.play");
+        };
+        let rb_sc = &rb_rpc["result"]["structuredContent"];
+        assert_eq!(rb_sc["passed"], true, "rb_rpc: {rb_rpc}");
+        let rb_stats = &rb_sc["seed_results"][0]["network_stats"];
+        assert_eq!(rb_stats["endpoints_converged"], true);
+        assert_eq!(rb_stats["desync_count"], 0);
+        assert!(rb_stats["checksums_verified"].as_u64().unwrap() >= 2);
+        assert!(rb_stats["max_rollback_depth"].as_u64().unwrap() <= 8);
+
+        // 3. Rollback mode with `inject_desync` over JSON-RPC records `desync_recoveries` and
+        //    fails `zero_desync` cleanly.
+        let DispatchOutcome::Response(inj_rpc) = dispatch_json_rpc_value(
+            &pool,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "critic.play",
+                    "arguments": {
+                        "session_id": sid,
+                        "scenario": { "kind": "timeline", "entries": [] },
+                        "seeds": [42],
+                        "max_ticks": 120,
+                        "invariants": [
+                            { "kind": "zero_desync", "id": "zd_inj" }
+                        ],
+                        "network_sim": {
+                            "rtt_ms": 60,
+                            "packet_loss_pct": 0.0,
+                            "peer_count": 2,
+                            "rollback": {
+                                "max_rollback_frames": 8,
+                                "checksum_interval": 30,
+                                "inject_desync": {
+                                    "tick": 45,
+                                    "peer_index": 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+        ) else {
+            panic!("expected JSON-RPC response for inject_desync critic.play");
+        };
+        let inj_sc = &inj_rpc["result"]["structuredContent"];
+        assert_eq!(inj_sc["passed"], false);
+        let inj_stats = &inj_sc["seed_results"][0]["network_stats"];
+        assert_eq!(inj_stats["endpoints_converged"], true);
+        assert_eq!(inj_stats["desync_recoveries"].as_array().unwrap().len(), 1);
+        assert_eq!(inj_stats["desync_recoveries"][0]["codec"], "zstd");
+
+        // 4. Unknown field in `rollback` or `inject_desync` is rejected by strict serde schema.
+        let DispatchOutcome::Response(unknown_rb) = dispatch_json_rpc_value(
+            &pool,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "critic.play",
+                    "arguments": {
+                        "session_id": sid,
+                        "scenario": { "kind": "timeline", "entries": [] },
+                        "seeds": [42],
+                        "max_ticks": 10,
+                        "network_sim": {
+                            "peer_count": 2,
+                            "rollback": {
+                                "bogus_field": true
+                            }
+                        }
+                    }
+                }
+            }),
+        ) else {
+            panic!("expected JSON-RPC error response for unknown rollback field");
+        };
+        assert_eq!(unknown_rb["result"]["isError"], true);
+        assert_eq!(
+            unknown_rb["result"]["structuredContent"]["code"],
+            "ERR_INVALID_PARAMS"
         );
     }
 }
