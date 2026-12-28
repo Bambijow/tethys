@@ -24,6 +24,7 @@ pub mod bus;
 pub mod dedup;
 pub mod engine;
 pub mod error;
+pub mod rollback;
 pub mod sound_bank;
 pub mod spatial;
 
@@ -42,6 +43,7 @@ pub use dedup::{
 };
 pub use engine::{AudioEngine, AudioStats, LoopingVoiceEntry, SpatialUpdateReport, TickReport};
 pub use error::{AudioError, AudioResult};
+pub use rollback::{AudioRollbackReconciler, AudioRollbackStats, DEFAULT_AUDIO_ROLLBACK_WINDOW};
 pub use sound_bank::{SoundBank, SoundClip};
 pub use spatial::{
     AttenuationModel, AudioListener, COINCIDENT_DISTANCE_EPSILON, ListenerBasis, SpatialConfig,
