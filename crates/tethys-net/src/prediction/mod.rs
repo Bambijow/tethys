@@ -11,7 +11,12 @@
 //!   hard length caps, finite floats, and input invariants before allocating or mutating state.
 
 pub mod aoi;
+pub mod client;
+pub mod server;
 pub mod wire;
+
+#[cfg(test)]
+mod tests;
 
 use core::fmt;
 
@@ -23,6 +28,8 @@ use crate::rollback::{RollbackInput, SnapshotCodecMask};
 use crate::transport::PeerId;
 
 pub use aoi::SpatialAoiGrid;
+pub use client::{ClientStepOutcome, PredictionClient, RemoteEntitySnapshot};
+pub use server::{PredictionServer, ServerTickOutcome};
 pub use wire::{
     ClientInputDatagram, EncodedSnapshotFrame, EntityDelta, EntityDeltaMask,
     PREDICTION_RESYNC_CHUNK_HEADER_LEN, PREDICTION_SNAPSHOT_HEADER_LEN, PREDICTION_WIRE_MAGIC,
@@ -831,7 +838,7 @@ pub struct PredictionClientStats {
 }
 
 #[cfg(test)]
-mod tests {
+mod core_tests {
     use super::*;
 
     #[test]
