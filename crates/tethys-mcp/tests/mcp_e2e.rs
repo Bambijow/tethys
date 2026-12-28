@@ -447,10 +447,20 @@ fn exit_gate_m1_streamable_http_and_sse_e2e() {
     );
     assert_eq!(list_resp.status, 200);
     let tools = list_rpc["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 18, "must expose all 18 MCP tools");
+    assert_eq!(tools.len(), 20, "must expose all 20 MCP tools");
     assert!(
         tools.iter().any(|t| t["name"] == "shader.put"),
         "tools/list must include 'shader.put'"
+    );
+    assert!(
+        tools.iter().any(|t| t["name"] == "changeset.propose"),
+        "tools/list must include 'changeset.propose'"
+    );
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == "workspace.commit_changeset"),
+        "tools/list must include 'workspace.commit_changeset'"
     );
 
     // 3. `project.info` (JSON response).

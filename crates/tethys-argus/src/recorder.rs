@@ -1063,6 +1063,8 @@ impl FlightRecorder {
         let guards_before = scripts.guards().entries().len();
         let mut captured_script_err: Option<ScriptError> = None;
 
+        scripts.sync_nav_from_sim(sim);
+
         let step_res = sim.step_with_phase_hook(|phase, world, ui_tree, ui_router| {
             let phase_res = match phase {
                 SimPhase::InputIngest => {

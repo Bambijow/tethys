@@ -15,8 +15,8 @@ use tethys_assets::{
     AssetCatalog, AssetManifest, CookedAtlas, CookedFlipbook, CookedMesh, CookedMeshSdf,
     TextureColorSpace, decode_ktx2_zstd_to_uncompressed, normalize_and_validate_asset_path,
 };
-use tethys_core::Handle;
-use tethys_core::math::{Mat4, Quat, Vec3, canonicalize_zero_f32};
+use tethys_core::math::{Mat4, Quat, Vec2, Vec3, canonicalize_zero_f32};
+use tethys_core::{Handle, StateHash, StateHasher};
 use tethys_ecs::{EntityId, World};
 use tethys_render::{
     AdapterPreference, AlphaMode, ArgusOverlayInput, ArgusOverlayKind, BillboardMode,
@@ -24,20 +24,22 @@ use tethys_render::{
     ColliderOverlayShape, CompiledShaderArtifact, DEFAULT_MAX_CACHED_MATERIALS, DebugView,
     DirectionalLight, Entity3DBindingInput, ForwardPlusPipeline, FrameCounters, Gi3dConfig,
     Gi3dMode, Gi3dProbeGrid, GpuResourceRegistry, LightingAuditReport, LightingAuditRequest,
-    MaterialTag, MeshTag, OffscreenTarget, PresentationAuxInputs, PresentationExtractor,
-    RenderCamera, RenderDevice, RenderDeviceConfig, RenderEnvironment, RenderMaterial,
-    RenderProfile, ScreenshotFormat, SdfTag, SetOfMarkTable, SetOfMarkTarget, ShaderDiagnostic,
-    ShaderPipelineProfile, ShaderTag, Shared3DAssetCache, Shared3DAssetResolver,
-    SpriteCardInstance, TemporalUpscalerMode, TextureTag, VelocityOverlayItem, WorldCameraPolicy,
-    blake3_rgba8_digest, build_collider_proxy_cooked_mesh, decompose_signed_trs, encode_rgba8,
-    populate_3d_world_aux_with_shaders, project_world_aabb_to_screen, resolve_active_camera_3d,
-    resolve_safe_cooked_path, touch_lru,
+    MAX_NAVMESH_OVERLAY_SEGMENTS, MaterialTag, MeshTag, NavmeshOverlaySegment, OffscreenTarget,
+    PresentationAuxInputs, PresentationExtractor, RenderCamera, RenderDevice, RenderDeviceConfig,
+    RenderEnvironment, RenderMaterial, RenderProfile, ScreenshotFormat, SdfTag, SetOfMarkTable,
+    SetOfMarkTarget, ShaderDiagnostic, ShaderPipelineProfile, ShaderTag, Shared3DAssetCache,
+    Shared3DAssetResolver, SpriteCardInstance, TemporalUpscalerMode, TextureTag,
+    VelocityOverlayItem, WorldCameraPolicy, blake3_rgba8_digest, build_collider_proxy_cooked_mesh,
+    decompose_signed_trs, encode_rgba8, populate_3d_world_aux_with_shaders,
+    project_world_aabb_to_screen, resolve_active_camera_3d, resolve_safe_cooked_path, touch_lru,
 };
 use tethys_scene::{CameraProjection, CameraSpec, EntityAssetBindings};
 use tethys_sim::{
     CharacterController2D, CharacterController3D, Collider, ColliderFlags, ColliderShapeKind,
-    DeterministicMonospaceMetrics, FlipbookState, GlobalTransform3D, PhysicsPlane, RigidBody,
-    SimClock, StaticColliderSet3D, StaticColliderSpec3D, Transform3D, UiTree, WorldProfile,
+    DeterministicMonospaceMetrics, FlipbookState, GlobalTransform3D, NavGrid2D, NavGrid2DConfig,
+    NavMesh3D, NavMesh3DConfig, NavWorld, PhysicsPlane, RigidBody, Rotation2D, SimClock,
+    StaticColliderSet2D, StaticColliderSet3D, StaticColliderSpec2D, StaticColliderSpec3D,
+    Transform3D, UiTree, WorldProfile, decompose_quat_2d,
 };
 
 use crate::error::{McpError, McpResult};
@@ -372,6 +374,10 @@ pub struct ScreenshotRequestData {
     pub temporal_prefix: Vec<TemporalScreenshotPrefixFrame>,
     /// Active temporal upscaler mode (`Passthrough` or `MitTsr`).
     pub upscaler_mode: TemporalUpscalerMode,
+    /// Optional immutable navigation world active during the recorded run.
+    pub nav_world: Option<NavWorld>,
+    /// Optional recorded world-space bot trajectory polyline (`PlayScenario::NavBot`).
+    pub bot_path: Vec<[f32; 3]>,
 }
 
 /// Completed offscreen screenshot capture returned by [`OffscreenScreenshotEngine`].
@@ -535,6 +541,8 @@ pub fn prepare_gpu_budget_tick_requests(
             format: ScreenshotFormat::Png,
             temporal_prefix: Vec::new(),
             upscaler_mode: TemporalUpscalerMode::Passthrough,
+            nav_world: None,
+            bot_path: Vec::new(),
         });
     }
     Ok(requests)
@@ -690,6 +698,12 @@ struct BoundSpriteResources {
     frame_height: u32,
 }
 
+#[derive(Clone, Debug)]
+struct CachedNavmeshEdges {
+    topology_hash: StateHash,
+    static_edges: Vec<NavmeshOverlaySegment>,
+}
+
 /// Lazily initialized offscreen `wgpu` rendering engine owned by [`crate::SessionPool`].
 ///
 /// Maintains a persistent `RenderDevice`, `ForwardPlusPipeline`, bounded content-addressed
@@ -712,6 +726,8 @@ pub struct OffscreenScreenshotEngine {
     asset_cache: Shared3DAssetCache,
     atlas_cache: BTreeMap<String, CookedAtlas>,
     flipbook_cache: BTreeMap<String, CookedFlipbook>,
+    navmesh_edge_cache: Option<CachedNavmeshEdges>,
+    navmesh_cache_rebuilds: u64,
 }
 
 struct EntityRenderBounds {
@@ -804,7 +820,16 @@ impl OffscreenScreenshotEngine {
             ),
             atlas_cache: BTreeMap::new(),
             flipbook_cache: BTreeMap::new(),
+            navmesh_edge_cache: None,
+            navmesh_cache_rebuilds: 0,
         })
+    }
+
+    /// Returns the number of times static navmesh overlay wireframe edges were rebuilt in this
+    /// engine (useful for verifying cross-capture static edge cache reuse).
+    #[must_use]
+    pub const fn navmesh_cache_rebuilds(&self) -> u64 {
+        self.navmesh_cache_rebuilds
     }
 
     /// Reconfigures the internal [`OffscreenTarget`] and evicts pooled transient render-graph
@@ -1098,6 +1123,8 @@ impl OffscreenScreenshotEngine {
                             &req.catalog,
                             DebugView::Final,
                             None,
+                            None,
+                            &[],
                             &prefix.world,
                             prefix.tick,
                             prefix.camera,
@@ -1138,6 +1165,8 @@ impl OffscreenScreenshotEngine {
                     &req.catalog,
                     DebugView::Final,
                     None,
+                    None,
+                    &[],
                     &req.world,
                     req.tick,
                     req.camera,
@@ -1233,6 +1262,8 @@ impl OffscreenScreenshotEngine {
                     &req.catalog,
                     DebugView::Final,
                     None,
+                    None,
+                    &[],
                     &req.world,
                     req.tick,
                     req.camera,
@@ -1335,6 +1366,8 @@ impl OffscreenScreenshotEngine {
             &req.catalog,
             req.debug_view,
             Some(&req.overlays),
+            req.nav_world.as_ref(),
+            &req.bot_path,
             world,
             tick,
             camera,
@@ -1356,6 +1389,8 @@ impl OffscreenScreenshotEngine {
         catalog: &AssetCatalog,
         debug_view: DebugView,
         overlays: Option<&BTreeSet<ArgusOverlayKind>>,
+        nav_world: Option<&NavWorld>,
+        bot_path: &[[f32; 3]],
         world: &World,
         tick: u64,
         camera: RenderCamera,
@@ -1726,12 +1761,27 @@ impl OffscreenScreenshotEngine {
         }
 
         let overlay_input = match overlays {
-            Some(enabled) if collect_overlays && !enabled.is_empty() => Some(ArgusOverlayInput {
-                enabled: enabled.clone(),
-                set_of_mark_targets: som_targets,
-                colliders: collider_items,
-                velocities: velocity_items,
-            }),
+            Some(enabled) if collect_overlays && !enabled.is_empty() => {
+                let navmesh_segments = if enabled.contains(&ArgusOverlayKind::Navmesh) {
+                    self.collect_navmesh_overlay_segments(
+                        nav_world,
+                        bot_path,
+                        world_profile,
+                        physics_plane,
+                        &geometry.static_colliders,
+                        aux.static_colliders_3d.as_deref(),
+                    )
+                } else {
+                    Vec::new()
+                };
+                Some(ArgusOverlayInput {
+                    enabled: enabled.clone(),
+                    set_of_mark_targets: som_targets,
+                    colliders: collider_items,
+                    velocities: velocity_items,
+                    navmesh_segments,
+                })
+            }
             _ => None,
         };
 
@@ -1741,6 +1791,81 @@ impl OffscreenScreenshotEngine {
             overlay_input,
             entity_bounds,
         })
+    }
+
+    fn get_or_rebuild_navmesh_edges(
+        &mut self,
+        topology_hash: StateHash,
+        rebuild: impl FnOnce() -> Vec<NavmeshOverlaySegment>,
+    ) -> &[NavmeshOverlaySegment] {
+        let cache_hit = self
+            .navmesh_edge_cache
+            .as_ref()
+            .is_some_and(|c| c.topology_hash == topology_hash);
+        if !cache_hit {
+            self.navmesh_edge_cache = Some(CachedNavmeshEdges {
+                topology_hash,
+                static_edges: rebuild(),
+            });
+            self.navmesh_cache_rebuilds = self.navmesh_cache_rebuilds.saturating_add(1);
+        }
+        self.navmesh_edge_cache
+            .as_ref()
+            .map_or(&[], |c| c.static_edges.as_slice())
+    }
+
+    fn collect_navmesh_overlay_segments(
+        &mut self,
+        nav_world: Option<&NavWorld>,
+        bot_path: &[[f32; 3]],
+        world_profile: WorldProfile,
+        physics_plane: PhysicsPlane,
+        static_colliders: &[SceneColliderSummary],
+        static_colliders_3d: Option<&StaticColliderSet3D>,
+    ) -> Vec<NavmeshOverlaySegment> {
+        let path_segment_count = bot_path
+            .len()
+            .saturating_sub(1)
+            .min(MAX_NAVMESH_OVERLAY_SEGMENTS);
+        let static_budget = MAX_NAVMESH_OVERLAY_SEGMENTS.saturating_sub(path_segment_count);
+
+        let static_edges: &[NavmeshOverlaySegment] =
+            if let Some(nw) = nav_world.filter(|nw| !nw.is_none()) {
+                if let Some(topology_hash) = nw.topology_hash() {
+                    self.get_or_rebuild_navmesh_edges(topology_hash, || {
+                        nw.debug_edges()
+                            .into_iter()
+                            .take(MAX_NAVMESH_OVERLAY_SEGMENTS)
+                            .map(|(a, b)| NavmeshOverlaySegment::edge(a, b))
+                            .collect()
+                    })
+                } else {
+                    &[]
+                }
+            } else {
+                let fallback_hash = hash_fallback_navmesh_inputs(
+                    world_profile,
+                    physics_plane,
+                    static_colliders,
+                    static_colliders_3d,
+                );
+                self.get_or_rebuild_navmesh_edges(fallback_hash, || {
+                    build_fallback_navmesh_edges(
+                        world_profile,
+                        physics_plane,
+                        static_colliders,
+                        static_colliders_3d,
+                    )
+                })
+            };
+
+        let static_take = static_edges.len().min(static_budget);
+        let mut out = Vec::with_capacity(static_take + path_segment_count);
+        out.extend_from_slice(&static_edges[..static_take]);
+        for window in bot_path.windows(2).take(path_segment_count) {
+            out.push(NavmeshOverlaySegment::path(window[0], window[1]));
+        }
+        out
     }
 
     fn apply_proxy_local_offsets(
@@ -2706,6 +2831,171 @@ fn encode_hex_lower_32(bytes: &[u8; 32]) -> String {
     out
 }
 
+fn hash_fallback_navmesh_inputs(
+    world_profile: WorldProfile,
+    physics_plane: PhysicsPlane,
+    static_colliders: &[SceneColliderSummary],
+    static_colliders_3d: Option<&StaticColliderSet3D>,
+) -> StateHash {
+    let mut hasher = StateHasher::new();
+    hasher.update_bytes(b"tethys.mcp.fallback_navmesh_colliders.v1");
+    let profile_tag: u8 = match world_profile {
+        WorldProfile::Pure2D => 1,
+        WorldProfile::Side25D => 2,
+        WorldProfile::Hd2D => 3,
+        WorldProfile::Full3D => 4,
+    };
+    let plane_tag: u8 = match physics_plane {
+        PhysicsPlane::XY => 1,
+        PhysicsPlane::XZ => 2,
+    };
+    hasher.update_u8(profile_tag);
+    hasher.update_u8(plane_tag);
+    match static_colliders_3d {
+        Some(set3) => {
+            hasher.update_u8(1);
+            hasher.update_bytes(set3.topology_hash().as_bytes());
+        }
+        None => {
+            hasher.update_u8(0);
+        }
+    }
+    hasher.update_u64(static_colliders.len() as u64);
+    for summary in static_colliders {
+        hasher.update_u8(u8::from(summary.is_static));
+        hasher.update_u8(u8::from(summary.is_sensor));
+        let shape_tag: u8 = match summary.shape {
+            ColliderShapeSummary::Cuboid => 1,
+            ColliderShapeSummary::Ball => 2,
+            ColliderShapeSummary::CapsuleY => 3,
+            ColliderShapeSummary::CapsuleX => 4,
+        };
+        hasher.update_u8(shape_tag);
+        for &c in &summary.world_position {
+            hasher.update_f32_canonical(c);
+        }
+        for &c in &summary.world_rotation {
+            hasher.update_f32_canonical(c);
+        }
+        for &c in &summary.half_extents {
+            hasher.update_f32_canonical(c);
+        }
+    }
+    hasher.finalize()
+}
+
+fn build_fallback_static_set_2d(
+    physics_plane: PhysicsPlane,
+    static_colliders: &[SceneColliderSummary],
+) -> Option<StaticColliderSet2D> {
+    let mut builder = StaticColliderSet2D::builder();
+    let mut added_any = false;
+    for summary in static_colliders {
+        if !summary.is_static || summary.is_sensor {
+            continue;
+        }
+        let rot2d = decompose_quat_2d(Quat::from_array(summary.world_rotation), physics_plane)
+            .map_or(Rotation2D::IDENTITY, |(rot, _)| rot);
+        let pos = match physics_plane {
+            PhysicsPlane::XY => Vec2::new(
+                canonicalize_zero_f32(summary.world_position[0]),
+                canonicalize_zero_f32(summary.world_position[1]),
+            ),
+            PhysicsPlane::XZ => Vec2::new(
+                canonicalize_zero_f32(summary.world_position[0]),
+                canonicalize_zero_f32(summary.world_position[2]),
+            ),
+        };
+        let spec = match summary.shape {
+            ColliderShapeSummary::Cuboid => {
+                let hx = summary.half_extents[0].max(1e-3);
+                let hy = match physics_plane {
+                    PhysicsPlane::XY => summary.half_extents[1],
+                    PhysicsPlane::XZ => {
+                        if summary.half_extents[2] > 0.0 {
+                            summary.half_extents[2]
+                        } else {
+                            summary.half_extents[1]
+                        }
+                    }
+                }
+                .max(1e-3);
+                StaticColliderSpec2D::cuboid(pos, Vec2::new(hx, hy)).with_rotation(rot2d)
+            }
+            ColliderShapeSummary::Ball => {
+                StaticColliderSpec2D::ball(pos, summary.half_extents[0].max(1e-3))
+                    .with_rotation(rot2d)
+            }
+            ColliderShapeSummary::CapsuleY => match physics_plane {
+                PhysicsPlane::XY => StaticColliderSpec2D::capsule_y(
+                    pos,
+                    summary.half_extents[1].max(1e-3),
+                    summary.half_extents[0].max(1e-3),
+                )
+                .with_rotation(rot2d),
+                // On the XZ plane, a vertical Y-aligned 3D capsule projects to a circle of `radius`.
+                PhysicsPlane::XZ => {
+                    StaticColliderSpec2D::ball(pos, summary.half_extents[0].max(1e-3))
+                        .with_rotation(Rotation2D::IDENTITY)
+                }
+            },
+            ColliderShapeSummary::CapsuleX => StaticColliderSpec2D::capsule_x(
+                pos,
+                summary.half_extents[0].max(1e-3),
+                summary.half_extents[1].max(1e-3),
+            )
+            .with_rotation(rot2d),
+        };
+        builder.add_collider(spec);
+        added_any = true;
+    }
+    if !added_any {
+        return None;
+    }
+    builder.build().ok()
+}
+
+fn build_fallback_navmesh_edges(
+    world_profile: WorldProfile,
+    physics_plane: PhysicsPlane,
+    static_colliders: &[SceneColliderSummary],
+    static_colliders_3d: Option<&StaticColliderSet3D>,
+) -> Vec<NavmeshOverlaySegment> {
+    match world_profile {
+        WorldProfile::Full3D => {
+            let Some(set3) = static_colliders_3d else {
+                return Vec::new();
+            };
+            let Ok(mesh) = NavMesh3D::from_static_colliders(set3, NavMesh3DConfig::default())
+            else {
+                return Vec::new();
+            };
+            mesh.debug_edges()
+                .into_iter()
+                .take(MAX_NAVMESH_OVERLAY_SEGMENTS)
+                .map(|(a, b)| NavmeshOverlaySegment::edge(a, b))
+                .collect()
+        }
+        WorldProfile::Pure2D | WorldProfile::Side25D | WorldProfile::Hd2D => {
+            let Some(set2) = build_fallback_static_set_2d(physics_plane, static_colliders) else {
+                return Vec::new();
+            };
+            let cfg = NavGrid2DConfig {
+                plane: physics_plane,
+                ..NavGrid2DConfig::default()
+            };
+            let Ok(grid) = NavGrid2D::from_static_colliders(&set2, cfg) else {
+                return Vec::new();
+            };
+            grid.debug_edges()
+                .into_iter()
+                .take(MAX_NAVMESH_OVERLAY_SEGMENTS)
+                .map(|(a, b)| NavmeshOverlaySegment::edge(a, b))
+                .collect()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tethys_assets::{AtlasSpriteEntry, FlipbookFrame, FlipbookTag};
@@ -2860,6 +3150,219 @@ mod tests {
             err.to_string()
                 .contains("duplicate 32-bit flipbook clip hash")
         );
+    }
+
+    fn make_static_summary(
+        name: &str,
+        shape: ColliderShapeSummary,
+        pos: [f32; 3],
+        rot: Quat,
+        half_extents: [f32; 3],
+    ) -> SceneColliderSummary {
+        SceneColliderSummary {
+            entity_name: name.to_owned(),
+            entity_index: 1,
+            entity_generation: 1,
+            shape,
+            half_extents,
+            local_offset: [0.0; 3],
+            world_position: pos,
+            world_rotation: rot.to_array(),
+            flags: ColliderFlags::STATIC,
+            is_static: true,
+            is_sensor: false,
+            is_one_way: false,
+            collision_groups: u32::MAX,
+            collision_mask: u32::MAX,
+        }
+    }
+
+    #[test]
+    fn fallback_navmesh_hash_includes_static_colliders_3d_topology() {
+        let mut b1 = StaticColliderSet3D::builder();
+        b1.add_collider(StaticColliderSpec3D::cuboid(
+            Vec3::new(0.0, -0.5, 0.0),
+            Vec3::new(6.0, 0.5, 6.0),
+        ));
+        let set1 = b1.build().expect("set1");
+
+        let mut b2 = StaticColliderSet3D::builder();
+        b2.add_collider(StaticColliderSpec3D::cuboid(
+            Vec3::new(0.0, -0.5, 0.0),
+            Vec3::new(6.0, 0.5, 6.0),
+        ));
+        b2.add_collider(StaticColliderSpec3D::cuboid(
+            Vec3::new(1.5, 0.5, 0.0),
+            Vec3::new(1.0, 1.0, 1.0),
+        ));
+        let set2 = b2.build().expect("set2");
+
+        let hash_none =
+            hash_fallback_navmesh_inputs(WorldProfile::Full3D, PhysicsPlane::XZ, &[], None);
+        let hash_set1 =
+            hash_fallback_navmesh_inputs(WorldProfile::Full3D, PhysicsPlane::XZ, &[], Some(&set1));
+        let hash_set2 =
+            hash_fallback_navmesh_inputs(WorldProfile::Full3D, PhysicsPlane::XZ, &[], Some(&set2));
+
+        assert_ne!(hash_none, hash_set1, "None vs Some(set1) must differ");
+        assert_ne!(
+            hash_set1, hash_set2,
+            "distinct StaticColliderSet3D topologies must produce distinct fallback cache hashes"
+        );
+
+        let require_lavapipe = std::env::var("TETHYS_REQUIRE_LAVAPIPE")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let engine = OffscreenScreenshotEngine::new_with_preference(
+            64,
+            64,
+            AdapterPreference::SoftwareFallback,
+        );
+        let Ok(mut engine) = engine else {
+            assert!(
+                !require_lavapipe,
+                "TETHYS_REQUIRE_LAVAPIPE=1 requires software adapter for cache invalidation test"
+            );
+            return;
+        };
+
+        let segs1 = engine.collect_navmesh_overlay_segments(
+            None,
+            &[],
+            WorldProfile::Full3D,
+            PhysicsPlane::XZ,
+            &[],
+            Some(&set1),
+        );
+        assert_eq!(engine.navmesh_cache_rebuilds(), 1);
+        assert!(!segs1.is_empty());
+
+        // Same StaticColliderSet3D must hit the cache (no rebuild).
+        let _ = engine.collect_navmesh_overlay_segments(
+            None,
+            &[],
+            WorldProfile::Full3D,
+            PhysicsPlane::XZ,
+            &[],
+            Some(&set1),
+        );
+        assert_eq!(engine.navmesh_cache_rebuilds(), 1);
+
+        // Switching to a different StaticColliderSet3D must invalidate and rebuild once.
+        let segs2 = engine.collect_navmesh_overlay_segments(
+            None,
+            &[],
+            WorldProfile::Full3D,
+            PhysicsPlane::XZ,
+            &[],
+            Some(&set2),
+        );
+        assert_eq!(
+            engine.navmesh_cache_rebuilds(),
+            2,
+            "changing static_colliders_3d must invalidate Full3D fallback navmesh cache"
+        );
+        assert_ne!(segs1, segs2);
+    }
+
+    #[test]
+    fn fallback_navmesh_2d_projection_matches_bootstrap_rules() {
+        // 1. Rotated 2D cuboid on XY plane preserves in-plane rotation matching `decompose_quat_2d`.
+        let rot_z = Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
+        let unrotated_wall = make_static_summary(
+            "wall",
+            ColliderShapeSummary::Cuboid,
+            [0.0, 0.0, 0.0],
+            Quat::IDENTITY,
+            [2.0, 0.5, 0.5],
+        );
+        let rotated_wall = make_static_summary(
+            "wall",
+            ColliderShapeSummary::Cuboid,
+            [0.0, 0.0, 0.0],
+            rot_z,
+            [2.0, 0.5, 0.5],
+        );
+        let set_unrot = build_fallback_static_set_2d(PhysicsPlane::XY, &[unrotated_wall])
+            .expect("unrotated set");
+        let set_rot =
+            build_fallback_static_set_2d(PhysicsPlane::XY, &[rotated_wall]).expect("rotated set");
+        assert_ne!(
+            set_unrot.topology_hash(),
+            set_rot.topology_hash(),
+            "rotated 2D cuboid must not drop its in-plane rotation"
+        );
+        let (expected_rot2d, _) = decompose_quat_2d(rot_z, PhysicsPlane::XY).expect("decompose");
+        let mut expected_builder = StaticColliderSet2D::builder();
+        expected_builder.add_collider(
+            StaticColliderSpec2D::cuboid(Vec2::ZERO, Vec2::new(2.0, 0.5))
+                .with_rotation(expected_rot2d),
+        );
+        let expected_set = expected_builder.build().expect("expected rotated set");
+        assert_eq!(set_rot.topology_hash(), expected_set.topology_hash());
+
+        // 2. On XZ plane:
+        //    - CapsuleY pillar projects to Ball(radius = half_extents[0]) with Rotation2D::IDENTITY.
+        //    - 2D-authored Cuboid with half_extents = [hx, hy, 0.0] falls back to hy.
+        let rot_y = Quat::from_rotation_y(std::f32::consts::FRAC_PI_4);
+        let xz_pillar = make_static_summary(
+            "pillar",
+            ColliderShapeSummary::CapsuleY,
+            [2.0, 1.0, -1.5],
+            rot_y,
+            [0.6, 2.0, 0.6],
+        );
+        let xz_2d_cuboid = make_static_summary(
+            "flat_box",
+            ColliderShapeSummary::Cuboid,
+            [-2.0, 0.0, 1.0],
+            rot_y,
+            [1.5, 0.75, 0.0],
+        );
+        let set_xz = build_fallback_static_set_2d(
+            PhysicsPlane::XZ,
+            &[xz_pillar.clone(), xz_2d_cuboid.clone()],
+        )
+        .expect("xz set");
+
+        let (expected_xz_rot, _) = decompose_quat_2d(rot_y, PhysicsPlane::XZ).expect("decompose");
+        let mut expected_xz_builder = StaticColliderSet2D::builder();
+        expected_xz_builder.add_collider(
+            StaticColliderSpec2D::ball(Vec2::new(2.0, -1.5), 0.6)
+                .with_rotation(Rotation2D::IDENTITY),
+        );
+        expected_xz_builder.add_collider(
+            StaticColliderSpec2D::cuboid(Vec2::new(-2.0, 1.0), Vec2::new(1.5, 0.75))
+                .with_rotation(expected_xz_rot),
+        );
+        let expected_xz_set = expected_xz_builder.build().expect("expected xz set");
+        assert_eq!(
+            set_xz.topology_hash(),
+            expected_xz_set.topology_hash(),
+            "XZ CapsuleY pillar and [hx, hy, 0] cuboid must match bootstrap build_static_spec_2d"
+        );
+
+        let fallback_edges = build_fallback_navmesh_edges(
+            WorldProfile::Hd2D,
+            PhysicsPlane::XZ,
+            &[xz_pillar, xz_2d_cuboid],
+            None,
+        );
+        let expected_grid = NavGrid2D::from_static_colliders(
+            &expected_xz_set,
+            NavGrid2DConfig {
+                plane: PhysicsPlane::XZ,
+                ..NavGrid2DConfig::default()
+            },
+        )
+        .expect("expected grid");
+        let expected_edges: Vec<NavmeshOverlaySegment> = expected_grid
+            .debug_edges()
+            .into_iter()
+            .take(MAX_NAVMESH_OVERLAY_SEGMENTS)
+            .map(|(a, b)| NavmeshOverlaySegment::edge(a, b))
+            .collect();
+        assert!(!fallback_edges.is_empty());
+        assert_eq!(fallback_edges, expected_edges);
     }
 
     #[test]

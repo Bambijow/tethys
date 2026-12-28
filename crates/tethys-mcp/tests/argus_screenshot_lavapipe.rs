@@ -1296,3 +1296,328 @@ den = 60
 
     let _ = std::fs::remove_dir_all(&root_dir);
 }
+
+#[test]
+fn nav_bot_critic_play_and_cached_navmesh_overlay_lavapipe_e2e() {
+    let _gpu_guard = lock_gpu();
+
+    // 1. Run `critic.play` with `PlayScenario::NavBot` via MCP JSON-RPC and capture
+    //    `argus.screenshot` with `overlays: ["navmesh"]` vs `overlays: []`.
+    let project_toml = r#"
+schema_version = 1
+name = "mcp_navbot_e2e"
+profile = "Pure2D"
+physics_plane = "XY"
+gravity = [0.0, 0.0, 0.0]
+entry_scene = "scenes/arena/scene.json"
+
+[fixed_dt]
+num = 1
+den = 60
+"#;
+    let scene_json = r#"{
+        "schema_version": 1,
+        "id": "arena",
+        "camera": {
+            "projection": "orthographic",
+            "pos": [0.0, 0.0, 10.0],
+            "target": [0.0, 0.0, 0.0],
+            "up": [0.0, 1.0, 0.0],
+            "ortho_height": 12.0,
+            "near": 0.1,
+            "far": 50.0
+        },
+        "environment": {
+            "ambient_color": [0.4, 0.4, 0.45],
+            "ambient_intensity": 0.6,
+            "clear_color": [0.05, 0.06, 0.09, 1.0]
+        },
+        "layers": ["layers/main.layer.json"]
+    }"#;
+    let main_layer = format!(
+        r#"{{
+            "schema_version": 1,
+            "name": "main",
+            "entities": [
+                {{
+                    "id": "wall",
+                    "components": {{
+                        "Transform3D": {{ "pos": [0.0, 0.0, 0.0] }},
+                        "Collider": {{
+                            "shape_kind": 0,
+                            "half_extents": [0.5, 2.0, 0.5],
+                            "flags": {}
+                        }}
+                    }}
+                }},
+                {{
+                    "id": "bot",
+                    "components": {{
+                        "Transform3D": {{ "pos": [-3.0, 0.0, 0.0] }},
+                        "Collider": {{
+                            "shape_kind": 1,
+                            "half_extents": [0.35, 0.35, 0.35],
+                            "flags": 0
+                        }}
+                    }}
+                }}
+            ]
+        }}"#,
+        ColliderFlags::STATIC
+    );
+    let mut files = BTreeMap::new();
+    files.insert("project.toml".to_owned(), project_toml.to_owned());
+    files.insert("scenes/arena/scene.json".to_owned(), scene_json.to_owned());
+    files.insert("scenes/arena/layers/main.layer.json".to_owned(), main_layer);
+
+    let ws = ProjectWorkspace::load_from_files(&files).expect("load NavBot fixture");
+    let base =
+        SharedProjectBase::from_in_memory(ws, BTreeMap::new()).expect("build SharedProjectBase");
+    let pool = SessionPool::new(base);
+
+    let fork = call_rpc_tool_raw(&pool, 1, "session.fork", json!({}));
+    assert_eq!(fork["isError"], false, "session.fork failed: {fork}");
+    let session_id = fork["structuredContent"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let play = call_rpc_tool_raw(
+        &pool,
+        2,
+        "critic.play",
+        json!({
+            "session_id": session_id,
+            "scenario": {
+                "kind": "nav_bot",
+                "entity": "bot",
+                "target_pos": [3.0, 0.0, 0.0],
+                "move_speed": 4.0,
+                "cell_size": 0.5
+            },
+            "seeds": [1],
+            "max_ticks": 30
+        }),
+    );
+    assert_eq!(play["isError"], false, "NavBot critic.play failed: {play}");
+    let run_id = play["structuredContent"]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let Some(shot_nav_1) = call_screenshot_or_skip(
+        &pool,
+        3,
+        json!({
+            "session_id": session_id,
+            "run_id": run_id,
+            "tick": 15,
+            "resolution": [320, 180],
+            "overlays": ["navmesh"]
+        }),
+    ) else {
+        return;
+    };
+    let shot_nav_2 = call_screenshot_or_skip(
+        &pool,
+        4,
+        json!({
+            "session_id": session_id,
+            "run_id": run_id,
+            "tick": 15,
+            "resolution": [320, 180],
+            "overlays": ["navmesh"]
+        }),
+    )
+    .expect("repeat navmesh screenshot");
+    let shot_plain = call_screenshot_or_skip(
+        &pool,
+        5,
+        json!({
+            "session_id": session_id,
+            "run_id": run_id,
+            "tick": 15,
+            "resolution": [320, 180],
+            "overlays": []
+        }),
+    )
+    .expect("plain screenshot");
+
+    assert_eq!(
+        shot_nav_1["structuredContent"]["overlays"],
+        json!(["navmesh"])
+    );
+    assert_eq!(
+        shot_nav_1["structuredContent"]["image_blake3"],
+        shot_nav_2["structuredContent"]["image_blake3"],
+        "repeated navmesh overlay captures must be bit-for-bit deterministic"
+    );
+    assert_ne!(
+        shot_nav_1["structuredContent"]["image_blake3"],
+        shot_plain["structuredContent"]["image_blake3"],
+        "overlays=[\"navmesh\"] must visibly rasterize navmesh/path geometry onto pixels"
+    );
+
+    let nav_png = base64::engine::general_purpose::STANDARD
+        .decode(shot_nav_1["content"][1]["data"].as_str().unwrap())
+        .expect("decode navmesh PNG");
+    let plain_png = base64::engine::general_purpose::STANDARD
+        .decode(shot_plain["content"][1]["data"].as_str().unwrap())
+        .expect("decode plain PNG");
+    let (nw, nh, nav_rgba) = decode_png_rgba(&nav_png);
+    let (pw, ph, plain_rgba) = decode_png_rgba(&plain_png);
+    assert_eq!((nw, nh), (320, 180));
+    assert_eq!((pw, ph), (320, 180));
+    let differing_pixels = nav_rgba
+        .chunks_exact(4)
+        .zip(plain_rgba.chunks_exact(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(
+        differing_pixels >= 50,
+        "expected >= 50 differing pixels with navmesh overlay enabled, got {differing_pixels}"
+    );
+
+    // 2. Direct OffscreenScreenshotEngine check proving static navmesh edge caching across
+    //    captures (rebuilt once for same NavWorld, even as bot_path changes; rebuilt on new NavWorld).
+    use tethys_argus::{RecordedSceneSnapshot, SceneGeometrySummary};
+    use tethys_assets::AssetCatalog;
+    use tethys_core::math::Vec2;
+    use tethys_ecs::World;
+    use tethys_mcp::OffscreenScreenshotEngine;
+    use tethys_mcp::screenshot::{ScreenshotRequestData, build_and_validate_render_camera};
+    use tethys_render::{
+        AdapterPreference, ArgusOverlayKind, DebugView, ScreenshotFormat, TemporalUpscalerMode,
+    };
+    use tethys_scene::{CameraProjection, CameraSpec, EnvironmentSpec};
+    use tethys_sim::{
+        NavGrid2D, NavGrid2DConfig, NavWorld, PhysicsPlane, SimClock, StaticColliderSet2D,
+        StaticColliderSpec2D, WorldProfile, WorldProfileConfig, register_sim_defaults,
+    };
+
+    let mut engine = OffscreenScreenshotEngine::new_with_preference(
+        160,
+        120,
+        AdapterPreference::SoftwareFallback,
+    )
+    .expect("OffscreenScreenshotEngine");
+    assert_eq!(engine.navmesh_cache_rebuilds(), 0);
+
+    let mut world = World::with_seed(0);
+    register_sim_defaults(
+        &mut world,
+        SimClock::new(1, 60).unwrap(),
+        WorldProfileConfig::pure_2d(PhysicsPlane::XY),
+    )
+    .unwrap();
+    world.seal().unwrap();
+
+    let cam_spec = CameraSpec {
+        projection: CameraProjection::Orthographic,
+        pos: [0.0, 0.0, 10.0],
+        target: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: None,
+        ortho_height: Some(10.0),
+        near: 0.1,
+        far: 50.0,
+    };
+    let camera =
+        build_and_validate_render_camera(&cam_spec, None, [160, 120], WorldProfile::Pure2D)
+            .unwrap();
+
+    let mut b1 = StaticColliderSet2D::builder();
+    b1.add_collider(StaticColliderSpec2D::cuboid(
+        Vec2::new(0.0, 0.0),
+        Vec2::new(0.5, 0.5),
+    ));
+    let grid1 = NavGrid2D::from_static_colliders(
+        &b1.build().unwrap(),
+        NavGrid2DConfig {
+            cell_size: 1.0,
+            plane: PhysicsPlane::XY,
+            bounds_min: Some([-4.0, -4.0]),
+            bounds_max: Some([4.0, 4.0]),
+            ..NavGrid2DConfig::default()
+        },
+    )
+    .unwrap();
+    let nav1 = NavWorld::from(grid1);
+
+    let mut b2 = StaticColliderSet2D::builder();
+    b2.add_collider(StaticColliderSpec2D::cuboid(
+        Vec2::new(1.0, 1.0),
+        Vec2::new(1.0, 0.5),
+    ));
+    let grid2 = NavGrid2D::from_static_colliders(
+        &b2.build().unwrap(),
+        NavGrid2DConfig {
+            cell_size: 1.0,
+            plane: PhysicsPlane::XY,
+            bounds_min: Some([-4.0, -4.0]),
+            bounds_max: Some([4.0, 4.0]),
+            ..NavGrid2DConfig::default()
+        },
+    )
+    .unwrap();
+    let nav2 = NavWorld::from(grid2);
+
+    let snapshot = RecordedSceneSnapshot {
+        camera: cam_spec,
+        environment: EnvironmentSpec::default(),
+        world_profile: WorldProfileConfig::pure_2d(PhysicsPlane::XY),
+        entity_assets: BTreeMap::new(),
+        ui_document: None,
+    };
+    let mut overlays = BTreeSet::new();
+    overlays.insert(ArgusOverlayKind::Navmesh);
+
+    let mut req = ScreenshotRequestData {
+        tick: 0,
+        scene: "scenes/test".to_owned(),
+        world,
+        scene_snapshot: snapshot,
+        geometry: SceneGeometrySummary {
+            scene_dir: "scenes/test".to_owned(),
+            scene_id: "test".to_owned(),
+            static_colliders: Vec::new(),
+            dynamic_colliders: Vec::new(),
+        },
+        catalog: Arc::new(AssetCatalog::default()),
+        camera,
+        width: 160,
+        height: 120,
+        overlays,
+        debug_view: DebugView::Final,
+        format: ScreenshotFormat::Png,
+        temporal_prefix: Vec::new(),
+        upscaler_mode: TemporalUpscalerMode::Passthrough,
+        nav_world: Some(nav1.clone()),
+        bot_path: vec![[-3.0, -2.0, 0.0], [3.0, -2.0, 0.0]],
+    };
+
+    let cap1 = engine.capture_screenshot(&req).expect("nav1 capture 1");
+    assert_eq!(engine.navmesh_cache_rebuilds(), 1);
+
+    // Same NavWorld, updated bot_path -> static edges MUST NOT rebuild, but pixels update!
+    req.bot_path = vec![[-3.0, 2.0, 0.0], [3.0, 2.0, 0.0]];
+    let cap2 = engine.capture_screenshot(&req).expect("nav1 capture 2");
+    assert_eq!(
+        engine.navmesh_cache_rebuilds(),
+        1,
+        "repeated capture against identical NavWorld must reuse cached static edges"
+    );
+    assert_ne!(
+        cap1.image_blake3, cap2.image_blake3,
+        "updated dynamic bot_path must change rendered pixels"
+    );
+
+    // Different NavWorld topology -> cache must rebuild once.
+    req.nav_world = Some(nav2);
+    let _cap3 = engine.capture_screenshot(&req).expect("nav2 capture 3");
+    assert_eq!(
+        engine.navmesh_cache_rebuilds(),
+        2,
+        "changed NavWorld topology must trigger a cache rebuild"
+    );
+}

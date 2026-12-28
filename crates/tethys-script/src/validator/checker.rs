@@ -2077,7 +2077,13 @@ impl<'a> Checker<'a> {
                 return InferredType::Unknown;
             }
             if named == "AnimHelpers" {
-                if field == "FLAG_LOOP" {
+                if matches!(
+                    field,
+                    "FLAG_LOOP"
+                        | "PLAYER_FLAG_PLAYING"
+                        | "PLAYER_FLAG_LOOP"
+                        | "PLAYER_FLAG_FINISHED"
+                ) {
                     return InferredType::Number;
                 }
                 if let Some(sig) = anim_helpers_func_sig(field) {
@@ -2086,8 +2092,28 @@ impl<'a> Checker<'a> {
                 self.push_diag(
                     "FORBIDDEN_API",
                     line,
-                    format!("unknown member 'tethys.anim.{field}'; expected clip_id or FLAG_LOOP"),
-                    Some("use tethys.anim.clip_id(tag_name) or tethys.anim.FLAG_LOOP"),
+                    format!(
+                        "unknown member 'tethys.anim.{field}'; expected clip_id, event_id, socket_id, FLAG_LOOP, PLAYER_FLAG_PLAYING, PLAYER_FLAG_LOOP, or PLAYER_FLAG_FINISHED"
+                    ),
+                    Some(
+                        "use tethys.anim.clip_id/event_id/socket_id, tethys.anim.PLAYER_FLAG_*, or legacy tethys.anim.FLAG_LOOP",
+                    ),
+                );
+                return InferredType::Unknown;
+            }
+            if named == "NavReader" {
+                if let Some(sig) = nav_reader_func_sig(field) {
+                    return InferredType::Function(Some(Box::new(sig)));
+                }
+                self.push_diag(
+                    "FORBIDDEN_API",
+                    line,
+                    format!(
+                        "unknown member 'tethys.nav.{field}'; expected find_path, is_walkable, or nearest_point"
+                    ),
+                    Some(
+                        "use tethys.nav.find_path, tethys.nav.is_walkable, or tethys.nav.nearest_point",
+                    ),
                 );
                 return InferredType::Unknown;
             }
@@ -2183,6 +2209,36 @@ impl<'a> Checker<'a> {
         }
 
         let base_ty = self.check_expr(base);
+        if let InferredType::Named(ref named) = base_ty
+            && named == "NavReader"
+        {
+            match &index.kind {
+                ExprKind::StringLit(s) => {
+                    if let Some(sig) = nav_reader_func_sig(s) {
+                        return InferredType::Function(Some(Box::new(sig)));
+                    }
+                    self.push_diag(
+                        "FORBIDDEN_API",
+                        line,
+                        format!(
+                            "unknown member 'tethys.nav[\"{s}\"]'; expected find_path, is_walkable, or nearest_point"
+                        ),
+                        Some(
+                            "use tethys.nav.find_path, tethys.nav.is_walkable, or tethys.nav.nearest_point",
+                        ),
+                    );
+                }
+                _ => {
+                    self.push_diag(
+                        "FORBIDDEN_API",
+                        line,
+                        "dynamic indexing of 'tethys.nav' is forbidden",
+                        Some("use static member access such as tethys.nav.find_path(...)"),
+                    );
+                }
+            }
+            return InferredType::Unknown;
+        }
         if let InferredType::Named(ref named) = base_ty
             && named == "InputReader"
         {
@@ -2653,8 +2709,30 @@ impl<'a> Checker<'a> {
                 self.push_diag(
                     "FORBIDDEN_API",
                     line,
-                    format!("unknown method 'tethys.anim:{method}'; expected clip_id"),
-                    Some("use tethys.anim.clip_id(tag_name)"),
+                    format!(
+                        "unknown method 'tethys.anim:{method}'; expected clip_id, event_id, or socket_id"
+                    ),
+                    Some("use tethys.anim.clip_id, tethys.anim.event_id, or tethys.anim.socket_id"),
+                );
+                return InferredType::Unknown;
+            }
+            if named == "NavReader" {
+                if let Some(sig) = nav_reader_func_sig(method) {
+                    self.check_call_against_sig(line, &sig, args, &arg_types);
+                    return match sig.ret {
+                        Some(InferredReturn::Single(ty)) => ty,
+                        _ => InferredType::Unknown,
+                    };
+                }
+                self.push_diag(
+                    "FORBIDDEN_API",
+                    line,
+                    format!(
+                        "unknown method 'tethys.nav:{method}'; expected find_path, is_walkable, or nearest_point"
+                    ),
+                    Some(
+                        "use tethys.nav.find_path, tethys.nav.is_walkable, or tethys.nav.nearest_point",
+                    ),
                 );
                 return InferredType::Unknown;
             }
@@ -2802,6 +2880,22 @@ impl<'a> Checker<'a> {
                 | InferredType::Table
                 | InferredType::Unknown
                 | InferredType::Named(_) => InferredType::Number,
+                InferredType::Union(variants)
+                    if !variants.is_empty()
+                        && variants.iter().all(|v| {
+                            matches!(
+                                v,
+                                InferredType::Nil
+                                    | InferredType::String
+                                    | InferredType::Table
+                                    | InferredType::Unknown
+                                    | InferredType::Named(_)
+                            )
+                        })
+                        && variants.iter().any(|v| !matches!(v, InferredType::Nil)) =>
+                {
+                    InferredType::Number
+                }
                 other => {
                     self.push_diag(
                         "TYPE_MISMATCH",
@@ -3151,7 +3245,13 @@ fn is_pure_tethys_constant(expr: &Expr) -> bool {
         return false;
     };
     matches!(&root.kind, ExprKind::Ident(name) if name == "tethys")
-        && matches!((ns.as_str(), field.as_str()), ("anim", "FLAG_LOOP"))
+        && matches!(
+            (ns.as_str(), field.as_str()),
+            (
+                "anim",
+                "FLAG_LOOP" | "PLAYER_FLAG_PLAYING" | "PLAYER_FLAG_LOOP" | "PLAYER_FLAG_FINISHED"
+            )
+        )
 }
 
 fn is_pure_tethys_helper_call(callee: &Expr) -> bool {
@@ -3168,7 +3268,7 @@ fn is_pure_tethys_helper_call(callee: &Expr) -> bool {
     matches!(&root.kind, ExprKind::Ident(name) if name == "tethys")
         && matches!(
             (ns.as_str(), field.as_str()),
-            ("audio", "cue_id") | ("anim", "clip_id")
+            ("audio", "cue_id") | ("anim", "clip_id" | "event_id" | "socket_id")
         )
 }
 
@@ -3185,10 +3285,52 @@ fn audio_helpers_func_sig(field: &str) -> Option<FuncSig> {
 
 fn anim_helpers_func_sig(field: &str) -> Option<FuncSig> {
     match field {
-        "clip_id" => Some(FuncSig {
+        "clip_id" | "event_id" | "socket_id" => Some(FuncSig {
             params: vec![InferredType::String],
             has_varargs: false,
             ret: Some(InferredReturn::Single(InferredType::Number)),
+        }),
+        _ => None,
+    }
+}
+
+fn nav_reader_func_sig(field: &str) -> Option<FuncSig> {
+    match field {
+        "find_path" => Some(FuncSig {
+            params: vec![
+                InferredType::Number,
+                InferredType::Number,
+                InferredType::Number,
+                InferredType::Number,
+                InferredType::Number,
+                InferredType::Number,
+            ],
+            has_varargs: false,
+            ret: Some(InferredReturn::Single(InferredType::Union(vec![
+                InferredType::Table,
+                InferredType::Nil,
+            ]))),
+        }),
+        "is_walkable" => Some(FuncSig {
+            params: vec![
+                InferredType::Number,
+                InferredType::Number,
+                InferredType::Number,
+            ],
+            has_varargs: false,
+            ret: Some(InferredReturn::Single(InferredType::Boolean)),
+        }),
+        "nearest_point" => Some(FuncSig {
+            params: vec![
+                InferredType::Number,
+                InferredType::Number,
+                InferredType::Number,
+            ],
+            has_varargs: false,
+            ret: Some(InferredReturn::Single(InferredType::Union(vec![
+                InferredType::Vector,
+                InferredType::Nil,
+            ]))),
         }),
         _ => None,
     }
@@ -3233,6 +3375,7 @@ fn infer_stdlib_field_type(lib: &str, field: &str) -> InferredType {
         ("tethys", "input") => InferredType::Named("InputReader".to_owned()),
         ("tethys", "audio") => InferredType::Named("AudioHelpers".to_owned()),
         ("tethys", "anim") => InferredType::Named("AnimHelpers".to_owned()),
+        ("tethys", "nav") => InferredType::Named("NavReader".to_owned()),
         ("tethys", "ui") => InferredType::Named("UiReader".to_owned()),
         _ => InferredType::Unknown,
     }

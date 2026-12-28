@@ -9,7 +9,7 @@ use tethys_render::{
     ERR_SLANG_NON_PORTABLE_WEBGPU, ERR_SLANG_SYNTAX, ERR_SLANG_UNSUPPORTED_PROFILE, RenderError,
     ShaderDiagnostic, ShaderDiagnosticSeverity,
 };
-use tethys_scene::{SceneError, SceneErrorCode};
+use tethys_scene::{FieldConflict, SceneError, SceneErrorCode};
 use tethys_script::{DiagnosticSeverity, ScriptError};
 
 /// Convenience result alias for `tethys-mcp` operations.
@@ -26,7 +26,7 @@ pub const JSONRPC_INVALID_PARAMS: i32 = -32602;
 /// JSON-RPC 2.0 standard internal error code (`-32603`).
 pub const JSONRPC_INTERNAL_ERROR: i32 = -32603;
 
-/// Server-defined JSON-RPC code when the 16-session pool is at capacity (`-32001`).
+/// Server-defined JSON-RPC code when the session pool is at capacity (`-32001`).
 pub const JSONRPC_SESSION_POOL_FULL: i32 = -32001;
 /// Server-defined JSON-RPC code when a `SimSession` ID is unknown (`-32002`).
 pub const JSONRPC_SESSION_NOT_FOUND: i32 = -32002;
@@ -36,6 +36,12 @@ pub const JSONRPC_RUN_NOT_FOUND: i32 = -32003;
 pub const JSONRPC_BASE_REV_MISMATCH: i32 = -32004;
 /// Server-defined JSON-RPC code when Bearer authentication fails (`-32005`).
 pub const JSONRPC_UNAUTHORIZED: i32 = -32005;
+/// Server-defined JSON-RPC code when a 3-way semantic or text merge encounters conflicts (`-32006`).
+pub const JSONRPC_MERGE_CONFLICT: i32 = -32006;
+/// Server-defined JSON-RPC code when a staged `changeset_id` is unknown (`-32007`).
+pub const JSONRPC_CHANGESET_NOT_FOUND: i32 = -32007;
+/// Server-defined JSON-RPC code when pre-flight or post-merge `critic.check` reports errors (`-32008`).
+pub const JSONRPC_CRITIC_CHECK_FAILED: i32 = -32008;
 /// Server-defined JSON-RPC code for upstream `tethys-scene` validation/patching errors (`-32010`).
 pub const JSONRPC_SCENE_ERROR: i32 = -32010;
 /// Server-defined JSON-RPC code for upstream `tethys-script` validation/hot-reload errors (`-32011`).
@@ -120,6 +126,36 @@ pub enum McpError {
     Unauthorized {
         /// Authentication failure explanation.
         reason: String,
+    },
+
+    /// 3-way semantic workspace or text merge conflict against the current `head` revision.
+    #[error(
+        "merge conflict between base '{base_rev}' and head '{head_rev}' ({} conflict(s))",
+        conflicts.len()
+    )]
+    MergeConflict {
+        /// Common ancestor revision hash (`base_rev`) from which the incoming session forked.
+        base_rev: String,
+        /// Current workspace `head` revision hash against which the merge conflicted.
+        head_rev: String,
+        /// Deterministically sorted structured field and text merge conflicts.
+        conflicts: Vec<FieldConflict>,
+    },
+
+    /// Requested staged `changeset_id` does not exist in this server's pool.
+    #[error("changeset '{changeset_id}' not found")]
+    ChangeSetNotFound {
+        /// Unknown staged ChangeSet identifier.
+        changeset_id: String,
+    },
+
+    /// Pre-flight or post-merge `critic.check` failed with one or more error diagnostics.
+    #[error("critic.check failed with {error_count} error(s)")]
+    CriticCheckFailed {
+        /// Count of error-severity `critic.check` diagnostics.
+        error_count: usize,
+        /// Serialized `critic.check` diagnostic array for immediate agent remediation.
+        diagnostics: Value,
     },
 
     /// Upstream `tethys-scene` schema, workspace, or patch error.
@@ -244,6 +280,9 @@ impl McpError {
             Self::InvalidPath { .. } => "ERR_INVALID_PATH",
             Self::UnknownTool { .. } => "ERR_UNKNOWN_TOOL",
             Self::Unauthorized { .. } => "ERR_UNAUTHORIZED",
+            Self::MergeConflict { .. } => "ERR_MERGE_CONFLICT",
+            Self::ChangeSetNotFound { .. } => "ERR_CHANGESET_NOT_FOUND",
+            Self::CriticCheckFailed { .. } => "ERR_CRITIC_CHECK_FAILED",
             Self::Scene(_) => "ERR_SCENE_ERROR",
             Self::Script(_) => "ERR_SCRIPT_ERROR",
             Self::Argus(_) => "ERR_ARGUS_ERROR",
@@ -283,6 +322,9 @@ impl McpError {
             Self::RunNotFound { .. } => JSONRPC_RUN_NOT_FOUND,
             Self::BaseRevMismatch { .. } => JSONRPC_BASE_REV_MISMATCH,
             Self::Unauthorized { .. } => JSONRPC_UNAUTHORIZED,
+            Self::MergeConflict { .. } => JSONRPC_MERGE_CONFLICT,
+            Self::ChangeSetNotFound { .. } => JSONRPC_CHANGESET_NOT_FOUND,
+            Self::CriticCheckFailed { .. } => JSONRPC_CRITIC_CHECK_FAILED,
             Self::Scene(_) => JSONRPC_SCENE_ERROR,
             Self::Script(_) => JSONRPC_SCRIPT_ERROR,
             Self::Argus(_) => JSONRPC_ARGUS_ERROR,
@@ -391,6 +433,62 @@ impl McpError {
                     "diagnostics": diags,
                 })
             }
+            Self::MergeConflict {
+                base_rev,
+                head_rev,
+                conflicts,
+            } => {
+                let conflict_entries: Vec<Value> = conflicts
+                    .iter()
+                    .map(|c| {
+                        let mut map = serde_json::Map::new();
+                        map.insert("path".to_owned(), Value::String(c.path.clone()));
+                        map.insert("file".to_owned(), Value::String(c.file.clone()));
+                        if let Some(ref entity_id) = c.entity_id {
+                            map.insert("entity_id".to_owned(), Value::String(entity_id.clone()));
+                        }
+                        if let Some(ref component_name) = c.component_name {
+                            map.insert(
+                                "component_name".to_owned(),
+                                Value::String(component_name.clone()),
+                            );
+                        }
+                        if let Some(ref field_path) = c.field_path {
+                            map.insert("field_path".to_owned(), Value::String(field_path.clone()));
+                        }
+                        map.insert("base".to_owned(), c.base.clone());
+                        map.insert("head".to_owned(), c.head.clone());
+                        map.insert("incoming".to_owned(), c.incoming.clone());
+                        Value::Object(map)
+                    })
+                    .collect();
+                json!({
+                    "code": self.code(),
+                    "json_rpc_code": self.json_rpc_code(),
+                    "http_status": 409,
+                    "status": "conflict",
+                    "message": self.to_string(),
+                    "base_rev": base_rev,
+                    "head_rev": head_rev,
+                    "conflicts": conflict_entries,
+                })
+            }
+            Self::ChangeSetNotFound { changeset_id } => json!({
+                "code": self.code(),
+                "json_rpc_code": self.json_rpc_code(),
+                "message": self.to_string(),
+                "changeset_id": changeset_id,
+            }),
+            Self::CriticCheckFailed {
+                error_count,
+                diagnostics,
+            } => json!({
+                "code": self.code(),
+                "json_rpc_code": self.json_rpc_code(),
+                "message": self.to_string(),
+                "error_count": error_count,
+                "diagnostics": diagnostics,
+            }),
             Self::BaseRevMismatch { expected, actual } => json!({
                 "code": self.code(),
                 "json_rpc_code": self.json_rpc_code(),
@@ -464,7 +562,7 @@ impl From<std::io::Error> for McpError {
 #[cfg(test)]
 mod tests {
     use tethys_argus::ArgusError;
-    use tethys_scene::{SceneError, SceneErrorCode};
+    use tethys_scene::{FieldConflict, SceneError, SceneErrorCode};
     use tethys_script::{DiagnosticSeverity, ScriptDiagnostic, ScriptError};
 
     use super::*;
@@ -531,6 +629,40 @@ mod tests {
                 },
                 "ERR_UNAUTHORIZED",
                 -32005,
+            ),
+            (
+                McpError::MergeConflict {
+                    base_rev: "rev_000".to_owned(),
+                    head_rev: "rev_111".to_owned(),
+                    conflicts: vec![FieldConflict {
+                        path: "scenes/level_01/layers/gameplay.layer.json::door_14.Transform3D.pos"
+                            .to_owned(),
+                        file: "scenes/level_01/layers/gameplay.layer.json".to_owned(),
+                        entity_id: Some("door_14".to_owned()),
+                        component_name: Some("Transform3D".to_owned()),
+                        field_path: Some("pos".to_owned()),
+                        base: json!([0.0, 0.0, 0.0]),
+                        head: json!([1.0, 0.0, 0.0]),
+                        incoming: json!([2.0, 0.0, 0.0]),
+                    }],
+                },
+                "ERR_MERGE_CONFLICT",
+                -32006,
+            ),
+            (
+                McpError::ChangeSetNotFound {
+                    changeset_id: "cs_9999_deadbeef".to_owned(),
+                },
+                "ERR_CHANGESET_NOT_FOUND",
+                -32007,
+            ),
+            (
+                McpError::CriticCheckFailed {
+                    error_count: 1,
+                    diagnostics: json!([{ "code": "ERR_TEST", "severity": "error" }]),
+                },
+                "ERR_CRITIC_CHECK_FAILED",
+                -32008,
             ),
             (
                 McpError::Scene(Box::new(SceneError::new(

@@ -1236,4 +1236,113 @@ return { get_tag = get_tag }
             other => panic!("expected StaticValidationFailed, got: {other:?}"),
         }
     }
+
+    #[test]
+    fn generated_tethys_definitions_include_nav_anim_events_and_scene_components() {
+        let catalog = sample_catalog();
+        let defs = generate_tethys_definitions(Some(&catalog));
+
+        // NavReader + tethys.nav
+        assert!(defs.contains("export type NavReader = {"));
+        assert!(defs.contains("\tnav: NavReader,"));
+
+        // World.anim_events
+        assert!(defs.contains("\tanim_events: (self: World) -> AnimEventsView,"));
+
+        // Updated AnimHelpers (no footgun unprefixed FLAG_PLAYING / FLAG_FINISHED)
+        assert!(defs.contains("export type AnimHelpers = {"));
+        assert!(defs.contains("\tFLAG_LOOP: number,"));
+        assert!(defs.contains("\tPLAYER_FLAG_PLAYING: number,"));
+        assert!(defs.contains("\tPLAYER_FLAG_LOOP: number,"));
+        assert!(defs.contains("\tPLAYER_FLAG_FINISHED: number,"));
+        assert!(defs.contains("\tevent_id: (name: string) -> number,"));
+        assert!(defs.contains("\tsocket_id: (name: string) -> number,"));
+        assert!(!defs.contains("\tFLAG_PLAYING:"));
+        assert!(!defs.contains("\tFLAG_FINISHED:"));
+
+        // Scene / animation / navigation built-in components from sealed catalog
+        assert!(defs.contains("export type AnimPlayer = {"));
+        assert!(defs.contains("export type SocketAttach = {"));
+        assert!(defs.contains("export type NavAgent = {"));
+    }
+
+    #[test]
+    fn validates_tethys_nav_restrictions_and_anim_flag_removals() {
+        // Module-scope `tethys.nav` access is forbidden.
+        let nav_scope_diags = expect_error_code(
+            "--!strict\nlocal OK: boolean = tethys.nav.is_walkable(0, 0, 0)\nreturn {}\n",
+            None,
+            "FORBIDDEN_API",
+        );
+        assert!(
+            nav_scope_diags
+                .iter()
+                .any(|d| d.message.contains("module scope")),
+            "expected module-scope message, got: {nav_scope_diags:#?}"
+        );
+
+        // Unknown `tethys.nav` member is rejected.
+        expect_error_code(
+            "--!strict\nlocal function step()\n    local _ = tethys.nav.bogus(0, 0, 0)\nend\nreturn { step = step }\n",
+            None,
+            "FORBIDDEN_API",
+        );
+
+        // Dynamic indexing on `tethys.nav` is rejected.
+        expect_error_code(
+            "--!strict\nlocal function step(k: string)\n    local _ = tethys.nav[k]\nend\nreturn { step = step }\n",
+            None,
+            "FORBIDDEN_API",
+        );
+
+        // Unprefixed `tethys.anim.FLAG_PLAYING` / `FLAG_FINISHED` are rejected.
+        expect_error_code(
+            "--!strict\nlocal F: number = tethys.anim.FLAG_PLAYING\nreturn {}\n",
+            None,
+            "FORBIDDEN_API",
+        );
+        expect_error_code(
+            "--!strict\nlocal F: number = tethys.anim.FLAG_FINISHED\nreturn {}\n",
+            None,
+            "FORBIDDEN_API",
+        );
+    }
+
+    #[test]
+    fn unary_len_strictly_validates_union_types() {
+        // `{ vector }?` (from `tethys.nav.find_path` or explicit annotation) and `string?` are accepted.
+        let valid_src = r#"--!strict
+local function step(opt_path: { vector }?, opt_str: string?)
+    local _n1: number = #opt_path
+    local _n2: number = #opt_str
+    local p = tethys.nav.find_path(0, 0, 0, 1, 0, 0)
+    if p ~= nil then
+        local _n3: number = #p
+    end
+end
+return { step = step }
+"#;
+        validate_script(
+            "len_union_ok.luau",
+            valid_src,
+            None,
+            &ValidatorConfig::default(),
+        )
+        .expect("{ vector }? and string? should be accepted by unary `#`");
+
+        // Mixed unions containing non-lengthable types (`number | string`, `boolean | { number }`,
+        // `vector | { vector }`, `vector?`) and bare `nil` must be rejected with TYPE_MISMATCH.
+        for bad_ty in [
+            "number | string",
+            "boolean | { number }",
+            "vector | { vector }",
+            "vector?",
+            "nil",
+        ] {
+            let src = format!(
+                "--!strict\nlocal function step(x: {bad_ty})\n    local _n: number = #x\nend\nreturn {{ step = step }}\n"
+            );
+            expect_error_code(&src, None, "TYPE_MISMATCH");
+        }
+    }
 }

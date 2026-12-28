@@ -1,5 +1,6 @@
-//! All 18 Model Context Protocol (MCP) tools, JSON Schema `inputSchema` definitions,
-//! and tool execution handlers for Tethys, Open-Argus, `tethys-render`, and `tethys-assets`.
+//! All 20 Model Context Protocol (MCP) tools, JSON Schema `inputSchema` definitions,
+//! and tool execution handlers for Tethys, Open-Argus, `tethys-render`, `tethys-assets`,
+//! and Swarm ChangeSet staging/committing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, PoisonError};
@@ -111,7 +112,7 @@ impl ToolCallOutput {
     }
 }
 
-/// Returns `true` if `name` is one of the 18 registered Tethys MCP tools.
+/// Returns `true` if `name` is one of the 20 registered Tethys MCP tools.
 pub fn is_known_tool(name: &str) -> bool {
     matches!(
         name,
@@ -133,10 +134,12 @@ pub fn is_known_tool(name: &str) -> bool {
             | "asset.manifest"
             | "asset.search"
             | "shader.put"
+            | "changeset.propose"
+            | "workspace.commit_changeset"
     )
 }
 
-/// Returns all 18 Tethys MCP tool definitions in deterministic catalog order.
+/// Returns all 20 Tethys MCP tool definitions in deterministic catalog order.
 pub fn list_tool_definitions() -> Vec<ToolDefinition> {
     let vec3_schema = json!({
         "type": "array",
@@ -298,7 +301,7 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "critic.play".to_owned(),
-            description: "Run a bounded, parallel multi-seed headless simulation playtest with programmable invariants, resource budgets, and FlightRecorder retention.".to_owned(),
+            description: "Run a bounded, parallel multi-seed headless simulation playtest with programmable invariants, resource budgets, and FlightRecorder retention. Supports scenario kinds: timeline, replay, replay_bytes, and nav_bot.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -306,7 +309,10 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "session_id": { "type": "string" },
                     "scene": { "type": "string" },
-                    "scenario": { "type": "object" },
+                    "scenario": {
+                        "type": "object",
+                        "description": "Playtest scenario specification (kind: \"timeline\" | \"replay\" | \"replay_bytes\" | \"nav_bot\")."
+                    },
                     "seeds": {
                         "type": "array",
                         "items": { "type": "integer", "minimum": 0 }
@@ -415,7 +421,7 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "argus.screenshot".to_owned(),
-            description: "Lazily wake an offscreen wgpu renderer (hardware GPU or Lavapipe fallback) to render a deterministic single-frame PNG or lossless WebP capture of a recorded playtest run at an exact tick with optional Set-of-Mark, collider wireframe, velocity vector overlays, and DebugView modes.".to_owned(),
+            description: "Lazily wake an offscreen wgpu renderer (hardware GPU or Lavapipe fallback) to render a deterministic single-frame PNG or lossless WebP capture of a recorded playtest run at an exact tick with optional Set-of-Mark, collider wireframe, velocity vector, and navmesh overlays, and DebugView modes.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -456,7 +462,7 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                         "type": "array",
                         "items": {
                             "type": "string",
-                            "enum": ["set_of_mark", "colliders", "velocities"]
+                            "enum": ["set_of_mark", "colliders", "velocities", "navmesh"]
                         },
                         "default": []
                     },
@@ -664,6 +670,43 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                 }
             }),
         },
+        ToolDefinition {
+            name: "changeset.propose".to_owned(),
+            description: "Run critic.check and a dry-run 3-way semantic merge against current head, then atomically spool a PendingChangeSet under .tethys/changesets/ with zero workspace game file writes.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["session_id", "summary"],
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "critic_report_id": {
+                        "type": "string",
+                        "description": "Optional passing critic.play run_id from this session to attach to the ChangeSet."
+                    },
+                    "agent_id": {
+                        "type": "string",
+                        "description": "Optional safe semantic identifier of the authoring swarm agent."
+                    }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "workspace.commit_changeset".to_owned(),
+            description: "Serialize under commit_lock, reconcile external on-disk authority, perform 3-way semantic merge and post-merge critic.check, atomically persist merged workspace/scripts/shaders and approved ChangeSet metadata with rollback on I/O failure, and advance head.".to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["changeset_id"],
+                "properties": {
+                    "changeset_id": { "type": "string" },
+                    "persist_to_disk": {
+                        "type": "boolean",
+                        "description": "Whether to reconcile disk authority and atomically persist merged files to disk (defaults to true when disk-backed; false is only permitted on in-memory pools because disk-backed workspaces enforce disk authority)."
+                    }
+                }
+            }),
+        },
     ]
 }
 
@@ -734,6 +777,12 @@ pub fn call_tool_with_attachments(
         "asset.search" => handle_asset_search(pool, args_obj).map(ToolCallOutput::json_only),
         "shader.put" => {
             handle_shader_put(pool, transport_id, args_obj).map(ToolCallOutput::json_only)
+        }
+        "changeset.propose" => {
+            handle_changeset_propose(pool, transport_id, args_obj).map(ToolCallOutput::json_only)
+        }
+        "workspace.commit_changeset" => {
+            handle_workspace_commit_changeset(pool, args_obj).map(ToolCallOutput::json_only)
         }
         _ => Err(McpError::UnknownTool {
             tool: name.to_owned(),
@@ -1505,7 +1554,7 @@ fn resolve_play_scene_hint(session: &SimSession, args: &CriticPlayArgs) -> Optio
         PlayScenario::ReplayBytes { bytes } => ReplayFile::from_bytes(bytes)
             .ok()
             .map(|decoded| decoded.scene),
-        PlayScenario::Timeline { .. } => {
+        PlayScenario::Timeline { .. } | PlayScenario::NavBot(_) => {
             if !session.scene.is_empty() {
                 Some(session.scene.clone())
             } else {
@@ -1550,7 +1599,9 @@ fn handle_critic_play(
 
             let effective_request_scene = match (&args.scene, &args.scenario) {
                 (Some(s), _) => Some(s.clone()),
-                (None, PlayScenario::Timeline { .. }) if !session.scene.is_empty() => {
+                (None, PlayScenario::Timeline { .. } | PlayScenario::NavBot(_))
+                    if !session.scene.is_empty() =>
+                {
                     Some(session.scene.clone())
                 }
                 (None, _) => None,
@@ -1825,10 +1876,11 @@ fn parse_screenshot_overlays(raw: Option<Vec<String>>) -> McpResult<BTreeSet<Arg
             "set_of_mark" => ArgusOverlayKind::SetOfMark,
             "colliders" => ArgusOverlayKind::Colliders,
             "velocities" => ArgusOverlayKind::Velocities,
+            "navmesh" => ArgusOverlayKind::Navmesh,
             other => {
                 return Err(McpError::InvalidParams {
                     reason: format!(
-                        "invalid argus.screenshot overlay '{other}' (expected 'set_of_mark', 'colliders', or 'velocities')"
+                        "invalid argus.screenshot overlay '{other}' (expected 'set_of_mark', 'colliders', 'velocities', or 'navmesh')"
                     ),
                 });
             }
@@ -1934,6 +1986,8 @@ fn handle_argus_screenshot(
         scene,
         catalog,
         session_compiled_shaders,
+        nav_world,
+        bot_path,
     ) = pool.with_session(&sim_id, transport_id, |session, _cancel| {
         let (run, catalog) = session.get_run_with_catalog(&args.run_id)?;
         let world_profile = run
@@ -1993,6 +2047,8 @@ fn handle_argus_screenshot(
             run.report.scene.clone(),
             catalog,
             session.compiled_shaders.clone(),
+            (!run.nav_world.is_none()).then(|| run.nav_world.clone()),
+            run.bot_path.clone(),
         ))
     })?;
 
@@ -2036,6 +2092,8 @@ fn handle_argus_screenshot(
         format,
         temporal_prefix,
         upscaler_mode,
+        nav_world,
+        bot_path,
     };
 
     // 4. Lazily acquire/initialize the offscreen `wgpu` engine (with NO `SimSession` lock held)
@@ -2556,8 +2614,8 @@ fn handle_shader_put(
     // 2. Compile & validate Slang-Core source (lexical scan + slangc + dual naga audit +
     //    reflection check) outside any SimSession or GPU renderer lock.
     let (artifact, compile_ms, cache_hit) = {
-        let mut compiler = pool
-            .base()
+        let head = pool.base();
+        let mut compiler = head
             .shader_compiler()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -2605,14 +2663,11 @@ fn handle_shader_put(
     //    session's RAM CoW overlay atomically!
     let artifact_arc = Arc::new(artifact);
     let session_rev = pool.with_session(&sim_id, transport_id, |session, _cancel| {
-        session
-            .shaders
-            .insert(canonical_path.clone(), args.source.clone());
-        session
-            .compiled_shaders
-            .insert(canonical_path.clone(), Arc::clone(&artifact_arc));
-        session.shader_rev = session.shader_rev.saturating_add(1);
-        Ok(session.shader_rev)
+        Ok(session.record_shader_put(
+            canonical_path.clone(),
+            args.source.clone(),
+            Arc::clone(&artifact_arc),
+        ))
     })?;
 
     let generation =
@@ -2636,6 +2691,75 @@ fn handle_shader_put(
         "wgsl_bytes": wgsl_bytes,
         "entry_points": artifact_arc.reflection.entry_points,
         "reflection": artifact_arc.reflection,
+    }))
+}
+
+// =============================================================================
+// 19. `changeset.propose`
+// =============================================================================
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangeSetProposeArgs {
+    session_id: String,
+    summary: String,
+    #[serde(default)]
+    critic_report_id: Option<String>,
+    #[serde(default)]
+    agent_id: Option<String>,
+}
+
+fn handle_changeset_propose(
+    pool: &Arc<SessionPool>,
+    transport_id: Option<&TransportSessionId>,
+    raw: Value,
+) -> McpResult<Value> {
+    let args: ChangeSetProposeArgs = parse_tool_args("changeset.propose", raw)?;
+    let sim_id = SimSessionId(args.session_id);
+    let outcome = pool.propose_changeset(
+        &sim_id,
+        transport_id,
+        args.summary,
+        args.critic_report_id.as_deref(),
+        args.agent_id,
+    )?;
+
+    Ok(json!({
+        "changeset_id": outcome.changeset_id,
+        "status": outcome.status,
+        "base_rev": outcome.base_rev,
+        "head_rev": outcome.head_rev,
+        "merged_automatically": outcome.merged_automatically,
+        "critic_check": outcome.critic_check,
+        "critic_play": outcome.critic_play,
+    }))
+}
+
+// =============================================================================
+// 20. `workspace.commit_changeset`
+// =============================================================================
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceCommitChangeSetArgs {
+    changeset_id: String,
+    #[serde(default)]
+    persist_to_disk: Option<bool>,
+}
+
+fn handle_workspace_commit_changeset(pool: &Arc<SessionPool>, raw: Value) -> McpResult<Value> {
+    let args: WorkspaceCommitChangeSetArgs = parse_tool_args("workspace.commit_changeset", raw)?;
+    let outcome = pool.commit_changeset(&args.changeset_id, args.persist_to_disk)?;
+
+    Ok(json!({
+        "changeset_id": outcome.changeset_id,
+        "status": outcome.status,
+        "base_rev": outcome.base_rev,
+        "prev_head_rev": outcome.prev_head_rev,
+        "head_rev": outcome.head_rev,
+        "merged_automatically": outcome.merged_automatically,
+        "persisted_to_disk": outcome.persisted_to_disk,
+        "critic_check": outcome.critic_check,
     }))
 }
 
@@ -3126,9 +3250,9 @@ den = 60
     }
 
     #[test]
-    fn tools_list_exposes_all_18_mcp_tools_with_valid_schemas() {
+    fn tools_list_exposes_all_20_mcp_tools_with_valid_schemas() {
         let defs = list_tool_definitions();
-        assert_eq!(defs.len(), 18);
+        assert_eq!(defs.len(), 20);
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(
             names,
@@ -3151,6 +3275,8 @@ den = 60
                 "asset.manifest",
                 "asset.search",
                 "shader.put",
+                "changeset.propose",
+                "workspace.commit_changeset",
             ]
         );
         for d in &defs {
@@ -3171,7 +3297,7 @@ den = 60
         assert!(base.project_root.is_some());
         let pool = SessionPool::new(base);
 
-        // 0. Verify JSON-RPC `tools/list` returns 18 tools.
+        // 0. Verify JSON-RPC `tools/list` returns 20 tools.
         let DispatchOutcome::Response(list_rpc) = dispatch_json_rpc_value(
             &pool,
             None,
@@ -3179,7 +3305,7 @@ den = 60
         ) else {
             panic!("expected tools/list response");
         };
-        assert_eq!(list_rpc["result"]["tools"].as_array().unwrap().len(), 18);
+        assert_eq!(list_rpc["result"]["tools"].as_array().unwrap().len(), 20);
 
         // 1. Path traversal in `asset.ingest` maps cleanly to `ERR_ASSET_INVALID_PATH` (`-32015`).
         let bad_err = call_tool(
@@ -4912,6 +5038,76 @@ den = 60
         assert_ne!(
             gi_shot.structured["image_blake3"], final_shot.structured["image_blake3"],
             "gi_probes screenshot must render visible probe spheres distinct from final view"
+        );
+    }
+
+    #[test]
+    fn nav_bot_scene_hint_and_navmesh_overlay_schema_and_parser() {
+        let defs = list_tool_definitions();
+        let screenshot_def = defs
+            .iter()
+            .find(|d| d.name == "argus.screenshot")
+            .expect("argus.screenshot tool definition");
+        let overlay_enum = screenshot_def.input_schema["properties"]["overlays"]["items"]["enum"]
+            .as_array()
+            .expect("overlays enum array");
+        assert!(
+            overlay_enum.iter().any(|v| v == "navmesh"),
+            "argus.screenshot overlays schema must include 'navmesh': {overlay_enum:?}"
+        );
+
+        let parsed =
+            parse_screenshot_overlays(Some(vec!["set_of_mark".to_owned(), "navmesh".to_owned()]))
+                .expect("parse navmesh overlay");
+        assert!(parsed.contains(&ArgusOverlayKind::SetOfMark));
+        assert!(parsed.contains(&ArgusOverlayKind::Navmesh));
+
+        let err = parse_screenshot_overlays(Some(vec!["bogus_overlay".to_owned()]))
+            .expect_err("unknown overlay must fail");
+        assert!(
+            err.to_string().contains("'navmesh'"),
+            "overlay parse error must mention 'navmesh': {err}"
+        );
+
+        let ws = build_shader_scene_workspace(None);
+        let base = SharedProjectBase::from_in_memory(ws, BTreeMap::new()).unwrap();
+        let pool = SessionPool::new(base);
+        let forked = call_tool(&pool, None, "session.fork", json!({})).unwrap();
+        let sid = forked["session_id"].as_str().unwrap().to_owned();
+        let sim_id = SimSessionId(sid.clone());
+        let nav_args = CriticPlayArgs {
+            session_id: sid,
+            scene: None,
+            scenario: PlayScenario::NavBot(tethys_argus::NavBotScenario {
+                entity: "hero".to_owned(),
+                target_entity: None,
+                target_pos: Some([4.0, 0.0, 0.0]),
+                move_speed: None,
+                arrival_radius: None,
+                repath_interval_ticks: None,
+                agent_radius: None,
+                agent_height: None,
+                cell_size: None,
+                max_expanded_nodes: None,
+                action_mapping: None,
+            }),
+            seeds: vec![1],
+            invariants: Vec::new(),
+            budgets: PlayBudgets::default(),
+            max_ticks: 10,
+            recorder_config: None,
+            limits: None,
+            network_sim: None,
+        };
+        let hint = pool
+            .with_session(&sim_id, None, |session, _| {
+                Ok(resolve_play_scene_hint(session, &nav_args))
+            })
+            .expect("resolve_play_scene_hint");
+        assert_eq!(
+            hint.as_deref(),
+            Some("scenes/arena"),
+            "PlayScenario::NavBot must resolve session scene hint identically to Timeline"
         );
     }
 

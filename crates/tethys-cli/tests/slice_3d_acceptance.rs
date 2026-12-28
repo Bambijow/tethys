@@ -1074,6 +1074,8 @@ fn slice_3d_playable_in_tethys_player_time_travel_skinning_pause_freeze_and_topd
         catalog: session.asset_catalog(),
         ui_tree: None,
         scale_factor: 1.0,
+        nav_world: None,
+        nav_runtime: None,
     };
     let mut parity_extractor = PresentationExtractor::new();
     let parity_toggles = DebugToggles::default();
@@ -1128,6 +1130,8 @@ fn slice_3d_playable_in_tethys_player_time_travel_skinning_pause_freeze_and_topd
         format: ScreenshotFormat::Png,
         temporal_prefix: Vec::new(),
         upscaler_mode: tethys_render::TemporalUpscalerMode::Passthrough,
+        nav_world: None,
+        bot_path: Vec::new(),
     };
     let mut screenshot_engine = OffscreenScreenshotEngine::new_with_preference(
         width,

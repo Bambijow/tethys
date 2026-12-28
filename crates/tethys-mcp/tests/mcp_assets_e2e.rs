@@ -861,8 +861,8 @@ return M
         .expect("tools array");
     assert_eq!(
         tools.len(),
-        18,
-        "expected 18 MCP tools (12 base + argus.screenshot + argus.lighting_audit + 3 asset tools + shader.put), got {}",
+        20,
+        "expected 20 MCP tools (12 base + argus.screenshot + argus.lighting_audit + 3 asset tools + shader.put + changeset.propose + workspace.commit_changeset), got {}",
         tools.len()
     );
     let tool_names: BTreeSet<&str> = tools

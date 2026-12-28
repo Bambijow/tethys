@@ -342,7 +342,7 @@ impl SchemaRegistry {
         }
     }
 
-    /// Builds a [`SchemaRegistry`] containing only the 11 native `tethys-sim` components.
+    /// Builds a [`SchemaRegistry`] containing only the 14 native `tethys-sim` components.
     pub fn with_native_components() -> Self {
         let registry = ComponentTypeRegistry::new(None)
             .expect("native component registry construction is infallible");

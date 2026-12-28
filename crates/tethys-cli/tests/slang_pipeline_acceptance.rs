@@ -829,6 +829,8 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
         catalog: &catalog,
         ui_tree: None,
         scale_factor: 1.0,
+        nav_world: None,
+        nav_runtime: None,
     };
     let mut extractor = PresentationExtractor::new();
     let toggles = DebugToggles::default();

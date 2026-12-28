@@ -92,7 +92,7 @@ Options:
   --contracts <path>        Path to a *.play.json file or directory of *.play.json contracts
   --screenshot-out <path>   Capture a headless PNG screenshot to <path>
   --screenshot-tick <u64>   Target simulation tick for --screenshot-out (optional)
-  --overlays <csv>          Comma-separated overlays (set_of_mark,colliders,velocities,none)
+  --overlays <csv>          Comma-separated overlays (set_of_mark,colliders,velocities,navmesh,none)
   --headless-frames <n>     Run headlessly for <n> frames (>= 1) and print summary
   -h, --help                Print help information
 ";
@@ -105,7 +105,7 @@ Options:
   --transport <stdio|http>         MCP transport mode (default: stdio)
   --bind <host:port>               HTTP bind address (default: 127.0.0.1:8787)
   --auth-token <token>             Bearer auth token for HTTP mode (or TETHYS_MCP_AUTH_TOKEN)
-  --max-sessions <n>               Maximum concurrent simulation sessions (default: 16, >= 1)
+  --max-sessions <n>               Maximum concurrent simulation sessions (default: 32, >= 1)
   --max-connections <n>            Maximum concurrent HTTP/SSE connections (default: 64, >= 1)
   --read-timeout-ms <ms>           HTTP socket read timeout in milliseconds (default: 30000)
   --write-timeout-ms <ms>          HTTP socket write timeout in milliseconds (default: 30000)
@@ -325,7 +325,7 @@ fn parse_u64(flag: &str, raw: &str) -> Result<u64, CliParseError> {
 fn parse_overlays_csv(flag: &str, raw: &str) -> Result<BTreeSet<ArgusOverlayKind>, CliParseError> {
     if raw.trim().is_empty() {
         return Err(CliParseError(format!(
-            "'{flag}' must not be empty (expected set_of_mark, colliders, velocities, or none)"
+            "'{flag}' must not be empty (expected set_of_mark, colliders, velocities, navmesh, or none)"
         )));
     }
     let mut overlays = BTreeSet::new();
@@ -342,6 +342,9 @@ fn parse_overlays_csv(flag: &str, raw: &str) -> Result<BTreeSet<ArgusOverlayKind
             "velocities" => {
                 overlays.insert(ArgusOverlayKind::Velocities);
             }
+            "navmesh" => {
+                overlays.insert(ArgusOverlayKind::Navmesh);
+            }
             "none" => {
                 saw_none = true;
             }
@@ -352,7 +355,7 @@ fn parse_overlays_csv(flag: &str, raw: &str) -> Result<BTreeSet<ArgusOverlayKind
             }
             other => {
                 return Err(CliParseError(format!(
-                    "unknown overlay '{other}' for '{flag}' (expected set_of_mark, colliders, velocities, or none)"
+                    "unknown overlay '{other}' for '{flag}' (expected set_of_mark, colliders, velocities, navmesh, or none)"
                 )));
             }
         }
@@ -934,6 +937,8 @@ fn capture_and_write_headless_screenshot<WOut: Write>(
         format: ScreenshotFormat::Png,
         temporal_prefix: Vec::new(),
         upscaler_mode: tethys_render::TemporalUpscalerMode::Passthrough,
+        nav_world: (!recorded_run.nav_world.is_none()).then(|| recorded_run.nav_world.clone()),
+        bot_path: recorded_run.bot_path.clone(),
     };
 
     let pref = if args.software {
@@ -1312,6 +1317,10 @@ mod tests {
                 write_timeout_ms: DEFAULT_HTTP_WRITE_TIMEOUT_MS,
                 session_idle_timeout_ms: DEFAULT_HTTP_SESSION_IDLE_TIMEOUT_MS,
             })
+        );
+        assert!(
+            MCP_USAGE.contains(&format!("(default: {DEFAULT_MAX_SESSIONS}, >= 1)")),
+            "MCP_USAGE must document DEFAULT_MAX_SESSIONS ({DEFAULT_MAX_SESSIONS})"
         );
     }
 
@@ -2492,6 +2501,8 @@ return M
             catalog: catalog.as_ref(),
             ui_tree: None,
             scale_factor: 1.0,
+            nav_world: None,
+            nav_runtime: None,
         };
         let toggles = DebugToggles::default();
         let (_counters, _som) = bridge
@@ -2565,6 +2576,8 @@ return M
             format: ScreenshotFormat::Png,
             temporal_prefix: Vec::new(),
             upscaler_mode: tethys_render::TemporalUpscalerMode::Passthrough,
+            nav_world: None,
+            bot_path: Vec::new(),
         };
         let mut engine = OffscreenScreenshotEngine::new_with_preference(
             width,
@@ -2688,6 +2701,25 @@ return M
             text.contains("shaders=1"),
             "expected 'shaders=1' in check text summary: {text}"
         );
+    }
+
+    #[test]
+    fn parse_play_overlays_accepts_navmesh_alone_and_combined() {
+        assert!(PLAY_USAGE.contains("navmesh"));
+
+        let single = parse_overlays_csv("--overlays", "navmesh").expect("parse navmesh");
+        assert_eq!(single.len(), 1);
+        assert!(single.contains(&ArgusOverlayKind::Navmesh));
+
+        let combined = parse_overlays_csv("--overlays", "set_of_mark,navmesh")
+            .expect("parse set_of_mark,navmesh");
+        assert_eq!(combined.len(), 2);
+        assert!(combined.contains(&ArgusOverlayKind::SetOfMark));
+        assert!(combined.contains(&ArgusOverlayKind::Navmesh));
+
+        let err = parse_overlays_csv("--overlays", "unknown_layer")
+            .expect_err("unknown overlay must fail");
+        assert!(err.0.contains("navmesh"));
     }
 
     #[test]
