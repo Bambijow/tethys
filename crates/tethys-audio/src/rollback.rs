@@ -13,7 +13,17 @@
 //! - **No Premature Cut on Rollback Begin**: entering rollback reconciliation leaves surviving
 //!   voices playing until each tick is re-simulated or finalized.
 //! - **Cold Resync Scrub**: authoritative resync restores cleanly fade out any voices originated
-//!   strictly after `snapshot_tick` and prune stale journal history.
+//!   at or after `snapshot_post_tick` (`step_tick >= snapshot_post_tick`) and prune stale journal
+//!   history so the authoritative re-execution of `step_tick == snapshot_post_tick` plays cleanly.
+//!
+//! # Tick Semantics
+//! - Per-tick audio commands (`on_tick_cmds`, `on_tick_simulated`, `on_tick_resimulated`,
+//!   `on_sim_world_resimulated`, `journal_for_tick`, `high_water_tick`) are indexed by 0-based
+//!   executed simulation **step tick** (`step_tick`, matching `AudioCmd.tick`).
+//! - Rollback and desync lifecycle boundaries (`on_rollback_begin`, `on_rollback_complete`,
+//!   `on_desync_recovered`) use **post-step ticks** matching `SimWorld::tick()` and `tethys-net`'s
+//!   `RollbackObserver` / `DesyncRecoveredEvent.tick` (where post-step tick `T` means steps `0..T`
+//!   have executed and the next step to execute is `step_tick = T`).
 
 use std::collections::BTreeMap;
 
@@ -246,46 +256,52 @@ impl AudioRollbackReconciler {
         Ok(report)
     }
 
-    /// Finalizes rollback reconciliation at `tip_tick`, fading out (`15 ms`) any un-reproduced
-    /// predicted commands across skipped ticks or strictly past `tip_tick`, and pruning stale
-    /// journal entries past `tip_tick`.
+    /// Finalizes rollback reconciliation at post-step `tip_post_tick` (where executed steps are
+    /// `0..tip_post_tick`, i.e., the last executed 0-based step tick is `tip_post_tick - 1`),
+    /// fading out (`15 ms`) any un-reproduced predicted commands across skipped ticks in
+    /// `[gap_start, tip_post_tick)` or at/past `tip_post_tick` (`step_tick >= tip_post_tick`),
+    /// and pruning stale journal entries with `step_tick >= tip_post_tick`.
+    ///
+    /// When no rollback is currently active (`active_rollback` is `None`), earlier journal entries
+    /// `< tip_post_tick` are preserved and only entries `>= tip_post_tick` are pruned.
     ///
     /// Returns the number of voices faded out during finalization.
     pub fn on_rollback_complete<B: AudioBackend>(
         &mut self,
         engine: &mut AudioEngine<B>,
         restored_to: u64,
-        tip_tick: u64,
+        tip_post_tick: u64,
     ) -> AudioResult<usize> {
-        let faded = engine.finish_rollback(tip_tick)?;
+        let faded = match tip_post_tick.checked_sub(1) {
+            Some(last_step_tick) => engine.finish_rollback(last_step_tick)?,
+            None => engine.scrub_from_tick(0)?,
+        };
 
-        // Clear any journal entries in skipped ticks `[gap_start, tip_tick]` that were never
-        // re-simulated during this rollback pass, as well as anything strictly past `tip_tick`.
-        let gap_start = match self.active_rollback {
-            Some(state) => state
+        // Clear any journal entries in skipped ticks `[gap_start, tip_post_tick)` that were never
+        // re-simulated during an active rollback pass, then prune anything `>= tip_post_tick`.
+        if let Some(state) = self.active_rollback {
+            let gap_start = state
                 .last_resimulated_tick
                 .map_or(state.to_tick.min(restored_to), |last| {
                     last.saturating_add(1)
-                }),
-            None => restored_to,
-        };
-        if gap_start <= tip_tick {
-            let skipped: Vec<u64> = self
-                .journal
-                .range(gap_start..=tip_tick)
-                .map(|(&t, _)| t)
-                .collect();
-            for tick in skipped {
-                self.journal.remove(&tick);
+                });
+            if gap_start < tip_post_tick {
+                let skipped: Vec<u64> = self
+                    .journal
+                    .range(gap_start..tip_post_tick)
+                    .map(|(&t, _)| t)
+                    .collect();
+                for tick in skipped {
+                    self.journal.remove(&tick);
+                }
             }
         }
-        self.prune_journal_after(tip_tick);
+        self.prune_journal_from(tip_post_tick);
 
-        if let Some(hw) = self.high_water_tick
-            && tip_tick < hw
-        {
-            self.high_water_tick = Some(tip_tick);
-        }
+        self.high_water_tick = match (self.high_water_tick, tip_post_tick.checked_sub(1)) {
+            (Some(hw), Some(last_step_tick)) => Some(hw.min(last_step_tick)),
+            (_, None) | (None, _) => None,
+        };
         self.active_rollback = None;
         self.stats.rollbacks_reconciled = self.stats.rollbacks_reconciled.saturating_add(1);
         self.stats.total_cancelled_fade_outs = self
@@ -295,23 +311,28 @@ impl AudioRollbackReconciler {
         Ok(faded)
     }
 
-    /// Scrubs presentation audio cleanly to `snapshot_tick` after a cold-path authoritative resync
-    /// snapshot restore, fading out (`15 ms`) all voices originated strictly after `snapshot_tick`
-    /// and pruning journal history past `snapshot_tick`.
+    /// Scrubs presentation audio cleanly to post-step `snapshot_post_tick` (matching
+    /// `DesyncRecoveredEvent.tick` / `SimWorld::tick()`, where the next step to execute is
+    /// `step_tick = snapshot_post_tick`) after a cold-path authoritative resync snapshot restore.
+    ///
+    /// Fades out (`15 ms`) and cancels ALL voices, dedup entries, and journal entries with
+    /// `step_tick >= snapshot_post_tick` (including `step_tick == 0` when
+    /// `snapshot_post_tick == 0`) so corrupted speculative audio at `snapshot_post_tick` cannot
+    /// linger or falsely deduplicate the authoritative sound played at `step_tick ==
+    /// snapshot_post_tick`.
     ///
     /// Returns the number of voices faded out.
     pub fn on_desync_recovered<B: AudioBackend>(
         &mut self,
         engine: &mut AudioEngine<B>,
-        snapshot_tick: u64,
+        snapshot_post_tick: u64,
     ) -> AudioResult<usize> {
-        let faded = engine.scrub_to_tick(snapshot_tick)?;
-        self.prune_journal_after(snapshot_tick);
-        if let Some(hw) = self.high_water_tick
-            && snapshot_tick < hw
-        {
-            self.high_water_tick = Some(snapshot_tick);
-        }
+        let faded = engine.scrub_from_tick(snapshot_post_tick)?;
+        self.prune_journal_from(snapshot_post_tick);
+        self.high_water_tick = match (self.high_water_tick, snapshot_post_tick.checked_sub(1)) {
+            (Some(hw), Some(last_settled_step)) => Some(hw.min(last_settled_step)),
+            (_, None) | (None, _) => None,
+        };
         self.active_rollback = None;
         self.stats.desync_recoveries = self.stats.desync_recoveries.saturating_add(1);
         self.stats.total_cancelled_fade_outs = self
@@ -323,14 +344,24 @@ impl AudioRollbackReconciler {
 
     fn ensure_rollback_active<B: AudioBackend>(&mut self, engine: &mut AudioEngine<B>, tick: u64) {
         if self.active_rollback.is_none() {
-            let from_tick = self.high_water_tick.unwrap_or(tick).max(tick);
+            let from_tick = self
+                .high_water_tick
+                .map_or(tick.saturating_add(1), |hw| hw.saturating_add(1))
+                .max(tick.saturating_add(1));
             self.on_rollback_begin(engine, from_tick, tick);
         }
     }
 
     fn ensure_rollback_active_journal_only(&mut self, tick: u64) {
         if self.active_rollback.is_none() {
-            let from_tick = self.high_water_tick.unwrap_or(tick).max(tick);
+            let from_tick = self
+                .high_water_tick
+                .map_or(tick.saturating_add(1), |hw| hw.saturating_add(1))
+                .max(tick.saturating_add(1));
+            let depth = from_tick.saturating_sub(tick);
+            if depth > self.stats.max_rollback_depth {
+                self.stats.max_rollback_depth = depth;
+            }
             self.active_rollback = Some(ActiveRollbackState {
                 from_tick,
                 to_tick: tick,
@@ -396,10 +427,8 @@ impl AudioRollbackReconciler {
         }
     }
 
-    fn prune_journal_after(&mut self, settled_tick: u64) {
-        if let Some(split_tick) = settled_tick.checked_add(1) {
-            let _ = self.journal.split_off(&split_tick);
-        }
+    fn prune_journal_from(&mut self, first_cancelled_tick: u64) {
+        let _ = self.journal.split_off(&first_cancelled_tick);
     }
 
     fn accumulate_tick_report(&mut self, report: &TickReport) {
@@ -473,8 +502,9 @@ mod tests {
         assert_eq!(engine.stats().played_count, 3);
         assert_eq!(reconciler.journal_len(), 3);
 
-        // Roll back from tick 12 to tick 10: surviving voices MUST NOT be cut at begin.
-        reconciler.on_rollback_begin(&mut engine, 12, 10);
+        // Roll back from post-step tick 13 to post-step tick 10 (steps 10, 11, 12):
+        // surviving voices MUST NOT be cut at begin.
+        reconciler.on_rollback_begin(&mut engine, 13, 10);
         assert!(reconciler.is_reconciling());
         assert_eq!(engine.stats().cancelled_fade_out_count, 0);
 
@@ -503,7 +533,7 @@ mod tests {
         assert_eq!(rr12.cancelled_fade_outs, 0);
 
         let extra_faded = reconciler
-            .on_rollback_complete(&mut engine, 10, 12)
+            .on_rollback_complete(&mut engine, 10, 13)
             .expect("complete rollback");
         assert_eq!(extra_faded, 0);
         assert!(!reconciler.is_reconciling());
@@ -530,7 +560,7 @@ mod tests {
         assert_eq!(reconciler.stats().ticks_resimulated, 3);
         assert_eq!(reconciler.stats().total_deduplicated, 2);
         assert_eq!(reconciler.stats().total_cancelled_fade_outs, 1);
-        assert_eq!(reconciler.stats().max_rollback_depth, 2);
+        assert_eq!(reconciler.stats().max_rollback_depth, 3);
         assert!(reconciler.journal_for_tick(11).is_none());
         assert_eq!(reconciler.journal_for_tick(10), Some(&[impact_t10][..]));
     }
@@ -548,9 +578,9 @@ mod tests {
         }
         assert_eq!(engine.stats().played_count, 4);
 
-        // Roll back from 23 to 20, re-simulate only tick 20, then complete at tip 22
-        // (skipping 21 and 22, and dropping 23 past tip).
-        reconciler.on_rollback_begin(&mut engine, 23, 20);
+        // Roll back from post-step tick 24 to 20, re-simulate only step tick 20, then complete at
+        // post-step tip 23 (executed steps 0..23 -> skipping 21 and 22, and dropping 23 >= tip).
+        reconciler.on_rollback_begin(&mut engine, 24, 20);
         let cmd20 = AudioCmd::ui(20, entity(1), 20, sound, 0.8, 1.0);
         let rr20 = reconciler
             .on_tick_resimulated(&mut engine, 20, &[cmd20])
@@ -558,9 +588,13 @@ mod tests {
         assert_eq!(rr20.deduplicated, 1);
 
         let faded = reconciler
-            .on_rollback_complete(&mut engine, 20, 22)
+            .on_rollback_complete(&mut engine, 20, 23)
             .expect("complete rollback");
-        assert_eq!(faded, 3, "ticks 21, 22 (skipped) and 23 (> tip) must fade");
+        assert_eq!(
+            faded, 3,
+            "step ticks 21, 22 (skipped) and 23 (>= tip) must fade"
+        );
+        assert_eq!(reconciler.high_water_tick(), Some(22));
         assert_eq!(reconciler.journal_len(), 1);
         assert!(reconciler.journal_for_tick(20).is_some());
         assert!(reconciler.journal_for_tick(21).is_none());
@@ -568,7 +602,36 @@ mod tests {
     }
 
     #[test]
-    fn cold_resync_scrub_fades_post_snapshot_voices_and_prunes_journal() {
+    fn on_rollback_complete_without_active_rollback_preserves_earlier_entries() {
+        let (mut engine, sound) = test_engine();
+        let mut reconciler = AudioRollbackReconciler::new();
+
+        for tick in 20..=23 {
+            let cmd = AudioCmd::ui(tick, entity(1), tick as u32, sound, 0.8, 1.0);
+            reconciler
+                .on_tick_cmds(&mut engine, tick, &[cmd])
+                .expect("forward tick");
+        }
+        assert_eq!(reconciler.journal_len(), 4);
+
+        // Call on_rollback_complete without prior on_rollback_begin: only entries >= 23 are pruned.
+        let faded = reconciler
+            .on_rollback_complete(&mut engine, 20, 23)
+            .expect("complete without active rollback");
+        assert_eq!(
+            faded, 1,
+            "only step tick 23 (>= tip_post_tick 23) must fade"
+        );
+        assert_eq!(reconciler.high_water_tick(), Some(22));
+        assert_eq!(reconciler.journal_len(), 3);
+        assert!(reconciler.journal_for_tick(20).is_some());
+        assert!(reconciler.journal_for_tick(21).is_some());
+        assert!(reconciler.journal_for_tick(22).is_some());
+        assert!(reconciler.journal_for_tick(23).is_none());
+    }
+
+    #[test]
+    fn cold_resync_scrub_fades_snapshot_tick_and_allows_authoritative_replay() {
         let (mut engine, sound) = test_engine();
         let mut reconciler = AudioRollbackReconciler::new();
 
@@ -580,13 +643,20 @@ mod tests {
         }
         assert_eq!(reconciler.journal_len(), 6);
 
+        // Post-step snapshot_post_tick = 32 means steps 0..32 are authoritative and step 32 is the
+        // next step to execute; speculative voices at step ticks 32, 33, 34, 35 MUST all fade out.
         let faded = reconciler
             .on_desync_recovered(&mut engine, 32)
             .expect("desync scrub");
-        assert_eq!(faded, 3, "voices on ticks 33, 34, 35 must fade out (15 ms)");
-        assert_eq!(reconciler.high_water_tick(), Some(32));
-        assert_eq!(reconciler.journal_len(), 3);
-        assert!(reconciler.journal_for_tick(32).is_some());
+        assert_eq!(
+            faded, 4,
+            "voices on step ticks 32, 33, 34, 35 (>= snapshot_post_tick 32) must fade out (15 ms)"
+        );
+        assert_eq!(reconciler.high_water_tick(), Some(31));
+        assert_eq!(reconciler.journal_len(), 2);
+        assert!(reconciler.journal_for_tick(30).is_some());
+        assert!(reconciler.journal_for_tick(31).is_some());
+        assert!(reconciler.journal_for_tick(32).is_none());
         assert!(reconciler.journal_for_tick(33).is_none());
         assert_eq!(reconciler.stats().desync_recoveries, 1);
 
@@ -600,6 +670,64 @@ mod tests {
                 _ => None,
             })
             .collect();
+        assert_eq!(fade_durations, vec![ROLLBACK_FADE_OUT_MS; 4]);
+
+        // Now execute authoritative step_tick == 32 with the exact same sound key: it MUST play
+        // cleanly and MUST NOT be falsely deduplicated by the scrubbed speculative entry!
+        let auth_cmd_32 = AudioCmd::ui(32, entity(1), 32, sound, 0.8, 1.0);
+        let report_32 = reconciler
+            .on_tick_cmds(&mut engine, 32, &[auth_cmd_32])
+            .expect("authoritative tick 32");
+        assert_eq!(report_32.played, 1);
+        assert_eq!(report_32.deduplicated, 0);
+        assert_eq!(reconciler.high_water_tick(), Some(32));
+        assert!(reconciler.journal_for_tick(32).is_some());
+    }
+
+    #[test]
+    fn cold_resync_at_snapshot_post_tick_zero_scrubs_step_zero_and_replays_cleanly() {
+        let (mut engine, sound) = test_engine();
+        let mut reconciler = AudioRollbackReconciler::new();
+
+        for tick in 0..=2 {
+            let cmd = AudioCmd::ui(tick, entity(1), tick as u32, sound, 0.8, 1.0);
+            reconciler
+                .on_tick_cmds(&mut engine, tick, &[cmd])
+                .expect("forward tick");
+        }
+        assert_eq!(reconciler.journal_len(), 3);
+
+        // Restore to initial snapshot at post-step tick 0: step 0, 1, 2 MUST all fade out (15 ms).
+        let faded = reconciler
+            .on_desync_recovered(&mut engine, 0)
+            .expect("desync scrub to tick 0");
+        assert_eq!(
+            faded, 3,
+            "step ticks 0, 1, 2 must all fade out on snapshot_post_tick == 0"
+        );
+        assert_eq!(reconciler.high_water_tick(), None);
+        assert_eq!(engine.high_water_tick(), None);
+        assert_eq!(reconciler.journal_len(), 0);
+        assert_eq!(engine.dedup_entry_count(), 0);
+
+        let fade_durations: Vec<u64> = engine
+            .backend()
+            .actions()
+            .iter()
+            .filter_map(|a| match a {
+                AudioAction::FadeOut { duration_ms, .. } => Some(*duration_ms),
+                _ => None,
+            })
+            .collect();
         assert_eq!(fade_durations, vec![ROLLBACK_FADE_OUT_MS; 3]);
+
+        // Authoritative step_tick == 0 must play cleanly without false deduplication.
+        let auth_cmd_0 = AudioCmd::ui(0, entity(1), 0, sound, 0.8, 1.0);
+        let report_0 = reconciler
+            .on_tick_cmds(&mut engine, 0, &[auth_cmd_0])
+            .expect("authoritative tick 0");
+        assert_eq!(report_0.played, 1);
+        assert_eq!(report_0.deduplicated, 0);
+        assert_eq!(reconciler.high_water_tick(), Some(0));
     }
 }

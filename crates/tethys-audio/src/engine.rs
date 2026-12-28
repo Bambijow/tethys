@@ -348,12 +348,38 @@ impl<B: AudioBackend> AudioEngine<B> {
     ///
     /// Returns the number of voices faded out.
     pub fn scrub_to_tick(&mut self, settled_tick: u64) -> AudioResult<usize> {
-        let faded = self.cancel_entries_after_tick(settled_tick)?;
+        let faded = match settled_tick.checked_add(1) {
+            Some(first_cancelled) => self.cancel_entries_from_tick(first_cancelled)?,
+            None => 0,
+        };
         if let Some(hw) = self.high_water_tick
             && settled_tick < hw
         {
             self.high_water_tick = Some(settled_tick);
         }
+        self.rollback_active_from = None;
+        self.rollback_reconciled_through = None;
+        Ok(faded)
+    }
+
+    /// Scrubs presentation audio timeline state inclusively from `first_cancelled_step_tick`,
+    /// immediately fading out (15 ms) all voices and removing all dedup entries originated at
+    /// `step_tick >= first_cancelled_step_tick` (including `step_tick == 0` when
+    /// `first_cancelled_step_tick == 0`).
+    ///
+    /// This matches post-step snapshot ticks (e.g., `SimWorld::tick()` / `DesyncRecoveredEvent.tick`)
+    /// where `first_cancelled_step_tick` is the next 0-based step tick to execute.
+    ///
+    /// Returns the number of voices faded out.
+    pub fn scrub_from_tick(&mut self, first_cancelled_step_tick: u64) -> AudioResult<usize> {
+        let faded = self.cancel_entries_from_tick(first_cancelled_step_tick)?;
+        self.high_water_tick = match (
+            self.high_water_tick,
+            first_cancelled_step_tick.checked_sub(1),
+        ) {
+            (Some(hw), Some(last_settled)) => Some(hw.min(last_settled)),
+            (_, None) | (None, _) => None,
+        };
         self.rollback_active_from = None;
         self.rollback_reconciled_through = None;
         Ok(faded)
@@ -897,11 +923,11 @@ impl<B: AudioBackend> AudioEngine<B> {
         Ok(cancelled)
     }
 
-    fn cancel_entries_after_tick(&mut self, settled_tick: u64) -> AudioResult<usize> {
+    fn cancel_entries_from_tick(&mut self, first_cancelled_step_tick: u64) -> AudioResult<usize> {
         let fade = Duration::from_millis(ROLLBACK_FADE_OUT_MS);
         let mut faded_count = 0;
 
-        let drained_dedup = self.dedup.drain_after_tick(settled_tick);
+        let drained_dedup = self.dedup.drain_from_tick(first_cancelled_step_tick);
         for entry in drained_dedup {
             if self.cancel_dedup_entry(&entry, fade)? {
                 faded_count += 1;
@@ -909,10 +935,26 @@ impl<B: AudioBackend> AudioEngine<B> {
             }
         }
 
-        // Also fade out any active LOOPING voices whose origin_tick > settled_tick (even if
-        // their dedup record was already evicted or cleared).
-        faded_count +=
-            self.cancel_looping_voices_where(fade, |entry| entry.origin_tick > settled_tick)?;
+        // Also fade out any active LOOPING voices whose origin_tick >= first_cancelled_step_tick
+        // (even if their dedup record was already evicted or cleared).
+        faded_count += self.cancel_looping_voices_where(fade, |entry| {
+            entry.origin_tick >= first_cancelled_step_tick
+        })?;
+
+        // Finally, fade out any remaining active non-looping voices whose
+        // origin_tick >= first_cancelled_step_tick (e.g., if dedup entries were evicted).
+        let stale_voice_ids: Vec<VoiceId> = self
+            .active_voices
+            .values()
+            .filter(|voice| voice.origin_tick >= first_cancelled_step_tick)
+            .map(|voice| voice.voice_id)
+            .collect();
+        for voice_id in stale_voice_ids {
+            if self.fade_out_tracked_voice(voice_id, fade)? {
+                faded_count += 1;
+                self.stats.cancelled_fade_out_count += 1;
+            }
+        }
 
         Ok(faded_count)
     }

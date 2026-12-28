@@ -2,13 +2,13 @@
 //! [`SimWorld`], and `tethys-audio` [`AudioRollbackReconciler`] + [`AudioEngine`].
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use tethys_audio::{
     AudioAction, AudioBackend, AudioEngine, AudioListener, AudioRollbackReconciler,
     KiraAudioBackend, MixerConfig, MockKiraAudioBackend, ROLLBACK_FADE_OUT_MS,
-    RecordingAudioBackend, SpatialConfig,
+    RecordingAudioBackend, SpatialConfig, TickReport,
 };
 use tethys_core::math::{Vec2, Vec3};
 use tethys_core::{FixedTick, Handle};
@@ -41,6 +41,10 @@ fn sound_handle(index: u32) -> Handle<SoundTag> {
 /// [`AudioReconcilingObserver`] during rollback re-simulation.
 type SharedStepAudioLog = Rc<RefCell<BTreeMap<u64, Vec<AudioCmd>>>>;
 
+/// Edge-transition tuple `(just_pressed, is_pressed, just_released)` for both `"fire"` action
+/// and `KeyCode::Space`.
+type InputEdgePair = ((bool, bool, bool), (bool, bool, bool));
+
 /// Production-style [`RollbackSimulation`] adapter wrapping [`SimWorld`] directly with zero
 /// hot-path `Vec<u8>` allocations.
 struct SimWorldRollbackSim {
@@ -49,8 +53,8 @@ struct SimWorldRollbackSim {
     impact_sound: Handle<SoundTag>,
     attack_sound: Handle<SoundTag>,
     step_audio_log: SharedStepAudioLog,
-    /// Optional per-tick confirmed `ScriptInputState` edge trace: `(just_pressed, is_pressed, just_released)`.
-    edge_log: BTreeMap<u64, (bool, bool, bool)>,
+    /// Optional per-tick confirmed `ScriptInputState` edge trace for `("fire", KeyCode::Space)`.
+    edge_log: BTreeMap<u64, InputEdgePair>,
     /// Tracks previous peer 1 bitmask for converting held bitmasks into `Pressed`/`Released` events.
     enable_script_input_edges: bool,
 }
@@ -183,7 +187,11 @@ impl RollbackSimulation for SimWorldRollbackSim {
         let impact_sound = self.impact_sound;
         let attack_sound = self.attack_sound;
         let enable_edges = self.enable_script_input_edges;
-        let mut observed_edge: Option<(bool, bool, bool)> = None;
+        let space_action = self
+            .sim
+            .input_action_map()
+            .resolve_key_action(KeyCode::Space);
+        let mut observed_edge: Option<InputEdgePair> = None;
         let mut emitted_cmds: Vec<AudioCmd> = Vec::new();
 
         self.sim
@@ -204,21 +212,34 @@ impl RollbackSimulation for SimWorldRollbackSim {
                     }
 
                     if enable_edges {
-                        let jp = script_input.just_pressed("fire");
-                        let ip = script_input.is_pressed("fire");
-                        let jr = script_input.just_released("fire");
-                        observed_edge = Some((jp, ip, jr));
+                        let fire_edge = (
+                            script_input.just_pressed("fire"),
+                            script_input.is_pressed("fire"),
+                            script_input.just_released("fire"),
+                        );
+                        let space_edge = (
+                            script_input.just_pressed(&space_action),
+                            script_input.is_pressed(&space_action),
+                            script_input.just_released(&space_action),
+                        );
+                        observed_edge = Some((fire_edge, space_edge));
 
-                        // Fold edge transitions directly into deterministic ECS state so any
-                        // edge divergence immediately changes `net_state_hash()`.
+                        // Fold both action and key edge transitions directly into deterministic
+                        // ECS state so any edge divergence immediately changes `net_state_hash()`.
                         if let Some(&first_entity) = actors.values().next()
                             && let Some(tf) = world.get_mut::<Transform3D>(first_entity)?
                         {
-                            if jp {
+                            if fire_edge.0 {
                                 tf.pos[2] += 1.0;
                             }
-                            if jr {
+                            if fire_edge.2 {
                                 tf.pos[2] += 0.25;
+                            }
+                            if space_edge.0 {
+                                tf.pos[2] += 0.5;
+                            }
+                            if space_edge.2 {
+                                tf.pos[2] += 0.125;
                             }
                         }
                     }
@@ -292,7 +313,11 @@ struct AudioReconcilingObserver<B: AudioBackend> {
     engine: AudioEngine<B>,
     step_audio_log: SharedStepAudioLog,
     listener: AudioListener,
+    last_processed_post_tick: u64,
     desync_events: Vec<DesyncRecoveredEvent>,
+    desync_faded_counts: Vec<usize>,
+    forward_reports: Vec<TickReport>,
+    post_desync_reports: Vec<TickReport>,
 }
 
 impl<B: AudioBackend> AudioReconcilingObserver<B> {
@@ -314,14 +339,50 @@ impl<B: AudioBackend> AudioReconcilingObserver<B> {
             engine,
             step_audio_log,
             listener: AudioListener::default(),
+            last_processed_post_tick: 0,
             desync_events: Vec::new(),
+            desync_faded_counts: Vec::new(),
+            forward_reports: Vec::new(),
+            post_desync_reports: Vec::new(),
+        }
+    }
+
+    fn record_report(&mut self, report: TickReport) {
+        if self.desync_events.is_empty() {
+            self.forward_reports.push(report);
+        } else {
+            self.post_desync_reports.push(report);
         }
     }
 
     fn on_forward_tick(&mut self, sim: &SimWorld) {
-        self.reconciler
+        let current_post_tick = sim.tick().expect("sim tick");
+        if current_post_tick <= self.last_processed_post_tick {
+            return;
+        }
+        // Drain any intermediate catch-up steps executed within a single `advance_tick` call
+        // (e.g. immediately after a cold resync restore) before processing the tip step from `sim`.
+        let final_step_tick = current_post_tick - 1;
+        for step_tick in self.last_processed_post_tick..final_step_tick {
+            let cmds = self
+                .step_audio_log
+                .borrow()
+                .get(&step_tick)
+                .cloned()
+                .unwrap_or_default();
+            let report = self
+                .reconciler
+                .on_tick_cmds(&mut self.engine, step_tick, &cmds)
+                .expect("on_tick_cmds catchup");
+            self.record_report(report);
+        }
+
+        let report = self
+            .reconciler
             .on_tick_simulated(&mut self.engine, sim, self.listener)
             .expect("on_tick_simulated");
+        self.record_report(report);
+        self.last_processed_post_tick = current_post_tick;
     }
 }
 
@@ -352,9 +413,12 @@ impl<B: AudioBackend> RollbackObserver for AudioReconcilingObserver<B> {
 
     fn on_desync_recovered(&mut self, event: &DesyncRecoveredEvent) {
         self.desync_events.push(event.clone());
-        self.reconciler
+        let faded = self
+            .reconciler
             .on_desync_recovered(&mut self.engine, event.tick)
             .expect("on_desync_recovered");
+        self.desync_faded_counts.push(faded);
+        self.last_processed_post_tick = event.tick;
     }
 }
 
@@ -515,7 +579,46 @@ fn audio_rollback_deduplication_and_15ms_misprediction_cancellation() {
         expected_confirmed_impacts
     );
 
-    // 3. Every cancellation fade-out recorded on RecordingAudioBackend used exactly 15 ms.
+    // 3. Every cancellation fade-out recorded on RecordingAudioBackend used exactly 15 ms, and
+    //    surviving local `sound_handle(1)` impacts have 0 `FadeOut` actions and exact `Play` count
+    //    matching confirmed local impacts.
+    let expected_local_impacts = (0..target_ticks)
+        .filter(|&t| (input_p1(t) & INPUT_LOCAL_IMPACT) != 0)
+        .count();
+    let local_impact_voice_ids: BTreeSet<_> = obs1
+        .engine
+        .backend()
+        .actions()
+        .iter()
+        .filter_map(|a| match a {
+            AudioAction::Play {
+                voice_id,
+                sound_handle: sh,
+                ..
+            } if *sh == sound_handle(1) => Some(*voice_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        local_impact_voice_ids.len(),
+        expected_local_impacts,
+        "surviving sound_handle(1) must play exactly once per confirmed local impact"
+    );
+    let local_impact_fade_outs = obs1
+        .engine
+        .backend()
+        .actions()
+        .iter()
+        .filter(|a| match a {
+            AudioAction::FadeOut { voice_id, .. } => local_impact_voice_ids.contains(voice_id),
+            _ => false,
+        })
+        .count();
+    assert_eq!(
+        local_impact_fade_outs, 0,
+        "surviving sound_handle(1) voices must never be faded out during rollbacks"
+    );
+
     let fade_durations: Vec<u64> = obs1
         .engine
         .backend()
@@ -590,11 +693,9 @@ fn run_desync_recovery_scenario(peer2_codecs: SnapshotCodecMask, expected_codec:
         } else {
             INPUT_RIGHT
         };
-        let in2 = if step % 11 == 0 {
-            INPUT_LEFT | INPUT_REMOTE_ATTACK
-        } else {
-            INPUT_LEFT
-        };
+        // Emit an audio event on Peer 2 every tick so that a corrupted speculative voice is
+        // guaranteed to exist at `step_tick == first_recovery.tick` before cold resync fires.
+        let in2 = INPUT_LEFT | INPUT_REMOTE_ATTACK;
 
         let out1 = sess1
             .advance_tick(&mut sim1, &mut ep1, in1, &mut obs1)
@@ -647,6 +748,43 @@ fn run_desync_recovery_scenario(peer2_codecs: SnapshotCodecMask, expected_codec:
         obs2.reconciler.stats().desync_recoveries,
         obs2.desync_events.len() as u64
     );
+    let recovery_tick = first_recovery.tick;
+    assert!(
+        obs2.forward_reports
+            .iter()
+            .any(|r| r.tick == recovery_tick && r.played >= 1),
+        "expected corrupted speculative sound emitted at step_tick == event.tick ({recovery_tick}) before recovery"
+    );
+    assert!(
+        obs2.desync_faded_counts[0] >= 1,
+        "expected on_desync_recovered to fade out speculative voice at step_tick == event.tick ({recovery_tick})"
+    );
+    let post_recovery_at_tick = obs2
+        .post_desync_reports
+        .iter()
+        .find(|r| r.tick == recovery_tick)
+        .expect("expected peer 2 to re-execute authoritative step_tick == event.tick after resync");
+    assert!(
+        post_recovery_at_tick.played >= 1 && post_recovery_at_tick.deduplicated == 0,
+        "authoritative sound at step_tick == event.tick ({recovery_tick}) must play cleanly and NOT falsely deduplicate: {post_recovery_at_tick:?}"
+    );
+    let desync_fade_durations: Vec<u64> = obs2
+        .engine
+        .backend()
+        .actions()
+        .iter()
+        .filter_map(|a| match a {
+            AudioAction::FadeOut { duration_ms, .. } => Some(*duration_ms),
+            _ => None,
+        })
+        .collect();
+    assert!(!desync_fade_durations.is_empty());
+    assert!(
+        desync_fade_durations
+            .iter()
+            .all(|&ms| ms == ROLLBACK_FADE_OUT_MS),
+        "all cold-resync scrub fade-outs must be {ROLLBACK_FADE_OUT_MS} ms: {desync_fade_durations:?}"
+    );
 
     if expected_codec == SnapshotCodec::Zstd {
         assert!(
@@ -665,18 +803,24 @@ fn run_desync_recovery_scenario(peer2_codecs: SnapshotCodecMask, expected_codec:
     let sync_target = sess1.current_tick().max(sess2.current_tick()) + 15;
     for _ in 0..120 {
         if sess1.current_tick() < sync_target {
-            let _ = sess1
+            let out = sess1
                 .advance_tick(&mut sim1, &mut ep1, 0, &mut obs1)
                 .expect("sess1 sync");
+            if matches!(out, RollbackStepOutcome::Advanced { .. }) {
+                obs1.on_forward_tick(sim1.sim());
+            }
         } else {
             let _ = sess1
                 .poll_network(&mut sim1, &mut ep1, &mut obs1)
                 .expect("sess1 poll");
         }
         if sess2.current_tick() < sync_target {
-            let _ = sess2
+            let out = sess2
                 .advance_tick(&mut sim2, &mut ep2, 0, &mut obs2)
                 .expect("sess2 sync");
+            if matches!(out, RollbackStepOutcome::Advanced { .. }) {
+                obs2.on_forward_tick(sim2.sim());
+            }
         } else {
             let _ = sess2
                 .poll_network(&mut sim2, &mut ep2, &mut obs2)
@@ -717,10 +861,11 @@ fn native_zstd_authority_to_raw_only_wasm_peer_and_zstd_peer_desync_recovery() {
 
 #[test]
 fn script_input_edge_transitions_parity_across_rollback_and_cold_resync() {
-    // Part A: 2-player rollback session over 100 ms RTT where peer 2 drives press/hold/release
-    // sequences on `"fire"` (Action) and `KeyCode::Space` (Key).
+    // Part A: 2-player rollback session over 280 ms RTT (~8+ ticks one-way at 60 Hz) so Peer 1
+    // experiences true full 8-frame rollbacks (`max_rollback_depth == 8`) while Peer 2 drives
+    // press/hold/release sequences on `"fire"` (Action) and `KeyCode::Space` (Key).
     let net_cfg = NetworkSimConfig {
-        rtt_ms: 100,
+        rtt_ms: 280,
         jitter_ms: 0,
         packet_loss_pct: 0.0,
         seed: 202_603,
@@ -755,7 +900,7 @@ fn script_input_edge_transitions_parity_across_rollback_and_cold_resync() {
     let mut p1_i = 0u64;
     let mut p2_i = 0u64;
 
-    for _ in 0..200 {
+    for _ in 0..300 {
         if sess1.current_tick() < target_ticks {
             let out = sess1
                 .advance_tick_no_observer(&mut sim1, &mut ep1, 0)
@@ -790,30 +935,52 @@ fn script_input_edge_transitions_parity_across_rollback_and_cold_resync() {
     }
 
     assert!(sess1.stats().total_rollbacks > 0);
+    assert_eq!(
+        sess1.stats().max_rollback_depth,
+        8,
+        "Part A must exercise true full 8-frame rollback depth"
+    );
     assert_eq!(sim1.sim().net_state_hash(), sim2.sim().net_state_hash());
     assert_eq!(
         sim1.edge_log, sim2.edge_log,
-        "confirmed (just_pressed, is_pressed, just_released) transitions must match identically"
+        "confirmed (just_pressed, is_pressed, just_released) transitions for both \"fire\" and KeyCode::Space must match identically"
     );
 
-    // Exactly 2 `just_pressed` edges (ticks 10 and 30) and 2 `just_released` edges (ticks 16 and 35).
-    let jp_ticks: Vec<u64> = sim1
+    // Exactly 2 `just_pressed` edges (ticks 10 and 30) and 2 `just_released` edges (ticks 16 and 35)
+    // for BOTH `"fire"` action and `KeyCode::Space`.
+    let fire_jp_ticks: Vec<u64> = sim1
         .edge_log
         .iter()
-        .filter_map(|(&t, &(jp, _, _))| jp.then_some(t))
+        .filter_map(|(&t, &((jp, _, _), _))| jp.then_some(t))
         .collect();
-    let jr_ticks: Vec<u64> = sim1
+    let fire_jr_ticks: Vec<u64> = sim1
         .edge_log
         .iter()
-        .filter_map(|(&t, &(_, _, jr))| jr.then_some(t))
+        .filter_map(|(&t, &((_, _, jr), _))| jr.then_some(t))
         .collect();
-    assert_eq!(jp_ticks, vec![10, 30]);
-    assert_eq!(jr_ticks, vec![16, 35]);
+    let space_jp_ticks: Vec<u64> = sim1
+        .edge_log
+        .iter()
+        .filter_map(|(&t, &(_, (jp, _, _)))| jp.then_some(t))
+        .collect();
+    let space_jr_ticks: Vec<u64> = sim1
+        .edge_log
+        .iter()
+        .filter_map(|(&t, &(_, (_, _, jr)))| jr.then_some(t))
+        .collect();
+    assert_eq!(fire_jp_ticks, vec![10, 30]);
+    assert_eq!(fire_jr_ticks, vec![16, 35]);
+    assert_eq!(space_jp_ticks, vec![10, 30]);
+    assert_eq!(space_jr_ticks, vec![16, 35]);
 
     // Part B: Cold `THRS` wire resync mid-hold must preserve `is_pressed == true` with ZERO
-    // phantom `just_pressed` re-triggers on the restored peer!
+    // phantom `just_pressed` re-triggers on the restored peer for BOTH `"fire"` and `KeyCode::Space`!
     let mut auth = SimWorldRollbackSim::new(555, &peers, 8, true);
     let mut client = SimWorldRollbackSim::new(555, &peers, 8, true);
+    let space_action = auth
+        .sim()
+        .input_action_map()
+        .resolve_key_action(KeyCode::Space);
 
     // Step ticks 0..=12 on authority (pressing on tick 10, holding on 11 and 12).
     for t in 0..=12u64 {
@@ -826,6 +993,8 @@ fn script_input_edge_transitions_parity_across_rollback_and_cold_resync() {
     }
     assert!(auth.sim().script_input().is_pressed("fire"));
     assert!(!auth.sim().script_input().just_pressed("fire"));
+    assert!(auth.sim().script_input().is_pressed(&space_action));
+    assert!(!auth.sim().script_input().just_pressed(&space_action));
 
     // Capture cold `THRS` wire snapshot mid-hold and restore onto untouched client.
     let mut snapshot_buf = Vec::new();
@@ -842,14 +1011,14 @@ fn script_input_edge_transitions_parity_across_rollback_and_cold_resync() {
         (
             13u64,
             INPUT_REMOTE_ATTACK | INPUT_SPACE_KEY,
-            (false, true, false),
+            ((false, true, false), (false, true, false)),
         ),
-        (14u64, 0u8, (false, false, true)),
-        (15u64, 0u8, (false, false, false)),
+        (14u64, 0u8, ((false, false, true), (false, false, true))),
+        (15u64, 0u8, ((false, false, false), (false, false, false))),
         (
             16u64,
             INPUT_REMOTE_ATTACK | INPUT_SPACE_KEY,
-            (true, true, false),
+            ((true, true, false), (true, true, false)),
         ),
     ] {
         auth.step(t, &[(p1, 0), (p2, bits)]).expect("auth cont");
