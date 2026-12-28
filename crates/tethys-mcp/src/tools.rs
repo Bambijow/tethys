@@ -179,7 +179,8 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
             },
             "checksum_interval": {
                 "type": "integer",
-                "minimum": 1
+                "minimum": 1,
+                "maximum": 3600
             },
             "resync_authority_peer": {
                 "type": "integer",
@@ -5625,7 +5626,7 @@ den = 60
                     "max_rollback_frames": { "type": "integer", "minimum": 1, "maximum": 16 },
                     "input_delay": { "type": "integer", "minimum": 0, "maximum": 3 },
                     "input_redundancy": { "type": "integer", "minimum": 1, "maximum": 16 },
-                    "checksum_interval": { "type": "integer", "minimum": 1 },
+                    "checksum_interval": { "type": "integer", "minimum": 1, "maximum": 3600 },
                     "resync_authority_peer": { "type": "integer", "minimum": 1, "maximum": 8 },
                     "inject_desync": {
                         "type": "object",
