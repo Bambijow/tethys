@@ -3462,17 +3462,23 @@ dependencies = [
 name = "tethys-net"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "bytes",
+ "criterion",
  "js-sys",
  "quinn",
  "rcgen",
  "rustls",
  "serde",
+ "tethys-audio",
  "tethys-core",
+ "tethys-ecs",
+ "tethys-sim",
  "thiserror 2.0.21",
  "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "zstd",
 ]
 
 [[package]]
