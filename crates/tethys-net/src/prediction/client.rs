@@ -92,6 +92,7 @@ impl InFlightResync {
 pub struct PredictionClient<I: PredictionInput> {
     config: PredictionClientConfig,
     local_tick: u64,
+    has_sent_any_input: bool,
     hello_sent: bool,
     handshake_complete: bool,
     negotiated_codec: SnapshotCodec,
@@ -122,7 +123,8 @@ impl<I: PredictionInput> PredictionClient<I> {
         let effective_resync_chunk_cap = config.resync_chunk_payload_bytes;
         Ok(Self {
             config,
-            local_tick: 0,
+            local_tick: 1,
+            has_sent_any_input: false,
             hello_sent: false,
             handshake_complete: false,
             negotiated_codec: SnapshotCodec::Raw,
@@ -315,6 +317,19 @@ impl<I: PredictionInput> PredictionClient<I> {
                         self.hello_sent = false;
                         self.handshake_complete = false;
                         self.in_flight_resync = None;
+                        self.acked_snapshot_seq = 0;
+                        self.last_confirmed_server_tick = 0;
+                        self.visual_position_offset = [0.0, 0.0, 0.0];
+                        self.has_sent_any_input = false;
+                        self.local_tick = 1;
+                        self.effective_resync_chunk_cap = self.config.resync_chunk_payload_bytes;
+                        self.applied_baselines.clear();
+                        self.pending_snapshots.clear();
+                        self.pending_inputs.clear();
+                        self.remote_interp.clear();
+                        // Intentionally retain `authoritative_entities` so the next session's
+                        // initial full keyframe (`baseline_seq == 0`) still computes omitted-entity
+                        // removals and notifies `sim.apply_remote_entities`.
                     }
                 }
                 NetEvent::Reliable {
@@ -347,7 +362,7 @@ impl<I: PredictionInput> PredictionClient<I> {
             Ok(PredictionControlMessage::Welcome {
                 server_codecs,
                 assigned_entity,
-                server_tick: _,
+                server_tick,
                 snapshot_interval_ticks,
                 resync_chunk_payload_bytes,
             }) => {
@@ -360,6 +375,9 @@ impl<I: PredictionInput> PredictionClient<I> {
                 };
                 self.snapshot_interval_ticks = snapshot_interval_ticks;
                 self.effective_resync_chunk_cap = resync_chunk_payload_bytes as usize;
+                if self.pending_inputs.is_empty() && !self.has_sent_any_input {
+                    self.local_tick = server_tick.max(1);
+                }
                 self.handshake_complete = true;
             }
             Ok(_) => {}
@@ -581,23 +599,6 @@ impl<I: PredictionInput> PredictionClient<I> {
                 .wire_snapshot_bytes
                 .saturating_add(snap.wire_bytes as u64);
 
-            if snap.from_resync {
-                self.stats.resync_snapshots_applied =
-                    self.stats.resync_snapshots_applied.saturating_add(1);
-                outcome.resync_applied = true;
-                observer.on_resync_applied(
-                    snap.payload.server_tick,
-                    snap.payload.snapshot_seq,
-                    snap.wire_bytes,
-                );
-                let ack = PredictionControlMessage::SnapshotAck {
-                    snapshot_seq: snap.payload.snapshot_seq,
-                    last_server_tick: snap.payload.server_tick,
-                };
-                let ack_bytes = encode_prediction_control_into(&ack, &mut self.wire_scratch)?;
-                transport.send_reliable(self.config.server_peer, ChannelId::CONTROL, ack_bytes)?;
-            }
-
             // Immediately purge remote interpolation buffers for removed / keyframe-omitted
             // entities, and push fresh samples for currently visible remote entities.
             let local_id = self
@@ -647,6 +648,29 @@ impl<I: PredictionInput> PredictionClient<I> {
                 &self.remote_removed_scratch,
             )?;
 
+            if snap.from_resync {
+                self.stats.resync_snapshots_applied =
+                    self.stats.resync_snapshots_applied.saturating_add(1);
+                outcome.resync_applied = true;
+                observer.on_resync_applied(
+                    snap.payload.server_tick,
+                    snap.payload.snapshot_seq,
+                    snap.wire_bytes,
+                );
+                let ack = PredictionControlMessage::SnapshotAck {
+                    snapshot_seq: snap.payload.snapshot_seq,
+                    last_server_tick: snap.payload.server_tick,
+                };
+                if let Ok(ack_bytes) = encode_prediction_control_into(&ack, &mut self.wire_scratch)
+                {
+                    let _ = transport.send_reliable(
+                        self.config.server_peer,
+                        ChannelId::CONTROL,
+                        ack_bytes,
+                    );
+                }
+            }
+
             latest_applied = Some((
                 snap.payload.server_tick,
                 snap.payload.last_processed_input_tick,
@@ -661,96 +685,119 @@ impl<I: PredictionInput> PredictionClient<I> {
                 .or_else(|| sim.local_entity_state().map(|s| s.entity_id));
             let auth_local = local_id.and_then(|id| self.authoritative_entities.get(&id).cloned());
 
-            // Discard inputs strictly older than `last_processed_input_tick`, and pop the entry
-            // matching `last_processed_input_tick` (if recorded) to inspect its predicted state.
-            while self
-                .pending_inputs
-                .front()
-                .is_some_and(|e| e.tick < last_processed_input_tick)
-            {
-                self.pending_inputs.pop_front();
-            }
-            let recorded_pred = if self
-                .pending_inputs
-                .front()
-                .is_some_and(|e| e.tick == last_processed_input_tick)
-            {
-                self.pending_inputs
-                    .pop_front()
-                    .and_then(|e| e.predicted_state)
+            if last_processed_input_tick == 0 {
+                // Input tick `0` is reserved as "no client input processed yet": never pop/confirm
+                // `pending_inputs`. Only apply `auth_local` on initial spawn (or entity switch),
+                // replaying any buffered ticks `>= 1`; otherwise skip reconciliation so startup
+                // snapshots arriving during the first RTT never cause spurious rewinds.
+                if let Some(auth_local) = auth_local {
+                    let needs_initial_spawn = sim
+                        .local_entity_state()
+                        .is_none_or(|local| local.entity_id != auth_local.entity_id);
+                    if needs_initial_spawn {
+                        sim.apply_authoritative_local_state(confirmed_server_tick, &auth_local)?;
+                        for entry in &mut self.pending_inputs {
+                            sim.step_predicted(entry.tick, &entry.input)?;
+                            entry.predicted_state = sim.local_entity_state();
+                        }
+                    }
+                }
             } else {
-                None
-            };
-
-            if let Some(auth_local) = auth_local {
-                let within_epsilon = recorded_pred.as_ref().is_some_and(|pred| {
-                    auth_local.is_within_epsilon(pred, self.config.reconciliation_epsilon)
-                });
-
-                if within_epsilon {
-                    self.stats.reconciliations_skipped_within_epsilon = self
-                        .stats
-                        .reconciliations_skipped_within_epsilon
-                        .saturating_add(1);
+                // Discard inputs strictly older than `last_processed_input_tick`, and pop the entry
+                // matching `last_processed_input_tick` (if recorded) to inspect its predicted state.
+                while self
+                    .pending_inputs
+                    .front()
+                    .is_some_and(|e| e.tick < last_processed_input_tick)
+                {
+                    self.pending_inputs.pop_front();
+                }
+                let recorded_pred = if self
+                    .pending_inputs
+                    .front()
+                    .is_some_and(|e| e.tick == last_processed_input_tick)
+                {
+                    self.pending_inputs
+                        .pop_front()
+                        .and_then(|e| e.predicted_state)
                 } else {
-                    let pre_pos = sim.local_entity_state().map(|s| s.position);
-                    sim.apply_authoritative_local_state(confirmed_server_tick, &auth_local)?;
+                    None
+                };
 
-                    let mut replayed = 0usize;
-                    for entry in self
-                        .pending_inputs
-                        .iter_mut()
-                        .take(self.config.max_replay_steps_per_tick)
-                    {
-                        sim.step_predicted(entry.tick, &entry.input)?;
-                        entry.predicted_state = sim.local_entity_state();
-                        replayed += 1;
-                    }
+                if let Some(auth_local) = auth_local {
+                    let within_epsilon = recorded_pred.as_ref().is_some_and(|pred| {
+                        pred.entity_id == auth_local.entity_id
+                            && auth_local
+                                .is_within_epsilon(pred, self.config.reconciliation_epsilon)
+                    });
 
-                    let post_pos = sim.local_entity_state().map(|s| s.position);
-                    let pos_err = match (pre_pos, post_pos) {
-                        (Some(pre), Some(post)) => vec3_distance(pre, post),
-                        _ => 0.0,
-                    };
+                    if within_epsilon {
+                        self.stats.reconciliations_skipped_within_epsilon = self
+                            .stats
+                            .reconciliations_skipped_within_epsilon
+                            .saturating_add(1);
+                    } else {
+                        let pre_pos = sim.local_entity_state().map(|s| s.position);
+                        sim.apply_authoritative_local_state(confirmed_server_tick, &auth_local)?;
 
-                    self.stats.reconciliations = self.stats.reconciliations.saturating_add(1);
-                    self.stats.replayed_ticks =
-                        self.stats.replayed_ticks.saturating_add(replayed as u64);
-                    if pos_err > self.stats.max_correction_distance {
-                        self.stats.max_correction_distance = pos_err;
-                    }
+                        // `PredictionClientConfig::validate` guarantees
+                        // `pending_inputs.len() <= max_prediction_window <= max_replay_steps_per_tick`,
+                        // so replaying every remaining entry leaves zero stale `predicted_state`.
+                        debug_assert!(
+                            self.pending_inputs.len() <= self.config.max_replay_steps_per_tick
+                        );
+                        let mut replayed = 0usize;
+                        for entry in &mut self.pending_inputs {
+                            sim.step_predicted(entry.tick, &entry.input)?;
+                            entry.predicted_state = sim.local_entity_state();
+                            replayed += 1;
+                        }
 
-                    outcome.reconciled = true;
-                    outcome.replayed_ticks = replayed;
-                    outcome.correction_distance = pos_err;
+                        let post_pos = sim.local_entity_state().map(|s| s.position);
+                        let pos_err = match (pre_pos, post_pos) {
+                            (Some(pre), Some(post)) => vec3_distance(pre, post),
+                            _ => 0.0,
+                        };
 
-                    if let (Some(pre), Some(post)) = (pre_pos, post_pos) {
-                        if pos_err > self.config.snap_threshold {
-                            self.visual_position_offset = [0.0, 0.0, 0.0];
-                            self.stats.hard_snaps = self.stats.hard_snaps.saturating_add(1);
-                            outcome.hard_snapped = true;
-                            observer.on_hard_snap(confirmed_server_tick, pos_err);
-                        } else {
-                            let candidate_offset = [
-                                self.visual_position_offset[0] + (pre[0] - post[0]),
-                                self.visual_position_offset[1] + (pre[1] - post[1]),
-                                self.visual_position_offset[2] + (pre[2] - post[2]),
-                            ];
-                            let offset_mag = vec3_length(candidate_offset);
-                            if offset_mag > self.config.snap_threshold {
+                        self.stats.reconciliations = self.stats.reconciliations.saturating_add(1);
+                        self.stats.replayed_ticks =
+                            self.stats.replayed_ticks.saturating_add(replayed as u64);
+                        if pos_err > self.stats.max_correction_distance {
+                            self.stats.max_correction_distance = pos_err;
+                        }
+
+                        outcome.reconciled = true;
+                        outcome.replayed_ticks = replayed;
+                        outcome.correction_distance = pos_err;
+
+                        if let (Some(pre), Some(post)) = (pre_pos, post_pos) {
+                            if pos_err > self.config.snap_threshold {
                                 self.visual_position_offset = [0.0, 0.0, 0.0];
                                 self.stats.hard_snaps = self.stats.hard_snaps.saturating_add(1);
                                 outcome.hard_snapped = true;
-                                observer.on_hard_snap(confirmed_server_tick, offset_mag);
+                                observer.on_hard_snap(confirmed_server_tick, pos_err);
                             } else {
-                                self.visual_position_offset = candidate_offset;
-                                self.stats.smooth_corrections =
-                                    self.stats.smooth_corrections.saturating_add(1);
-                                observer.on_reconciliation(
-                                    confirmed_server_tick,
-                                    replayed,
-                                    pos_err,
-                                );
+                                let candidate_offset = [
+                                    self.visual_position_offset[0] + (pre[0] - post[0]),
+                                    self.visual_position_offset[1] + (pre[1] - post[1]),
+                                    self.visual_position_offset[2] + (pre[2] - post[2]),
+                                ];
+                                let offset_mag = vec3_length(candidate_offset);
+                                if offset_mag > self.config.snap_threshold {
+                                    self.visual_position_offset = [0.0, 0.0, 0.0];
+                                    self.stats.hard_snaps = self.stats.hard_snaps.saturating_add(1);
+                                    outcome.hard_snapped = true;
+                                    observer.on_hard_snap(confirmed_server_tick, offset_mag);
+                                } else {
+                                    self.visual_position_offset = candidate_offset;
+                                    self.stats.smooth_corrections =
+                                        self.stats.smooth_corrections.saturating_add(1);
+                                    observer.on_reconciliation(
+                                        confirmed_server_tick,
+                                        replayed,
+                                        pos_err,
+                                    );
+                                }
                             }
                         }
                     }
@@ -883,7 +930,9 @@ impl<I: PredictionInput> PredictionClient<I> {
             };
             match encode_client_input_datagram_into(&datagram, &mut self.wire_scratch) {
                 Ok(bytes) => {
-                    return transport.send_datagram(self.config.server_peer, bytes);
+                    transport.send_datagram(self.config.server_peer, bytes)?;
+                    self.has_sent_any_input = true;
+                    return Ok(());
                 }
                 Err(NetError::PayloadTooLarge { .. }) if window_count > 1 => {
                     window_count -= 1;

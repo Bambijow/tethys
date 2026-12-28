@@ -110,8 +110,9 @@ pub const DEFAULT_SNAP_THRESHOLD: f32 = 4.0;
 /// Default remote entity interpolation buffer delay in simulation ticks (`3`).
 pub const DEFAULT_INTERPOLATION_DELAY_TICKS: u64 = 3;
 
-/// Default cap on reconciliation replay steps executed in a single client frame (`32`).
-pub const DEFAULT_MAX_REPLAY_STEPS_PER_TICK: usize = 32;
+/// Default cap on reconciliation replay steps executed in a single client frame (`64`, matching
+/// [`DEFAULT_MAX_PREDICTION_WINDOW`] so replays never leave trailing entries stale).
+pub const DEFAULT_MAX_REPLAY_STEPS_PER_TICK: usize = DEFAULT_MAX_PREDICTION_WINDOW;
 
 /// Hard upper bound on per-entity opaque [`ReplicatedEntityState::custom_state`] bytes (`512`).
 pub const MAX_CUSTOM_STATE_BYTES: usize = 512;
@@ -587,7 +588,8 @@ pub struct PredictionClientConfig {
     pub input_redundancy: u8,
     /// Maximum number of unconfirmed predicted ticks buffered locally (`>= 1`).
     pub max_prediction_window: usize,
-    /// Maximum reconciliation replay steps executed in a single client frame (`>= 1`).
+    /// Maximum reconciliation replay steps executed in a single client frame
+    /// (`>= max_prediction_window`).
     pub max_replay_steps_per_tick: usize,
     /// Error tolerance below which authoritative reconciliation skips replay (`>= 0.0`).
     pub reconciliation_epsilon: f32,
@@ -642,10 +644,11 @@ impl PredictionClientConfig {
                 "max_prediction_window must be >= 1".to_owned(),
             ));
         }
-        if self.max_replay_steps_per_tick == 0 {
-            return Err(NetError::InvalidConfig(
-                "max_replay_steps_per_tick must be >= 1".to_owned(),
-            ));
+        if self.max_replay_steps_per_tick < self.max_prediction_window {
+            return Err(NetError::InvalidConfig(format!(
+                "max_replay_steps_per_tick ({}) must be >= max_prediction_window ({})",
+                self.max_replay_steps_per_tick, self.max_prediction_window
+            )));
         }
         if !self.reconciliation_epsilon.is_finite() || self.reconciliation_epsilon < 0.0 {
             return Err(NetError::InvalidConfig(format!(
@@ -961,6 +964,17 @@ mod core_tests {
 
         let client = PredictionClientConfig::new(PeerId(1));
         assert!(client.validate().is_ok());
+        assert_eq!(
+            DEFAULT_MAX_REPLAY_STEPS_PER_TICK,
+            DEFAULT_MAX_PREDICTION_WINDOW
+        );
+
+        let mut bad_replay_cap = client.clone();
+        bad_replay_cap.max_replay_steps_per_tick = bad_replay_cap.max_prediction_window - 1;
+        assert!(matches!(
+            bad_replay_cap.validate(),
+            Err(NetError::InvalidConfig(_))
+        ));
 
         let bad_client = PredictionClientConfig::new(PeerId::NONE);
         assert!(matches!(

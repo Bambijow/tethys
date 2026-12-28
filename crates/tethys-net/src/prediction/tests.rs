@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, VecDeque};
 use bytes::Bytes;
 use tethys_core::FixedTick;
 
-use crate::error::NetResult;
+use crate::error::{NetError, NetResult};
 use crate::prediction::{
     AuthoritativeSimulation, EntityDelta, EntityDeltaMask, NetEntityId, NoopPredictionObserver,
     PREDICTION_WIRE_MAGIC, PREDICTION_WIRE_VERSION, PlayerMoveInput, PredictedClientSimulation,
@@ -462,7 +462,7 @@ fn velocity_only_divergence_triggers_reconciliation_and_smooth_offset_absorption
             .unwrap();
     }
 
-    // Craft an authoritative snapshot at confirmed input tick 0 where POSITION matches exactly
+    // Craft an authoritative snapshot at confirmed input tick 1 where POSITION matches exactly
     // ([0, 0, 0] within epsilon), but VELOCITY diverges ([6.0, 0.0, 0.0]).
     let auth_state = ReplicatedEntityState {
         entity_id: e1,
@@ -475,7 +475,7 @@ fn velocity_only_divergence_triggers_reconciliation_and_smooth_offset_absorption
         server_tick: 1,
         snapshot_seq: 1,
         baseline_seq: 0,
-        last_processed_input_tick: 0,
+        last_processed_input_tick: 1,
         spawned: vec![auth_state],
         updated: Vec::new(),
         removed: Vec::new(),
@@ -498,7 +498,7 @@ fn velocity_only_divergence_triggers_reconciliation_and_smooth_offset_absorption
         )
         .unwrap();
 
-    // MUST reconcile (NOT skipped within epsilon) and replay the 4 unacked ticks (1..=4).
+    // MUST reconcile (NOT skipped within epsilon) and replay the 4 unacked ticks (2..=5).
     assert!(
         outcome.reconciled,
         "velocity-only divergence must trigger reconciliation"
@@ -712,9 +712,9 @@ fn hostile_input_burst_paces_strictly_to_one_input_per_server_tick() {
     let mut s_tr = ScriptedTransport::new(server_peer, vec![client_peer]);
     s_tr.push_event(NetEvent::PeerConnected { peer: client_peer });
 
-    // Hostile client bursts 10 consecutive inputs (ticks 0..10) in a single tick.
+    // Hostile client bursts 9 consecutive 1-based inputs (ticks 1..=9) in a single tick.
     let burst: Vec<(u64, [f32; 3], f32, u32)> =
-        (0..10u64).map(|t| (t, [1.0, 0.0, 0.0], 0.0, 1)).collect();
+        (1..=9u64).map(|t| (t, [1.0, 0.0, 0.0], 0.0, 1)).collect();
     let datagram = make_raw_player_input_datagram(9, 0, &burst);
     s_tr.push_event(NetEvent::Datagram {
         from: client_peer,
@@ -728,7 +728,7 @@ fn hostile_input_burst_paces_strictly_to_one_input_per_server_tick() {
     server.tick(&mut auth_sim, &mut s_tr).unwrap();
     assert_eq!(
         server.client_last_processed_input_tick(client_peer),
-        Some(0)
+        Some(1)
     );
 
     let pos_after_1_tick = auth_sim.entities[&e_player].position[0];
@@ -756,17 +756,17 @@ fn hostile_nan_inf_and_oob_inputs_are_dropped_before_simulation() {
     // 1. NaN move_axis
     s_tr.push_event(NetEvent::Datagram {
         from: client_peer,
-        payload: make_raw_player_input_datagram(0, 0, &[(0, [f32::NAN, 0.0, 0.0], 0.0, 0)]),
+        payload: make_raw_player_input_datagram(1, 0, &[(1, [f32::NAN, 0.0, 0.0], 0.0, 0)]),
     });
     // 2. Infinite yaw
     s_tr.push_event(NetEvent::Datagram {
         from: client_peer,
-        payload: make_raw_player_input_datagram(1, 0, &[(1, [0.0, 0.0, 0.0], f32::INFINITY, 0)]),
+        payload: make_raw_player_input_datagram(2, 0, &[(2, [0.0, 0.0, 0.0], f32::INFINITY, 0)]),
     });
     // 3. Out-of-bounds move_axis (speedhack multiplier)
     s_tr.push_event(NetEvent::Datagram {
         from: client_peer,
-        payload: make_raw_player_input_datagram(2, 0, &[(2, [5.0, 0.0, 0.0], 0.0, 0)]),
+        payload: make_raw_player_input_datagram(3, 0, &[(3, [5.0, 0.0, 0.0], 0.0, 0)]),
     });
 
     server.poll_network(&mut s_tr, &auth_sim).unwrap();
@@ -800,7 +800,7 @@ fn starvation_fallback_repeats_bounded_ticks_then_uses_neutral_input() {
     s_tr.push_event(NetEvent::PeerConnected { peer: client_peer });
     s_tr.push_event(NetEvent::Datagram {
         from: client_peer,
-        payload: make_raw_player_input_datagram(0, 0, &[(0, [1.0, 0.0, 0.0], 0.5, 7)]),
+        payload: make_raw_player_input_datagram(1, 0, &[(1, [1.0, 0.0, 0.0], 0.5, 7)]),
     });
     server.poll_network(&mut s_tr, &auth_sim).unwrap();
 
@@ -1332,12 +1332,12 @@ fn hard_snap_threshold_triggers_immediate_snap_and_observer_callback() {
         .step(PlayerMoveInput::default(), &mut c_sim, &mut tr, &mut obs)
         .unwrap();
 
-    // Server teleports player 25.0 units (> snap_threshold 4.0).
+    // Server teleports player 25.0 units (> snap_threshold 4.0) after processing input tick 1.
     let teleport_snap = SnapshotPayload {
         server_tick: 3,
         snapshot_seq: 1,
         baseline_seq: 0,
-        last_processed_input_tick: 0,
+        last_processed_input_tick: 1,
         spawned: vec![ReplicatedEntityState {
             entity_id: e_local,
             owner_peer: client_peer,
@@ -1388,7 +1388,7 @@ fn server_enforces_max_clients_and_clamps_fabricated_future_snapshot_ack() {
     // Fabricated future acked_snapshot_seq = 999 from p1 before any snapshot was emitted.
     s_tr.push_event(NetEvent::Datagram {
         from: p1,
-        payload: make_raw_player_input_datagram(0, 999, &[(0, [0.0, 0.0, 0.0], 0.0, 0)]),
+        payload: make_raw_player_input_datagram(1, 999, &[(1, [0.0, 0.0, 0.0], 0.0, 0)]),
     });
 
     server.poll_network(&mut s_tr, &auth_sim).unwrap();
@@ -1486,4 +1486,958 @@ fn full_keyframe_omission_purges_remote_interpolation_buffer() {
     assert!(!c_sim.remotes.contains_key(&e_remote));
     assert_eq!(client.remote_interpolation_sample_count(e_remote), 0);
     assert_eq!(client.interpolated_remote_position(e_remote, 4.5), None);
+}
+
+/// Transport wrapper injecting `NetError::Backpressure` on targeted peers/channels.
+#[derive(Debug)]
+struct BackpressureTransport {
+    inner: ScriptedTransport,
+    fail_datagram_peer: Option<PeerId>,
+    fail_reliable_peer: Option<PeerId>,
+}
+
+impl BackpressureTransport {
+    fn new(inner: ScriptedTransport) -> Self {
+        Self {
+            inner,
+            fail_datagram_peer: None,
+            fail_reliable_peer: None,
+        }
+    }
+}
+
+impl NetTransport for BackpressureTransport {
+    fn local_peer_id(&self) -> PeerId {
+        self.inner.local_peer_id()
+    }
+
+    fn connected_peers(&self, out_peers: &mut Vec<PeerId>) {
+        self.inner.connected_peers(out_peers);
+    }
+
+    fn send_datagram(&mut self, to: PeerId, payload: Bytes) -> NetResult<()> {
+        if self.fail_datagram_peer == Some(to) {
+            return Err(NetError::Backpressure(
+                "simulated datagram backpressure".to_owned(),
+            ));
+        }
+        self.inner.send_datagram(to, payload)
+    }
+
+    fn send_reliable(&mut self, to: PeerId, channel: ChannelId, payload: Bytes) -> NetResult<()> {
+        if self.fail_reliable_peer == Some(to) {
+            return Err(NetError::Backpressure(
+                "simulated reliable backpressure".to_owned(),
+            ));
+        }
+        self.inner.send_reliable(to, channel, payload)
+    }
+
+    fn poll(&mut self, out_events: &mut Vec<NetEvent>) -> NetResult<()> {
+        self.inner.poll(out_events)
+    }
+
+    fn disconnect_peer(&mut self, peer: PeerId, reason: &str) -> NetResult<()> {
+        self.inner.disconnect_peer(peer, reason)
+    }
+}
+
+fn run_handshake(
+    server: &mut PredictionServer<PlayerMoveInput>,
+    auth_sim: &MockAuthSim,
+    s_tr: &mut ScriptedTransport,
+    client: &mut PredictionClient<PlayerMoveInput>,
+    c_tr: &mut ScriptedTransport,
+    server_peer: PeerId,
+    client_peer: PeerId,
+) {
+    s_tr.push_event(NetEvent::PeerConnected { peer: client_peer });
+    c_tr.push_event(NetEvent::PeerConnected { peer: server_peer });
+    client.poll_network(c_tr).unwrap();
+    for (_, ch, p) in c_tr.sent_reliable.drain(..) {
+        s_tr.push_event(NetEvent::Reliable {
+            from: client_peer,
+            channel: ch,
+            payload: p,
+        });
+    }
+    server.poll_network(s_tr, auth_sim).unwrap();
+    for (_, ch, p) in s_tr.sent_reliable.drain(..) {
+        if ch == ChannelId::CONTROL {
+            c_tr.push_event(NetEvent::Reliable {
+                from: server_peer,
+                channel: ch,
+                payload: p,
+            });
+        }
+    }
+    client.poll_network(c_tr).unwrap();
+}
+
+#[test]
+fn input_lockout_recovers_after_25_tick_packet_drop_burst() {
+    let server_peer = PeerId(1);
+    let client_peer = PeerId(2);
+    let late_peer = PeerId(3);
+    let e1 = NetEntityId::from_parts(1, 1);
+    let e2 = NetEntityId::from_parts(2, 1);
+
+    let mut server =
+        PredictionServer::<PlayerMoveInput>::new(PredictionServerConfig::default()).unwrap();
+    let mut client =
+        PredictionClient::<PlayerMoveInput>::new(PredictionClientConfig::new(server_peer)).unwrap();
+
+    let mut auth_sim = MockAuthSim::new();
+    auth_sim.spawn_player(client_peer, e1, [0.0, 0.0, 0.0]);
+
+    let mut c_sim = MockClientSim::new(Some(ReplicatedEntityState {
+        entity_id: e1,
+        owner_peer: client_peer,
+        position: [0.0, 0.0, 0.0],
+        ..ReplicatedEntityState::default()
+    }));
+
+    let mut s_tr = ScriptedTransport::new(server_peer, vec![client_peer]);
+    let mut c_tr = ScriptedTransport::new(client_peer, vec![server_peer]);
+    let mut obs = RecordingObserver::default();
+
+    run_handshake(
+        &mut server,
+        &auth_sim,
+        &mut s_tr,
+        &mut client,
+        &mut c_tr,
+        server_peer,
+        client_peer,
+    );
+    assert!(client.is_handshake_complete());
+
+    let move_right = PlayerMoveInput {
+        move_axis: [1.0, 0.0, 0.0],
+        yaw: 0.0,
+        buttons: 1,
+    };
+
+    // Phase 1: 10 normal ticks with full delivery so `has_processed_input` is true.
+    for _ in 0..10 {
+        client.poll_network(&mut c_tr).unwrap();
+        client
+            .step(move_right, &mut c_sim, &mut c_tr, &mut obs)
+            .unwrap();
+        for (_, d) in c_tr.sent_datagrams.drain(..) {
+            s_tr.push_event(NetEvent::Datagram {
+                from: client_peer,
+                payload: d,
+            });
+        }
+        server.poll_network(&mut s_tr, &auth_sim).unwrap();
+        server.tick(&mut auth_sim, &mut s_tr).unwrap();
+        for (_, d) in s_tr.sent_datagrams.drain(..) {
+            c_tr.push_event(NetEvent::Datagram {
+                from: server_peer,
+                payload: d,
+            });
+        }
+    }
+    let processed_before_drop = server
+        .client_last_processed_input_tick(client_peer)
+        .expect("server must have processed inputs before drop burst");
+    assert_eq!(processed_before_drop, 10);
+
+    // Phase 2: 25-tick total client->server packet drop burst (> max_future_input_ticks=12 + redundancy=8).
+    for _ in 0..25 {
+        client.poll_network(&mut c_tr).unwrap();
+        client
+            .step(move_right, &mut c_sim, &mut c_tr, &mut obs)
+            .unwrap();
+        c_tr.sent_datagrams.clear(); // Drop every client->server datagram.
+        server.poll_network(&mut s_tr, &auth_sim).unwrap();
+        server.tick(&mut auth_sim, &mut s_tr).unwrap();
+        for (_, d) in s_tr.sent_datagrams.drain(..) {
+            c_tr.push_event(NetEvent::Datagram {
+                from: server_peer,
+                payload: d,
+            });
+        }
+    }
+    assert_eq!(
+        server.client_last_processed_input_tick(client_peer),
+        Some(processed_before_drop),
+        "no inputs should be processed during total client->server blackout"
+    );
+
+    // Phase 3: Restore delivery (10 moving ticks + 25 settle ticks).
+    for i in 0..35 {
+        let input = if i < 10 {
+            move_right
+        } else {
+            PlayerMoveInput::default()
+        };
+        client.poll_network(&mut c_tr).unwrap();
+        client.step(input, &mut c_sim, &mut c_tr, &mut obs).unwrap();
+        for (_, d) in c_tr.sent_datagrams.drain(..) {
+            s_tr.push_event(NetEvent::Datagram {
+                from: client_peer,
+                payload: d,
+            });
+        }
+        server.poll_network(&mut s_tr, &auth_sim).unwrap();
+        server.tick(&mut auth_sim, &mut s_tr).unwrap();
+        for (_, d) in s_tr.sent_datagrams.drain(..) {
+            c_tr.push_event(NetEvent::Datagram {
+                from: server_peer,
+                payload: d,
+            });
+        }
+    }
+
+    let processed_after_recovery = server
+        .client_last_processed_input_tick(client_peer)
+        .expect("server must resume processing inputs after blackout");
+    assert!(
+        processed_after_recovery > processed_before_drop + 20,
+        "server permanently locked out after 25-tick drop: before={processed_before_drop}, after={processed_after_recovery}"
+    );
+    let auth_e1 = &auth_sim.entities[&e1];
+    let pred_e1 = c_sim.local_entity_state().unwrap();
+    assert!(
+        auth_e1.position_distance(&pred_e1) < 1e-4,
+        "client failed to converge after blackout recovery: auth={:?} pred={:?}",
+        auth_e1.position,
+        pred_e1.position
+    );
+
+    // Also verify late-joining client seeds `local_tick = server_tick.max(1)` on `Welcome`.
+    auth_sim.spawn_player(late_peer, e2, [0.0, 0.0, 0.0]);
+    let mut late_client =
+        PredictionClient::<PlayerMoveInput>::new(PredictionClientConfig::new(server_peer)).unwrap();
+    let mut late_tr = ScriptedTransport::new(late_peer, vec![server_peer]);
+    let mut late_sim = MockClientSim::new(None);
+    s_tr.peers.push(late_peer);
+    run_handshake(
+        &mut server,
+        &auth_sim,
+        &mut s_tr,
+        &mut late_client,
+        &mut late_tr,
+        server_peer,
+        late_peer,
+    );
+    let expected_seed_tick = server.server_tick();
+    assert!(expected_seed_tick >= 70);
+    assert_eq!(late_client.local_tick(), expected_seed_tick);
+
+    late_client
+        .step(move_right, &mut late_sim, &mut late_tr, &mut obs)
+        .unwrap();
+    for (_, d) in late_tr.sent_datagrams.drain(..) {
+        s_tr.push_event(NetEvent::Datagram {
+            from: late_peer,
+            payload: d,
+        });
+    }
+    server.poll_network(&mut s_tr, &auth_sim).unwrap();
+    server.tick(&mut auth_sim, &mut s_tr).unwrap();
+    assert_eq!(
+        server.client_last_processed_input_tick(late_peer),
+        Some(expected_seed_tick)
+    );
+}
+
+#[test]
+fn disconnect_and_reconnect_to_new_server_resets_session_and_removes_old_entities() {
+    let server_peer = PeerId(1);
+    let client_peer = PeerId(2);
+    let e_player_a = NetEntityId::from_parts(1, 1);
+    let e_npc_a = NetEntityId::from_parts(2, 1);
+    let e_player_b = NetEntityId::from_parts(10, 2);
+    let e_npc_b = NetEntityId::from_parts(11, 2);
+
+    let server_cfg = PredictionServerConfig {
+        sim_tick_rate_hz: 60,
+        snapshot_rate_hz: 60,
+        ..PredictionServerConfig::default()
+    };
+    let mut server_a = PredictionServer::<PlayerMoveInput>::new(server_cfg.clone()).unwrap();
+    let mut auth_a = MockAuthSim::new();
+    auth_a.spawn_player(client_peer, e_player_a, [0.0, 0.0, 0.0]);
+    auth_a.spawn_npc(e_npc_a, [5.0, 0.0, 0.0], Vec::new());
+
+    let mut client =
+        PredictionClient::<PlayerMoveInput>::new(PredictionClientConfig::new(server_peer)).unwrap();
+    let mut c_sim = MockClientSim::new(None);
+    let mut s_tr_a = ScriptedTransport::new(server_peer, vec![client_peer]);
+    let mut c_tr = ScriptedTransport::new(client_peer, vec![server_peer]);
+    let mut obs = NoopPredictionObserver;
+
+    run_handshake(
+        &mut server_a,
+        &auth_a,
+        &mut s_tr_a,
+        &mut client,
+        &mut c_tr,
+        server_peer,
+        client_peer,
+    );
+
+    // Reach `acked_snapshot_seq >= 5` on Server A.
+    for _ in 0..6 {
+        server_a.tick(&mut auth_a, &mut s_tr_a).unwrap();
+        for (_, d) in s_tr_a.sent_datagrams.drain(..) {
+            c_tr.push_event(NetEvent::Datagram {
+                from: server_peer,
+                payload: d,
+            });
+        }
+        client.poll_network(&mut c_tr).unwrap();
+        client
+            .step(
+                PlayerMoveInput {
+                    move_axis: [1.0, 0.0, 0.0],
+                    yaw: 0.0,
+                    buttons: 0,
+                },
+                &mut c_sim,
+                &mut c_tr,
+                &mut obs,
+            )
+            .unwrap();
+        for (_, d) in c_tr.sent_datagrams.drain(..) {
+            s_tr_a.push_event(NetEvent::Datagram {
+                from: client_peer,
+                payload: d,
+            });
+        }
+        server_a.poll_network(&mut s_tr_a, &auth_a).unwrap();
+    }
+
+    assert!(client.acked_snapshot_seq() >= 5);
+    assert!(client.authoritative_entities().contains_key(&e_npc_a));
+    assert!(c_sim.remotes.contains_key(&e_npc_a));
+    assert!(client.remote_interpolation_sample_count(e_npc_a) >= 1);
+
+    // Disconnect from Server A.
+    c_tr.push_event(NetEvent::PeerDisconnected {
+        peer: server_peer,
+        reason: "server restarted".to_owned(),
+    });
+    client.poll_network(&mut c_tr).unwrap();
+    assert!(!client.is_handshake_complete());
+    assert_eq!(client.acked_snapshot_seq(), 0);
+    assert_eq!(client.last_confirmed_server_tick(), 0);
+    assert_eq!(client.local_tick(), 1);
+    assert_eq!(client.visual_position_offset(), [0.0, 0.0, 0.0]);
+    assert_eq!(client.remote_interpolation_sample_count(e_npc_a), 0);
+    assert!(
+        client.authoritative_entities().contains_key(&e_npc_a),
+        "authoritative_entities must remain until next session's full keyframe diffs removals"
+    );
+
+    // Reconnect to a brand-new Server B (whose `next_snapshot_seq` restarts at 1) with new entities.
+    let mut server_b = PredictionServer::<PlayerMoveInput>::new(server_cfg).unwrap();
+    let mut auth_b = MockAuthSim::new();
+    auth_b.spawn_player(client_peer, e_player_b, [20.0, 0.0, 0.0]);
+    auth_b.spawn_npc(e_npc_b, [25.0, 0.0, 0.0], Vec::new());
+    let mut s_tr_b = ScriptedTransport::new(server_peer, vec![client_peer]);
+
+    run_handshake(
+        &mut server_b,
+        &auth_b,
+        &mut s_tr_b,
+        &mut client,
+        &mut c_tr,
+        server_peer,
+        client_peer,
+    );
+    assert!(client.is_handshake_complete());
+    assert_eq!(client.assigned_entity(), Some(e_player_b));
+
+    for i in 0..8 {
+        let input = if i < 4 {
+            PlayerMoveInput {
+                move_axis: [0.0, 0.0, 1.0],
+                yaw: 0.0,
+                buttons: 0,
+            }
+        } else {
+            PlayerMoveInput::default()
+        };
+        client.step(input, &mut c_sim, &mut c_tr, &mut obs).unwrap();
+        for (_, d) in c_tr.sent_datagrams.drain(..) {
+            s_tr_b.push_event(NetEvent::Datagram {
+                from: client_peer,
+                payload: d,
+            });
+        }
+        server_b.poll_network(&mut s_tr_b, &auth_b).unwrap();
+        server_b.tick(&mut auth_b, &mut s_tr_b).unwrap();
+        for (_, d) in s_tr_b.sent_datagrams.drain(..) {
+            c_tr.push_event(NetEvent::Datagram {
+                from: server_peer,
+                payload: d,
+            });
+        }
+        client.poll_network(&mut c_tr).unwrap();
+    }
+    // Apply final queued snapshot.
+    client
+        .step(PlayerMoveInput::default(), &mut c_sim, &mut c_tr, &mut obs)
+        .unwrap();
+
+    assert!(client.acked_snapshot_seq() >= 5);
+    assert!(!client.authoritative_entities().contains_key(&e_npc_a));
+    assert!(!c_sim.remotes.contains_key(&e_npc_a));
+    assert!(client.authoritative_entities().contains_key(&e_npc_b));
+    assert!(c_sim.remotes.contains_key(&e_npc_b));
+
+    let auth_local = &auth_b.entities[&e_player_b];
+    let pred_local = c_sim.local_entity_state().unwrap();
+    assert_eq!(pred_local.entity_id, e_player_b);
+    assert!(
+        auth_local.position_distance(&pred_local) < 1e-4,
+        "client failed to converge after reconnect: auth={:?} pred={:?}",
+        auth_local.position,
+        pred_local.position
+    );
+}
+
+#[test]
+fn reconciliation_replays_full_prediction_window_without_truncation() {
+    let server_peer = PeerId(1);
+    let client_peer = PeerId(2);
+    let e1 = NetEntityId::from_parts(1, 1);
+
+    let mut cfg = PredictionClientConfig::new(server_peer);
+    cfg.max_prediction_window = 64;
+    cfg.max_replay_steps_per_tick = 64;
+    let mut client = PredictionClient::<PlayerMoveInput>::new(cfg).unwrap();
+
+    let mut c_sim = MockClientSim::new(Some(ReplicatedEntityState {
+        entity_id: e1,
+        owner_peer: client_peer,
+        position: [0.0, 0.0, 0.0],
+        ..ReplicatedEntityState::default()
+    }));
+    let mut tr = ScriptedTransport::new(client_peer, vec![server_peer]);
+    let mut obs = RecordingObserver::default();
+    let mut scratch = PredictionWireScratch::new();
+
+    let move_right = PlayerMoveInput {
+        move_axis: [1.0, 0.0, 0.0],
+        yaw: 0.0,
+        buttons: 0,
+    };
+
+    // Speculatively step 40 ticks (> previous 32-tick replay truncation cap, <= 64 window).
+    for _ in 0..40 {
+        client
+            .step(move_right, &mut c_sim, &mut tr, &mut obs)
+            .unwrap();
+    }
+
+    // Authoritative snapshot at input tick 1 introduces a +1.0 X offset.
+    let auth_tick1 = ReplicatedEntityState {
+        entity_id: e1,
+        owner_peer: client_peer,
+        position: [1.0 + MOVE_SPEED * DT, 0.0, 0.0],
+        velocity: [MOVE_SPEED, 0.0, 0.0],
+        ..ReplicatedEntityState::default()
+    };
+    let snap1 = SnapshotPayload {
+        server_tick: 1,
+        snapshot_seq: 1,
+        baseline_seq: 0,
+        last_processed_input_tick: 1,
+        spawned: vec![auth_tick1],
+        updated: Vec::new(),
+        removed: Vec::new(),
+    };
+    let enc1 =
+        encode_snapshot_frame_into(&snap1, SnapshotCodec::Raw, 192, 65536, &mut scratch).unwrap();
+    tr.push_event(NetEvent::Datagram {
+        from: server_peer,
+        payload: enc1.bytes,
+    });
+    client.poll_network(&mut tr).unwrap();
+
+    let outcome1 = client
+        .step(move_right, &mut c_sim, &mut tr, &mut obs)
+        .unwrap();
+    assert!(outcome1.reconciled);
+    // All 39 remaining buffered ticks (2..=40) MUST be replayed without truncation!
+    assert_eq!(outcome1.replayed_ticks, 39);
+
+    // Now confirm tick 40 with the post-rewind expected position: `1.0 + 40 * (MOVE_SPEED * DT)`.
+    // Because tick 40's `predicted_state` was updated during the full replay (not left stale),
+    // reconciliation MUST be skipped within epsilon!
+    let expected_tick40_pos = [1.0 + 40.0 * MOVE_SPEED * DT, 0.0, 0.0];
+    let snap2 = SnapshotPayload {
+        server_tick: 40,
+        snapshot_seq: 2,
+        baseline_seq: 0,
+        last_processed_input_tick: 40,
+        spawned: vec![ReplicatedEntityState {
+            entity_id: e1,
+            owner_peer: client_peer,
+            position: expected_tick40_pos,
+            velocity: [MOVE_SPEED, 0.0, 0.0],
+            ..ReplicatedEntityState::default()
+        }],
+        updated: Vec::new(),
+        removed: Vec::new(),
+    };
+    let enc2 =
+        encode_snapshot_frame_into(&snap2, SnapshotCodec::Raw, 192, 65536, &mut scratch).unwrap();
+    tr.push_event(NetEvent::Datagram {
+        from: server_peer,
+        payload: enc2.bytes,
+    });
+    client.poll_network(&mut tr).unwrap();
+
+    let outcome2 = client
+        .step(move_right, &mut c_sim, &mut tr, &mut obs)
+        .unwrap();
+    assert!(!outcome2.reconciled);
+    assert_eq!(client.stats().reconciliations, 1);
+    assert_eq!(client.stats().reconciliations_skipped_within_epsilon, 1);
+}
+
+#[test]
+fn startup_snapshot_with_zero_last_processed_input_does_not_drop_tick_one_or_reconcile() {
+    let server_peer = PeerId(1);
+    let client_peer = PeerId(2);
+    let e1 = NetEntityId::from_parts(1, 1);
+
+    let mut client =
+        PredictionClient::<PlayerMoveInput>::new(PredictionClientConfig::new(server_peer)).unwrap();
+    assert_eq!(client.local_tick(), 1);
+
+    let mut c_sim = MockClientSim::new(Some(ReplicatedEntityState {
+        entity_id: e1,
+        owner_peer: client_peer,
+        position: [0.0, 0.0, 0.0],
+        ..ReplicatedEntityState::default()
+    }));
+    let mut tr = ScriptedTransport::new(client_peer, vec![server_peer]);
+    let mut obs = RecordingObserver::default();
+    let mut scratch = PredictionWireScratch::new();
+
+    // Client speculatively steps input tick 1 with movement -> position becomes [0.2, 0, 0].
+    let move_right = PlayerMoveInput {
+        move_axis: [1.0, 0.0, 0.0],
+        yaw: 0.0,
+        buttons: 0,
+    };
+    client
+        .step(move_right, &mut c_sim, &mut tr, &mut obs)
+        .unwrap();
+    assert_eq!(client.local_tick(), 2);
+    let expected_after_tick1 = MOVE_SPEED * DT;
+    assert!((c_sim.local_entity_state().unwrap().position[0] - expected_after_tick1).abs() < 1e-5);
+
+    // Startup snapshot arrives during first RTT with `last_processed_input_tick == 0` and
+    // unmoved position [0, 0, 0].
+    let startup_snap = SnapshotPayload {
+        server_tick: 1,
+        snapshot_seq: 1,
+        baseline_seq: 0,
+        last_processed_input_tick: 0,
+        spawned: vec![ReplicatedEntityState {
+            entity_id: e1,
+            owner_peer: client_peer,
+            position: [0.0, 0.0, 0.0],
+            ..ReplicatedEntityState::default()
+        }],
+        updated: Vec::new(),
+        removed: Vec::new(),
+    };
+    let enc1 =
+        encode_snapshot_frame_into(&startup_snap, SnapshotCodec::Raw, 192, 65536, &mut scratch)
+            .unwrap();
+    tr.push_event(NetEvent::Datagram {
+        from: server_peer,
+        payload: enc1.bytes,
+    });
+    client.poll_network(&mut tr).unwrap();
+
+    let outcome1 = client
+        .step(PlayerMoveInput::default(), &mut c_sim, &mut tr, &mut obs)
+        .unwrap();
+    assert_eq!(outcome1.snapshots_applied, 1);
+    assert!(
+        !outcome1.reconciled,
+        "startup snapshot with last_processed_input_tick == 0 must not trigger false reconciliation"
+    );
+    assert_eq!(client.stats().reconciliations, 0);
+    assert!(
+        (c_sim.local_entity_state().unwrap().position[0] - expected_after_tick1).abs() < 1e-5,
+        "predicted position from tick 1 must remain intact"
+    );
+
+    // Next snapshot confirms input tick 1 with matching state. Because tick 1 was NOT dropped,
+    // reconciliation finds tick 1's recorded prediction and skips rewind within epsilon!
+    let confirm_tick1_snap = SnapshotPayload {
+        server_tick: 2,
+        snapshot_seq: 2,
+        baseline_seq: 0,
+        last_processed_input_tick: 1,
+        spawned: vec![ReplicatedEntityState {
+            entity_id: e1,
+            owner_peer: client_peer,
+            position: [expected_after_tick1, 0.0, 0.0],
+            velocity: [MOVE_SPEED, 0.0, 0.0],
+            ..ReplicatedEntityState::default()
+        }],
+        updated: Vec::new(),
+        removed: Vec::new(),
+    };
+    let enc2 = encode_snapshot_frame_into(
+        &confirm_tick1_snap,
+        SnapshotCodec::Raw,
+        192,
+        65536,
+        &mut scratch,
+    )
+    .unwrap();
+    tr.push_event(NetEvent::Datagram {
+        from: server_peer,
+        payload: enc2.bytes,
+    });
+    client.poll_network(&mut tr).unwrap();
+
+    let outcome2 = client
+        .step(PlayerMoveInput::default(), &mut c_sim, &mut tr, &mut obs)
+        .unwrap();
+    assert!(!outcome2.reconciled);
+    assert_eq!(client.stats().reconciliations, 0);
+    assert_eq!(client.stats().reconciliations_skipped_within_epsilon, 1);
+
+    // Also verify server rejects reserved input tick 0 as stale.
+    let mut server =
+        PredictionServer::<PlayerMoveInput>::new(PredictionServerConfig::default()).unwrap();
+    let mut auth_sim = MockAuthSim::new();
+    auth_sim.spawn_player(client_peer, e1, [0.0, 0.0, 0.0]);
+    let mut s_tr = ScriptedTransport::new(server_peer, vec![client_peer]);
+    s_tr.push_event(NetEvent::PeerConnected { peer: client_peer });
+    s_tr.push_event(NetEvent::Datagram {
+        from: client_peer,
+        payload: make_raw_player_input_datagram(0, 0, &[(0, [1.0, 0.0, 0.0], 0.0, 0)]),
+    });
+    server.poll_network(&mut s_tr, &auth_sim).unwrap();
+    assert_eq!(server.stats().dropped_stale_inputs, 1);
+    server.tick(&mut auth_sim, &mut s_tr).unwrap();
+    assert_eq!(server.client_last_processed_input_tick(client_peer), None);
+}
+
+#[test]
+fn server_isolates_per_peer_backpressure_during_broadcast_and_welcome() {
+    let server_peer = PeerId(1);
+    let peer1 = PeerId(2);
+    let peer2 = PeerId(3);
+    let e1 = NetEntityId::from_parts(1, 1);
+    let e2 = NetEntityId::from_parts(2, 1);
+
+    let server_cfg = PredictionServerConfig {
+        sim_tick_rate_hz: 60,
+        snapshot_rate_hz: 60,
+        ..PredictionServerConfig::default()
+    };
+    let mut server = PredictionServer::<PlayerMoveInput>::new(server_cfg).unwrap();
+    let mut auth_sim = MockAuthSim::new();
+    auth_sim.spawn_player(peer1, e1, [0.0, 0.0, 0.0]);
+    auth_sim.spawn_player(peer2, e2, [3.0, 0.0, 0.0]);
+
+    let mut c1 =
+        PredictionClient::<PlayerMoveInput>::new(PredictionClientConfig::new(server_peer)).unwrap();
+    let mut c2 =
+        PredictionClient::<PlayerMoveInput>::new(PredictionClientConfig::new(server_peer)).unwrap();
+    let mut c1_tr = ScriptedTransport::new(peer1, vec![server_peer]);
+    let mut c2_tr = ScriptedTransport::new(peer2, vec![server_peer]);
+
+    let mut s_tr =
+        BackpressureTransport::new(ScriptedTransport::new(server_peer, vec![peer1, peer2]));
+
+    // Part A: `Welcome` send fails with Backpressure for Peer 1, MUST NOT abort Peer 2's Welcome!
+    s_tr.fail_reliable_peer = Some(peer1);
+    s_tr.inner
+        .push_event(NetEvent::PeerConnected { peer: peer1 });
+    s_tr.inner
+        .push_event(NetEvent::PeerConnected { peer: peer2 });
+    c1.send_hello(&mut c1_tr).unwrap();
+    c2.send_hello(&mut c2_tr).unwrap();
+    for (_, ch, p) in c1_tr.sent_reliable.drain(..) {
+        s_tr.inner.push_event(NetEvent::Reliable {
+            from: peer1,
+            channel: ch,
+            payload: p,
+        });
+    }
+    for (_, ch, p) in c2_tr.sent_reliable.drain(..) {
+        s_tr.inner.push_event(NetEvent::Reliable {
+            from: peer2,
+            channel: ch,
+            payload: p,
+        });
+    }
+
+    server.poll_network(&mut s_tr, &auth_sim).unwrap();
+    assert!(
+        s_tr.inner
+            .sent_reliable
+            .iter()
+            .any(|(to, ch, _)| *to == peer2 && *ch == ChannelId::CONTROL),
+        "Peer 2 must still receive Welcome even when Peer 1 hits Backpressure"
+    );
+    assert!(
+        !s_tr
+            .inner
+            .sent_reliable
+            .iter()
+            .any(|(to, _, _)| *to == peer1),
+        "Peer 1 Welcome failed with Backpressure"
+    );
+    for (to, ch, p) in s_tr.inner.sent_reliable.drain(..) {
+        if to == peer2 {
+            c2_tr.push_event(NetEvent::Reliable {
+                from: server_peer,
+                channel: ch,
+                payload: p,
+            });
+        }
+    }
+    c2.poll_network(&mut c2_tr).unwrap();
+    assert!(c2.is_handshake_complete());
+
+    // Complete Peer 1 handshake now so both peers are eligible for snapshot broadcast.
+    s_tr.fail_reliable_peer = None;
+    c1.send_hello(&mut c1_tr).unwrap();
+    for (_, ch, p) in c1_tr.sent_reliable.drain(..) {
+        s_tr.inner.push_event(NetEvent::Reliable {
+            from: peer1,
+            channel: ch,
+            payload: p,
+        });
+    }
+    server.poll_network(&mut s_tr, &auth_sim).unwrap();
+    for (to, ch, p) in s_tr.inner.sent_reliable.drain(..) {
+        if to == peer1 {
+            c1_tr.push_event(NetEvent::Reliable {
+                from: server_peer,
+                channel: ch,
+                payload: p,
+            });
+        }
+    }
+    c1.poll_network(&mut c1_tr).unwrap();
+    assert!(c1.is_handshake_complete());
+
+    // Part B: Snapshot datagram send fails with Backpressure for Peer 1 -> `server.tick()`
+    // returns `Ok` and Peer 2 still receives its snapshot cleanly!
+    s_tr.fail_datagram_peer = Some(peer1);
+    let tick_outcome = server
+        .tick(&mut auth_sim, &mut s_tr)
+        .expect("per-peer Backpressure must not fail server.tick()");
+    assert!(tick_outcome.snapshot_broadcast);
+    assert_eq!(tick_outcome.snapshots_sent, 1);
+
+    let peer2_snaps: Vec<Bytes> = s_tr
+        .inner
+        .sent_datagrams
+        .drain(..)
+        .filter(|(to, _)| *to == peer2)
+        .map(|(_, d)| d)
+        .collect();
+    assert_eq!(peer2_snaps.len(), 1);
+    c2_tr.push_event(NetEvent::Datagram {
+        from: server_peer,
+        payload: peer2_snaps[0].clone(),
+    });
+    c2.poll_network(&mut c2_tr).unwrap();
+    let mut c2_sim = MockClientSim::new(None);
+    let mut obs = NoopPredictionObserver;
+    let step_outcome = c2
+        .step(
+            PlayerMoveInput::default(),
+            &mut c2_sim,
+            &mut c2_tr,
+            &mut obs,
+        )
+        .unwrap();
+    assert_eq!(step_outcome.snapshots_applied, 1);
+    assert_eq!(c2.acked_snapshot_seq(), 1);
+    assert!(c2.authoritative_entities().contains_key(&e2));
+}
+
+#[test]
+fn resync_snapshot_ack_backpressure_still_purges_remote_interp_and_applies_removals() {
+    let server_peer = PeerId(1);
+    let client_peer = PeerId(2);
+    let chunk_cap = 256usize;
+    let e_local = NetEntityId::from_parts(1, 1);
+    let e_removed_npc = NetEntityId::from_parts(99, 1);
+
+    let mut client_cfg = PredictionClientConfig::new(server_peer);
+    client_cfg.resync_chunk_payload_bytes = chunk_cap;
+    let mut client = PredictionClient::<PlayerMoveInput>::new(client_cfg).unwrap();
+    let mut c_sim = MockClientSim::new(Some(ReplicatedEntityState {
+        entity_id: e_local,
+        owner_peer: client_peer,
+        position: [0.0, 0.0, 0.0],
+        ..ReplicatedEntityState::default()
+    }));
+    let mut tr = BackpressureTransport::new(ScriptedTransport::new(client_peer, vec![server_peer]));
+    let mut obs = RecordingObserver::default();
+    let mut scratch = PredictionWireScratch::new();
+
+    // Establish initial state with `e_removed_npc` present in both `remote_interp` and `c_sim.remotes`.
+    let kf1 = SnapshotPayload {
+        server_tick: 1,
+        snapshot_seq: 1,
+        baseline_seq: 0,
+        last_processed_input_tick: 0,
+        spawned: vec![
+            ReplicatedEntityState {
+                entity_id: e_local,
+                owner_peer: client_peer,
+                position: [0.0, 0.0, 0.0],
+                ..ReplicatedEntityState::default()
+            },
+            ReplicatedEntityState {
+                entity_id: e_removed_npc,
+                owner_peer: PeerId::NONE,
+                position: [10.0, 0.0, 0.0],
+                ..ReplicatedEntityState::default()
+            },
+        ],
+        updated: Vec::new(),
+        removed: Vec::new(),
+    };
+    let enc1 =
+        encode_snapshot_frame_into(&kf1, SnapshotCodec::Raw, 192, 65536, &mut scratch).unwrap();
+    tr.inner.push_event(NetEvent::Datagram {
+        from: server_peer,
+        payload: enc1.bytes,
+    });
+    client.poll_network(&mut tr).unwrap();
+    client
+        .step(PlayerMoveInput::default(), &mut c_sim, &mut tr, &mut obs)
+        .unwrap();
+    assert_eq!(client.remote_interpolation_sample_count(e_removed_npc), 1);
+    assert!(c_sim.remotes.contains_key(&e_removed_npc));
+
+    // Craft a multi-chunk RESYNC snapshot (seq 2) that omits `e_removed_npc`.
+    let mut seq2_entities = vec![ReplicatedEntityState {
+        entity_id: e_local,
+        owner_peer: client_peer,
+        position: [0.0, 0.0, 0.0],
+        ..ReplicatedEntityState::default()
+    }];
+    for i in 2..=20u32 {
+        seq2_entities.push(ReplicatedEntityState {
+            entity_id: NetEntityId::from_parts(i, 1),
+            owner_peer: PeerId::NONE,
+            position: [i as f32, 0.0, 0.0],
+            custom_state: vec![0xCD; 40],
+            ..ReplicatedEntityState::default()
+        });
+    }
+    let kf2 = SnapshotPayload {
+        server_tick: 4,
+        snapshot_seq: 2,
+        baseline_seq: 0,
+        last_processed_input_tick: 1,
+        spawned: seq2_entities,
+        updated: Vec::new(),
+        removed: Vec::new(),
+    };
+    let enc2 =
+        encode_snapshot_frame_into(&kf2, SnapshotCodec::Raw, 192, 4 * 1024 * 1024, &mut scratch)
+            .unwrap();
+    let mut chunks = Vec::new();
+    encode_snapshot_resync_chunks_into(
+        2,
+        &enc2.bytes,
+        chunk_cap,
+        4 * 1024 * 1024,
+        &mut chunks,
+        &mut scratch,
+    )
+    .unwrap();
+    assert!(chunks.len() >= 2);
+    for chunk in chunks {
+        tr.inner.push_event(NetEvent::Reliable {
+            from: server_peer,
+            channel: ChannelId::RESYNC,
+            payload: chunk,
+        });
+    }
+
+    // Fail `send_reliable` with Backpressure when client attempts to send `SnapshotAck`!
+    tr.fail_reliable_peer = Some(server_peer);
+    client.poll_network(&mut tr).unwrap();
+    let outcome = client
+        .step(PlayerMoveInput::default(), &mut c_sim, &mut tr, &mut obs)
+        .expect("transient SnapshotAck Backpressure must not abort client.step()");
+
+    assert!(outcome.resync_applied);
+    assert_eq!(client.acked_snapshot_seq(), 2);
+    assert!(
+        !client.authoritative_entities().contains_key(&e_removed_npc),
+        "omitted entity must be removed from authoritative_entities"
+    );
+    assert_eq!(
+        client.remote_interpolation_sample_count(e_removed_npc),
+        0,
+        "remote_interp must still be purged even if SnapshotAck hits Backpressure"
+    );
+    assert!(
+        !c_sim.remotes.contains_key(&e_removed_npc),
+        "apply_remote_entities must still receive removals with zero ghost entities"
+    );
+}
+
+#[test]
+fn server_gates_snapshot_broadcasts_on_handshake_complete() {
+    let server_peer = PeerId(1);
+    let client_peer = PeerId(2);
+    let e1 = NetEntityId::from_parts(1, 1);
+
+    let server_cfg = PredictionServerConfig {
+        sim_tick_rate_hz: 60,
+        snapshot_rate_hz: 60,
+        ..PredictionServerConfig::default()
+    };
+    let mut server = PredictionServer::<PlayerMoveInput>::new(server_cfg).unwrap();
+    let mut auth_sim = MockAuthSim::new();
+    auth_sim.spawn_player(client_peer, e1, [0.0, 0.0, 0.0]);
+
+    let mut s_tr = ScriptedTransport::new(server_peer, vec![client_peer]);
+    s_tr.push_event(NetEvent::PeerConnected { peer: client_peer });
+    server.poll_network(&mut s_tr, &auth_sim).unwrap();
+
+    // Before `Hello` handshake completes, server must NOT broadcast any snapshots to this client.
+    let pre_handshake = server.tick(&mut auth_sim, &mut s_tr).unwrap();
+    assert!(pre_handshake.snapshot_broadcast);
+    assert_eq!(pre_handshake.snapshots_sent, 0);
+    assert!(s_tr.sent_datagrams.is_empty());
+    assert!(s_tr.sent_reliable.is_empty());
+
+    // Complete `Hello` handshake -> server immediately starts broadcasting snapshots.
+    let mut client =
+        PredictionClient::<PlayerMoveInput>::new(PredictionClientConfig::new(server_peer)).unwrap();
+    let mut c_tr = ScriptedTransport::new(client_peer, vec![server_peer]);
+    client.send_hello(&mut c_tr).unwrap();
+    for (_, ch, p) in c_tr.sent_reliable.drain(..) {
+        s_tr.push_event(NetEvent::Reliable {
+            from: client_peer,
+            channel: ch,
+            payload: p,
+        });
+    }
+    server.poll_network(&mut s_tr, &auth_sim).unwrap();
+    assert_eq!(s_tr.sent_reliable.len(), 1); // Welcome
+
+    let post_handshake = server.tick(&mut auth_sim, &mut s_tr).unwrap();
+    assert_eq!(post_handshake.snapshots_sent, 1);
+    assert_eq!(s_tr.sent_datagrams.len(), 1);
 }

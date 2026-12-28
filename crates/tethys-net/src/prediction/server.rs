@@ -44,6 +44,7 @@ struct ClientSessionState<I> {
     last_processed_input_tick: u64,
     last_valid_input: I,
     starvation_streak: u8,
+    starved_ticks_since_last_input: u64,
     next_snapshot_seq: u32,
     acked_snapshot_seq: u32,
     last_visible_entities: BTreeSet<NetEntityId>,
@@ -60,6 +61,7 @@ impl<I: Default> ClientSessionState<I> {
             last_processed_input_tick: 0,
             last_valid_input: I::default(),
             starvation_streak: 0,
+            starved_ticks_since_last_input: 0,
             next_snapshot_seq: 1,
             acked_snapshot_seq: 0,
             last_visible_entities: BTreeSet::new(),
@@ -229,10 +231,6 @@ impl<I: PredictionInput> PredictionServer<I> {
                     match msg {
                         PredictionControlMessage::Hello { client_codecs } => {
                             let negotiated = self.config.local_codecs.negotiate(client_codecs);
-                            if let Some(client) = self.clients.get_mut(from) {
-                                client.negotiated_codec = negotiated;
-                                client.handshake_complete = true;
-                            }
                             let welcome = PredictionControlMessage::Welcome {
                                 server_codecs: self.config.local_codecs,
                                 assigned_entity: sim
@@ -247,17 +245,22 @@ impl<I: PredictionInput> PredictionServer<I> {
                                 resync_chunk_payload_bytes: self.config.resync_chunk_payload_bytes
                                     as u32,
                             };
-                            let encoded =
-                                encode_prediction_control_into(&welcome, &mut self.wire_scratch)?;
-                            if let Err(err) =
-                                transport.send_reliable(*from, ChannelId::CONTROL, encoded)
-                            {
-                                match err {
-                                    NetError::UnknownPeer(_) | NetError::Disconnected(_) => {
-                                        self.clients.remove(from);
+                            let Ok(encoded) =
+                                encode_prediction_control_into(&welcome, &mut self.wire_scratch)
+                            else {
+                                continue;
+                            };
+                            match transport.send_reliable(*from, ChannelId::CONTROL, encoded) {
+                                Ok(()) => {
+                                    if let Some(client) = self.clients.get_mut(from) {
+                                        client.negotiated_codec = negotiated;
+                                        client.handshake_complete = true;
                                     }
-                                    other => return Err(other),
                                 }
+                                Err(NetError::UnknownPeer(_) | NetError::Disconnected(_)) => {
+                                    self.clients.remove(from);
+                                }
+                                Err(_) => {}
                             }
                         }
                         PredictionControlMessage::SnapshotAck { snapshot_seq, .. } => {
@@ -287,15 +290,22 @@ impl<I: PredictionInput> PredictionServer<I> {
                         client
                             .last_processed_input_tick
                             .saturating_add(self.config.max_future_input_ticks)
+                            .saturating_add(client.starved_ticks_since_last_input)
                     } else {
                         self.server_tick
                             .saturating_add(self.config.max_future_input_ticks)
+                            .saturating_add(client.starved_ticks_since_last_input)
                     };
                     let max_queue_len =
                         (self.config.max_future_input_ticks as usize).saturating_add(1);
 
                     for (tick, input) in datagram.entries {
-                        if client.has_processed_input && tick <= client.last_processed_input_tick {
+                        // Input tick 0 is reserved as "none processed yet"; reject tick 0 and any
+                        // tick already processed.
+                        if tick == 0
+                            || (client.has_processed_input
+                                && tick <= client.last_processed_input_tick)
+                        {
                             self.stats.dropped_stale_inputs =
                                 self.stats.dropped_stale_inputs.saturating_add(1);
                             continue;
@@ -355,16 +365,21 @@ impl<I: PredictionInput> PredictionServer<I> {
                     client.has_processed_input = true;
                     client.last_valid_input = popped_input.clone();
                     client.starvation_streak = 0;
+                    client.starved_ticks_since_last_input = 0;
                     popped_input
-                } else if client.has_processed_input
-                    && client.starvation_streak < self.config.max_starvation_repeat_ticks
-                {
-                    client.starvation_streak = client.starvation_streak.saturating_add(1);
-                    self.stats.input_starvation_repeats =
-                        self.stats.input_starvation_repeats.saturating_add(1);
-                    client.last_valid_input.clone()
                 } else {
-                    I::default()
+                    client.starved_ticks_since_last_input =
+                        client.starved_ticks_since_last_input.saturating_add(1);
+                    if client.has_processed_input
+                        && client.starvation_streak < self.config.max_starvation_repeat_ticks
+                    {
+                        client.starvation_streak = client.starvation_streak.saturating_add(1);
+                        self.stats.input_starvation_repeats =
+                            self.stats.input_starvation_repeats.saturating_add(1);
+                        client.last_valid_input.clone()
+                    } else {
+                        I::default()
+                    }
                 };
 
             self.step_inputs_scratch.push((peer, chosen_input));
@@ -409,6 +424,10 @@ impl<I: PredictionInput> PredictionServer<I> {
         let mut disconnected_peers = Vec::new();
 
         for (&peer, client) in &mut self.clients {
+            if !client.handshake_complete {
+                continue;
+            }
+
             let origin = sim.client_interest_origin(peer).unwrap_or([0.0, 0.0, 0.0]);
             let controlled = sim.client_controlled_entity(peer);
             self.aoi_grid.query_visible(
@@ -457,10 +476,9 @@ impl<I: PredictionInput> PredictionServer<I> {
                 };
 
             let snapshot_seq = client.next_snapshot_seq;
-            client.next_snapshot_seq =
-                client.next_snapshot_seq.checked_add(1).ok_or_else(|| {
-                    NetError::Protocol("prediction server snapshot_seq overflow".to_owned())
-                })?;
+            let Some(next_seq) = snapshot_seq.checked_add(1) else {
+                continue;
+            };
 
             let aoi_entity_count = current_aoi_map.len();
             let payload = SnapshotPayload {
@@ -477,36 +495,38 @@ impl<I: PredictionInput> PredictionServer<I> {
                 removed,
             };
 
-            client
-                .baseline_history
-                .push_back((snapshot_seq, current_aoi_map));
-            while client.baseline_history.len() > self.config.baseline_history {
-                client.baseline_history.pop_front();
-            }
-
-            let encoded = encode_snapshot_frame_into(
+            let Ok(encoded) = encode_snapshot_frame_into(
                 &payload,
                 client.negotiated_codec,
                 self.config.min_zstd_payload_bytes,
                 self.config.max_snapshot_uncompressed_bytes,
                 &mut self.wire_scratch,
-            )?;
+            ) else {
+                continue;
+            };
 
             let send_result = if encoded.bytes.len() <= MAX_DATAGRAM_BYTES {
                 transport.send_datagram(peer, encoded.bytes)
             } else {
-                encode_snapshot_resync_chunks_into(
+                if encode_snapshot_resync_chunks_into(
                     snapshot_seq,
                     &encoded.bytes,
                     self.config.resync_chunk_payload_bytes,
                     self.config.max_snapshot_uncompressed_bytes,
                     &mut self.resync_chunks_scratch,
                     &mut self.wire_scratch,
-                )?;
+                )
+                .is_err()
+                {
+                    self.resync_chunks_scratch.clear();
+                    continue;
+                }
+                let mut sent_any_chunk = false;
                 let mut chunk_err = Ok(());
                 for chunk in self.resync_chunks_scratch.drain(..) {
                     match transport.send_reliable(peer, ChannelId::RESYNC, chunk) {
                         Ok(()) => {
+                            sent_any_chunk = true;
                             self.stats.resync_chunks_sent =
                                 self.stats.resync_chunks_sent.saturating_add(1);
                             outcome.resync_chunks_sent += 1;
@@ -517,6 +537,10 @@ impl<I: PredictionInput> PredictionServer<I> {
                         }
                     }
                 }
+                self.resync_chunks_scratch.clear();
+                if chunk_err.is_err() && sent_any_chunk {
+                    client.next_snapshot_seq = next_seq;
+                }
                 chunk_err
             };
 
@@ -524,10 +548,18 @@ impl<I: PredictionInput> PredictionServer<I> {
                 match err {
                     NetError::UnknownPeer(_) | NetError::Disconnected(_) => {
                         disconnected_peers.push(peer);
-                        continue;
                     }
-                    other => return Err(other),
+                    _ => {}
                 }
+                continue;
+            }
+
+            client.next_snapshot_seq = next_seq;
+            client
+                .baseline_history
+                .push_back((snapshot_seq, current_aoi_map));
+            while client.baseline_history.len() > self.config.baseline_history {
+                client.baseline_history.pop_front();
             }
 
             self.stats.snapshots_sent = self.stats.snapshots_sent.saturating_add(1);
