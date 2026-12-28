@@ -13,6 +13,7 @@
 #![deny(missing_docs)]
 
 pub mod error;
+pub mod prediction;
 #[cfg(all(feature = "quic", not(target_arch = "wasm32")))]
 pub mod quic;
 pub mod relay_protocol;
