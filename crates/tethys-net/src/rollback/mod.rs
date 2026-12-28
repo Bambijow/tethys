@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{NetError, NetResult};
 use crate::transport::PeerId;
 
-pub use session::{RollbackSession, RollbackStepOutcome};
+pub use session::{MAX_RESYNC_CHUNKS_PER_POLL, RollbackSession, RollbackStepOutcome};
 pub use wire::{
     ControlMessage, DEFAULT_ZSTD_COMPRESSION_LEVEL, InputDatagram, MAX_INPUT_ENTRIES_PER_DATAGRAM,
     MAX_RESYNC_CHUNK_PAYLOAD_BYTES, MAX_RESYNC_CHUNKS, MAX_RESYNC_UNCOMPRESSED_BYTES,

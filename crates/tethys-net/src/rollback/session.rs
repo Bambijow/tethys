@@ -1,7 +1,7 @@
 //! Deterministic 2–8 player [`RollbackSession`] state machine.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, VecDeque};
 
 use bytes::{Bytes, BytesMut};
 
@@ -20,6 +20,16 @@ use crate::rollback::{
     RollbackObserver, RollbackSimulation, RollbackStats,
 };
 use crate::transport::{ChannelId, NetEvent, NetTransport, PeerId};
+
+/// Maximum number of outbound `ChannelId::RESYNC` chunks transmitted per peer per
+/// `poll_network` / `advance_tick` call (`2` chunks <= 1 MiB/tick, staying well below
+/// `tethys-relay`'s default 2 MiB per-peer outbound queue cap).
+pub const MAX_RESYNC_CHUNKS_PER_POLL: usize = 2;
+
+/// Generous bounded retention window for confirmed remote/local inputs while a resync is
+/// pending, in flight, or actively assembling chunks, preventing premature pruning during slow
+/// or chunked resync transfers while keeping memory strictly bounded.
+const MAX_RESYNC_INPUT_RETENTION_TICKS: u64 = 512;
 
 /// Result of advancing a [`RollbackSession`] by one frame via [`RollbackSession::advance_tick`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -71,6 +81,19 @@ struct RemotePeerState<I: RollbackInput> {
     simulated_inputs: BTreeMap<u64, I>,
     /// Monotonic poll/step timer value when the authority last sent a resync snapshot to this peer.
     last_resync_sent_at: Option<u64>,
+    /// Paced outbound `ChannelId::RESYNC` chunk queue for this peer (authority only).
+    outbound_resync: Option<OutboundResyncTransfer>,
+    /// `timer_ticks` value of the most recent outbound chunk drain pass for this peer.
+    resync_drain_timer: u64,
+    /// Number of outbound `ChannelId::RESYNC` chunks already sent (or backpressured) to this peer
+    /// during `resync_drain_timer`.
+    resync_chunks_sent_this_tick: usize,
+}
+
+#[derive(Clone, Debug)]
+struct OutboundResyncTransfer {
+    epoch: u64,
+    chunks: VecDeque<Bytes>,
 }
 
 impl<I: RollbackInput> RemotePeerState<I> {
@@ -85,6 +108,9 @@ impl<I: RollbackInput> RemotePeerState<I> {
             remote_acked_tick: 0,
             simulated_inputs: BTreeMap::new(),
             last_resync_sent_at: None,
+            outbound_resync: None,
+            resync_drain_timer: 0,
+            resync_chunks_sent_this_tick: 0,
         }
     }
 
@@ -134,6 +160,7 @@ struct PendingResyncAssembly {
     total_encoded_len: usize,
     expected_chunk_idx: u16,
     chunk_count: u16,
+    last_chunk_at: u64,
     buf: Vec<u8>,
 }
 
@@ -164,6 +191,9 @@ pub struct RollbackSession<I: RollbackInput> {
     in_flight_started_at: u64,
     last_resync_request_at: Option<u64>,
     last_applied_resync_epoch: u64,
+    /// Highest requested resync epoch already superseded by an earlier epoch's recovery so a
+    /// late-arriving retry response from the authority is ignored rather than rewinding state.
+    superseded_resync_epoch: u64,
     pending_desync_context: Option<PendingDesyncContext>,
     pending_resync_requests: Vec<PendingResyncRequest>,
     pending_resync_assembly: Option<PendingResyncAssembly>,
@@ -171,6 +201,10 @@ pub struct RollbackSession<I: RollbackInput> {
 
     // Post-resync bounded catch-up state.
     catchup_target_tick: Option<u64>,
+    /// Pre-restore tip tick anchor used while catching up after a delayed resync so incoming
+    /// inputs near the pre-restore horizon are not rejected while fast-forwarding from an older
+    /// snapshot tick (never ratcheted by remote datagrams).
+    catchup_anchor_tick: u64,
 
     // Reusable scratch buffers (zero hot-path allocations).
     event_scratch: Vec<NetEvent>,
@@ -223,11 +257,13 @@ impl<I: RollbackInput> RollbackSession<I> {
             in_flight_started_at: 0,
             last_resync_request_at: None,
             last_applied_resync_epoch: 0,
+            superseded_resync_epoch: 0,
             pending_desync_context: None,
             pending_resync_requests: Vec::new(),
             pending_resync_assembly: None,
             cached_authority_snapshot: None,
             catchup_target_tick: None,
+            catchup_anchor_tick: 0,
             event_scratch: Vec::with_capacity(64),
             step_inputs_scratch: Vec::with_capacity(peer_count),
             input_encode_scratch: Vec::with_capacity(64),
@@ -328,7 +364,15 @@ impl<I: RollbackInput> RollbackSession<I> {
 
     #[inline]
     fn max_accepted_future_tick(&self) -> u64 {
-        self.current_tick.saturating_add(self.max_future_ticks())
+        let base_tick = self.current_tick.max(self.catchup_anchor_tick);
+        base_tick.saturating_add(self.max_future_ticks())
+    }
+
+    #[inline]
+    fn is_resync_retention_active(&self) -> bool {
+        self.in_flight_resync_epoch.is_some()
+            || self.pending_resync_assembly.is_some()
+            || self.pending_desync_context.is_some()
     }
 
     #[cfg(test)]
@@ -351,6 +395,14 @@ impl<I: RollbackInput> RollbackSession<I> {
     #[cfg(test)]
     pub(crate) const fn has_pending_resync_assembly(&self) -> bool {
         self.pending_resync_assembly.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_outbound_resync_chunks(&self, peer: PeerId) -> usize {
+        self.remote_peers
+            .get(&peer)
+            .and_then(|state| state.outbound_resync.as_ref())
+            .map_or(0, |transfer| transfer.chunks.len())
     }
 
     /// Polls `transport`, processes incoming inputs, control messages, and authority resync frames,
@@ -427,6 +479,7 @@ impl<I: RollbackInput> RollbackSession<I> {
                 NetEvent::PeerDisconnected { peer, .. } => {
                     if let Some(remote) = self.remote_peers.get_mut(&peer) {
                         remote.connected = false;
+                        remote.outbound_resync = None;
                     }
                 }
                 NetEvent::Datagram { from, payload } => {
@@ -475,15 +528,21 @@ impl<I: RollbackInput> RollbackSession<I> {
             record_first_err(&mut first_err, err);
         }
 
-        // Release stale in-flight lock after 2x cooldown poll/step ticks so a stalled peer whose
-        // resync request was lost can cleanly retry, while single-flight remains strict.
+        // Release stale in-flight lock / stalled chunk assembly after 2x cooldown poll/step ticks
+        // so a stalled peer whose resync request or chunk stream was lost can cleanly retry,
+        // while single-flight remains strict. Both timestamps are refreshed whenever a valid
+        // `MSG_RESYNC_CHUNK` arrives, so a slow multi-chunk transfer > 2x cooldown does not
+        // expire the in-flight guard and trigger a duplicate resync request.
+        let in_flight_timeout = self.config.resync_cooldown_ticks.saturating_mul(2);
         if self.in_flight_resync_epoch.is_some()
-            && self.timer_ticks
-                >= self
-                    .in_flight_started_at
-                    .saturating_add(self.config.resync_cooldown_ticks.saturating_mul(2))
+            && self.timer_ticks >= self.in_flight_started_at.saturating_add(in_flight_timeout)
         {
             self.in_flight_resync_epoch = None;
+        }
+        if let Some(assembly) = self.pending_resync_assembly.as_ref() {
+            if self.timer_ticks >= assembly.last_chunk_at.saturating_add(in_flight_timeout) {
+                self.pending_resync_assembly = None;
+            }
         }
 
         let mut rollback_depth = 0u8;
@@ -581,6 +640,7 @@ impl<I: RollbackInput> RollbackSession<I> {
 
             if self.current_tick >= target {
                 self.catchup_target_tick = None;
+                self.catchup_anchor_tick = 0;
             } else {
                 // Still catching up within this frame's bounded step budget.
                 self.broadcast_input_datagrams(transport)?;
@@ -1032,8 +1092,12 @@ impl<I: RollbackInput> RollbackSession<I> {
         }
 
         // Dispatch (or retry after timeout/cooldown) a single-flight resync request if we have
-        // an unresolved desync context and the authority is currently connected.
-        if !self.is_resync_authority() && self.in_flight_resync_epoch.is_none() {
+        // an unresolved desync context, no active chunk assembly is already arriving, and the
+        // authority is currently connected.
+        if !self.is_resync_authority()
+            && self.in_flight_resync_epoch.is_none()
+            && self.pending_resync_assembly.is_none()
+        {
             if let Some(ctx) = self.pending_desync_context.clone() {
                 let cooldown_ok = self.last_resync_request_at.is_none_or(|last| {
                     self.timer_ticks >= last.saturating_add(self.config.resync_cooldown_ticks)
@@ -1085,17 +1149,19 @@ impl<I: RollbackInput> RollbackSession<I> {
             remote.simulated_inputs.retain(|&t, _| t >= confirmed);
         }
 
-        // Preserve all buffered inputs while a resync is in flight so post-resync catch-up has
-        // every remote and local input for ticks `>= snapshot_tick`.
-        if self.in_flight_resync_epoch.is_some() {
-            return;
-        }
-
-        let resync_tail = self
+        let normal_tail = self
             .config
             .resync_cooldown_ticks
             .saturating_add(u64::from(self.config.max_rollback_frames))
             .max(64);
+        // Keep input retention active (up to `MAX_RESYNC_INPUT_RETENTION_TICKS`) while a resync
+        // is pending, in flight, or actively assembling chunks so slow/chunked transfers do not
+        // drop inputs needed after restore, while still keeping memory strictly bounded.
+        let resync_tail = if self.is_resync_retention_active() {
+            normal_tail.max(MAX_RESYNC_INPUT_RETENTION_TICKS)
+        } else {
+            normal_tail
+        };
         let retain_received_from = confirmed.saturating_sub(resync_tail);
 
         for remote in self.remote_peers.values_mut() {
@@ -1274,7 +1340,7 @@ impl<I: RollbackInput> RollbackSession<I> {
         S: RollbackSimulation<Input = I>,
         T: NetTransport,
     {
-        if !self.is_resync_authority() || self.pending_resync_requests.is_empty() {
+        if !self.is_resync_authority() {
             self.pending_resync_requests.clear();
             return Ok(());
         }
@@ -1287,6 +1353,13 @@ impl<I: RollbackInput> RollbackSession<I> {
                 continue;
             };
             if !remote.connected {
+                continue;
+            }
+            if remote
+                .outbound_resync
+                .as_ref()
+                .is_some_and(|transfer| req.epoch <= transfer.epoch)
+            {
                 continue;
             }
             // Per-peer cooldown guard prevents ping-pong and duplicate resync floods.
@@ -1330,14 +1403,117 @@ impl<I: RollbackInput> RollbackSession<I> {
                 }
             };
 
-            match send_resync_frame_chunked(transport, req.from, req.epoch, frame) {
-                Ok(()) => {
-                    if let Some(remote_mut) = self.remote_peers.get_mut(&req.from) {
-                        remote_mut.last_resync_sent_at = Some(self.timer_ticks);
-                    }
-                    self.stats.resyncs_sent = self.stats.resyncs_sent.saturating_add(1);
+            let chunks = match build_outbound_resync_chunks(req.epoch, frame) {
+                Ok(chunks) => chunks,
+                Err(err) => {
+                    record_first_err(&mut first_err, err);
+                    continue;
                 }
-                Err(err) => record_first_err(&mut first_err, err),
+            };
+
+            if let Some(remote_mut) = self.remote_peers.get_mut(&req.from) {
+                remote_mut.outbound_resync = Some(OutboundResyncTransfer {
+                    epoch: req.epoch,
+                    chunks,
+                });
+            }
+        }
+
+        if let Err(err) = self.drain_outbound_resync_chunks(transport) {
+            record_first_err(&mut first_err, err);
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+
+        Ok(())
+    }
+
+    fn drain_outbound_resync_chunks<T: NetTransport>(
+        &mut self,
+        transport: &mut T,
+    ) -> NetResult<()> {
+        let now = self.timer_ticks;
+        let peers: Vec<PeerId> = self
+            .remote_peers
+            .iter()
+            .filter_map(|(&peer, state)| state.outbound_resync.is_some().then_some(peer))
+            .collect();
+
+        let mut first_err: Option<NetError> = None;
+
+        for peer in peers {
+            loop {
+                let next_chunk = {
+                    let Some(remote) = self.remote_peers.get_mut(&peer) else {
+                        break;
+                    };
+                    if !remote.connected {
+                        remote.outbound_resync = None;
+                        break;
+                    }
+                    if remote.resync_drain_timer != now {
+                        remote.resync_drain_timer = now;
+                        remote.resync_chunks_sent_this_tick = 0;
+                    }
+                    if remote.resync_chunks_sent_this_tick >= MAX_RESYNC_CHUNKS_PER_POLL {
+                        break;
+                    }
+                    match remote
+                        .outbound_resync
+                        .as_ref()
+                        .and_then(|transfer| transfer.chunks.front())
+                    {
+                        Some(chunk) => chunk.clone(),
+                        None => {
+                            remote.outbound_resync = None;
+                            break;
+                        }
+                    }
+                };
+
+                match transport.send_reliable(peer, ChannelId::RESYNC, next_chunk) {
+                    Ok(()) => {
+                        let completed = if let Some(remote) = self.remote_peers.get_mut(&peer) {
+                            remote.resync_chunks_sent_this_tick =
+                                remote.resync_chunks_sent_this_tick.saturating_add(1);
+                            remote.last_resync_sent_at = Some(now);
+                            if let Some(transfer) = remote.outbound_resync.as_mut() {
+                                transfer.chunks.pop_front();
+                                if transfer.chunks.is_empty() {
+                                    remote.outbound_resync = None;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if completed {
+                            self.stats.resyncs_sent = self.stats.resyncs_sent.saturating_add(1);
+                            break;
+                        }
+                    }
+                    Err(NetError::Backpressure(_)) => {
+                        // Leave the chunk at the front of the queue and pause draining this peer
+                        // until the next poll/tick rather than failing or dropping the chunk.
+                        if let Some(remote) = self.remote_peers.get_mut(&peer) {
+                            remote.resync_chunks_sent_this_tick = MAX_RESYNC_CHUNKS_PER_POLL;
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        if let Some(remote) = self.remote_peers.get_mut(&peer) {
+                            remote.outbound_resync = None;
+                        }
+                        record_first_err(&mut first_err, err);
+                        break;
+                    }
+                }
             }
         }
 
@@ -1498,9 +1674,11 @@ impl<I: RollbackInput> RollbackSession<I> {
             max_resync_encoded_frame_bytes(self.config.max_resync_uncompressed_bytes);
         match decode_resync_wire_frame(payload, max_encoded_bytes)? {
             ResyncWireFrame::Snapshot(frame_bytes) => {
-                self.apply_complete_resync_frame(frame_bytes, None, sim, observer)?;
-                self.pending_resync_assembly = None;
-                Ok(true)
+                let applied = self.apply_complete_resync_frame(frame_bytes, None, sim, observer)?;
+                if applied {
+                    self.pending_resync_assembly = None;
+                }
+                Ok(applied)
             }
             ResyncWireFrame::Chunk(chunk_hdr, chunk_payload) => {
                 if chunk_hdr.epoch <= self.last_applied_resync_epoch {
@@ -1508,6 +1686,9 @@ impl<I: RollbackInput> RollbackSession<I> {
                         "stale ChannelId::RESYNC chunk epoch {} <= last applied epoch {}",
                         chunk_hdr.epoch, self.last_applied_resync_epoch
                     )));
+                }
+                if chunk_hdr.epoch <= self.superseded_resync_epoch {
+                    return Ok(false);
                 }
 
                 let total_len = chunk_hdr.total_encoded_len as usize;
@@ -1534,6 +1715,7 @@ impl<I: RollbackInput> RollbackSession<I> {
                         total_encoded_len: total_len,
                         expected_chunk_idx: 1,
                         chunk_count: chunk_hdr.chunk_count,
+                        last_chunk_at: self.timer_ticks,
                         buf,
                     });
                 } else {
@@ -1559,6 +1741,14 @@ impl<I: RollbackInput> RollbackSession<I> {
                         .expect("validated assembly present");
                     assembly.buf.extend_from_slice(chunk_payload);
                     assembly.expected_chunk_idx = assembly.expected_chunk_idx.saturating_add(1);
+                    assembly.last_chunk_at = self.timer_ticks;
+                }
+
+                // Refresh the in-flight activity timestamp on every valid `MSG_RESYNC_CHUNK` so
+                // a slow multi-chunk transfer exceeding 2x cooldown does not expire the
+                // single-flight guard and emit a duplicate `ResyncRequest`.
+                if self.in_flight_resync_epoch.is_some() {
+                    self.in_flight_started_at = self.timer_ticks;
                 }
 
                 let is_complete = self
@@ -1580,13 +1770,7 @@ impl<I: RollbackInput> RollbackSession<I> {
                         assembly.total_encoded_len
                     )));
                 }
-                self.apply_complete_resync_frame(
-                    &assembly.buf,
-                    Some(assembly.epoch),
-                    sim,
-                    observer,
-                )?;
-                Ok(true)
+                self.apply_complete_resync_frame(&assembly.buf, Some(assembly.epoch), sim, observer)
             }
         }
     }
@@ -1597,7 +1781,7 @@ impl<I: RollbackInput> RollbackSession<I> {
         expected_chunk_epoch: Option<u64>,
         sim: &mut S,
         observer: &mut O,
-    ) -> NetResult<()>
+    ) -> NetResult<bool>
     where
         S: RollbackSimulation<Input = I>,
         O: RollbackObserver,
@@ -1615,6 +1799,15 @@ impl<I: RollbackInput> RollbackSession<I> {
                 )));
             }
         }
+        if peek_header.epoch <= self.last_applied_resync_epoch {
+            return Err(NetError::Protocol(format!(
+                "stale ChannelId::RESYNC epoch {} <= last applied epoch {}",
+                peek_header.epoch, self.last_applied_resync_epoch
+            )));
+        }
+        if peek_header.epoch <= self.superseded_resync_epoch {
+            return Ok(false);
+        }
         if peek_header.codec == SnapshotCodec::Zstd
             && !self.config.local_codecs.contains(SnapshotCodecMask::ZSTD)
         {
@@ -1631,13 +1824,6 @@ impl<I: RollbackInput> RollbackSession<I> {
             &mut self.resync_decode_scratch,
         )?;
 
-        if header.epoch <= self.last_applied_resync_epoch {
-            return Err(NetError::Protocol(format!(
-                "stale ChannelId::RESYNC epoch {} <= last applied epoch {}",
-                header.epoch, self.last_applied_resync_epoch
-            )));
-        }
-
         let restored_tick = sim.restore_resync_snapshot(&self.resync_decode_scratch)?;
         if restored_tick != header.snapshot_tick {
             return Err(NetError::Protocol(format!(
@@ -1652,25 +1838,25 @@ impl<I: RollbackInput> RollbackSession<I> {
         sim.save_checkpoint(seed_slot)?;
         self.slot_ticks[seed_slot] = Some(restored_tick);
 
+        let pre_restore_current_tick = self.current_tick;
         self.current_tick = restored_tick;
         self.confirmed_tick = restored_tick;
-        let max_catchup_tick = self.max_accepted_future_tick();
 
-        // Clear stale checksum state up through `restored_tick` and beyond the bounded window.
-        self.local_checksums
-            .retain(|&t, _| t > restored_tick && t <= max_catchup_tick);
-        self.confirmed_local_checksums
-            .retain(|&t, _| t > restored_tick && t <= max_catchup_tick);
+        // Clear stale local checksums (computed on pre-resync diverged state) and retain already
+        // ingestion-bounded remote checksums strictly after `restored_tick`.
+        self.local_checksums.clear();
+        self.confirmed_local_checksums.clear();
         self.pending_remote_checksums
-            .retain(|&(_, t), _| t > restored_tick && t <= max_catchup_tick);
+            .retain(|&(_, t), _| t > restored_tick);
         self.last_checksum_graduated_tick = restored_tick;
         if restored_tick > 0 && restored_tick % self.config.checksum_interval == 0 {
             self.confirmed_local_checksums
                 .insert(restored_tick, sim.state_hash());
         }
 
-        // Retain buffered remote inputs for steps in `restored_tick..=max_catchup_tick` and
-        // reset per-peer confirmation tracking cleanly from `restored_tick`.
+        // Retain ALL buffered remote inputs `>= restored_tick` (entries were already bounded on
+        // ingestion; dropping already-acked entries above `restored_tick + max_future_ticks` would
+        // permanently stall `confirmed_tick` because peers never resend `< remote_acked_tick`).
         let mut max_buffered_remote_step: Option<u64> = None;
         for remote in self.remote_peers.values_mut() {
             remote.simulated_inputs.clear();
@@ -1684,7 +1870,6 @@ impl<I: RollbackInput> RollbackSession<I> {
                     remote.last_confirmed_input = val;
                 }
             }
-            remote.received.retain(|&t, _| t <= max_catchup_tick);
             remote.contiguous_received_tick = restored_tick;
             remote.advance_contiguous();
             if let Some(&max_t) = remote.received.keys().next_back() {
@@ -1702,13 +1887,19 @@ impl<I: RollbackInput> RollbackSession<I> {
                 .or_default();
         }
 
-        // Establish bounded catch-up target if remote inputs were buffered past `restored_tick`.
+        // Compute catch-up target directly from the retained ingestion-bounded remote inputs.
         self.catchup_target_tick = max_buffered_remote_step
             .filter(|&step| step >= restored_tick)
-            .map(|step| step.saturating_add(1).min(max_catchup_tick));
+            .map(|step| step.saturating_add(1));
+        self.catchup_anchor_tick = if self.catchup_target_tick.is_some() {
+            pre_restore_current_tick.max(restored_tick)
+        } else {
+            0
+        };
 
         self.in_flight_resync_epoch = None;
         self.last_applied_resync_epoch = header.epoch;
+        self.superseded_resync_epoch = self.superseded_resync_epoch.max(self.next_resync_epoch);
 
         let desync_ctx = self.pending_desync_context.take();
         let event = DesyncRecoveredEvent {
@@ -1734,7 +1925,7 @@ impl<I: RollbackInput> RollbackSession<I> {
 
         observer.on_desync_recovered(&event);
 
-        Ok(())
+        Ok(true)
     }
 
     #[inline]
@@ -1751,18 +1942,12 @@ fn record_first_err(slot: &mut Option<NetError>, err: NetError) {
     }
 }
 
-fn send_resync_frame_chunked<T: NetTransport>(
-    transport: &mut T,
-    to: PeerId,
-    epoch: u64,
-    frame: Bytes,
-) -> NetResult<()> {
+fn build_outbound_resync_chunks(epoch: u64, frame: Bytes) -> NetResult<VecDeque<Bytes>> {
     if frame.len() <= MAX_RELIABLE_FRAME_BYTES {
-        return transport.send_reliable(to, ChannelId::RESYNC, frame);
+        let mut queue = VecDeque::with_capacity(1);
+        queue.push_back(frame);
+        return Ok(queue);
     }
     let chunks = encode_resync_chunks(epoch, &frame)?;
-    for chunk in chunks {
-        transport.send_reliable(to, ChannelId::RESYNC, chunk)?;
-    }
-    Ok(())
+    Ok(VecDeque::from(chunks))
 }
