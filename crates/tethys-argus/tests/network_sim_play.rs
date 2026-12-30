@@ -208,6 +208,7 @@ fn reliable_ordered_network_sim_is_deterministic_models_hol_stalls_and_converges
             channel_mode: PlayNetworkChannelMode::ReliableOrdered,
             seed_override: None,
             rollback: None,
+            prediction: None,
         }),
     };
 
@@ -275,6 +276,7 @@ fn unreliable_datagram_loss_explicitly_flags_desync_and_fails_convergence_assert
             channel_mode: PlayNetworkChannelMode::UnreliableDatagram,
             seed_override: None,
             rollback: None,
+            prediction: None,
         }),
     };
 
@@ -346,6 +348,7 @@ fn legacy_path_without_network_sim_emits_no_network_stats_and_matches_primary_ha
         channel_mode: PlayNetworkChannelMode::ReliableOrdered,
         seed_override: None,
         rollback: None,
+        prediction: None,
     });
     let net_out = critic_play(&ws, &scripts, &net_req, None, None).expect("net run");
     assert_eq!(
@@ -451,6 +454,7 @@ fn reliable_ordered_high_latency_and_heavy_loss_drains_completely_and_converges(
             channel_mode: PlayNetworkChannelMode::ReliableOrdered,
             seed_override: None,
             rollback: None,
+            prediction: None,
         }),
     };
 
@@ -504,6 +508,7 @@ fn unreliable_datagram_duplicates_and_reordering_do_not_truncate_or_double_step(
             channel_mode: PlayNetworkChannelMode::UnreliableDatagram,
             seed_override: None,
             rollback: None,
+            prediction: None,
         }),
     };
 
@@ -543,6 +548,7 @@ fn unreliable_datagram_duplicates_and_reordering_do_not_truncate_or_double_step(
             channel_mode: PlayNetworkChannelMode::UnreliableDatagram,
             seed_override: None,
             rollback: None,
+            prediction: None,
         }),
         ..req
     };

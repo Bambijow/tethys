@@ -28,10 +28,16 @@ use tethys_core::math::{Quat, Vec2, Vec3, canonicalize_zero_f32};
 use tethys_core::{FixedTick, StateHash};
 use tethys_ecs::{ComponentId, EntityId, SimComponent, World};
 use tethys_net::{
-    ChannelId, DEFAULT_CHECKSUM_INTERVAL, DEFAULT_INPUT_REDUNDANCY, DEFAULT_MAX_ROLLBACK_FRAMES,
-    DesyncRecoveredEvent, MAX_DATAGRAM_BYTES, MAX_INPUT_DELAY, MAX_INPUT_REDUNDANCY,
-    MAX_ROLLBACK_FRAMES_LIMIT, MAX_ROLLBACK_PEERS, MIN_ROLLBACK_PEERS, NetError, NetEvent,
-    NetResult, NetTransport, NetworkSimConfig, PeerId, RollbackConfig, RollbackInput,
+    AuthoritativeSimulation, ChannelId, DEFAULT_AOI_HYSTERESIS, DEFAULT_AOI_RADIUS,
+    DEFAULT_CHECKSUM_INTERVAL, DEFAULT_INPUT_REDUNDANCY, DEFAULT_MAX_FUTURE_INPUT_TICKS,
+    DEFAULT_MAX_PREDICTION_WINDOW, DEFAULT_MAX_ROLLBACK_FRAMES, DEFAULT_SNAP_THRESHOLD,
+    DEFAULT_SNAPSHOT_RATE_HZ, DesyncRecoveredEvent, MAX_DATAGRAM_BYTES, MAX_INPUT_DELAY,
+    MAX_INPUT_REDUNDANCY, MAX_PREDICTION_CLIENTS, MAX_REDUNDANT_INPUTS, MAX_REDUNDANT_INPUTS_LIMIT,
+    MAX_ROLLBACK_FRAMES_LIMIT, MAX_ROLLBACK_PEERS, MAX_SNAPSHOT_RATE_HZ, MIN_PREDICTION_CLIENTS,
+    MIN_ROLLBACK_PEERS, MIN_SNAPSHOT_RATE_HZ, NetEntityId, NetError, NetEvent, NetResult,
+    NetTransport, NetworkSimConfig, NoopPredictionObserver, PeerId, PlayerMoveInput,
+    PredictedClientSimulation, PredictionClient, PredictionClientConfig, PredictionInput,
+    PredictionServer, PredictionServerConfig, ReplicatedEntityState, RollbackConfig, RollbackInput,
     RollbackObserver, RollbackSession, RollbackSimulation, SimEndpoint, SimNetwork,
 };
 use tethys_scene::{
@@ -42,7 +48,7 @@ use tethys_script::{
     register_script_events,
 };
 use tethys_sim::{
-    CharacterController2D, CharacterController3D, Collider, ColliderShapeKind,
+    CharacterController2D, CharacterController3D, Collider, ColliderFlags, ColliderShapeKind,
     DEFAULT_MAX_EXPANDED_NODES, FixedMainSchedule, FixedMainScheduleBuilder, FnSystem,
     InputButtonState, InputEvent, NavAgent, NavAgentFlags, NavGrid2D, NavGrid2DConfig, NavMesh3D,
     NavMesh3DConfig, NavQueryConfig, NavWorld, PhysicsPlane, RigidBody, RigidBodyType, Rotation2D,
@@ -138,6 +144,46 @@ const fn default_rollback_input_redundancy() -> u8 {
 
 const fn default_rollback_checksum_interval() -> u64 {
     DEFAULT_CHECKSUM_INTERVAL
+}
+
+const fn default_prediction_snapshot_rate_hz() -> u16 {
+    DEFAULT_SNAPSHOT_RATE_HZ
+}
+
+const fn default_prediction_aoi_radius() -> f32 {
+    DEFAULT_AOI_RADIUS
+}
+
+const fn default_prediction_aoi_hysteresis() -> f32 {
+    DEFAULT_AOI_HYSTERESIS
+}
+
+const fn default_prediction_reconciliation_epsilon() -> f32 {
+    1e-3
+}
+
+const fn default_prediction_snap_threshold() -> f32 {
+    DEFAULT_SNAP_THRESHOLD
+}
+
+const fn default_prediction_max_window() -> usize {
+    DEFAULT_MAX_PREDICTION_WINDOW
+}
+
+const fn default_prediction_input_redundancy() -> u8 {
+    MAX_REDUNDANT_INPUTS
+}
+
+const fn default_prediction_max_future_input_ticks() -> u64 {
+    DEFAULT_MAX_FUTURE_INPUT_TICKS
+}
+
+const fn default_max_server_tick_ms() -> f32 {
+    10.0
+}
+
+const fn default_max_prediction_pos_error() -> f32 {
+    0.05
 }
 
 /// Optional deterministic desync injection targeting one simulated peer at a specific post-step
@@ -264,6 +310,129 @@ impl PlayRollbackConfig {
     }
 }
 
+/// Authoritative client-side prediction & server reconciliation configuration nested inside
+/// [`PlayNetworkSimConfig::prediction`] (`1..=64` clients).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlayPredictionConfig {
+    /// Server snapshot broadcast rate in Hertz (`1..=60`, default `20`).
+    #[serde(default = "default_prediction_snapshot_rate_hz")]
+    pub snapshot_rate_hz: u16,
+    /// Spatial Area-of-Interest (AOI) enter radius in world units (finite `> 0.0`, default `50.0`).
+    #[serde(default = "default_prediction_aoi_radius")]
+    pub aoi_radius: f32,
+    /// Spatial AOI exit hysteresis margin in world units (finite `>= 0.0`, default `5.0`).
+    #[serde(default = "default_prediction_aoi_hysteresis")]
+    pub aoi_hysteresis: f32,
+    /// Reconciliation error tolerance below which client replay is skipped (finite `>= 0.0`,
+    /// default `1e-3`).
+    #[serde(default = "default_prediction_reconciliation_epsilon")]
+    pub reconciliation_epsilon: f32,
+    /// Position correction distance above which reconciliation snaps immediately (finite `> 0.0`,
+    /// default `4.0`).
+    #[serde(default = "default_prediction_snap_threshold")]
+    pub snap_threshold: f32,
+    /// Maximum unacknowledged predicted ticks buffered per client (`>= 1`, default `64`).
+    #[serde(default = "default_prediction_max_window")]
+    pub max_prediction_window: usize,
+    /// Number of redundant consecutive inputs bundled per unreliable client datagram (`1..=16`,
+    /// default `8`).
+    #[serde(default = "default_prediction_input_redundancy")]
+    pub input_redundancy: u8,
+    /// Maximum client input lead ahead of `last_processed_input_tick` (`>= 1`, default `12`).
+    #[serde(default = "default_prediction_max_future_input_ticks")]
+    pub max_future_input_ticks: u64,
+}
+
+impl Default for PlayPredictionConfig {
+    fn default() -> Self {
+        Self {
+            snapshot_rate_hz: default_prediction_snapshot_rate_hz(),
+            aoi_radius: default_prediction_aoi_radius(),
+            aoi_hysteresis: default_prediction_aoi_hysteresis(),
+            reconciliation_epsilon: default_prediction_reconciliation_epsilon(),
+            snap_threshold: default_prediction_snap_threshold(),
+            max_prediction_window: default_prediction_max_window(),
+            input_redundancy: default_prediction_input_redundancy(),
+            max_future_input_ticks: default_prediction_max_future_input_ticks(),
+        }
+    }
+}
+
+impl PlayPredictionConfig {
+    /// Validates client-side prediction configuration bounds against `peer_count`.
+    pub fn validate(&self, peer_count: u16) -> ArgusResult<()> {
+        if (peer_count as usize) < MIN_PREDICTION_CLIENTS
+            || (peer_count as usize) > MAX_PREDICTION_CLIENTS
+        {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "PlayNetworkSimConfig::peer_count ({peer_count}) must be within {MIN_PREDICTION_CLIENTS}..={MAX_PREDICTION_CLIENTS} when prediction is enabled"
+                ),
+            });
+        }
+        if !(MIN_SNAPSHOT_RATE_HZ..=MAX_SNAPSHOT_RATE_HZ).contains(&self.snapshot_rate_hz) {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "PlayPredictionConfig::snapshot_rate_hz ({}) must be within {MIN_SNAPSHOT_RATE_HZ}..={MAX_SNAPSHOT_RATE_HZ}",
+                    self.snapshot_rate_hz
+                ),
+            });
+        }
+        if !self.aoi_radius.is_finite() || self.aoi_radius <= 0.0 {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "PlayPredictionConfig::aoi_radius ({}) must be finite and > 0.0",
+                    self.aoi_radius
+                ),
+            });
+        }
+        if !self.aoi_hysteresis.is_finite() || self.aoi_hysteresis < 0.0 {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "PlayPredictionConfig::aoi_hysteresis ({}) must be finite and >= 0.0",
+                    self.aoi_hysteresis
+                ),
+            });
+        }
+        if !self.reconciliation_epsilon.is_finite() || self.reconciliation_epsilon < 0.0 {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "PlayPredictionConfig::reconciliation_epsilon ({}) must be finite and >= 0.0",
+                    self.reconciliation_epsilon
+                ),
+            });
+        }
+        if !self.snap_threshold.is_finite() || self.snap_threshold <= 0.0 {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "PlayPredictionConfig::snap_threshold ({}) must be finite and > 0.0",
+                    self.snap_threshold
+                ),
+            });
+        }
+        if self.max_prediction_window == 0 {
+            return Err(ArgusError::InvalidConfig {
+                reason: "PlayPredictionConfig::max_prediction_window must be >= 1".to_owned(),
+            });
+        }
+        if self.input_redundancy == 0 || self.input_redundancy > MAX_REDUNDANT_INPUTS_LIMIT {
+            return Err(ArgusError::InvalidConfig {
+                reason: format!(
+                    "PlayPredictionConfig::input_redundancy ({}) must be within 1..={MAX_REDUNDANT_INPUTS_LIMIT}",
+                    self.input_redundancy
+                ),
+            });
+        }
+        if self.max_future_input_ticks == 0 {
+            return Err(ArgusError::InvalidConfig {
+                reason: "PlayPredictionConfig::max_future_input_ticks must be >= 1".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Transport channel mode used when routing per-tick input frames through
 /// [`tethys_net::SimNetwork`].
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -299,7 +468,7 @@ pub struct PlayNetworkSimConfig {
     /// Percentage probability `[0.0, 100.0]` of unreliable datagram duplication.
     #[serde(default)]
     pub duplicate_pct: f32,
-    /// Total simulated peers including primary sender (`2..=16`, default `2`).
+    /// Total simulated peers (`2..=16` legacy, `2..=8` rollback, `1..=64` prediction; default `2`).
     #[serde(default = "default_network_peer_count")]
     pub peer_count: u16,
     /// Channel delivery semantics (`reliable_ordered` or `unreliable_datagram`).
@@ -313,6 +482,10 @@ pub struct PlayNetworkSimConfig {
     /// [`tethys_net::RollbackSession`] and [`SimWorld`]'s unified checkpoint/resync API).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback: Option<PlayRollbackConfig>,
+    /// Optional authoritative client-side prediction & server reconciliation configuration
+    /// (1–64 clients using [`tethys_net::PredictionServer`] and [`tethys_net::PredictionClient`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prediction: Option<PlayPredictionConfig>,
 }
 
 impl Default for PlayNetworkSimConfig {
@@ -327,6 +500,7 @@ impl Default for PlayNetworkSimConfig {
             channel_mode: PlayNetworkChannelMode::default(),
             seed_override: None,
             rollback: None,
+            prediction: None,
         }
     }
 }
@@ -339,7 +513,8 @@ impl PlayNetworkSimConfig {
 
     /// Validates all network simulation parameters, rejecting non-finite or out-of-range
     /// percentages `[0.0, 100.0]`, latency/jitter above [`Self::MAX_NETWORK_RTT_MS`] /
-    /// [`Self::MAX_NETWORK_JITTER_MS`], invalid `peer_count` outside `2..=16`, or any
+    /// [`Self::MAX_NETWORK_JITTER_MS`], simultaneous `rollback` + `prediction`, out-of-range
+    /// `peer_count` (`2..=16` legacy, `2..=8` rollback, `1..=64` prediction), or any
     /// [`NetworkSimConfig::validate`] error.
     pub fn validate(&self) -> ArgusResult<()> {
         if self.rtt_ms > Self::MAX_NETWORK_RTT_MS {
@@ -373,16 +548,22 @@ impl PlayNetworkSimConfig {
                 });
             }
         }
-        if self.peer_count < 2 || self.peer_count > 16 {
+        if self.rollback.is_some() && self.prediction.is_some() {
+            return Err(ArgusError::InvalidConfig {
+                reason: "PlayNetworkSimConfig cannot enable both `rollback` and `prediction` simultaneously".to_owned(),
+            });
+        }
+        if let Some(ref prediction) = self.prediction {
+            prediction.validate(self.peer_count)?;
+        } else if let Some(ref rollback) = self.rollback {
+            rollback.validate(self.peer_count)?;
+        } else if self.peer_count < 2 || self.peer_count > 16 {
             return Err(ArgusError::InvalidConfig {
                 reason: format!(
                     "PlayNetworkSimConfig::peer_count ({}) must be within 2..=16",
                     self.peer_count
                 ),
             });
-        }
-        if let Some(ref rollback) = self.rollback {
-            rollback.validate(self.peer_count)?;
         }
         self.to_net_sim_config(0)
             .validate()
@@ -405,13 +586,48 @@ impl PlayNetworkSimConfig {
     }
 }
 
+/// Deterministic integer/fixed-point telemetry summary emitted in
+/// [`PlayNetworkStats::prediction`] when [`PlayNetworkSimConfig::prediction`] is enabled.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PlayPredictionStats {
+    /// Number of simulated prediction clients (`1..=64`).
+    pub client_count: u16,
+    /// Total authoritative server simulation ticks executed (including settle tail).
+    pub server_ticks: u64,
+    /// Total snapshot frames emitted across all clients (full + delta).
+    pub snapshots_sent: u64,
+    /// Total full (non-differential) snapshots emitted across all clients.
+    pub full_snapshots_sent: u64,
+    /// Total baseline-relative differential snapshots emitted across all clients.
+    pub delta_snapshots_sent: u64,
+    /// Cumulative client-side authoritative reconciliations triggered across all clients.
+    pub reconciliations_total: u64,
+    /// Cumulative excessive-teleport hard snaps (`> snap_threshold`) across all clients.
+    pub excessive_teleports: u64,
+    /// Peak reconciliation position correction distance across all clients in millimeters.
+    pub max_correction_distance_mm: u32,
+    /// Peak final post-settle position error between client prediction and server authority in
+    /// millimeters.
+    pub max_final_position_error_mm: u32,
+    /// `true` iff every client completed handshake, received authoritative snapshots, matched AOI
+    /// without ghost entities, and converged cleanly.
+    pub all_clients_converged: bool,
+    /// Maximum observed authoritative server tick duration in microseconds (telemetry only).
+    pub server_max_tick_us: u64,
+    /// Mean observed authoritative server tick duration in microseconds (telemetry only).
+    pub server_avg_tick_us: u64,
+    /// Mean AOI-visible entity count per emitted snapshot scaled by `100` (fixed-point `x100`).
+    pub avg_aoi_entities_x100: u32,
+}
+
 /// Deterministic multi-endpoint network telemetry and convergence verification summary emitted
 /// in [`SeedRunReport::network_stats`] when [`PlayRequest::network_sim`] is enabled.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PlayNetworkStats {
     /// Effective isolated PRNG seed (`seed ^ NET_SIM_RNG_SALT`) used by [`SimNetwork`].
     pub effective_seed: u64,
-    /// Number of simulated peers (`1` primary + `peer_count - 1` remote endpoints).
+    /// Number of simulated peers (`1` primary + `peer_count - 1` remote endpoints, or client count
+    /// in prediction mode).
     pub peer_count: u16,
     /// Total packets submitted across all simulated peers.
     pub packets_sent: u64,
@@ -425,9 +641,9 @@ pub struct PlayNetworkStats {
     pub reliable_retransmits: u64,
     /// Cumulative simulation ticks reliable frames were stalled by retransmission or HoL blocking.
     pub reliable_hol_stall_ticks: u64,
-    /// `true` iff every remote endpoint's final [`StateHash`] matched the primary endpoint.
+    /// `true` iff every remote endpoint converged cleanly with the authoritative primary/server.
     pub endpoints_converged: bool,
-    /// `true` iff any remote endpoint diverged from the primary endpoint (`!endpoints_converged`).
+    /// `true` iff any remote endpoint diverged (`!endpoints_converged`).
     pub desync_detected: bool,
     /// Canonical hex [`StateHash`] per endpoint in ascending [`PeerId`] order.
     pub endpoint_state_hashes: Vec<String>,
@@ -447,6 +663,10 @@ pub struct PlayNetworkStats {
     /// Ordered log of [`NetDesyncRecovered`] recoveries applied by simulated peers.
     #[serde(default)]
     pub desync_recoveries: Vec<NetDesyncRecovered>,
+    /// Optional authoritative client-side prediction telemetry when
+    /// [`PlayNetworkSimConfig::prediction`] is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prediction: Option<PlayPredictionStats>,
 }
 
 mod serde_state_hash {
@@ -840,6 +1060,32 @@ pub enum PlayInvariant {
         #[serde(default = "default_max_rollback_depth")]
         max_depth: u32,
     },
+    /// Asserts that the authoritative prediction server's maximum observed per-tick wall-clock
+    /// duration does not exceed `max_ms` milliseconds (default `10.0`).
+    ///
+    /// Requires [`PlayNetworkSimConfig::prediction`] to be configured.
+    MaxServerTickMs {
+        /// Unique assertion identifier.
+        id: String,
+        /// Maximum allowed authoritative server tick duration in milliseconds (default `10.0`).
+        #[serde(default = "default_max_server_tick_ms")]
+        max_ms: f32,
+    },
+    /// Asserts that all prediction clients converge to the authoritative server within
+    /// `max_position_error` meters (default `0.05`) and incur at most `max_teleports` excessive
+    /// hard snaps (default `0`).
+    ///
+    /// Requires [`PlayNetworkSimConfig::prediction`] to be configured.
+    PredictionConverged {
+        /// Unique assertion identifier.
+        id: String,
+        /// Maximum allowed final position error in meters across all clients (default `0.05`).
+        #[serde(default = "default_max_prediction_pos_error")]
+        max_position_error: f32,
+        /// Maximum allowed excessive-teleport hard snaps across all clients (default `0`).
+        #[serde(default)]
+        max_teleports: u64,
+    },
 }
 
 impl PlayInvariant {
@@ -853,7 +1099,9 @@ impl PlayInvariant {
             | Self::ComponentPredicate { id, .. }
             | Self::DeterminismCheck { id, .. }
             | Self::ZeroDesync { id }
-            | Self::MaxRollbackDepth { id, .. } => id,
+            | Self::MaxRollbackDepth { id, .. }
+            | Self::MaxServerTickMs { id, .. }
+            | Self::PredictionConverged { id, .. } => id,
         }
     }
 
@@ -868,6 +1116,8 @@ impl PlayInvariant {
             Self::DeterminismCheck { .. } => "determinism_check",
             Self::ZeroDesync { .. } => "zero_desync",
             Self::MaxRollbackDepth { .. } => "max_rollback_depth",
+            Self::MaxServerTickMs { .. } => "max_server_tick_ms",
+            Self::PredictionConverged { .. } => "prediction_converged",
         }
     }
 }
@@ -1498,10 +1748,15 @@ pub fn critic_play_with_resources(
 
     // Build a probe catalog to pre-validate and pre-compile all invariants before `par_iter`.
     let probe_catalog = build_probe_catalog(workspace, fixed_tick, profile)?;
+    let has_prediction_sim = request
+        .network_sim
+        .as_ref()
+        .is_some_and(|n| n.prediction.is_some());
     let compiled_invariants = compile_invariants(
         &request.invariants,
         &probe_catalog,
         request.network_sim.is_some(),
+        has_prediction_sim,
     )?;
 
     let loaded_script_paths: Vec<String> = workspace
@@ -2118,6 +2373,7 @@ impl MultiEndpointNetSim {
             checksums_verified: 0,
             desync_count: u64::from(!endpoints_converged),
             desync_recoveries: Vec::new(),
+            prediction: None,
         })
     }
 }
@@ -2905,6 +3161,7 @@ fn execute_single_seed_rollback(
         checksums_verified,
         desync_count,
         desync_recoveries: all_recoveries.clone(),
+        prediction: None,
     };
 
     let primary = peers.remove(0);
@@ -3082,6 +3339,1450 @@ fn execute_single_seed_rollback(
     })
 }
 
+const PREDICTION_INPUT_TAG_EMPTY: u8 = 0;
+const PREDICTION_INPUT_TAG_MOVE_ONLY: u8 = 1;
+const PREDICTION_INPUT_TAG_FULL: u8 = 2;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct PredictionTickInput {
+    move_input: PlayerMoveInput,
+    events: Vec<InputEvent>,
+}
+
+fn strip_peer_prefix(name: &str) -> Option<(usize, &str)> {
+    let rest = name.strip_prefix('p')?;
+    let (digits, action) = rest.split_once(':')?;
+    if digits.is_empty() || action.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let idx = digits.parse::<usize>().ok()?;
+    Some((idx, action))
+}
+
+fn apply_action_to_move_input(
+    move_input: &mut PlayerMoveInput,
+    action: &str,
+    value: f32,
+    state: InputButtonState,
+) -> bool {
+    let active = state != InputButtonState::Released;
+    match action {
+        "move_x" => {
+            if active {
+                move_input.move_axis[0] = canonicalize_zero_f32(value.clamp(-1.0, 1.0));
+            }
+            true
+        }
+        "move_y" => {
+            if active {
+                move_input.move_axis[1] = canonicalize_zero_f32(value.clamp(-1.0, 1.0));
+            }
+            true
+        }
+        "move_z" => {
+            if active {
+                move_input.move_axis[2] = canonicalize_zero_f32(value.clamp(-1.0, 1.0));
+            }
+            true
+        }
+        "move_right" => {
+            if active {
+                move_input.move_axis[0] =
+                    canonicalize_zero_f32((move_input.move_axis[0] + value.abs()).clamp(-1.0, 1.0));
+            }
+            true
+        }
+        "move_left" => {
+            if active {
+                move_input.move_axis[0] =
+                    canonicalize_zero_f32((move_input.move_axis[0] - value.abs()).clamp(-1.0, 1.0));
+            }
+            true
+        }
+        "move_up" => {
+            if active {
+                move_input.move_axis[1] =
+                    canonicalize_zero_f32((move_input.move_axis[1] + value.abs()).clamp(-1.0, 1.0));
+            }
+            true
+        }
+        "move_down" => {
+            if active {
+                move_input.move_axis[1] =
+                    canonicalize_zero_f32((move_input.move_axis[1] - value.abs()).clamp(-1.0, 1.0));
+            }
+            true
+        }
+        "move_backward" => {
+            if active {
+                move_input.move_axis[2] =
+                    canonicalize_zero_f32((move_input.move_axis[2] + value.abs()).clamp(-1.0, 1.0));
+            }
+            true
+        }
+        "move_forward" => {
+            if active {
+                move_input.move_axis[2] =
+                    canonicalize_zero_f32((move_input.move_axis[2] - value.abs()).clamp(-1.0, 1.0));
+            }
+            true
+        }
+        "yaw" => {
+            if active {
+                move_input.yaw = canonicalize_zero_f32(value);
+            }
+            true
+        }
+        "jump" => {
+            if active {
+                move_input.buttons |= 1 << 0;
+            }
+            true
+        }
+        "dash" | "sprint" => {
+            if active {
+                move_input.buttons |= 1 << 1;
+            }
+            true
+        }
+        "fire" | "attack" => {
+            if active {
+                move_input.buttons |= 1 << 2;
+            }
+            true
+        }
+        "interact" => {
+            if active {
+                move_input.buttons |= 1 << 3;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+impl PredictionTickInput {
+    fn from_frame_for_client(
+        frame: Option<&TickInputFrame>,
+        client_idx: usize,
+        has_move_cmd: bool,
+    ) -> Self {
+        let Some(frame) = frame else {
+            return Self::default();
+        };
+        if frame.events.is_empty() {
+            return Self::default();
+        }
+        let mut out = Self::default();
+        for ev in &frame.events {
+            match ev {
+                InputEvent::Action { name, value, state } => {
+                    let (target_matches, stripped_name) = match strip_peer_prefix(name) {
+                        Some((target_idx, action)) => (target_idx == client_idx, action),
+                        None => (true, name.as_str()),
+                    };
+                    if !target_matches {
+                        continue;
+                    }
+                    let consumed_by_move = apply_action_to_move_input(
+                        &mut out.move_input,
+                        stripped_name,
+                        *value,
+                        *state,
+                    );
+                    if !has_move_cmd || !consumed_by_move {
+                        out.events.push(InputEvent::Action {
+                            name: stripped_name.to_owned(),
+                            value: canonicalize_zero_f32(*value),
+                            state: *state,
+                        });
+                    }
+                }
+                other => {
+                    out.events.push(other.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+impl RollbackInput for PredictionTickInput {
+    fn encode_input(&self, out: &mut Vec<u8>) -> NetResult<()> {
+        if self.events.is_empty() && self.move_input == PlayerMoveInput::default() {
+            out.push(PREDICTION_INPUT_TAG_EMPTY);
+            return Ok(());
+        }
+        if self.events.is_empty() {
+            out.push(PREDICTION_INPUT_TAG_MOVE_ONLY);
+            return self.move_input.encode_input(out);
+        }
+        out.push(PREDICTION_INPUT_TAG_FULL);
+        self.move_input.encode_input(out)?;
+        bincode::serialize_into(out, &self.events).map_err(|err| {
+            NetError::Protocol(format!("failed to encode PredictionTickInput: {err}"))
+        })
+    }
+
+    fn decode_input(bytes: &[u8]) -> NetResult<Self> {
+        let Some((&tag, rest)) = bytes.split_first() else {
+            return Err(NetError::Protocol(
+                "empty PredictionTickInput payload".to_owned(),
+            ));
+        };
+        match tag {
+            PREDICTION_INPUT_TAG_EMPTY => {
+                if !rest.is_empty() {
+                    return Err(NetError::Protocol(
+                        "unexpected trailing bytes in empty PredictionTickInput".to_owned(),
+                    ));
+                }
+                Ok(Self::default())
+            }
+            PREDICTION_INPUT_TAG_MOVE_ONLY => {
+                let move_input = PlayerMoveInput::decode_input(rest)?;
+                Ok(Self {
+                    move_input,
+                    events: Vec::new(),
+                })
+            }
+            PREDICTION_INPUT_TAG_FULL => {
+                if rest.len() < 20 {
+                    return Err(NetError::Protocol(
+                        "truncated PredictionTickInput move payload".to_owned(),
+                    ));
+                }
+                let move_input = PlayerMoveInput::decode_input(&rest[..20])?;
+                let events: Vec<InputEvent> = bincode::deserialize(&rest[20..]).map_err(|err| {
+                    NetError::Protocol(format!(
+                        "failed to decode PredictionTickInput events: {err}"
+                    ))
+                })?;
+                Ok(Self { move_input, events })
+            }
+            other => Err(NetError::Protocol(format!(
+                "unknown PredictionTickInput tag {other}"
+            ))),
+        }
+    }
+}
+
+impl PredictionInput for PredictionTickInput {
+    fn validate_or_reject(&self) -> NetResult<()> {
+        self.move_input.validate_or_reject()?;
+        if !self.events.is_empty() {
+            let mut probe = TickInputFrame {
+                tick: 0,
+                events: self.events.clone(),
+            };
+            validate_and_canonicalize_input_frame(&mut probe).map_err(|err| {
+                NetError::Protocol(format!("invalid PredictionTickInput events: {err}"))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct PlayerMoveCmdLayout {
+    component_id: ComponentId,
+    component_size: usize,
+    move_x: Option<usize>,
+    move_y: Option<usize>,
+    move_z: Option<usize>,
+    yaw: Option<usize>,
+    buttons: Option<usize>,
+}
+
+impl PlayerMoveCmdLayout {
+    fn resolve(catalog: &ComponentCatalog) -> Option<Self> {
+        let layout = catalog.by_name("PlayerMoveCmd")?;
+        let f32_off = |field: &str| {
+            layout.field(field).and_then(|f| {
+                (f.field_type == PodFieldType::F32 && f.offset.saturating_add(4) <= layout.size)
+                    .then_some(f.offset)
+            })
+        };
+        let u32_off = |field: &str| {
+            layout.field(field).and_then(|f| {
+                (f.field_type == PodFieldType::U32 && f.offset.saturating_add(4) <= layout.size)
+                    .then_some(f.offset)
+            })
+        };
+        Some(Self {
+            component_id: layout.id,
+            component_size: layout.size,
+            move_x: f32_off("move_x"),
+            move_y: f32_off("move_y"),
+            move_z: f32_off("move_z"),
+            yaw: f32_off("yaw"),
+            buttons: u32_off("buttons"),
+        })
+    }
+
+    fn write_to_entity(&self, world: &mut World, entity: EntityId, input: &PlayerMoveInput) {
+        let Ok(Some(raw)) = world.get_raw_mut(entity, self.component_id) else {
+            return;
+        };
+        if raw.len() < self.component_size {
+            return;
+        }
+        if let Some(off) = self.move_x {
+            raw[off..off + 4]
+                .copy_from_slice(&canonicalize_zero_f32(input.move_axis[0]).to_le_bytes());
+        }
+        if let Some(off) = self.move_y {
+            raw[off..off + 4]
+                .copy_from_slice(&canonicalize_zero_f32(input.move_axis[1]).to_le_bytes());
+        }
+        if let Some(off) = self.move_z {
+            raw[off..off + 4]
+                .copy_from_slice(&canonicalize_zero_f32(input.move_axis[2]).to_le_bytes());
+        }
+        if let Some(off) = self.yaw {
+            raw[off..off + 4].copy_from_slice(&canonicalize_zero_f32(input.yaw).to_le_bytes());
+        }
+        if let Some(off) = self.buttons {
+            raw[off..off + 4].copy_from_slice(&input.buttons.to_le_bytes());
+        }
+    }
+}
+
+#[inline]
+const fn entity_to_net_id(eid: EntityId) -> NetEntityId {
+    NetEntityId::from_parts(eid.index, eid.generation)
+}
+
+fn read_replicated_entity_state(
+    world: &World,
+    eid: EntityId,
+    owner_peer: PeerId,
+) -> Option<ReplicatedEntityState> {
+    let tf = world.get::<Transform3D>(eid).ok().flatten()?;
+    let (velocity, flags) = match world.get::<RigidBody>(eid).ok().flatten() {
+        Some(rb) => (rb.linear_velocity, u32::from(rb.flags)),
+        None => ([0.0, 0.0, 0.0], 0),
+    };
+    let mut state = ReplicatedEntityState {
+        entity_id: entity_to_net_id(eid),
+        owner_peer,
+        position: tf.pos,
+        rotation: tf.rot,
+        velocity,
+        flags,
+        custom_state: Vec::new(),
+    };
+    state.canonicalize();
+    Some(state)
+}
+
+fn write_replicated_entity_state(world: &mut World, eid: EntityId, state: &ReplicatedEntityState) {
+    if let Ok(Some(tf)) = world.get_mut::<Transform3D>(eid) {
+        tf.pos = [
+            canonicalize_zero_f32(state.position[0]),
+            canonicalize_zero_f32(state.position[1]),
+            canonicalize_zero_f32(state.position[2]),
+        ];
+        tf.rot = [
+            canonicalize_zero_f32(state.rotation[0]),
+            canonicalize_zero_f32(state.rotation[1]),
+            canonicalize_zero_f32(state.rotation[2]),
+            canonicalize_zero_f32(state.rotation[3]),
+        ];
+    }
+    if let Ok(Some(rb)) = world.get_mut::<RigidBody>(eid) {
+        rb.linear_velocity = [
+            canonicalize_zero_f32(state.velocity[0]),
+            canonicalize_zero_f32(state.velocity[1]),
+            canonicalize_zero_f32(state.velocity[2]),
+        ];
+        rb.flags = state.flags as u8;
+    }
+}
+
+fn meters_to_mm(dist: f32) -> u32 {
+    if !dist.is_finite() || dist <= 0.0 {
+        0
+    } else {
+        let mm = (f64::from(dist) * 1000.0).round();
+        if mm >= f64::from(u32::MAX) {
+            u32::MAX
+        } else {
+            mm as u32
+        }
+    }
+}
+
+fn avg_aoi_to_x100(avg: f32) -> u32 {
+    if !avg.is_finite() || avg <= 0.0 {
+        0
+    } else {
+        let scaled = (f64::from(avg) * 100.0).round();
+        if scaled >= f64::from(u32::MAX) {
+            u32::MAX
+        } else {
+            scaled as u32
+        }
+    }
+}
+
+struct ArgusPredictionServerSim<'a> {
+    booted: BootstrappedSim,
+    recorder: FlightRecorder,
+    trackers: Vec<InvariantTracker>,
+    compiled_invariants: &'a [CompiledInvariant],
+    budgets: &'a PlayBudgets,
+    loaded_script_paths: &'a [String],
+    profile: WorldProfileConfig,
+    bot_entity: Option<&'a str>,
+    bot_path: Vec<[f32; 3]>,
+    cmd_layout: Option<PlayerMoveCmdLayout>,
+    primary_client_peer: PeerId,
+    peer_to_entity: BTreeMap<PeerId, EntityId>,
+    entity_to_peer: BTreeMap<EntityId, PeerId>,
+    static_entities: BTreeSet<EntityId>,
+    fallback_interest_entity: Option<EntityId>,
+    recording_active: bool,
+    recorded_ticks: u64,
+    last_step_input: Option<TickInputFrame>,
+    first_script_err: Option<(u64, ScriptError)>,
+    max_script_fuel_observed: u64,
+    max_active_entities_observed: u32,
+    max_dynamic_bodies_observed: u32,
+    first_fuel_budget_violation: Option<(u64, u64)>,
+    first_entity_budget_violation: Option<(u64, u32)>,
+    first_body_budget_violation: Option<(u64, u32)>,
+}
+
+impl ArgusPredictionServerSim<'_> {
+    /// Records the most recently stepped tick into `FlightRecorder`, evaluates deterministic
+    /// resource budgets, and updates invariant trackers outside the game-server tick timer.
+    fn record_post_tick_telemetry(&mut self) -> ArgusResult<()> {
+        if !self.recording_active {
+            self.booted.scripts.clear_guards();
+            self.booted.scripts.clear_audio_cmds();
+            return Ok(());
+        }
+
+        let post_tick = self.recorded_ticks;
+        let last_input = self.last_step_input.take();
+        let guards = self.booted.scripts.guards().entries().to_vec();
+        self.booted.scripts.clear_guards();
+        self.booted.scripts.clear_audio_cmds();
+
+        let traces = self.booted.sim.ui_traces().to_vec();
+        self.recorder.record_tick(
+            post_tick,
+            self.booted.sim.world_mut(),
+            last_input,
+            &traces,
+            &guards,
+            &[],
+        )?;
+
+        if let Some(bot_name) = self.bot_entity
+            && let Ok(Some(pos)) = sample_named_entity_pos(self.booted.sim.world(), bot_name)
+        {
+            self.bot_path.push(pos);
+        }
+
+        let tick_fuel = sum_tick_script_fuel(&self.booted, self.loaded_script_paths);
+        if tick_fuel > self.max_script_fuel_observed {
+            self.max_script_fuel_observed = tick_fuel;
+        }
+        if self.first_fuel_budget_violation.is_none()
+            && let Some(limit) = self.budgets.max_script_fuel_per_tick
+            && tick_fuel > limit
+        {
+            self.first_fuel_budget_violation = Some((post_tick, tick_fuel));
+        }
+
+        let active_entities = self.booted.sim.world().entity_count();
+        if active_entities > self.max_active_entities_observed {
+            self.max_active_entities_observed = active_entities;
+        }
+        if self.first_entity_budget_violation.is_none()
+            && let Some(limit) = self.budgets.max_active_entities
+            && active_entities > limit
+        {
+            self.first_entity_budget_violation = Some((post_tick, active_entities));
+        }
+
+        let dynamic_bodies = count_dynamic_bodies(self.booted.sim.world());
+        if dynamic_bodies > self.max_dynamic_bodies_observed {
+            self.max_dynamic_bodies_observed = dynamic_bodies;
+        }
+        if self.first_body_budget_violation.is_none()
+            && let Some(limit) = self.budgets.max_dynamic_bodies
+            && dynamic_bodies > limit
+        {
+            self.first_body_budget_violation = Some((post_tick, dynamic_bodies));
+        }
+
+        for (inv, tracker) in self
+            .compiled_invariants
+            .iter()
+            .zip(self.trackers.iter_mut())
+        {
+            tracker.observe_world_state(post_tick, self.booted.sim.world(), inv, self.profile)?;
+        }
+        Ok(())
+    }
+}
+
+impl AuthoritativeSimulation for ArgusPredictionServerSim<'_> {
+    type Input = PredictionTickInput;
+
+    fn apply_client_inputs_and_step(
+        &mut self,
+        tick: u64,
+        inputs: &[(PeerId, Self::Input)],
+    ) -> NetResult<()> {
+        let mut primary_events = Vec::new();
+        for (peer, input) in inputs {
+            if let Some(cmd_layout) = self.cmd_layout
+                && let Some(&eid) = self.peer_to_entity.get(peer)
+            {
+                cmd_layout.write_to_entity(self.booted.sim.world_mut(), eid, &input.move_input);
+            }
+            if *peer == self.primary_client_peer && !input.events.is_empty() {
+                primary_events.extend(input.events.iter().cloned());
+            }
+        }
+        let opt_frame = if primary_events.is_empty() {
+            None
+        } else {
+            Some(TickInputFrame {
+                tick,
+                events: primary_events,
+            })
+        };
+        if let Some(ref frame) = opt_frame {
+            self.booted.sim.stage_input_frame(frame.clone());
+        }
+        self.last_step_input = if self.recording_active {
+            opt_frame
+        } else {
+            None
+        };
+
+        let post_tick = tick.saturating_add(1);
+        if let Err(script_err) = self.booted.scripts.step_sim_world(&mut self.booted.sim) {
+            if self.recording_active {
+                if let ScriptError::FuelExhausted(ref payload) = script_err {
+                    if payload.budget > self.max_script_fuel_observed {
+                        self.max_script_fuel_observed = payload.budget;
+                    }
+                    if self.first_fuel_budget_violation.is_none()
+                        && let Some(limit) = self.budgets.max_script_fuel_per_tick
+                        && payload.budget > limit
+                    {
+                        self.first_fuel_budget_violation = Some((post_tick, payload.budget));
+                    }
+                }
+                for (inv, tracker) in self
+                    .compiled_invariants
+                    .iter()
+                    .zip(self.trackers.iter_mut())
+                {
+                    tracker.observe_script_error(post_tick, &script_err, inv);
+                }
+            }
+            self.booted.scripts.clear_guards();
+            self.booted.scripts.clear_audio_cmds();
+            self.first_script_err = Some((post_tick, script_err));
+            return Err(NetError::Protocol("script_abort".to_owned()));
+        }
+
+        if self.recording_active {
+            self.recorded_ticks = post_tick;
+        } else {
+            self.booted.scripts.clear_guards();
+            self.booted.scripts.clear_audio_cmds();
+        }
+        Ok(())
+    }
+
+    fn collect_replicated_entities(&self, out: &mut Vec<ReplicatedEntityState>) {
+        let world = self.booted.sim.world();
+        for eid in world.iter_entities() {
+            if self.static_entities.contains(&eid) {
+                continue;
+            }
+            let owner = self
+                .entity_to_peer
+                .get(&eid)
+                .copied()
+                .unwrap_or(PeerId::NONE);
+            if let Some(state) = read_replicated_entity_state(world, eid, owner) {
+                out.push(state);
+            }
+        }
+    }
+
+    fn client_interest_origin(&self, peer: PeerId) -> Option<[f32; 3]> {
+        let eid = self
+            .peer_to_entity
+            .get(&peer)
+            .copied()
+            .or(self.fallback_interest_entity)?;
+        self.booted
+            .sim
+            .world()
+            .get::<Transform3D>(eid)
+            .ok()
+            .flatten()
+            .map(|tf| tf.pos)
+    }
+
+    fn client_controlled_entity(&self, peer: PeerId) -> Option<NetEntityId> {
+        self.peer_to_entity
+            .get(&peer)
+            .copied()
+            .map(entity_to_net_id)
+    }
+
+    fn state_hash(&self) -> [u8; 32] {
+        *self.booted.sim.net_state_hash().as_bytes()
+    }
+}
+
+struct ArgusPredictionClientSim {
+    booted: BootstrappedSim,
+    local_peer: PeerId,
+    local_entity: Option<EntityId>,
+    cmd_layout: Option<PlayerMoveCmdLayout>,
+    remote_entities: BTreeMap<NetEntityId, ReplicatedEntityState>,
+    first_script_err: Option<(u64, ScriptError)>,
+}
+
+impl PredictedClientSimulation for ArgusPredictionClientSim {
+    type Input = PredictionTickInput;
+
+    fn step_predicted(&mut self, tick: u64, local_input: &Self::Input) -> NetResult<()> {
+        if self.local_entity.is_none() {
+            return Ok(());
+        }
+        if let (Some(cmd_layout), Some(eid)) = (self.cmd_layout, self.local_entity) {
+            cmd_layout.write_to_entity(self.booted.sim.world_mut(), eid, &local_input.move_input);
+        }
+        if !local_input.events.is_empty() {
+            self.booted.sim.stage_input_frame(TickInputFrame {
+                tick,
+                events: local_input.events.clone(),
+            });
+        }
+        if let Err(script_err) = self.booted.scripts.step_sim_world(&mut self.booted.sim) {
+            self.booted.scripts.clear_guards();
+            self.booted.scripts.clear_audio_cmds();
+            self.first_script_err = Some((tick, script_err));
+            return Err(NetError::Protocol("script_abort".to_owned()));
+        }
+        self.booted.scripts.clear_guards();
+        self.booted.scripts.clear_audio_cmds();
+        Ok(())
+    }
+
+    fn local_entity_state(&self) -> Option<ReplicatedEntityState> {
+        let eid = self.local_entity?;
+        read_replicated_entity_state(self.booted.sim.world(), eid, self.local_peer)
+    }
+
+    fn apply_authoritative_local_state(
+        &mut self,
+        _tick: u64,
+        local_entity: &ReplicatedEntityState,
+    ) -> NetResult<()> {
+        if let Some(eid) = self.local_entity {
+            write_replicated_entity_state(self.booted.sim.world_mut(), eid, local_entity);
+        }
+        Ok(())
+    }
+
+    fn apply_remote_entities(
+        &mut self,
+        _tick: u64,
+        remote_entities: &[ReplicatedEntityState],
+        removed_entities: &[NetEntityId],
+    ) -> NetResult<()> {
+        for id in removed_entities {
+            self.remote_entities.remove(id);
+        }
+        for ent in remote_entities {
+            self.remote_entities.insert(ent.entity_id, ent.clone());
+        }
+        Ok(())
+    }
+
+    fn state_hash(&self) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(self.booted.sim.net_state_hash().as_bytes());
+        for ent in self.remote_entities.values() {
+            hasher.update(&ent.entity_id.0.to_be_bytes());
+            for c in ent.position {
+                hasher.update(&canonicalize_zero_f32(c).to_be_bytes());
+            }
+            for c in ent.rotation {
+                hasher.update(&canonicalize_zero_f32(c).to_be_bytes());
+            }
+            for c in ent.velocity {
+                hasher.update(&canonicalize_zero_f32(c).to_be_bytes());
+            }
+            hasher.update(&ent.flags.to_be_bytes());
+        }
+        *hasher.finalize().as_bytes()
+    }
+}
+
+struct PredictionClientRuntime {
+    endpoint: SimEndpoint,
+    session: PredictionClient<PredictionTickInput>,
+    sim: ArgusPredictionClientSim,
+}
+
+#[allow(clippy::too_many_lines)]
+fn execute_single_seed_prediction(
+    seed_idx: usize,
+    seed: u64,
+    net_cfg: &PlayNetworkSimConfig,
+    pred_cfg: &PlayPredictionConfig,
+    ctx: SeedExecContext<'_>,
+) -> ArgusResult<SeedWorkerSummary> {
+    check_cancelled(ctx.cancel, || {
+        format!("critic.play prediction cancelled before seed {seed}")
+    })?;
+
+    let net = SimNetwork::new_shared(net_cfg.to_net_sim_config(seed)).map_err(|err| {
+        ArgusError::InvalidConfig {
+            reason: err.to_string(),
+        }
+    })?;
+
+    let server_peer = PeerId(1);
+    let mut server_ep = SimNetwork::create_endpoint_with_id(&net, server_peer).map_err(|err| {
+        ArgusError::InvalidConfig {
+            reason: err.to_string(),
+        }
+    })?;
+
+    let direct_bot_schedule = match ctx.compiled_nav_bot {
+        Some(bot) if bot.action_mapping.is_none() => Some(build_direct_nav_bot_schedule(bot)?),
+        _ => None,
+    };
+    let mut server_booted = build_scene_sim_internal(
+        ctx.workspace,
+        ctx.scripts,
+        ctx.scene_dir,
+        seed,
+        Some(Arc::clone(ctx.shared_static)),
+        ctx.assets,
+        ctx.worker_resources,
+        direct_bot_schedule,
+        0,
+        None,
+    )?;
+    if let Some(bot) = ctx.compiled_nav_bot
+        && bot.action_mapping.is_none()
+    {
+        initialize_direct_nav_bot_agent(&mut server_booted.sim, bot)?;
+    }
+
+    let mut bot_path = if ctx.compiled_nav_bot.is_some() {
+        Vec::with_capacity((ctx.max_ticks as usize).saturating_add(1).min(65_536))
+    } else {
+        Vec::new()
+    };
+    if let Some(bot) = ctx.compiled_nav_bot
+        && let Some(pos) = sample_named_entity_pos(server_booted.sim.world(), &bot.entity)?
+    {
+        bot_path.push(pos);
+    }
+
+    let mut recorder = FlightRecorder::new(ctx.recorder_config)?;
+    recorder.record_initial(server_booted.sim.world_mut())?;
+    let mut trackers: Vec<InvariantTracker> = ctx
+        .compiled_invariants
+        .iter()
+        .map(|inv| InvariantTracker::new(inv, &server_booted))
+        .collect();
+    for (inv, tracker) in ctx.compiled_invariants.iter().zip(trackers.iter_mut()) {
+        tracker.observe_world_state(0, server_booted.sim.world(), inv, ctx.profile)?;
+    }
+
+    let init_entities = server_booted.sim.world().entity_count();
+    let init_bodies = count_dynamic_bodies(server_booted.sim.world());
+    let init_ent_viol = ctx
+        .budgets
+        .max_active_entities
+        .filter(|&limit| init_entities > limit)
+        .map(|_| (0u64, init_entities));
+    let init_body_viol = ctx
+        .budgets
+        .max_dynamic_bodies
+        .filter(|&limit| init_bodies > limit)
+        .map(|_| (0u64, init_bodies));
+
+    // Identify static terrain entities (excluded from dynamic replication) and controllable
+    // dynamic entities in canonical `hydrated.spawn_order`.
+    let mut static_entities = BTreeSet::new();
+    let mut dynamic_rb_entities = Vec::new();
+    let mut non_static_tf_entities = Vec::new();
+    {
+        let world = server_booted.sim.world();
+        for name in &server_booted.hydrated.spawn_order {
+            let Some(&eid) = server_booted.hydrated.entity_ids.get(name) else {
+                continue;
+            };
+            let has_tf = world.get::<Transform3D>(eid).ok().flatten().is_some();
+            let rb_opt = world.get::<RigidBody>(eid).ok().flatten().copied();
+            let is_non_static_rb =
+                rb_opt.is_some_and(|rb| rb.body_type != RigidBodyType::Fixed as u8);
+            let is_static_collider = world
+                .get::<Collider>(eid)
+                .ok()
+                .flatten()
+                .is_some_and(|col| (col.flags & ColliderFlags::STATIC) != 0);
+
+            if is_static_collider && !is_non_static_rb {
+                static_entities.insert(eid);
+                continue;
+            }
+            if has_tf {
+                if is_non_static_rb {
+                    dynamic_rb_entities.push(eid);
+                }
+                non_static_tf_entities.push(eid);
+            }
+        }
+    }
+    let controllable_entities = if !dynamic_rb_entities.is_empty() {
+        dynamic_rb_entities
+    } else {
+        non_static_tf_entities
+    };
+    let fallback_interest_entity = controllable_entities.first().copied();
+
+    let client_count = usize::from(net_cfg.peer_count);
+    let mut peer_to_entity = BTreeMap::new();
+    let mut entity_to_peer = BTreeMap::new();
+    for idx in 0..client_count {
+        let peer = PeerId(2 + idx as u64);
+        if let Some(&eid) = controllable_entities.get(idx) {
+            peer_to_entity.insert(peer, eid);
+            entity_to_peer.insert(eid, peer);
+        }
+    }
+
+    let cmd_layout = PlayerMoveCmdLayout::resolve(&server_booted.catalog);
+    let has_move_cmd = cmd_layout.is_some();
+
+    let sim_tick_rate_hz = if ctx.fixed_tick.is_valid() {
+        (ctx.fixed_tick.dt_den() / ctx.fixed_tick.dt_num().max(1)).clamp(1, u32::from(u16::MAX))
+            as u16
+    } else {
+        60
+    };
+    let effective_snapshot_rate_hz = pred_cfg.snapshot_rate_hz.min(sim_tick_rate_hz).max(1);
+    let server_cfg = PredictionServerConfig {
+        max_clients: client_count,
+        sim_tick_rate_hz,
+        snapshot_rate_hz: effective_snapshot_rate_hz,
+        aoi_radius: pred_cfg.aoi_radius,
+        aoi_hysteresis: pred_cfg.aoi_hysteresis,
+        max_future_input_ticks: pred_cfg.max_future_input_ticks,
+        ..PredictionServerConfig::default()
+    };
+    let mut server = PredictionServer::<PredictionTickInput>::new(server_cfg).map_err(|err| {
+        ArgusError::InvalidConfig {
+            reason: err.to_string(),
+        }
+    })?;
+
+    let mut auth_sim = ArgusPredictionServerSim {
+        booted: server_booted,
+        recorder,
+        trackers,
+        compiled_invariants: ctx.compiled_invariants,
+        budgets: ctx.budgets,
+        loaded_script_paths: ctx.loaded_script_paths,
+        profile: ctx.profile,
+        bot_entity: ctx.compiled_nav_bot.map(|b| b.entity.as_str()),
+        bot_path,
+        cmd_layout,
+        primary_client_peer: PeerId(2),
+        peer_to_entity: peer_to_entity.clone(),
+        entity_to_peer,
+        static_entities,
+        fallback_interest_entity,
+        recording_active: true,
+        recorded_ticks: 0,
+        last_step_input: None,
+        first_script_err: None,
+        max_script_fuel_observed: 0,
+        max_active_entities_observed: init_entities,
+        max_dynamic_bodies_observed: init_bodies,
+        first_fuel_budget_violation: None,
+        first_entity_budget_violation: init_ent_viol,
+        first_body_budget_violation: init_body_viol,
+    };
+
+    // Hydrate `client_count` predicting clients executing the exact same scene & Luau scripts.
+    let mut clients: Vec<PredictionClientRuntime> = Vec::with_capacity(client_count);
+    for idx in 0..client_count {
+        check_cancelled(ctx.cancel, || {
+            format!(
+                "critic.play prediction cancelled while hydrating client {} for seed {seed}",
+                idx + 1
+            )
+        })?;
+
+        let peer = PeerId(2 + idx as u64);
+        let endpoint = SimNetwork::create_endpoint_with_id(&net, peer).map_err(|err| {
+            ArgusError::InvalidConfig {
+                reason: err.to_string(),
+            }
+        })?;
+
+        let mut ccfg = PredictionClientConfig::new(server_peer);
+        ccfg.input_redundancy = pred_cfg.input_redundancy;
+        ccfg.max_prediction_window = pred_cfg.max_prediction_window;
+        ccfg.max_replay_steps_per_tick = pred_cfg.max_prediction_window;
+        ccfg.reconciliation_epsilon = pred_cfg.reconciliation_epsilon;
+        ccfg.snap_threshold = pred_cfg.snap_threshold;
+        let session = PredictionClient::<PredictionTickInput>::new(ccfg).map_err(|err| {
+            ArgusError::InvalidConfig {
+                reason: err.to_string(),
+            }
+        })?;
+
+        let mut client_booted = build_scene_sim_internal(
+            ctx.workspace,
+            ctx.scripts,
+            ctx.scene_dir,
+            seed,
+            Some(Arc::clone(ctx.shared_static)),
+            ctx.assets,
+            ctx.worker_resources,
+            None,
+            0,
+            None,
+        )?;
+        let local_entity = peer_to_entity.get(&peer).copied();
+        // Despawn remote clients' controlled entities from this client's local prediction world
+        // so isolated local replay never collides with or drifts unpredicted remote players;
+        // remote entities are tracked authoritatively via `apply_remote_entities`.
+        for &other_eid in peer_to_entity.values() {
+            if Some(other_eid) != local_entity {
+                let _ = client_booted.sim.world_mut().despawn(other_eid);
+            }
+        }
+        let client_cmd_layout = PlayerMoveCmdLayout::resolve(&client_booted.catalog);
+
+        clients.push(PredictionClientRuntime {
+            endpoint,
+            session,
+            sim: ArgusPredictionClientSim {
+                booted: client_booted,
+                local_peer: peer,
+                local_entity,
+                cmd_layout: client_cmd_layout,
+                remote_entities: BTreeMap::new(),
+                first_script_err: None,
+            },
+        });
+    }
+
+    let mut action_bot_driver = ctx
+        .compiled_nav_bot
+        .filter(|bot| bot.action_mapping.is_some())
+        .map(|_| NavBotInputDriver::new());
+
+    let mut server_max_tick_us = 0u64;
+    let mut total_server_tick_us = 0u64;
+    let mut server_tick_samples = 0u64;
+    let mut aborted = false;
+    let mut observer = NoopPredictionObserver;
+
+    // 1. Active simulation phase (`0..ctx.max_ticks`).
+    for step_idx in 0..ctx.max_ticks {
+        if step_idx % ctx.cancel_interval == 0 {
+            check_cancelled(ctx.cancel, || {
+                format!("critic.play prediction cancelled at seed {seed} tick {step_idx}")
+            })?;
+        }
+
+        let bot_frame =
+            if let (Some(bot), Some(driver)) = (ctx.compiled_nav_bot, action_bot_driver.as_mut()) {
+                driver.compute_tick_input(
+                    step_idx,
+                    auth_sim.booted.sim.world(),
+                    bot,
+                    ctx.bot_nav_world,
+                    ctx.profile,
+                )?
+            } else {
+                None
+            };
+        let frame_ref = bot_frame
+            .as_ref()
+            .or_else(|| ctx.compiled_inputs.get_for_tick(step_idx));
+
+        for (idx, client) in clients.iter_mut().enumerate() {
+            client
+                .session
+                .poll_network(&mut client.endpoint)
+                .map_err(|err| ArgusError::InvalidConfig {
+                    reason: format!(
+                        "prediction client {} poll_network failed: {err}",
+                        client.sim.local_peer.0
+                    ),
+                })?;
+            let local_input =
+                PredictionTickInput::from_frame_for_client(frame_ref, idx, has_move_cmd);
+            if let Err(err) = client.session.step(
+                local_input,
+                &mut client.sim,
+                &mut client.endpoint,
+                &mut observer,
+            ) {
+                if client.sim.first_script_err.is_some() {
+                    aborted = true;
+                    break;
+                }
+                return Err(ArgusError::InvalidConfig {
+                    reason: format!(
+                        "prediction client {} step failed: {err}",
+                        client.sim.local_peer.0
+                    ),
+                });
+            }
+        }
+        if aborted {
+            break;
+        }
+
+        #[allow(clippy::disallowed_types)]
+        let tick_start = std::time::Instant::now();
+        let server_res = server
+            .poll_network(&mut server_ep, &auth_sim)
+            .and_then(|()| server.tick(&mut auth_sim, &mut server_ep));
+        let tick_us = tick_start.elapsed().as_micros() as u64;
+        if tick_us > server_max_tick_us {
+            server_max_tick_us = tick_us;
+        }
+        total_server_tick_us = total_server_tick_us.saturating_add(tick_us);
+        server_tick_samples = server_tick_samples.saturating_add(1);
+
+        if let Err(err) = server_res {
+            if auth_sim.first_script_err.is_some() {
+                aborted = true;
+                break;
+            }
+            return Err(ArgusError::InvalidConfig {
+                reason: format!("prediction server tick failed: {err}"),
+            });
+        }
+
+        auth_sim.record_post_tick_telemetry()?;
+
+        {
+            let mut guard = net
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.advance_tick(ctx.fixed_tick);
+        }
+    }
+
+    let ticks_executed = auth_sim.recorded_ticks;
+    let final_state_hash = auth_sim.booted.sim.state_hash();
+
+    // 2. Deterministic bounded settle tail so in-flight inputs and authoritative snapshots flush
+    //    across `SimNetwork` and all clients reconcile cleanly without mutating `FlightRecorder`.
+    if !aborted && ctx.max_ticks > 0 {
+        auth_sim.recording_active = false;
+
+        let fixed_tick_us = if ctx.fixed_tick.is_valid() {
+            ((1_000_000u128 * u128::from(ctx.fixed_tick.dt_num()))
+                / u128::from(ctx.fixed_tick.dt_den())) as u64
+        } else {
+            16_666
+        };
+        let rtt_ticks = u64::from(net_cfg.rtt_ms)
+            .saturating_mul(1_000)
+            .div_ceil(fixed_tick_us.max(1))
+            .max(1);
+        let snapshot_interval = server.config().snapshot_interval_ticks().max(1);
+        let min_settle_ticks = rtt_ticks
+            .saturating_mul(2)
+            .saturating_add(snapshot_interval.saturating_mul(2))
+            .max(6);
+        let max_settle_ticks = rtt_ticks
+            .saturating_mul(6)
+            .saturating_add(snapshot_interval.saturating_mul(4))
+            .clamp(45, 180);
+        let settle_eps = pred_cfg.reconciliation_epsilon.max(1e-3);
+
+        for settle_idx in 0..max_settle_ticks {
+            if settle_idx % ctx.cancel_interval == 0 {
+                check_cancelled(ctx.cancel, || {
+                    format!(
+                        "critic.play prediction settle cancelled at seed {seed} step {settle_idx}"
+                    )
+                })?;
+            }
+
+            for client in &mut clients {
+                client
+                    .session
+                    .poll_network(&mut client.endpoint)
+                    .map_err(|err| ArgusError::InvalidConfig {
+                        reason: format!(
+                            "prediction client {} settle poll_network failed: {err}",
+                            client.sim.local_peer.0
+                        ),
+                    })?;
+                if let Err(err) = client.session.step(
+                    PredictionTickInput::default(),
+                    &mut client.sim,
+                    &mut client.endpoint,
+                    &mut observer,
+                ) {
+                    if client.sim.first_script_err.is_some() {
+                        aborted = true;
+                        break;
+                    }
+                    return Err(ArgusError::InvalidConfig {
+                        reason: format!(
+                            "prediction client {} settle step failed: {err}",
+                            client.sim.local_peer.0
+                        ),
+                    });
+                }
+            }
+            if aborted {
+                break;
+            }
+
+            #[allow(clippy::disallowed_types)]
+            let tick_start = std::time::Instant::now();
+            let server_res = server
+                .poll_network(&mut server_ep, &auth_sim)
+                .and_then(|()| server.tick(&mut auth_sim, &mut server_ep));
+            let tick_us = tick_start.elapsed().as_micros() as u64;
+            if tick_us > server_max_tick_us {
+                server_max_tick_us = tick_us;
+            }
+            total_server_tick_us = total_server_tick_us.saturating_add(tick_us);
+            server_tick_samples = server_tick_samples.saturating_add(1);
+
+            if let Err(err) = server_res {
+                if auth_sim.first_script_err.is_some() {
+                    aborted = true;
+                    break;
+                }
+                return Err(ArgusError::InvalidConfig {
+                    reason: format!("prediction server settle tick failed: {err}"),
+                });
+            }
+
+            {
+                let mut guard = net
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.advance_tick(ctx.fixed_tick);
+            }
+
+            if settle_idx + 1 >= min_settle_ticks {
+                let all_settled = clients.iter().all(|c| {
+                    if !c.session.is_handshake_complete()
+                        || c.session.stats().snapshots_received == 0
+                        || c.session.last_confirmed_server_tick() < ctx.max_ticks
+                        || c.session.stats().last_acked_input_tick < ctx.max_ticks
+                    {
+                        return false;
+                    }
+                    if let Some(local_eid) = c.sim.local_entity {
+                        let Some(pred) = c.sim.local_entity_state() else {
+                            return false;
+                        };
+                        let Some(auth) = read_replicated_entity_state(
+                            auth_sim.booted.sim.world(),
+                            local_eid,
+                            c.sim.local_peer,
+                        ) else {
+                            return false;
+                        };
+                        let dist = auth.position_distance(&pred);
+                        dist.is_finite() && dist <= settle_eps
+                    } else {
+                        true
+                    }
+                });
+                if all_settled {
+                    break;
+                }
+            }
+        }
+    }
+
+    // 3. Collect authoritative vs predicted client convergence & deterministic telemetry.
+    let mut live_server_entities_vec = Vec::new();
+    auth_sim.collect_replicated_entities(&mut live_server_entities_vec);
+    let live_server_entities: BTreeMap<NetEntityId, ReplicatedEntityState> =
+        live_server_entities_vec
+            .into_iter()
+            .map(|e| (e.entity_id, e))
+            .collect();
+
+    let mut reconciliations_total = 0u64;
+    let mut excessive_teleports = 0u64;
+    let mut max_correction_distance = 0.0_f32;
+    let mut max_final_position_error = 0.0_f32;
+    let mut diverged_clients = 0u64;
+    let mut all_clients_converged = !aborted && ticks_executed == ctx.max_ticks;
+
+    let mut endpoint_state_hashes = Vec::with_capacity(1 + clients.len());
+    endpoint_state_hashes.push(final_state_hash.to_hex());
+
+    for client in &clients {
+        let cstats = client.session.stats();
+        reconciliations_total = reconciliations_total.saturating_add(cstats.reconciliations);
+        excessive_teleports = excessive_teleports.saturating_add(cstats.hard_snaps);
+        if cstats.max_correction_distance.is_finite()
+            && cstats.max_correction_distance > max_correction_distance
+        {
+            max_correction_distance = cstats.max_correction_distance;
+        }
+
+        let mut client_ok = client.sim.first_script_err.is_none();
+        if ctx.max_ticks > 0 {
+            if !client.session.is_handshake_complete()
+                || cstats.snapshots_received == 0
+                || client.session.last_confirmed_server_tick() < ctx.max_ticks
+            {
+                client_ok = false;
+            }
+            // Zero ghost entities: every entity retained in client's authoritative map must still
+            // exist on the authoritative server.
+            for eid in client.session.authoritative_entities().keys() {
+                if !live_server_entities.contains_key(eid) {
+                    client_ok = false;
+                }
+            }
+            if let Some(local_eid) = client.sim.local_entity {
+                let net_id = entity_to_net_id(local_eid);
+                match (
+                    live_server_entities.get(&net_id),
+                    client.sim.local_entity_state(),
+                ) {
+                    (Some(auth), Some(pred)) => {
+                        let dist = auth.position_distance(&pred);
+                        if !dist.is_finite() {
+                            client_ok = false;
+                            max_final_position_error = f32::MAX;
+                        } else {
+                            if dist > max_final_position_error {
+                                max_final_position_error = dist;
+                            }
+                            if dist > pred_cfg.snap_threshold {
+                                client_ok = false;
+                            }
+                        }
+                    }
+                    _ => {
+                        client_ok = false;
+                    }
+                }
+            }
+        }
+        if !client_ok {
+            all_clients_converged = false;
+            diverged_clients = diverged_clients.saturating_add(1);
+        }
+
+        endpoint_state_hashes.push(StateHash::from_bytes(client.sim.state_hash()).to_hex());
+    }
+
+    let server_stats = server.stats();
+    let server_avg_tick_us = total_server_tick_us
+        .checked_div(server_tick_samples)
+        .unwrap_or(0);
+
+    let prediction_stats = PlayPredictionStats {
+        client_count: net_cfg.peer_count,
+        server_ticks: server.server_tick(),
+        snapshots_sent: server_stats.snapshots_sent,
+        full_snapshots_sent: server_stats.full_snapshots_sent,
+        delta_snapshots_sent: server_stats.delta_snapshots_sent,
+        reconciliations_total,
+        excessive_teleports,
+        max_correction_distance_mm: meters_to_mm(max_correction_distance),
+        max_final_position_error_mm: meters_to_mm(max_final_position_error),
+        all_clients_converged,
+        server_max_tick_us,
+        server_avg_tick_us,
+        avg_aoi_entities_x100: avg_aoi_to_x100(server_stats.avg_aoi_entities),
+    };
+
+    let net_stats = net
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .stats()
+        .clone();
+
+    let network_stats = PlayNetworkStats {
+        effective_seed: net_stats.effective_seed,
+        peer_count: net_cfg.peer_count,
+        packets_sent: net_stats.packets_sent,
+        packets_dropped: net_stats.packets_dropped,
+        packets_reordered: net_stats.packets_reordered,
+        packets_duplicated: net_stats.packets_duplicated,
+        reliable_retransmits: net_stats.reliable_retransmits,
+        reliable_hol_stall_ticks: net_stats.reliable_hol_stall_ticks,
+        endpoints_converged: all_clients_converged,
+        desync_detected: !all_clients_converged,
+        endpoint_state_hashes,
+        max_rollback_depth: 0,
+        total_rollbacks: 0,
+        checksums_verified: 0,
+        desync_count: diverged_clients,
+        desync_recoveries: Vec::new(),
+        prediction: Some(prediction_stats),
+    };
+
+    let runtime_abort_err = auth_sim
+        .first_script_err
+        .or_else(|| clients.iter().find_map(|c| c.sim.first_script_err.clone()));
+    let aborted_mid_tick = runtime_abort_err.is_some();
+    let expected_abort = runtime_abort_err
+        .as_ref()
+        .map(|(abort_tick, err)| (*abort_tick, err.code()));
+
+    let mut extra_verification_ticks = 0u64;
+    for (inv, tracker) in ctx
+        .compiled_invariants
+        .iter()
+        .zip(auth_sim.trackers.iter_mut())
+    {
+        if let CompiledInvariant::DeterminismCheck {
+            id,
+            rollback_every_n_ticks,
+        } = inv
+        {
+            let outcome = run_hot_vm_single_slot_rollback_check(
+                seed,
+                *rollback_every_n_ticks,
+                ticks_executed,
+                final_state_hash,
+                expected_abort,
+                ctx,
+            )?;
+            extra_verification_ticks =
+                extra_verification_ticks.saturating_add(outcome.ticks_stepped);
+            tracker.determinism_result = Some(AssertionResult {
+                id: id.clone(),
+                kind: "determinism_check".to_owned(),
+                passed: outcome.passed,
+                fail_tick: outcome.fail_tick,
+                detail: outcome.detail,
+            });
+        }
+    }
+
+    let assertions: Vec<AssertionResult> = ctx
+        .compiled_invariants
+        .iter()
+        .zip(auth_sim.trackers)
+        .map(|(inv, tracker)| tracker.finalize(inv, ticks_executed, Some(&network_stats)))
+        .collect();
+
+    let mut budget_violations = Vec::new();
+    if let (Some(limit), Some((tick, observed))) = (
+        ctx.budgets.max_script_fuel_per_tick,
+        auth_sim.first_fuel_budget_violation,
+    ) {
+        budget_violations.push(format!(
+            "max_script_fuel_per_tick exceeded at tick {tick}: observed {observed} > limit {limit}"
+        ));
+    }
+    if let (Some(limit), Some((tick, observed))) = (
+        ctx.budgets.max_active_entities,
+        auth_sim.first_entity_budget_violation,
+    ) {
+        budget_violations.push(format!(
+            "max_active_entities exceeded at tick {tick}: observed {observed} > limit {limit}"
+        ));
+    }
+    if let (Some(limit), Some((tick, observed))) = (
+        ctx.budgets.max_dynamic_bodies,
+        auth_sim.first_body_budget_violation,
+    ) {
+        budget_violations.push(format!(
+            "max_dynamic_bodies exceeded at tick {tick}: observed {observed} > limit {limit}"
+        ));
+    }
+    if let Some((abort_tick, ref script_err)) = runtime_abort_err {
+        let covered_by_assertion = assertions
+            .iter()
+            .any(|a| !a.passed && (a.kind == "no_script_errors" || a.kind == "no_fuel_exhausted"));
+        if !covered_by_assertion {
+            budget_violations.push(format!(
+                "unhandled script abort at tick {abort_tick} ({}): {}",
+                script_err.code(),
+                script_err
+            ));
+        }
+    }
+
+    let passed = assertions.iter().all(|a| a.passed)
+        && budget_violations.is_empty()
+        && runtime_abort_err.is_none();
+
+    let report = SeedRunReport {
+        seed,
+        passed,
+        ticks_executed,
+        final_state_hash,
+        max_script_fuel_observed: auth_sim.max_script_fuel_observed,
+        max_active_entities_observed: auth_sim.max_active_entities_observed,
+        max_dynamic_bodies_observed: auth_sim.max_dynamic_bodies_observed,
+        assertions,
+        budget_violations,
+        network_stats: Some(network_stats),
+    };
+
+    let failed = !report.passed;
+    {
+        let mut guard = ctx
+            .retained_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let should_retain = match guard.as_ref() {
+            None => true,
+            Some(existing) => RetainedRecorderCandidate::beats(failed, seed_idx, existing),
+        };
+        if should_retain {
+            *guard = Some(RetainedRecorderCandidate {
+                seed_idx,
+                seed,
+                failed,
+                aborted_mid_tick,
+                recorder: auth_sim.recorder,
+                catalog: auth_sim.booted.catalog,
+                entity_ids: auth_sim.booted.hydrated.entity_ids,
+                bot_path: auth_sim.bot_path,
+                base_rev: auth_sim.booted.base_rev,
+            });
+        }
+    }
+
+    Ok(SeedWorkerSummary {
+        seed_idx,
+        report,
+        extra_verification_ticks,
+    })
+}
+
 fn run_seed_isolated(
     seed_idx: usize,
     seed: u64,
@@ -3117,10 +4818,13 @@ fn execute_single_seed(
         format!("critic.play cancelled before seed {seed}")
     })?;
 
-    if let Some(net_cfg) = ctx.network_sim
-        && let Some(ref rb_cfg) = net_cfg.rollback
-    {
-        return execute_single_seed_rollback(seed_idx, seed, net_cfg, rb_cfg, ctx);
+    if let Some(net_cfg) = ctx.network_sim {
+        if let Some(ref pred_cfg) = net_cfg.prediction {
+            return execute_single_seed_prediction(seed_idx, seed, net_cfg, pred_cfg, ctx);
+        }
+        if let Some(ref rb_cfg) = net_cfg.rollback {
+            return execute_single_seed_rollback(seed_idx, seed, net_cfg, rb_cfg, ctx);
+        }
     }
 
     // Normal recorded pass uses `checkpoint_slots = 0` because `FlightRecorder` captures POD ECS
@@ -4982,12 +6686,24 @@ enum CompiledInvariant {
         id: String,
         max_depth: u32,
     },
+    MaxServerTickMs {
+        id: String,
+        max_ms: f32,
+        max_us: u64,
+    },
+    PredictionConverged {
+        id: String,
+        max_position_error: f32,
+        max_position_error_mm: u32,
+        max_teleports: u64,
+    },
 }
 
 fn compile_invariants(
     invariants: &[PlayInvariant],
     catalog: &ComponentCatalog,
     has_network_sim: bool,
+    has_prediction_sim: bool,
 ) -> ArgusResult<Vec<CompiledInvariant>> {
     let mut seen_ids = BTreeSet::new();
     let mut out = Vec::with_capacity(invariants.len());
@@ -5123,6 +6839,65 @@ fn compile_invariants(
                 out.push(CompiledInvariant::MaxRollbackDepth {
                     id: id.clone(),
                     max_depth: *max_depth,
+                });
+            }
+            PlayInvariant::MaxServerTickMs { id, max_ms } => {
+                if !has_prediction_sim {
+                    return Err(ArgusError::InvalidConfig {
+                        reason: format!(
+                            "invariant '{id}' (max_server_tick_ms) requires network_sim.prediction to be configured"
+                        ),
+                    });
+                }
+                if !max_ms.is_finite() || *max_ms <= 0.0 {
+                    return Err(ArgusError::InvalidConfig {
+                        reason: format!(
+                            "invariant '{id}' (max_server_tick_ms): max_ms ({max_ms}) must be finite and > 0.0"
+                        ),
+                    });
+                }
+                let max_us_f64 = (f64::from(*max_ms) * 1000.0).round();
+                let max_us = if max_us_f64 >= (u64::MAX as f64) {
+                    u64::MAX
+                } else {
+                    max_us_f64 as u64
+                };
+                out.push(CompiledInvariant::MaxServerTickMs {
+                    id: id.clone(),
+                    max_ms: *max_ms,
+                    max_us,
+                });
+            }
+            PlayInvariant::PredictionConverged {
+                id,
+                max_position_error,
+                max_teleports,
+            } => {
+                if !has_prediction_sim {
+                    return Err(ArgusError::InvalidConfig {
+                        reason: format!(
+                            "invariant '{id}' (prediction_converged) requires network_sim.prediction to be configured"
+                        ),
+                    });
+                }
+                if !max_position_error.is_finite() || *max_position_error < 0.0 {
+                    return Err(ArgusError::InvalidConfig {
+                        reason: format!(
+                            "invariant '{id}' (prediction_converged): max_position_error ({max_position_error}) must be finite and >= 0.0"
+                        ),
+                    });
+                }
+                let max_mm_f64 = (f64::from(*max_position_error) * 1000.0).round();
+                let max_position_error_mm = if max_mm_f64 >= f64::from(u32::MAX) {
+                    u32::MAX
+                } else {
+                    max_mm_f64 as u32
+                };
+                out.push(CompiledInvariant::PredictionConverged {
+                    id: id.clone(),
+                    max_position_error: *max_position_error,
+                    max_position_error_mm,
+                    max_teleports: *max_teleports,
                 });
             }
         }
@@ -5845,7 +7620,9 @@ impl InvariantTracker {
             | CompiledInvariant::NoFuelExhausted { .. }
             | CompiledInvariant::DeterminismCheck { .. }
             | CompiledInvariant::ZeroDesync { .. }
-            | CompiledInvariant::MaxRollbackDepth { .. } => {}
+            | CompiledInvariant::MaxRollbackDepth { .. }
+            | CompiledInvariant::MaxServerTickMs { .. }
+            | CompiledInvariant::PredictionConverged { .. } => {}
         }
         Ok(())
     }
@@ -6190,6 +7967,83 @@ impl InvariantTracker {
                 AssertionResult {
                     id: id.clone(),
                     kind: "max_rollback_depth".to_owned(),
+                    passed,
+                    fail_tick,
+                    detail,
+                }
+            }
+            CompiledInvariant::MaxServerTickMs { id, max_ms, max_us } => {
+                let Some(pred) = network_stats.and_then(|s| s.prediction.as_ref()) else {
+                    return AssertionResult {
+                        id: id.clone(),
+                        kind: "max_server_tick_ms".to_owned(),
+                        passed: false,
+                        fail_tick: Some(ticks_executed),
+                        detail: "max_server_tick_ms requires network_sim.prediction statistics"
+                            .to_owned(),
+                    };
+                };
+                let passed = pred.server_max_tick_us <= *max_us;
+                let fail_tick = (!passed).then_some(ticks_executed);
+                let observed_ms = (pred.server_max_tick_us as f64) / 1000.0;
+                let avg_ms = (pred.server_avg_tick_us as f64) / 1000.0;
+                let detail = if passed {
+                    format!(
+                        "server max tick {observed_ms:.3} ms ({} us, avg {avg_ms:.3} ms) <= limit {max_ms:.3} ms across {} server ticks ({} clients)",
+                        pred.server_max_tick_us, pred.server_ticks, pred.client_count
+                    )
+                } else {
+                    format!(
+                        "server max tick {observed_ms:.3} ms ({} us, avg {avg_ms:.3} ms) exceeded limit {max_ms:.3} ms across {} server ticks ({} clients)",
+                        pred.server_max_tick_us, pred.server_ticks, pred.client_count
+                    )
+                };
+                AssertionResult {
+                    id: id.clone(),
+                    kind: "max_server_tick_ms".to_owned(),
+                    passed,
+                    fail_tick,
+                    detail,
+                }
+            }
+            CompiledInvariant::PredictionConverged {
+                id,
+                max_position_error,
+                max_position_error_mm,
+                max_teleports,
+            } => {
+                let Some(pred) = network_stats.and_then(|s| s.prediction.as_ref()) else {
+                    return AssertionResult {
+                        id: id.clone(),
+                        kind: "prediction_converged".to_owned(),
+                        passed: false,
+                        fail_tick: Some(ticks_executed),
+                        detail: "prediction_converged requires network_sim.prediction statistics"
+                            .to_owned(),
+                    };
+                };
+                let passed = pred.all_clients_converged
+                    && pred.max_final_position_error_mm <= *max_position_error_mm
+                    && pred.excessive_teleports <= *max_teleports;
+                let fail_tick = (!passed).then_some(ticks_executed);
+                let observed_err_m = f64::from(pred.max_final_position_error_mm) / 1000.0;
+                let detail = if passed {
+                    format!(
+                        "all {} prediction clients converged (max_final_pos_error={observed_err_m:.3} m <= {max_position_error:.3} m, teleports={} <= {max_teleports}, reconciliations={}, snapshots={})",
+                        pred.client_count,
+                        pred.excessive_teleports,
+                        pred.reconciliations_total,
+                        pred.snapshots_sent
+                    )
+                } else {
+                    format!(
+                        "prediction convergence failed across {} clients: all_clients_converged={}, max_final_pos_error={observed_err_m:.3} m (limit {max_position_error:.3} m), teleports={} (limit {max_teleports})",
+                        pred.client_count, pred.all_clients_converged, pred.excessive_teleports
+                    )
+                };
+                AssertionResult {
+                    id: id.clone(),
+                    kind: "prediction_converged".to_owned(),
                     passed,
                     fail_tick,
                     detail,
