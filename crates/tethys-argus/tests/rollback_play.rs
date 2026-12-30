@@ -219,6 +219,7 @@ fn ac1_rollback_3600_ticks_100ms_rtt_5pct_loss_stable_across_checksum_boundaries
                 resync_authority_peer: None,
                 inject_desync: None,
             }),
+            prediction: None,
         }),
     };
 
@@ -331,6 +332,7 @@ fn ac2_non_authority_desync_injection_recovers_via_zstd_records_telemetry_and_fa
                     peer_index: 1,
                 }),
             }),
+            prediction: None,
         }),
     };
 
@@ -451,6 +453,7 @@ fn ac3_authority_desync_injection_converges_without_ping_pong_and_reports_cleanl
                     peer_index: 0,
                 }),
             }),
+            prediction: None,
         }),
     };
 
@@ -653,6 +656,7 @@ fn stalled_rollback_100pct_packet_loss_reports_failure_not_false_pass() {
                     resync_authority_peer: None,
                     inject_desync: None,
                 }),
+                prediction: None,
             }),
         };
 
@@ -848,6 +852,7 @@ fn rollback_validation_and_max_rollback_depth_failure_diagnostics() {
             channel_mode: PlayNetworkChannelMode::UnreliableDatagram,
             seed_override: None,
             rollback: Some(PlayRollbackConfig::default()),
+            prediction: None,
         }),
     };
     let tight_out = critic_play(&ws, &scripts, &tight_req, None, None).expect("tight depth run");

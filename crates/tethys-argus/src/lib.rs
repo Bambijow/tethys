@@ -50,9 +50,9 @@ pub use play::{
     GpuBudgetObservation, MAX_GPU_BUDGET_TICKS, MAX_ROLLBACK_CHECKSUM_INTERVAL,
     NavBotActionMapping, NavBotScenario, PlayBudgets, PlayDesyncInjection, PlayInvariant,
     PlayLimits, PlayNetworkChannelMode, PlayNetworkSimConfig, PlayNetworkStats, PlayOutcome,
-    PlayReport, PlayRequest, PlayRollbackConfig, PlayScenario, PredicateMode,
-    REACH_CONTACT_TOLERANCE_M, RecordedRun, RecordedSceneSnapshot, SeedRunReport, TimelineEntry,
-    critic_play, critic_play_with_assets, critic_play_with_resources,
+    PlayPredictionConfig, PlayPredictionStats, PlayReport, PlayRequest, PlayRollbackConfig,
+    PlayScenario, PredicateMode, REACH_CONTACT_TOLERANCE_M, RecordedRun, RecordedSceneSnapshot,
+    SeedRunReport, TimelineEntry, critic_play, critic_play_with_assets, critic_play_with_resources,
 };
 pub use recorder::{
     CausalRing, DEFAULT_KEYFRAME_INTERVAL, DEFAULT_MAX_BYTES, DEFAULT_MAX_TICKS,

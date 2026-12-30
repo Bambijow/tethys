@@ -206,6 +206,47 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
         }
     });
 
+    let prediction_schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "snapshot_rate_hz": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 60
+            },
+            "aoi_radius": {
+                "type": "number",
+                "exclusiveMinimum": 0.0
+            },
+            "aoi_hysteresis": {
+                "type": "number",
+                "minimum": 0.0
+            },
+            "reconciliation_epsilon": {
+                "type": "number",
+                "minimum": 0.0
+            },
+            "snap_threshold": {
+                "type": "number",
+                "exclusiveMinimum": 0.0
+            },
+            "max_prediction_window": {
+                "type": "integer",
+                "minimum": 1
+            },
+            "input_redundancy": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 16
+            },
+            "max_future_input_ticks": {
+                "type": "integer",
+                "minimum": 1
+            }
+        }
+    });
+
     vec![
         ToolDefinition {
             name: "project.info".to_owned(),
@@ -367,7 +408,7 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "invariants": {
                         "type": "array",
-                        "description": "Playtest invariants (kind: \"reach_entity_or_zone\" | \"stay_within_bounds\" | \"no_script_errors\" | \"no_fuel_exhausted\" | \"component_predicate\" | \"determinism_check\" | \"zero_desync\" | \"max_rollback_depth\").",
+                        "description": "Playtest invariants (kind: \"reach_entity_or_zone\" | \"stay_within_bounds\" | \"no_script_errors\" | \"no_fuel_exhausted\" | \"component_predicate\" | \"determinism_check\" | \"zero_desync\" | \"max_rollback_depth\" | \"max_server_tick_ms\" | \"prediction_converged\").",
                         "items": { "type": "object" }
                     },
                     "budgets": { "type": "object" },
@@ -405,8 +446,8 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                             },
                             "peer_count": {
                                 "type": "integer",
-                                "minimum": 2,
-                                "maximum": 16
+                                "minimum": 1,
+                                "maximum": 64
                             },
                             "channel_mode": {
                                 "type": "string",
@@ -416,7 +457,8 @@ pub fn list_tool_definitions() -> Vec<ToolDefinition> {
                                 "type": "integer",
                                 "minimum": 0
                             },
-                            "rollback": rollback_schema
+                            "rollback": rollback_schema,
+                            "prediction": prediction_schema
                         }
                     }
                 }
@@ -5584,7 +5626,7 @@ den = 60
         let props = net_schema["properties"]
             .as_object()
             .expect("network_sim properties");
-        assert_eq!(props.len(), 9);
+        assert_eq!(props.len(), 10);
         assert_eq!(
             props["rtt_ms"],
             json!({ "type": "integer", "minimum": 0, "maximum": 10000 })
@@ -5607,7 +5649,7 @@ den = 60
         );
         assert_eq!(
             props["peer_count"],
-            json!({ "type": "integer", "minimum": 2, "maximum": 16 })
+            json!({ "type": "integer", "minimum": 1, "maximum": 64 })
         );
         assert_eq!(
             props["channel_mode"],
@@ -5640,11 +5682,30 @@ den = 60
                 }
             })
         );
+        assert_eq!(
+            props["prediction"],
+            json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "snapshot_rate_hz": { "type": "integer", "minimum": 1, "maximum": 60 },
+                    "aoi_radius": { "type": "number", "exclusiveMinimum": 0.0 },
+                    "aoi_hysteresis": { "type": "number", "minimum": 0.0 },
+                    "reconciliation_epsilon": { "type": "number", "minimum": 0.0 },
+                    "snap_threshold": { "type": "number", "exclusiveMinimum": 0.0 },
+                    "max_prediction_window": { "type": "integer", "minimum": 1 },
+                    "input_redundancy": { "type": "integer", "minimum": 1, "maximum": 16 },
+                    "max_future_input_ticks": { "type": "integer", "minimum": 1 }
+                }
+            })
+        );
         let invariants_desc = play_def.input_schema["properties"]["invariants"]["description"]
             .as_str()
             .expect("invariants description");
         assert!(invariants_desc.contains("zero_desync"));
         assert!(invariants_desc.contains("max_rollback_depth"));
+        assert!(invariants_desc.contains("max_server_tick_ms"));
+        assert!(invariants_desc.contains("prediction_converged"));
     }
 
     #[test]
@@ -5828,6 +5889,188 @@ den = 60
         assert_eq!(unknown_rb["result"]["isError"], true);
         assert_eq!(
             unknown_rb["result"]["structuredContent"]["code"],
+            "ERR_INVALID_PARAMS"
+        );
+    }
+
+    #[test]
+    fn critic_play_prediction_mcp_schema_execution_and_mutual_exclusion() {
+        let tmp = TempWorkspaceDir::new("prediction_mcp_e2e");
+        write_test_project_on_disk(&tmp.0);
+        // Add a static floor collider so `knight` lands and rests cleanly instead of free-falling.
+        let grounded_layer = r#"{
+            "schema_version": 1,
+            "name": "world",
+            "entities": [
+                {
+                    "id": "floor",
+                    "components": {
+                        "Transform3D": { "pos": [0.0, -0.5, 0.0] },
+                        "Collider": {
+                            "shape_kind": 0,
+                            "flags": 1,
+                            "half_extents": [20.0, 0.5, 20.0]
+                        }
+                    }
+                },
+                {
+                    "id": "knight",
+                    "components": {
+                        "Transform3D": { "pos": [0.0, 0.5, 0.0] },
+                        "RigidBody": { "body_type": 0 },
+                        "Collider": {
+                            "shape_kind": 1,
+                            "half_extents": [0.5, 0.5, 0.5]
+                        }
+                    }
+                }
+            ]
+        }"#;
+        atomic_write_bytes(
+            &tmp.0.join("scenes/arena/layers/world.layer.json"),
+            grounded_layer.as_bytes(),
+        )
+        .unwrap();
+        let base = SharedProjectBase::load_from_dir(&tmp.0).unwrap();
+        let pool = SessionPool::new(base);
+
+        let forked = call_tool(&pool, None, "session.fork", json!({})).unwrap();
+        let sid = forked["session_id"].as_str().unwrap().to_owned();
+
+        // 1. Prediction mode over JSON-RPC with `prediction_converged` + `max_server_tick_ms`
+        //    succeeds cleanly and emits `network_stats.prediction`.
+        let DispatchOutcome::Response(pred_rpc) = dispatch_json_rpc_value(
+            &pool,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {
+                    "name": "critic.play",
+                    "arguments": {
+                        "session_id": sid,
+                        "scenario": {
+                            "kind": "timeline",
+                            "entries": [
+                                { "tick_start": 10, "tick_end": 12, "action": "jump" }
+                            ]
+                        },
+                        "seeds": [42],
+                        "max_ticks": 60,
+                        "invariants": [
+                            { "kind": "no_script_errors", "id": "no_err" },
+                            {
+                                "kind": "prediction_converged",
+                                "id": "pred_conv",
+                                "max_position_error": 0.05,
+                                "max_teleports": 0
+                            },
+                            {
+                                "kind": "max_server_tick_ms",
+                                "id": "server_tick_budget",
+                                "max_ms": 25.0
+                            }
+                        ],
+                        "network_sim": {
+                            "rtt_ms": 60,
+                            "packet_loss_pct": 0.0,
+                            "peer_count": 4,
+                            "prediction": {
+                                "snapshot_rate_hz": 20,
+                                "aoi_radius": 50.0,
+                                "aoi_hysteresis": 5.0,
+                                "reconciliation_epsilon": 0.001,
+                                "snap_threshold": 4.0,
+                                "max_prediction_window": 64,
+                                "input_redundancy": 8,
+                                "max_future_input_ticks": 12
+                            }
+                        }
+                    }
+                }
+            }),
+        ) else {
+            panic!("expected JSON-RPC response for prediction critic.play");
+        };
+        assert!(
+            pred_rpc.get("error").is_none(),
+            "unexpected error: {pred_rpc}"
+        );
+        let pred_sc = &pred_rpc["result"]["structuredContent"];
+        assert_eq!(pred_sc["passed"], true, "pred_rpc: {pred_rpc}");
+        let net_stats = &pred_sc["seed_results"][0]["network_stats"];
+        assert_eq!(net_stats["peer_count"], 4);
+        assert_eq!(net_stats["endpoints_converged"], true);
+        let pstats = &net_stats["prediction"];
+        assert_eq!(pstats["client_count"], 4);
+        assert_eq!(pstats["all_clients_converged"], true);
+        assert_eq!(pstats["excessive_teleports"], 0);
+        assert!(pstats["snapshots_sent"].as_u64().unwrap() > 0);
+        assert!(pstats["delta_snapshots_sent"].as_u64().unwrap() > 0);
+
+        // 2. Simultaneous `rollback` + `prediction` is rejected as an Argus invalid config error.
+        let DispatchOutcome::Response(both_rpc) = dispatch_json_rpc_value(
+            &pool,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {
+                    "name": "critic.play",
+                    "arguments": {
+                        "session_id": sid,
+                        "scenario": { "kind": "timeline", "entries": [] },
+                        "seeds": [42],
+                        "max_ticks": 10,
+                        "network_sim": {
+                            "peer_count": 2,
+                            "rollback": { "max_rollback_frames": 8 },
+                            "prediction": { "snapshot_rate_hz": 20 }
+                        }
+                    }
+                }
+            }),
+        ) else {
+            panic!("expected JSON-RPC error response for simultaneous rollback + prediction");
+        };
+        assert_eq!(both_rpc["result"]["isError"], true);
+        assert_eq!(
+            both_rpc["result"]["structuredContent"]["code"],
+            "ERR_ARGUS_ERROR"
+        );
+
+        // 3. Unknown field inside `prediction` is rejected by strict serde schema.
+        let DispatchOutcome::Response(unknown_pred) = dispatch_json_rpc_value(
+            &pool,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {
+                    "name": "critic.play",
+                    "arguments": {
+                        "session_id": sid,
+                        "scenario": { "kind": "timeline", "entries": [] },
+                        "seeds": [42],
+                        "max_ticks": 10,
+                        "network_sim": {
+                            "peer_count": 2,
+                            "prediction": {
+                                "bogus_field": 123
+                            }
+                        }
+                    }
+                }
+            }),
+        ) else {
+            panic!("expected JSON-RPC error response for unknown prediction field");
+        };
+        assert_eq!(unknown_pred["result"]["isError"], true);
+        assert_eq!(
+            unknown_pred["result"]["structuredContent"]["code"],
             "ERR_INVALID_PARAMS"
         );
     }
