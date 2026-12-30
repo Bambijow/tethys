@@ -3473,6 +3473,7 @@ dependencies = [
  "tethys-audio",
  "tethys-core",
  "tethys-ecs",
+ "tethys-script",
  "tethys-sim",
  "thiserror 2.0.21",
  "tokio",
